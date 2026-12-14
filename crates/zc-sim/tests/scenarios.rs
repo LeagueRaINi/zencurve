@@ -21,8 +21,8 @@ fn step(t: &mut Tuner, sim: &SimMachine) -> Option<Result<BTreeMap<CoreId, CoOff
     match t.next() {
         Command::Run(req) => {
             match sim.step(&req) {
-                SimOutcome::Report(r) => t.record(&r),
-                SimOutcome::Crash(ev) => t.recover(&ev),
+                SimOutcome::Report(r) => drop(t.record(&r)),
+                SimOutcome::Crash(ev) => drop(t.recover(&ev)),
             };
             None
         }
@@ -216,8 +216,10 @@ fn simulated_crash_persists_a_rebooted_machine() {
     machine.inject(Injection::Crash {
         mce_core: Some(CoreId(0)),
     });
+    // The daemon stamps begin_test with the wall clock just before the runner starts.
+    let begun = zc_core::UnixMillis::now();
     let runner = SimRunner::new(Arc::clone(&machine), dir.path().to_path_buf());
-    let SimOutcome::Crash(evidence) = runner.run_persisted(&req, &CancelFlag::new()) else {
+    let SimOutcome::Crash(mut evidence) = runner.run_persisted(&req, &CancelFlag::new()) else {
         panic!("the injected crash must not produce a report")
     };
 
@@ -226,6 +228,7 @@ fn simulated_crash_persists_a_rebooted_machine() {
     let (mce, errors) = reopened.previous_boot(&evidence.pending_boot).unwrap();
     assert_eq!(mce.len(), 1);
     assert_eq!(mce[0].core, Some(CoreId(0)));
+    assert!(mce[0].at >= begun, "wall-clock stamps");
     assert!(!mce[0].corrected);
     assert!(errors[0].contains("Fatal machine check"));
     assert_eq!(
@@ -239,6 +242,16 @@ fn simulated_crash_persists_a_rebooted_machine() {
         "the persisted machine wins"
     );
     // The tuner attributes it from the kernel's evidence.
-    t.recover(&evidence);
+    evidence.pending_started = begun;
+    evidence.mce = mce;
+    let outcome = t.recover(&evidence);
+    assert!(outcome.crash);
+    assert!(
+        outcome
+            .narrative
+            .iter()
+            .any(|n| n.message.contains("Kernel forensics")),
+        "the MCE survives the pending_started filter"
+    );
     assert_eq!(t.status().cores[0].crash_count, 1);
 }

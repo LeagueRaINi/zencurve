@@ -30,6 +30,15 @@ impl<'a> Rules<'a> {
         }
     }
 
+    /// `offset`, pulled back to `max_offset` when it lies beyond it.
+    fn within_max(&self, offset: CoOffset) -> CoOffset {
+        if self.exceeds_max(offset) {
+            self.cfg.max_offset
+        } else {
+            offset
+        }
+    }
+
     /// `offset` is at or past the core's baseline (toward less aggressive).
     pub fn at_or_past_baseline(&self, offset: CoOffset, cs: &CoreState) -> bool {
         if self.dir() < 0 {
@@ -281,12 +290,13 @@ impl<'a> Rules<'a> {
                     match (had_pass_bound, cs.backoff_fail_bound) {
                         (true, Some(fail_bound)) => {
                             let gap = (fail_bound - pass_bound).abs();
-                            if gap <= cfg.fine_step {
+                            // Probe the midpoint as current only, never past max_offset.
+                            let probe = self.within_max(pass_bound + dir * (gap / 2));
+                            if gap <= cfg.fine_step || probe == pass_bound {
                                 // Converged: settle at the PROVEN pass bound.
                                 Self::settle_confirmed(cs, pass_bound);
                             } else {
-                                // Probe the midpoint as current only.
-                                cs.current_offset = pass_bound + dir * (gap / 2);
+                                cs.current_offset = probe;
                             }
                         }
                         (true, None) | (false, _) => {
@@ -323,11 +333,12 @@ impl<'a> Rules<'a> {
                     match cs.backoff_fail_bound {
                         Some(fail_bound) => {
                             let gap = (fail_bound - pass_bound).abs();
-                            if gap <= cfg.fine_step {
+                            let probe = self.within_max(pass_bound + dir * (gap / 2));
+                            if gap <= cfg.fine_step || probe == pass_bound {
                                 cs.current_offset = pass_bound;
                                 self.enter_hardening_or_confirmed(cs);
                             } else {
-                                cs.current_offset = pass_bound + dir * (gap / 2);
+                                cs.current_offset = probe;
                                 cs.phase = Phase::BackoffPreconfirm;
                             }
                         }

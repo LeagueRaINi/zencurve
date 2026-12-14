@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -134,10 +135,31 @@ impl Tools {
         format!("{}-{}", spec.name, spec.version)
     }
 
-    fn installed(&self, spec: &ToolSpec) -> Option<PathBuf> {
+    /// A complete install: the marker names the pinned archive and every file it lists
+    /// has its recorded size; `deep` also re-hashes the executables. A torn install
+    /// (power loss before the data reached the disk) fails this and is fetched again.
+    fn installed(&self, spec: &ToolSpec, deep: bool) -> Option<PathBuf> {
         let dir = self.install_dir(spec);
         let marker = fs::read_to_string(dir.join(MARKER)).ok()?;
-        (marker.trim() == spec.sha256 && dir.join(&spec.binary).is_file()).then_some(dir)
+        let mut lines = marker.lines();
+        if lines.next()? != format!("archive {}", spec.sha256) {
+            return None;
+        }
+        let mut has_binary = false;
+        for line in lines.filter(|l| !l.is_empty()) {
+            let mut parts = line.splitn(3, ' ');
+            let (size, hash, rel) = (parts.next()?, parts.next()?, parts.next()?);
+            let path = dir.join(rel);
+            let meta = fs::symlink_metadata(&path).ok()?;
+            if !meta.is_file() || meta.len().to_string() != size {
+                return None;
+            }
+            if deep && hash != "-" && sha256_file(&path).ok()? != hash {
+                return None;
+            }
+            has_binary |= rel == spec.binary;
+        }
+        has_binary.then_some(dir)
     }
 
     pub fn status(&self, spec: &ToolSpec) -> ToolStatus {
@@ -146,7 +168,7 @@ impl Tools {
             .lock()
             .map(|m| m.get(&Self::key(spec)).cloned())
             .unwrap_or_default();
-        match (live, self.installed(spec)) {
+        match (live, self.installed(spec, false)) {
             (
                 Some(
                     status @ (ToolStatus::Downloading { .. }
@@ -179,7 +201,7 @@ impl Tools {
         spec: &ToolSpec,
         progress: &mut dyn FnMut(&ToolStatus),
     ) -> Result<PathBuf, FetchError> {
-        if let Some(path) = self.installed(spec) {
+        if let Some(path) = self.installed(spec, true) {
             self.report(spec, ToolStatus::Verified { path: path.clone() }, progress);
             return Ok(path);
         }
@@ -225,9 +247,15 @@ impl Tools {
         if !tree.join(&spec.binary).is_file() {
             return Err(FetchError::MissingBinary(spec.binary.clone()));
         }
+        // Every extracted file and directory is on disk before the marker vouches for it.
+        let mut manifest = Vec::new();
+        seal(&tree, &tree, &mut manifest)?;
+        manifest.sort();
         let mut marker = File::create(tree.join(MARKER))?;
-        marker.write_all(spec.sha256.as_bytes())?;
+        writeln!(marker, "archive {}", spec.sha256)?;
+        marker.write_all(manifest.join("\n").as_bytes())?;
         marker.sync_all()?;
+        File::open(&tree)?.sync_all()?;
         let dest = self.install_dir(spec);
         // An unverified leftover (no marker) never counts; replace it.
         remove_tree(&dest)?;
@@ -307,6 +335,53 @@ fn agent() -> ureq::Agent {
         .timeout_global(Some(Duration::from_secs(30 * 60)))
         .build()
         .new_agent()
+}
+
+fn sha256_file(path: &Path) -> io::Result<String> {
+    let mut file = File::open(path)?;
+    let mut hasher = Sha256::new();
+    let mut buf = vec![0u8; 64 << 10];
+    loop {
+        match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => hasher.update(buf.get(..n).unwrap_or_default()),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
+/// fsync every regular file and directory under `dir`, recording `<size> <sha256 or -> <path>`
+/// per file (executables carry their hash).
+fn seal(root: &Path, dir: &Path, manifest: &mut Vec<String>) -> io::Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let path = entry?.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            seal(root, &path, manifest)?;
+        } else if meta.is_file() {
+            File::open(&path)?.sync_all()?;
+            let hash = if meta.permissions().mode() & 0o111 != 0 {
+                sha256_file(&path)?
+            } else {
+                "-".into()
+            };
+            let rel = path
+                .strip_prefix(root)
+                .ok()
+                .and_then(Path::to_str)
+                .ok_or_else(|| {
+                    io::Error::other(format!("{} is not a UTF-8 path", path.display()))
+                })?;
+            manifest.push(format!("{} {hash} {rel}", meta.len()));
+        }
+    }
+    File::open(dir)?.sync_all()
 }
 
 fn remove_tree(path: &Path) -> io::Result<()> {
@@ -510,7 +585,6 @@ mod tests {
             assert_eq!(path, tools.install_dir(&spec));
             let tool = path.join("bin/tool");
             assert_eq!(fs::read(&tool).expect("tool"), b"#!/bin/sh\n");
-            use std::os::unix::fs::PermissionsExt;
             assert_eq!(
                 fs::metadata(&tool).expect("meta").permissions().mode() & 0o111,
                 0o111
@@ -539,6 +613,13 @@ mod tests {
                 path
             );
             assert_eq!(hits.load(Ordering::SeqCst), 1);
+            // A torn install (same size, wrong bytes) is not an install: fetched again.
+            fs::write(&tool, b"#!/bin/sx\n").expect("corrupt");
+            Tools::new(data.path())
+                .ensure(&spec, &mut |_| {})
+                .expect("refetched");
+            assert_eq!(fs::read(&tool).expect("tool"), b"#!/bin/sh\n");
+            assert_eq!(hits.load(Ordering::SeqCst), 2);
         }
 
         // A wrong hash and a path escaping the tree install nothing.

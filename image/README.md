@@ -36,9 +36,12 @@ wsl.exe -d co-builder -u root -e bash /mnt/c/Users/RaINi/zencurve/image/boot-tes
 Boots the image twice in QEMU + OVMF (Secure Boot off, software emulation, no KVM needed)
 from a virtual USB stick (4 GiB, then 5 GiB to exercise growing), inspects the running
 system through a debug shell on a second serial port, and prints PASS/FAIL per check
-(about 3 minutes). The serial console and the debug shell are enabled only through QEMU's
-SMBIOS (`io.systemd.stub.kernel-cmdline-extra`); the image is not modified. Serial logs and
-probe output land in `out/boot-test/`.
+(about 4 minutes). Besides boot, partitions, journal, watchdog and network, it runs the
+daemon's cgroup layout inside the real `zencurved.service` (cpuset-confined stressapptest
+payload) and, afterwards, the pinned mprime build in a chroot of the image's root. The serial
+console and the debug shell are enabled only through QEMU's SMBIOS
+(`io.systemd.stub.kernel-cmdline-extra`); the image is not modified. Serial logs, probe
+output and the mprime check land in `out/boot-test/`.
 
 ## Flashing
 
@@ -89,6 +92,14 @@ UI or a Linux system to look at it.
 - **Watchdogs**: systemd pets the FCH hardware watchdog (`sp5100_tco`, loaded at boot):
   `RuntimeWatchdogSec=20s`, `RebootWatchdogSec=2min`. `zencurved.service` is `Type=notify`,
   `WatchdogSec=60`, `Restart=always`.
+- **zencurved** is the only zencurve binary (`/usr/bin/zencurved`; stress containment is a
+  hidden subcommand of it). Its unit runs in `zencurve.slice` with `Delegate=yes`: the
+  daemon owns `/sys/fs/cgroup/zencurve.slice/zencurved.service/` with the cpuset, cpu, io,
+  memory and pids controllers, moves itself into `ctl/` and runs stress payloads in `test/`.
+  The unit has no sandboxing, so the daemon can write the SMN debugfs and cpufreq
+  `scaling_max_freq` (amd-pstate, `CONFIG_X86_AMD_PSTATE=y`, active mode by default).
+- **Stress tools**: stressapptest and libstdc++ (for mprime) come with the image; mprime and
+  y-cruncher are downloaded by zencurved on first boot.
 
 ## Layout of this directory
 

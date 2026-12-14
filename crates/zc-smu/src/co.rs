@@ -232,6 +232,23 @@ mod tests {
                 0xC3,
                 3,
             ),
+            // Phoenix-class APUs read by bare core index (ZenStates TYPE_APU0..2).
+            (
+                Codename::Zen3Rembrandt,
+                MailboxKind::Mp1,
+                MailboxKind::Rsmu,
+                0x4B,
+                0x2F,
+                3,
+            ),
+            (
+                Codename::Zen4Phoenix,
+                MailboxKind::Mp1,
+                MailboxKind::Rsmu,
+                0x4B,
+                0xE1,
+                3,
+            ),
             (
                 Codename::Zen4Raphael,
                 MailboxKind::Rsmu,
@@ -287,6 +304,24 @@ mod tests {
                 "{codename}"
             );
         }
+        Ok(())
+    }
+
+    /// The kernel debugfs turns an all-ones read into ENODEV; a CO of -1 reads back as the
+    /// sign-extended 0xFFFFFFFF and must still round-trip.
+    #[test]
+    fn minus_one_round_trips_through_the_kernel_debugfs() -> Result<(), HwError> {
+        use std::sync::Arc;
+        use zc_hw::smn::{DebugfsSmn, KernelSmnFiles};
+        let emu = Arc::new(SmuEmulator::new(Codename::Zen4Raphael)?);
+        let locks = tempfile::tempdir()?;
+        let smn = DebugfsSmn::with_files(Box::new(KernelSmnFiles::new(emu.clone())), locks.path())?;
+        let cores: Vec<(u32, u8)> = (0..8).map(|c| (c, 0)).collect();
+        let co = SmuCo::new(smn, &hw_topology(Codename::Zen4Raphael, &cores, true))?
+            .with_poll_attempts(32);
+        co.set(CoreId(2), -1)?;
+        assert_eq!(emu.co(0, 2), -1);
+        assert_eq!(co.get(CoreId(2))?, -1);
         Ok(())
     }
 

@@ -19,6 +19,7 @@ not allow it), 412 (precondition: tools missing, unsupported hardware), 500.
 
 ```json
 {
+  "at": 1765750142500,
   "daemon": {
     "state": "running",
     "reason": null,
@@ -29,6 +30,8 @@ not allow it), 412 (precondition: tools missing, unsupported hardware), 500.
   "session": {
     "id": 3,
     "created_at": 1765740000000,
+    "status": "running",
+    "status_reason": null,
     "phase": { "kind": "validating", "stage": 4, "of": 7 },
     "reason": null,
     "validation_dirty": false
@@ -77,20 +80,31 @@ not allow it), 412 (precondition: tools missing, unsupported hardware), 500.
 }
 ```
 
+- `at`: server time when this status was built. Clients count `wait.until_at` and test
+  progress against it, not against their own clock (phone clocks drift; SSE carries no
+  `Date` header).
 - `daemon.state`: `starting` | `fetching_tools` | `idle` (no session) | `running` (a test
   runs) | `waiting` (cooldown, see `wait`) | `paused` | `quarantined` | `complete` |
   `error` (cannot operate; `reason` says why, e.g. unsupported CPU, Secure Boot on).
   `reason` is non-null for `paused`, `quarantined`, `error`.
-- `session`: null when no session exists. `phase.kind`: `preflight` (system check at
-  stock offsets before tuning: all-core memory + CPU stress; a failure pauses with a
-  "fix RAM/EXPO first" reason) | `searching` | `validating` (`stage` 1-7 of `of`) |
-  `hunting` | `paused` | `quarantined` | `complete`.
+- `session`: null when no session exists. It stays set after `stop` and after completion,
+  until the next `start`. `status` / `status_reason`: as in `/api/sessions` (the stop or
+  pause reason stays visible, I8). `phase.kind`: `preflight` (system check at stock
+  offsets before tuning: all-core memory + CPU stress; a failure pauses with a "fix
+  RAM/EXPO first" reason) | `searching` | `validating` | `hunting` | `paused` |
+  `quarantined` | `complete`. For `validating`, `stage` is the upstream stage number
+  (1-7) and `of` the number of enabled stages, so `stage` can exceed `of` when stages are
+  disabled; `index` is the 1-based position among the enabled stages.
 - `test`: null unless a test runs. `workload.kind`: `single` (+ `spectrum` bool) |
   `parallel` | `transitions` | `memory` (+ `mb_per_core`) | `soak`; `spec` as shown
   (`backend`: `mprime` | `y_cruncher` | `stressapptest`; `mode`: `sse` | `avx` | `avx2` |
   `avx512`; `fft`: `smallest` | `small` | `large` | `huge` | `all` | `moderate` | `heavy` |
   `heavy_short`).
 - `wait`: `{ "reason": "...", "until_at": ms }` during a cooldown, else null.
+- `cores`: empty when `session` is null.
+- `cores[].hardening_tier`: 0-based index into the session's `hardening_tiers` while the
+  core hardens, else null. `hardening_t1`/`hardening_t2` alternate from tier to tier and
+  do not number the tier.
 - `cores[].phase`: `not_started` | `coarse_search` | `fine_search` | `settled` |
   `confirming` | `confirmed` | `failed_confirm` | `backoff_preconfirm` |
   `backoff_confirming` | `hardening_t1` | `hardening_t2` | `hardened`. `best` may be null.
@@ -106,7 +120,10 @@ not allow it), 412 (precondition: tools missing, unsupported hardware), 500.
 - `event: log` — one narrative line: `{ "id": 812, "session": 3, "at": ms, "level":
   "info"|"warn"|"error", "core": 6|null, "message": "..." }`.
 
-The client reconnects with `Last-Event-ID` = last `log` id; the server replays newer lines.
+`log` events carry `id: <log id>`; `status` events carry no id. A connection without
+`Last-Event-ID` starts after the newest line (no replay): a client loads history from
+`/api/events` and connects afterwards. On reconnect the browser sends `Last-Event-ID` =
+last `log` id and the server replays the newer lines.
 
 ## GET /api/results?margin=2
 
@@ -125,20 +142,33 @@ The client reconnects with `Last-Event-ID` = last `log` id; the server replays n
 
 `validated` = best proven offset (null if none yet). `recommended_bios` = `validated` moved
 `margin` counts toward 0, never crossing 0. `margin` 0-10, default 2. 404 if no session.
+`complete` is true only when the session completed AND no core is provisional. A session
+can complete with provisional values (validation off, or a stage could not run): then
+`/api/status` shows `session.phase.kind` `complete`, `cores[].provisional` true and the
+reason in `session.reason`.
 
 ## GET /api/events?after=<id>&limit=<n>
 
 `{ "events": [ <log line> ... ], "next_after": 812 }` — ascending ids, `limit` default 200,
 max 1000.
 
+`GET /api/events?tail=<n>` returns the newest `n` lines (ascending ids, max 1000);
+`next_after` = the newest id.
+
 ## GET /api/sessions, GET /api/sessions/{id}
 
 List: `{ "sessions": [ { "id", "created_at", "updated_at", "status", "status_reason",
-"cpu_model", "bios_version", "cores_done", "cores_total" } ] }`, newest first.
+"cpu_model", "bios_version", "cores_done", "cores_total" } ] }`, newest first. `status`:
+`running` | `paused` | `quarantined` | `completed` | `stopped`; `status_reason` is set for
+paused, quarantined and stopped.
 
 Detail: the list fields plus `"cores": [ <status core row> ]` and `"tests": [ { "id",
-"label", "verdict": "pass"|"fail"|"thermal"|"startup"|"apparatus"|"cancelled", "cores":
-[..], "co": { ... }, "started_at", "ended_at", "message": null|"..." } ]` (newest 200).
+"label", "verdict": "pass"|"fail"|"thermal"|"startup"|"apparatus"|"cancelled"|"crash"|
+"interrupted", "cores": [..], "co": { ... }, "started_at", "ended_at", "message":
+null|"..." } ]` (newest 200). `crash`: the machine died mid-test (recovered after the
+reboot); `interrupted`: the daemon restarted mid-test without a reboot. Both have
+`ended_at: null`. `cores_done`/`cores_total` are null when the session's saved state does
+not fit this machine.
 
 ## GET /api/system
 
@@ -171,9 +201,14 @@ PUT (token): body `<TunerConfig>` → 200 `{ "config": ..., "warnings": [..] }` 
 
 All need the token.
 - `start`: body `{}` or `{ "config": <TunerConfig> }` → 200 `{ "session_id": n }`; 409 if
-  a session is active (running/waiting/paused); 412 if tools are not verified or the
-  hardware is unsupported.
+  a session is active (running/waiting/paused/quarantined); 412 if tools are not verified
+  or the hardware is unsupported.
 - `pause`: 200 `{}`; the running test is cancelled and re-planned on resume; 409 if
   nothing runs.
 - `resume`: 200 `{}`; 409 unless paused or quarantined.
 - `stop`: ends the session (status `stopped`, offsets back to stock); 409 if none.
+
+## Static files
+
+Everything else is the embedded web UI: `/` serves `index.html`; `.js` as
+`text/javascript` (ES modules), `.css` as `text/css`, `.svg` as `image/svg+xml`.

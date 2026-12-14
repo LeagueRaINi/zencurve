@@ -43,6 +43,12 @@ pub struct HwTopology {
     /// False when a present CPU is offline: a fully offlined core vanishes and fakes a hole
     /// in the core-id space, so gap-based slot proofs are untrustworthy.
     pub all_online: bool,
+    /// Physical CCD indices with a k10temp `Tccd{i+1}` sensor (k10temp shows one per CCD
+    /// whose temperature register is valid, indexed by physical CCD; torvalds/linux
+    /// drivers/hwmon/k10temp.c `k10temp_get_ccd_support`). `None` without k10temp. The
+    /// topology's `ccd` is the logical L3 rank; the SMU wants the physical index, so zc-smu
+    /// refuses unless these agree.
+    pub physical_ccds: Option<BTreeSet<u8>>,
 }
 
 impl HwTopology {
@@ -238,6 +244,7 @@ pub fn discover(root: &Path) -> Result<HwTopology, HwError> {
     }
 
     let x3d_ccds = detect_x3d(&info.model_name, &cores, &hw);
+    let physical_ccds = k10temp_ccds(root);
     let codename = Codename::detect(info.family, info.model, &info.model_name);
     Ok(HwTopology {
         topology: Topology {
@@ -253,7 +260,32 @@ pub fn discover(root: &Path) -> Result<HwTopology, HwError> {
         stepping: info.stepping,
         cores: hw,
         all_online,
+        physical_ccds,
     })
+}
+
+/// Physical CCDs from k10temp's `Tccd{n}` labels (n = physical index + 1).
+fn k10temp_ccds(root: &Path) -> Option<BTreeSet<u8>> {
+    let mut found = None;
+    for dir in sorted_entries(&under(root, "/sys/class/hwmon")) {
+        if read_trim(&dir.join("name")).as_deref() != Some("k10temp") {
+            continue;
+        }
+        let set = found.get_or_insert_with(BTreeSet::new);
+        for p in sorted_entries(&dir) {
+            let is_label = p
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("temp") && n.ends_with("_label"));
+            let ccd = read_trim(&p)
+                .filter(|_| is_label)
+                .and_then(|l| numeric_suffix(&l, "Tccd"))
+                .and_then(|n| n.checked_sub(1))
+                .and_then(|i| u8::try_from(i).ok());
+            set.extend(ccd);
+        }
+    }
+    found
 }
 
 /// Upstream `_detect_x3d`: X3D by name; one CCD means that CCD carries the V-Cache,
@@ -311,6 +343,8 @@ pub(crate) mod fixture {
         pub cpus: Vec<FixtureCpu>,
         /// CPUs present but offline (no topology directory, absent from `online`).
         pub offline: Vec<u32>,
+        /// Physical CCDs with a k10temp `Tccd` sensor; empty writes no k10temp.
+        pub tccd: Vec<u8>,
     }
 
     fn put(path: &Path, text: &str) -> std::io::Result<()> {
@@ -345,6 +379,7 @@ pub(crate) mod fixture {
                 model: 97,
                 cpus,
                 offline: vec![],
+                tccd: vec![0],
             }
         }
 
@@ -377,6 +412,7 @@ pub(crate) mod fixture {
                 model: 97,
                 cpus,
                 offline: vec![],
+                tccd: vec![0, 1],
             }
         }
 
@@ -398,6 +434,19 @@ pub(crate) mod fixture {
                 ));
             }
             put(&root.join("proc/cpuinfo"), &cpuinfo)?;
+            if !self.tccd.is_empty() {
+                let hw = root.join("sys/class/hwmon/hwmon0");
+                put(&hw.join("name"), "k10temp\n")?;
+                put(&hw.join("temp1_input"), "45000\n")?;
+                put(&hw.join("temp1_label"), "Tctl\n")?;
+                for (i, ccd) in (3u32..).zip(&self.tccd) {
+                    put(&hw.join(format!("temp{i}_input")), "40000\n")?;
+                    put(
+                        &hw.join(format!("temp{i}_label")),
+                        &format!("Tccd{}\n", ccd + 1),
+                    )?;
+                }
+            }
 
             let base = root.join("sys/devices/system/cpu");
             let mut online: Vec<u32> = self.cpus.iter().map(|c| c.cpu).collect();
@@ -492,6 +541,7 @@ mod tests {
         }
         assert_eq!(t.core_of_cpu(CpuId(11)), Some(CoreId(3)));
         assert!(t.x3d_ccds.is_empty());
+        assert_eq!(hw.physical_ccds, Some(BTreeSet::from([0])));
         assert!(hw.all_online);
         assert_eq!(
             hw.cores.iter().map(|c| c.os_core_id).collect::<Vec<_>>(),
@@ -524,6 +574,7 @@ mod tests {
             t.cores.iter().all(|c| c.max_mhz.is_none()),
             "no cpufreq: unknown"
         );
+        assert_eq!(hw.physical_ccds, Some(BTreeSet::from([0, 1])));
         Ok(())
     }
 

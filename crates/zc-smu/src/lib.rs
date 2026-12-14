@@ -15,4 +15,5 @@ pub use co::{SmuCo, SmuVersion};
 pub use commands::{CommandSet, MailboxAddrs, MailboxKind, command_set, mailbox_addrs};
 pub use coremap::SlotAddr;
 pub use emulator::{Fault, SmuEmulator};
+pub use mailbox::is_mailbox_wedged;
 pub use zc_hw::Codename;

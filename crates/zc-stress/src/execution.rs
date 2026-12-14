@@ -21,6 +21,7 @@ use crate::containment::{
     Cgroups, ContainHelper, HELPER_CONTAINMENT_FAILED, HELPER_NOT_FOUND, HELPER_TAG, LaneCgroup,
     Payload, cpu_list,
 };
+use crate::stretch::StretchSampler;
 
 /// Every interval of the loop. Defaults are upstream's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -273,6 +274,8 @@ pub(crate) struct TestCtx<'a> {
     pub foreign: Vec<MceEvent>,
     /// A machine check that names no core or CPU was seen.
     pub unattributed: bool,
+    /// Clock-stretch sampling (sustained single-core workloads, when the msr device exists).
+    pub stretch: Option<StretchSampler>,
     seen: Vec<MceEvent>,
     /// A verdict ended the test (upstream's stop event, minus the owner's cancel).
     pub stopped: bool,
@@ -302,6 +305,7 @@ impl<'a> TestCtx<'a> {
             max_temp: None,
             foreign: Vec::new(),
             unattributed: false,
+            stretch: None,
             seen: Vec::new(),
             stopped: false,
         }
@@ -309,6 +313,13 @@ impl<'a> TestCtx<'a> {
 
     pub(crate) fn halted(&self) -> bool {
         self.stopped || self.cancel.is_cancelled()
+    }
+
+    pub(crate) fn tick_stretch(&mut self) {
+        let env = self.env;
+        if let Some(sampler) = self.stretch.as_mut() {
+            sampler.tick(Instant::now(), env.cpu_times.as_ref());
+        }
     }
 
     /// Sleep, waking early on cancel.
@@ -415,6 +426,8 @@ struct LaneRun<'l> {
     /// The process was alive when teardown began: its SIGTERM/SIGKILL is ours.
     killed_by_runner: bool,
     started_at: Instant,
+    /// The last poll that found the payload still running: an exit happened after it.
+    last_seen_alive: Instant,
     last_active: Instant,
     last_watchdog: Instant,
     prev_times: BTreeMap<CpuId, (u64, u64)>,
@@ -433,6 +446,7 @@ impl<'l> LaneRun<'l> {
             instant_startup: false,
             killed_by_runner: false,
             started_at: now,
+            last_seen_alive: now,
             last_active: now,
             last_watchdog: now,
             prev_times: BTreeMap::new(),
@@ -442,13 +456,33 @@ impl<'l> LaneRun<'l> {
         }
     }
 
-    fn running(&mut self) -> bool {
-        self.verdict.is_none() && self.proc.as_mut().is_some_and(|p| p.poll().is_none())
+    /// Poll the payload; remembers when it was last seen alive.
+    fn observe(&mut self) -> Option<Option<ReturnCode>> {
+        let rc = self.proc.as_mut().map(Payload::poll)?;
+        if rc.is_none() {
+            self.last_seen_alive = Instant::now();
+        }
+        Some(rc)
     }
 
-    /// A verdict that a machine check on this core may still replace.
+    fn running(&mut self) -> bool {
+        self.verdict.is_none() && self.observe() == Some(None)
+    }
+
+    /// The exit fell inside the startup window: judged by the last poll that saw the
+    /// payload alive, not by when the exit was noticed.
+    fn exited_instantly(&self, window: Duration) -> bool {
+        self.last_seen_alive.duration_since(self.started_at) < window
+    }
+
+    /// A verdict an unattributed machine check (or an unreadable journal) may replace.
     fn flippable(&self) -> bool {
         self.instant_startup || matches!(self.verdict, None | Some(LaneVerdict::Pass))
+    }
+
+    /// An own-core machine check outranks every verdict but an earlier failure.
+    fn chargeable(&self) -> bool {
+        !matches!(self.verdict, Some(LaneVerdict::Fail { .. }))
     }
 
     /// Kill leftovers in the lane's cgroup (children of an exited payload) and drain the
@@ -546,7 +580,8 @@ fn launch(ctx: &mut TestCtx<'_>, batch: &Batch<'_>, run: &mut LaneRun<'_>) -> bo
             let now = Instant::now();
             run.proc = Some(proc);
             run.cgroup = Some(cgroup);
-            (run.started_at, run.last_active, run.last_watchdog) = (now, now, now);
+            (run.started_at, run.last_seen_alive) = (now, now);
+            (run.last_active, run.last_watchdog) = (now, now);
             true
         }
         Err(why) => {
@@ -589,6 +624,7 @@ fn poll_until_done(
         if apply_mce(ctx, runs, batch.phase) {
             break;
         }
+        ctx.tick_stretch();
         let now = Instant::now();
         if now.duration_since(last_error_poll) >= timings.error_poll {
             last_error_poll = now;
@@ -631,7 +667,7 @@ fn apply_mce(ctx: &mut TestCtx<'_>, runs: &mut [LaneRun<'_>], phase: &str) -> bo
             MceHit::Own(core, event) => {
                 if let Some(run) = runs
                     .iter_mut()
-                    .find(|r| r.lane.core == core && r.flippable())
+                    .find(|r| r.lane.core == core && r.chargeable())
                 {
                     settle(ctx, run, LaneVerdict::mce(&event, phase));
                     hit = true;
@@ -667,7 +703,7 @@ fn poll_exits_stalls_watchdog(
         if run.verdict.is_some() {
             continue;
         }
-        let Some(rc) = run.proc.as_mut().map(Payload::poll) else {
+        let Some(rc) = run.observe() else {
             continue;
         };
         if let Some(rc) = rc {
@@ -680,20 +716,12 @@ fn poll_exits_stalls_watchdog(
                 settle(ctx, run, LaneVerdict::Apparatus(why));
                 return true;
             }
-            if now.duration_since(run.started_at) < timings.startup_window {
+            if run.exited_instantly(timings.startup_window) {
                 judge_instant_exit(ctx, batch, run, rc);
                 return true;
             }
-            let parsed =
-                batch
-                    .backend
-                    .parse_output(&run.lane.work_dir, &run.stdout, &run.stderr, rc);
-            let verdict = LaneVerdict::from_parsed(parsed);
-            let passed = verdict == LaneVerdict::Pass;
+            let verdict = judge_self_exit(batch, run, rc);
             settle(ctx, run, verdict);
-            if passed {
-                continue;
-            }
             return true;
         }
         if now.duration_since(run.last_watchdog) >= timings.watchdog {
@@ -716,6 +744,24 @@ fn poll_exits_stalls_watchdog(
         }
     }
     false
+}
+
+/// A payload that ended on its own after the startup window, before the deadline: the
+/// tool's own failure verdict, but never a pass (mprime and stressapptest print a clean
+/// summary and exit 0 on any SIGTERM, so a clean exit proves nothing).
+fn judge_self_exit(batch: &Batch<'_>, run: &LaneRun<'_>, rc: ReturnCode) -> LaneVerdict {
+    let parsed = batch
+        .backend
+        .parse_output(&run.lane.work_dir, &run.stdout, &run.stderr, rc);
+    match LaneVerdict::from_parsed(parsed) {
+        LaneVerdict::Pass => LaneVerdict::Apparatus(format!(
+            "stress process exited on its own (code {rc}) before the deadline"
+        )),
+        verdict @ (LaneVerdict::Fail { .. }
+        | LaneVerdict::Thermal { .. }
+        | LaneVerdict::Startup(_)
+        | LaneVerdict::Apparatus(_)) => verdict,
+    }
 }
 
 /// An exit inside the startup window. With stability evidence (the backend's error file,
@@ -855,7 +901,7 @@ fn finish(ctx: &mut TestCtx<'_>, batch: &Batch<'_>, runs: &mut [LaneRun<'_>], st
     let interrupted = ctx.halted() && elapsed < batch.duration;
     for run in runs.iter_mut() {
         if run.verdict.is_none() && run.proc.is_some() {
-            run.verdict = final_verdict(ctx, batch, run, elapsed, interrupted);
+            run.verdict = final_verdict(ctx, batch, run, interrupted);
         }
     }
 }
@@ -865,17 +911,29 @@ fn teardown(run: &mut LaneRun<'_>, timings: &Timings) {
     if let Err(e) = cg.kill() {
         tracing::warn!("cgroup.kill in {}: {e}", cg.dir().display());
     }
+    let mut survivor = None;
     if let Some(proc) = run.proc.as_mut()
         && proc.wait_for(timings.kill_wait).is_none()
-        && run.verdict.is_none()
     {
-        run.verdict = Some(LaneVerdict::Apparatus(format!(
-            "stress process {} survived cgroup.kill: no verdict can be trusted",
-            proc.pid()
-        )));
+        // Out of its lane (or cgroup.kill failed): the process group is the next handle.
+        proc.signal_group(Signal::KILL);
+        if proc.wait_for(timings.kill_wait).is_none() {
+            survivor = Some(format!("stress process {} survived SIGKILL", proc.pid()));
+        }
     }
     if !cg.wait_empty(timings.kill_wait) {
-        tracing::warn!("{} still populated after cgroup.kill", cg.dir().display());
+        survivor.get_or_insert(format!(
+            "cgroup {} still populated after cgroup.kill",
+            cg.rel()
+        ));
+    }
+    if let Some(why) = survivor {
+        tracing::error!("{why}");
+        if run.flippable() {
+            run.verdict = Some(LaneVerdict::Apparatus(format!(
+                "{why}: no verdict can be trusted"
+            )));
+        }
     }
     run.drain(timings);
     if let Err(e) = cg.remove() {
@@ -887,7 +945,6 @@ fn final_verdict(
     ctx: &mut TestCtx<'_>,
     batch: &Batch<'_>,
     run: &mut LaneRun<'_>,
-    elapsed: Duration,
     interrupted: bool,
 ) -> Option<LaneVerdict> {
     let Some(rc) = run.proc.as_mut().and_then(Payload::poll) else {
@@ -903,7 +960,7 @@ fn final_verdict(
             );
             return Some(LaneVerdict::Apparatus(why));
         }
-        if elapsed < ctx.env.timings.startup_window {
+        if run.exited_instantly(ctx.env.timings.startup_window) {
             judge_instant_exit(ctx, batch, run, rc);
             return run.verdict.clone();
         }
@@ -913,6 +970,9 @@ fn final_verdict(
             class: FailClass::Computation,
             message,
         });
+    }
+    if !run.killed_by_runner {
+        return Some(judge_self_exit(batch, run, rc));
     }
     let verdict = LaneVerdict::from_parsed(batch.backend.parse_output(
         &run.lane.work_dir,
@@ -953,6 +1013,7 @@ pub(crate) fn watch(
         if thermal && let Some(verdict) = ctx.thermal_check(phase) {
             end.test_level = Some(verdict);
         }
+        ctx.tick_stretch();
         for hit in ctx.new_mce() {
             let stop = match hit {
                 MceHit::Own(core, event) => {

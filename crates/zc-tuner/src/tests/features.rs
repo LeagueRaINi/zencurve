@@ -118,7 +118,7 @@ fn preflight_failure_pauses_without_penalizing_anyone() {
             "crash after a cold power cycle",
             false,
             Box::new(move |t, req| {
-                let mut ev = crash_evidence(req, false, Vec::new());
+                let mut ev = crash_evidence(req, true, Vec::new());
                 ev.cold_cycle = Some(cold.clone());
                 t.recover(&ev);
             }),
@@ -280,22 +280,88 @@ fn curve_tier_without_max_frequency_is_skipped_loudly() {
     );
 }
 
-/// A cold power cycle is a reboot that wipes the machine-check banks: even with
-/// `rebooted = false` and no MCE, the crash is attributed from the remaining evidence.
+/// An inherited offset beyond max_offset would put the search outside its envelope: the
+/// session refuses to start, with a reason the owner can act on.
 #[test]
-fn a_cold_cycle_is_a_crash_whose_missing_mce_proves_nothing() {
+fn an_inherited_offset_beyond_max_offset_is_refused() {
+    let cfg = cfg_with(|c| {
+        c.inherit_current = true;
+        c.max_offset = -30;
+    });
+    let err = Tuner::new(
+        cfg,
+        &topo_dual_ccd(),
+        CO_RANGE,
+        BTreeMap::from([(c(2), -35)]),
+    )
+    .unwrap_err();
+    let msg = err.to_string();
+    assert!(
+        msg.contains("core 2's current offset -35 is beyond max_offset -30: raise max_offset or reset the BIOS offset"),
+        "{msg}"
+    );
+}
+
+/// A hunt slot that could not start is owed again: after the pause, the same core is hunted.
+#[test]
+fn a_hunt_slot_that_could_not_start_is_rerun_after_resume() {
+    let mut t = tuner(&topo_dual_ccd(), base());
+    seed_validating(&mut t, 2);
+    t.start_hunt();
+    let slot = run(&mut t);
+    t.record(&report(
+        slot.id,
+        Verdict::Startup {
+            message: "mprime not found".into(),
+        },
+    ));
+    assert!(matches!(t.next(), Command::Paused { .. }));
+    t.resume();
+    let again = run(&mut t);
+    assert_eq!(again.stressed, slot.stressed);
+    assert_eq!(t.st.hunting_core, Some(slot.stressed[0]));
+}
+
+/// A machine check from a later boot (the early current boot) is evidence even though its
+/// clock reads earlier than the crashed test's start.
+#[test]
+fn an_mce_from_another_boot_is_kept_whatever_its_time() {
     let mut t = tuner(&topo_dual_ccd(), base());
     let req = run(&mut t);
-    let mut ev = crash_evidence(&req, false, Vec::new());
-    ev.cold_cycle = Some(ColdCycle {
-        at: None,
-        cause: "heartbeat-timeout".into(),
-        outcome: "power-on-confirmed".into(),
-    });
-    let story = t.recover(&ev);
-    assert_eq!(cs(&t, c(0)).crash_count, 1, "the single in-test core");
+    let mut ev = crash_evidence(&req, true, Vec::new());
+    ev.pending_started = UnixMillis(10_000);
+    ev.mce = vec![MceEvent {
+        boot: BootId("b2".into()),
+        ..mce(Some(c(0)), None, false, "MC5 logged at boot")
+    }];
+    let out = t.recover(&ev);
     assert!(
-        story.iter().any(|n| n.message.contains("cold-cycled")),
-        "{story:?}"
+        out.narrative
+            .iter()
+            .any(|n| n.message.contains("Kernel forensics")),
+        "{:?}",
+        out.narrative
+    );
+    assert_eq!(cs(&t, c(0)).crash_count, 1);
+}
+
+/// I9: a pass whose memory stage could not run completes, but nothing becomes final.
+#[test]
+fn a_skipped_memory_stage_leaves_the_values_provisional() {
+    let mut t = tuner(&topo_dual_ccd(), cfg_with(|c| c.validate_soak = false));
+    seed_validating(&mut t, 6);
+    let mem = run(&mut t);
+    t.record(&report(
+        mem.id,
+        Verdict::Startup {
+            message: "memory budget does not fit".into(),
+        },
+    ));
+    assert!(matches!(t.next(), Command::Complete { .. }));
+    let status = t.status();
+    assert!(status.cores.iter().all(|c| c.provisional));
+    assert_eq!(
+        status.reason.as_deref(),
+        Some("memory validation could not run: memory budget does not fit")
     );
 }

@@ -204,15 +204,17 @@ fn recovery_clears_pending_and_records_forensics() {
     let evidence = CrashEvidence {
         pending: req.clone(),
         pending_boot: BootId("boot-a".into()),
+        pending_started: UnixMillis(2_000),
         rebooted: true,
         mce: vec![mce_event(0)],
         kernel_errors: vec!["Kernel panic - not syncing: Fatal machine check".into()],
         cold_cycle: None,
     };
-    let story = t.recover(&evidence);
+    let outcome = t.recover(&evidence);
     store
-        .finish_recovery(sid, &evidence, &t.snapshot(), &story, UnixMillis(9_000))
+        .finish_recovery(sid, &evidence, &t.snapshot(), &outcome, UnixMillis(9_000))
         .unwrap();
+    let story = outcome.narrative;
     assert!(store.pending().unwrap().is_none());
     let detail = store.session(sid).unwrap().unwrap();
     assert_eq!(detail.tests[0].verdict, "crash");
@@ -229,6 +231,83 @@ fn recovery_clears_pending_and_records_forensics() {
     let rest = store.events_page(first[0].id, 1000).unwrap();
     assert_eq!(first.len() + rest.len(), all.len());
     assert_eq!(rest.first().map(|e| e.id), all.get(1).map(|e| e.id));
+}
+
+/// The crash label follows the tuner: a daemon restart is "interrupted", but a no-reboot
+/// recovery that charged a crash penalty (uncorrected MCE) is a "crash".
+#[test]
+fn recovery_label_follows_the_tuners_verdict() {
+    for (uncorrected_mce, label) in [(false, "interrupted"), (true, "crash")] {
+        let dir = tempfile::tempdir().unwrap();
+        let mut store = open(&dir);
+        let mut t = tuner();
+        let sid = session(&mut store, &t);
+        let req = request(&mut t);
+        store
+            .begin_test(sid, &req, &BootId("boot-a".into()), UnixMillis(2_000))
+            .unwrap();
+        let mce = uncorrected_mce.then(|| MceEvent {
+            corrected: false,
+            ..mce_event(0)
+        });
+        let evidence = CrashEvidence {
+            pending: req.clone(),
+            pending_boot: BootId("boot-a".into()),
+            pending_started: UnixMillis(2_000),
+            rebooted: false,
+            mce: mce.into_iter().collect(),
+            kernel_errors: Vec::new(),
+            cold_cycle: None,
+        };
+        let outcome = t.recover(&evidence);
+        store
+            .finish_recovery(sid, &evidence, &t.snapshot(), &outcome, UnixMillis(9_000))
+            .unwrap();
+        assert_eq!(store.session(sid).unwrap().unwrap().tests[0].verdict, label);
+    }
+}
+
+/// An unreadable pending row does not brick the store: it can be discarded (raw text
+/// returned for the log) and tests begin again.
+#[test]
+fn a_corrupt_pending_row_can_be_discarded() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(&dir);
+    let mut t = tuner();
+    let sid = session(&mut store, &t);
+    let req = request(&mut t);
+    store
+        .begin_test(sid, &req, &BootId("boot-a".into()), UnixMillis(2_000))
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE pending_test SET request_json = '{torn' WHERE slot = 1",
+            [],
+        )
+        .unwrap();
+    assert!(store.pending().is_err());
+    let raw = store.pending_raw().unwrap().unwrap();
+    assert_eq!(
+        (raw.session, raw.request_json.as_str(), raw.boot_id.as_str()),
+        (sid, "{torn", "boot-a")
+    );
+    let outcome = t.recover_unreadable(&raw.request_json);
+    assert!(t.status().cores.iter().all(|c| c.crash_count == 0));
+    let removed = store
+        .discard_pending_and_park(sid, &t.snapshot(), &outcome.narrative, UnixMillis(3_000))
+        .unwrap();
+    assert_eq!(removed, Some(raw));
+    assert!(store.pending().unwrap().is_none());
+    assert_eq!(store.session_snapshot(sid).unwrap().unwrap(), t.snapshot());
+    assert_eq!(
+        store.events_page(0, 1000).unwrap().len(),
+        outcome.narrative.len()
+    );
+    assert!(matches!(t.next(), zc_tuner::Command::Paused { .. }));
+    store
+        .begin_test(sid, &req, &BootId("boot-b".into()), UnixMillis(4_000))
+        .unwrap();
 }
 
 /// Reopening never re-applies a migration and keeps the data.
@@ -254,4 +333,65 @@ fn migrations_are_idempotent() {
         (s.status, s.status_reason.as_deref()),
         (SessionStatus::Paused, Some("owner"))
     );
+}
+
+/// A session saved by another build is recognized without a typed parse and stopped in one
+/// transaction; its snapshot is left exactly as that build wrote it.
+#[test]
+fn a_session_from_another_build_is_stopped_without_touching_its_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(&dir);
+    let mut t = tuner();
+    let sid = session(&mut store, &t);
+    let req = request(&mut t);
+    store
+        .begin_test(sid, &req, &BootId("boot-a".into()), UnixMillis(2_000))
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET snapshot_json = json_set(snapshot_json, '$.version', 2, '$.state', json('{}')) WHERE id = ?1",
+            [sid.0],
+        )
+        .unwrap();
+    let old: String = store
+        .conn
+        .query_row(
+            "SELECT snapshot_json FROM sessions WHERE id = ?1",
+            [sid.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert!(
+        store.session_snapshot(sid).is_err(),
+        "unreadable by this build"
+    );
+    assert_eq!(store.snapshot_version(sid).unwrap(), Some(2));
+    let removed = store
+        .discard_pending_and_stop(sid, "saved by an older zencurve version", UnixMillis(3_000))
+        .unwrap();
+    assert_eq!(
+        removed.map(|r| r.test_id),
+        Some(i64::try_from(req.id).unwrap())
+    );
+    assert!(store.pending().unwrap().is_none());
+    let s = store.latest_session().unwrap().unwrap();
+    assert_eq!(
+        (s.status, s.status_reason.as_deref()),
+        (
+            SessionStatus::Stopped,
+            Some("saved by an older zencurve version")
+        )
+    );
+    let events = store.events_page(0, 10).unwrap();
+    assert_eq!((events.len(), events[0].level), (1, Level::Error));
+    let now: String = store
+        .conn
+        .query_row(
+            "SELECT snapshot_json FROM sessions WHERE id = ?1",
+            [sid.0],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(now, old);
 }

@@ -21,10 +21,11 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use zc_core::{
-    Backend, CancelFlag, CoreId, CoreInfo, FftPreset, KernelEvents, StressMode, StressSpec,
+    Backend, CancelFlag, CoreId, CoreInfo, CpuId, FftPreset, KernelEvents, StressMode, StressSpec,
     TelemetrySource, TestReport, TestRequest, Topology, UnixMillis, Verdict, Workload,
     WorkloadRunner,
 };
@@ -37,6 +38,7 @@ use crate::containment::{Cgroups, ContainHelper};
 use crate::execution::{CpuTimes, Env, LaneVerdict, ProcStat, TestCtx, Timings, WatchEnd, watch};
 use crate::freq::{self, FreqCap};
 use crate::memory_budget::{BudgetSources, memory_budget};
+use crate::stretch::{self, StretchSampler};
 use crate::tools::{self, Tools};
 use crate::{parallel, scheduler};
 
@@ -74,20 +76,23 @@ pub struct RunnerConfig {
     pub proc_root: PathBuf,
     /// `/sys/devices/system/cpu`: frequency caps.
     pub cpu_sysfs: PathBuf,
+    /// `/dev/cpu`: APERF/MPERF for clock stretch (needs the `msr` module).
+    pub msr_root: PathBuf,
 }
 
 impl RunnerConfig {
-    /// The image layout: work and tools under `data_dir` (`/var/lib/zencurve`), the
-    /// default cgroup root, upstream timings.
-    pub fn new(data_dir: &Path, helper: ContainHelper) -> Self {
+    /// The image layout: work and tools under `data_dir` (`/var/lib/zencurve`), upstream
+    /// timings. `cgroups` is the daemon's test subtree (I4: `<own cgroup>/test`).
+    pub fn new(data_dir: &Path, helper: ContainHelper, cgroups: Cgroups) -> Self {
         Self {
             work_dir: data_dir.join("work"),
             binaries: Binaries::installed(&Tools::new(data_dir)),
-            cgroups: Cgroups::default(),
+            cgroups,
             helper,
             timings: Timings::default(),
             proc_root: "/proc".into(),
             cpu_sysfs: freq::DEFAULT_CPU_ROOT.into(),
+            msr_root: stretch::DEFAULT_MSR_ROOT.into(),
         }
     }
 }
@@ -98,6 +103,9 @@ pub struct StressRunner {
     work_dir: PathBuf,
     binaries: Binaries,
     cpu_sysfs: PathBuf,
+    msr_root: PathBuf,
+    /// The missing msr device was reported once.
+    stretch_warned: AtomicBool,
 }
 
 impl StressRunner {
@@ -121,6 +129,25 @@ impl StressRunner {
             work_dir: cfg.work_dir,
             binaries: cfg.binaries,
             cpu_sysfs: cfg.cpu_sysfs,
+            msr_root: cfg.msr_root,
+            stretch_warned: AtomicBool::new(false),
+        }
+    }
+
+    /// Clock stretch is sampled during sustained single-core load, as upstream.
+    fn stretch_sampler(&self, cpu: CpuId) -> Option<StretchSampler> {
+        match StretchSampler::open(&self.msr_root, cpu, Instant::now()) {
+            Ok(sampler) => Some(sampler),
+            Err(e) => {
+                if !self.stretch_warned.swap(true, Ordering::Relaxed) {
+                    tracing::warn!(
+                        "clock stretch not measured: {}/{}/msr unavailable ({e}); load the msr module",
+                        self.msr_root.display(),
+                        cpu.0
+                    );
+                }
+                None
+            }
         }
     }
 
@@ -221,6 +248,7 @@ impl StressRunner {
                         cores.len()
                     ));
                 };
+                ctx.stretch = core.cpus.first().and_then(|cpu| self.stretch_sampler(*cpu));
                 let backend = self.backend(spec, topo);
                 scheduler::single(
                     ctx,
@@ -417,7 +445,7 @@ impl WorkloadRunner for StressRunner {
             foreign_mce: ctx.foreign,
             elapsed: started.elapsed(),
             max_temp_c: ctx.max_temp,
-            clock_stretch_pct: None,
+            clock_stretch_pct: ctx.stretch.as_ref().and_then(StretchSampler::peak),
             unattributed_mce: ctx.unattributed,
         }
     }

@@ -24,7 +24,9 @@ y-cruncher fails its checksum once and retries), then `idle`. **Start** runs a s
    a frequency-capped **curve** tier (`test.freq_cap_mhz` set).
 3. **Validation** stages 1-7; stage 2 fails without attribution once, a **crash hunt**
    finds the core, backs it off and validation restarts (`validation_dirty`).
-4. **Complete**: results are final (`provisional: false`).
+4. **Complete**: results are final (`provisional: false`). With `auto_validate` off the
+   session finishes after the search without validation: `complete` state, every core
+   still `provisional`, `/api/results` `complete: false`, the reason in `session.reason`.
 
 Pause, resume and stop behave as `docs/api.md` describes (409/412 included). Every control
 needs `Authorization: Bearer dev`; anything else gets `401 {"error": "token required"}`.
@@ -68,6 +70,7 @@ to a state, which is handy for screenshots:
 | `paused_owner` | Paused by the owner |
 | `quarantined` | Quarantined with a reason |
 | `complete` | Session complete, results final |
+| `complete_unvalidated` | Session finished without validation (`auto_validate` off): values stay provisional |
 | `error` | Daemon cannot operate (Secure Boot on) |
 | `crash` | Crash the running test now (API dark for `--downtime` seconds) |
 

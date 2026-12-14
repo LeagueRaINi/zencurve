@@ -125,6 +125,12 @@ pub struct TunerConfig {
     pub allow_missing_thermal_sensor: bool,
 
     // Thermal safety
+    /// Stop a test when Tctl stays above this for `over_temp_grace_seconds`. Default 100 °C
+    /// (upstream 95): Zen 4 desktop parts run at TjMax 95 °C by design under all-core load
+    /// and throttle to hold it, so a 95 °C limit would stop every all-core stage on a
+    /// healthy 7700X. The CPU protects itself at TjMax (THERMTRIP is ~115 °C); this guard
+    /// is a net for runaway beyond TjMax (cooling failure), with an instant stop at
+    /// `max_temperature_c + over_temp_hard_margin_c`.
     pub max_temperature_c: f64,
     pub over_temp_grace_seconds: f64,
     pub over_temp_hard_margin_c: f64,
@@ -178,7 +184,7 @@ impl Default for TunerConfig {
             hunt_slot_seconds: 60,
             max_unattributed_crash_hunts: 2,
             allow_missing_thermal_sensor: false,
-            max_temperature_c: 95.0,
+            max_temperature_c: 100.0,
             over_temp_grace_seconds: 3.0,
             over_temp_hard_margin_c: 8.0,
             max_thermal_retries: 3,

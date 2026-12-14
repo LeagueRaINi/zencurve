@@ -141,6 +141,10 @@ impl SmuEmulator {
     pub fn preset_co(&self, ccd: u8, slot: u8, value: CoOffset) {
         self.state().co.insert((ccd, slot), value);
     }
+    /// Sets a plain register (e.g. the CCD fuses) without recording an access.
+    pub fn preset_reg(&self, addr: u32, val: u32) {
+        self.state().regs.insert(addr, val);
+    }
     /// Every SMN access so far, in order.
     pub fn ops(&self) -> Vec<SmnOp> {
         self.state().ops.clone()

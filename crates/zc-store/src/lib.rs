@@ -15,7 +15,7 @@ use zc_core::{
     BootId, CoOffset, CoreId, CpuId, CrashEvidence, MceEvent, TestReport, TestRequest, UnixMillis,
     Verdict,
 };
-use zc_tuner::{Level, Narrative, SnapshotError, TunerConfig, TunerSnapshot};
+use zc_tuner::{Level, Narrative, RecoverOutcome, SnapshotError, TunerConfig, TunerSnapshot};
 
 /// Ordered schema migrations; `schema_migrations` records the applied versions.
 const MIGRATIONS: &[(i64, &str)] = &[(
@@ -154,6 +154,16 @@ pub struct PendingTest {
     pub session: SessionId,
     pub request: TestRequest,
     pub boot: BootId,
+    pub started_at: UnixMillis,
+}
+
+/// The raw columns of a discarded, unreadable pending row.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RawPending {
+    pub session: SessionId,
+    pub test_id: i64,
+    pub request_json: String,
+    pub boot_id: String,
     pub started_at: UnixMillis,
 }
 
@@ -350,6 +360,32 @@ impl Store {
         pending_in(&self.conn)
     }
 
+    /// The pending row's raw columns, readable even when `pending()` fails on a corrupt row
+    /// (feed `request_json` to `Tuner::recover_unreadable` as the detail).
+    pub fn pending_raw(&self) -> Result<Option<RawPending>> {
+        raw_pending_in(&self.conn)
+    }
+
+    /// Recovery from an unreadable pending row, in ONE transaction: delete the row, store the
+    /// snapshot `Tuner::recover_unreadable` produced, and append its narrative. Returns the
+    /// row that was removed (None if there was none).
+    pub fn discard_pending_and_park(
+        &mut self,
+        session: SessionId,
+        snapshot: &TunerSnapshot,
+        narrative: &[Narrative],
+        at: UnixMillis,
+    ) -> Result<Option<RawPending>> {
+        snapshot.validate()?;
+        let tx = self.conn.transaction()?;
+        let raw = raw_pending_in(&tx)?;
+        tx.execute("DELETE FROM pending_test WHERE slot = 1", [])?;
+        insert_events(&tx, session, narrative, at)?;
+        update_snapshot(&tx, session, snapshot, at)?;
+        tx.commit()?;
+        Ok(raw)
+    }
+
     /// Commit a finished test: log row, MCE rows, narrative, the tuner's new snapshot, and
     /// the deletion of the pending row, in one transaction.
     pub fn finish_test(
@@ -402,7 +438,7 @@ impl Store {
         session: SessionId,
         evidence: &CrashEvidence,
         snapshot: &TunerSnapshot,
-        narrative: &[Narrative],
+        outcome: &RecoverOutcome,
         at: UnixMillis,
     ) -> Result<()> {
         snapshot.validate()?;
@@ -422,18 +458,24 @@ impl Store {
                 id_i64(req.id),
                 serde_json::to_string(req)?,
                 serde_json::to_string(evidence)?,
-                if evidence.rebooted { "crash" } else { "interrupted" },
+                if outcome.crash { "crash" } else { "interrupted" },
                 serde_json::to_string(&req.stressed)?,
                 serde_json::to_string(&offsets)?,
                 pending.boot.0,
                 millis(pending.started_at),
             ],
         )?;
+        // Only the machine checks about this test (earlier events of the same boot were
+        // judged with their own tests).
         let attribution = format!("crash forensics for test {}", req.id);
-        for e in &evidence.mce {
+        for e in evidence
+            .mce
+            .iter()
+            .filter(|e| e.boot != evidence.pending_boot || e.at >= evidence.pending_started)
+        {
             insert_mce(&tx, session, Some(req.id), e, &attribution)?;
         }
-        insert_events(&tx, session, narrative, at)?;
+        insert_events(&tx, session, &outcome.narrative, at)?;
         update_snapshot(&tx, session, snapshot, at)?;
         tx.commit()?;
         Ok(())
@@ -525,6 +567,54 @@ impl Store {
             .optional()?
             .map(RawSummary::into_summary)
             .transpose()
+    }
+
+    /// The `version` field of a session's stored snapshot, read without a typed parse, so a
+    /// snapshot written by another zencurve build can be recognized (None: no such session
+    /// or no version field).
+    pub fn snapshot_version(&self, session: SessionId) -> Result<Option<u32>> {
+        let v: Option<Option<i64>> = self
+            .conn
+            .query_row(
+                "SELECT json_extract(snapshot_json, '$.version') FROM sessions WHERE id = ?1",
+                [session.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(v.flatten().and_then(|v| u32::try_from(v).ok()))
+    }
+
+    /// Stop a session this build cannot resume, in ONE transaction: delete the pending row
+    /// (if any), set status `stopped` with `reason`, append `reason` as an error event. The
+    /// snapshot is left untouched so the build that wrote it can still read it. Returns the
+    /// removed pending row.
+    pub fn discard_pending_and_stop(
+        &mut self,
+        session: SessionId,
+        reason: &str,
+        at: UnixMillis,
+    ) -> Result<Option<RawPending>> {
+        let tx = self.conn.transaction()?;
+        ensure_session(&tx, session)?;
+        let raw = raw_pending_in(&tx)?;
+        tx.execute("DELETE FROM pending_test WHERE slot = 1", [])?;
+        tx.execute(
+            "UPDATE sessions SET status = ?2, status_reason = ?3, updated_at = ?4 WHERE id = ?1",
+            params![
+                session.0,
+                SessionStatus::Stopped.as_str(),
+                reason,
+                millis(at)
+            ],
+        )?;
+        let event = Narrative {
+            level: Level::Error,
+            core: None,
+            message: reason.to_string(),
+        };
+        insert_events(&tx, session, std::slice::from_ref(&event), at)?;
+        tx.commit()?;
+        Ok(raw)
     }
 
     /// The persisted tuner snapshot of a session (resume path).
@@ -714,6 +804,24 @@ fn migrate(conn: &mut Connection) -> Result<()> {
         tx.commit()?;
     }
     Ok(())
+}
+
+fn raw_pending_in(conn: &Connection) -> Result<Option<RawPending>> {
+    Ok(conn
+        .query_row(
+            "SELECT session, test_id, request_json, boot_id, started_at FROM pending_test WHERE slot = 1",
+            [],
+            |r| {
+                Ok(RawPending {
+                    session: SessionId(r.get(0)?),
+                    test_id: r.get(1)?,
+                    request_json: r.get(2)?,
+                    boot_id: r.get(3)?,
+                    started_at: from_millis(r.get(4)?),
+                })
+            },
+        )
+        .optional()?)
 }
 
 fn pending_in(conn: &Connection) -> Result<Option<PendingTest>> {

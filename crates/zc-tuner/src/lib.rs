@@ -72,6 +72,15 @@ pub struct Narrative {
     pub message: String,
 }
 
+/// Result of [`Tuner::recover`] / [`Tuner::recover_unreadable`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoverOutcome {
+    pub narrative: Vec<Narrative>,
+    /// The interruption counted as a hardware crash (the machine rebooted, or a crash
+    /// penalty was charged); false = the daemon died and the step simply re-runs.
+    pub crash: bool,
+}
+
 /// Session phase for the console and UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

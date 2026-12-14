@@ -56,6 +56,12 @@ static AFFINITY_NOISE: LazyLock<Regex> =
 static ENCOUNTERED: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)Error\(s\) encountered"));
 static COEFFICIENT: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)Coefficient is too large"));
 static INVALID_PARAMETER: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)Invalid Parameter[^\n]*"));
+/// The machine, not the core: memory it could not get, a binary for another CPU.
+static ENVIRONMENT: LazyLock<Regex> = LazyLock::new(|| {
+    re(
+        r"(?i)Memory Allocation Failed[^\n]*|Allocation Error[^\n]*|not built to run on the processor[^\n]*",
+    )
+});
 static FAIL_WORD: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bFAIL(?:ED)?\b"));
 static ERROR_WORD: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bError\b"));
 static CHECKING_AFTER: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^\s+Checking"));
@@ -146,6 +152,12 @@ impl StressBackend for YCruncher {
                 m.as_str().trim()
             ));
         }
+        if let Some(m) = ENVIRONMENT.find(&text) {
+            return Parsed::Unavailable(format!(
+                "y-cruncher could not run here ({}): verdict unavailable",
+                m.as_str().trim()
+            ));
+        }
         if let Some(m) = FAIL_WORD.find(&text) {
             return Parsed::Computation(format!("y-cruncher error: {}", m.as_str()));
         }
@@ -206,7 +218,7 @@ mod tests {
 
     #[test]
     fn real_output_and_return_code_map_to_one_outcome() {
-        let cases: [(&str, ReturnCode, Kind); 13] = [
+        let cases: [(&str, ReturnCode, Kind); 15] = [
             // Real 0.8.7 runs (ANSI colours, "Stop on Error: Enabled" option line).
             (STRESS_SIGTERM, -15, Kind::Pass),
             (STRESS_SIGTERM, 143, Kind::Pass),
@@ -234,6 +246,13 @@ mod tests {
             ),
             ("", -4, Kind::Crashed(4)),
             ("", 7, Kind::Unavailable),
+            // the machine, not the core
+            ("Memory Allocation Failed: 1.00 GiB\n", 0, Kind::Unavailable),
+            (
+                "Fatal Error: This program was not built to run on the processor in your system.\n",
+                0,
+                Kind::Unavailable,
+            ),
         ];
         let yc = YCruncher::new("/opt/yc", Some(Generation::Zen4));
         for (stdout, rc, want) in cases {

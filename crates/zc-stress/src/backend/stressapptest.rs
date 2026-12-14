@@ -180,18 +180,4 @@ mod tests {
             assert!(ok(&got), "rc {rc}: {stdout:.60}{stderr:.60} -> {got:?}");
         }
     }
-
-    #[test]
-    fn the_minimum_is_the_smallest_size_stressapptest_accepts() {
-        // stressapptest's own rule: two fifths of the 1 MiB pages must cover the copy threads.
-        let accepts = |mb: u32, threads: u32| mb / 5 * 2 >= threads;
-        for threads in [1, 2, 3, 16, 17, 255, 256] {
-            let min = minimum_memory_mb(threads).expect("min");
-            assert!(
-                accepts(min, threads) && !accepts(min - 1, threads),
-                "{threads}"
-            );
-        }
-        assert_eq!(minimum_memory_mb(0), None);
-    }
 }

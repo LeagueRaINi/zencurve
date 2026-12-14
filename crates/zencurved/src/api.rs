@@ -1,0 +1,519 @@
+//! The JSON shapes of docs/api.md, built from the published state.
+
+use std::collections::BTreeMap;
+
+use serde::Serialize;
+use zc_core::{CoOffset, CoreId, Telemetry, TestRequest, UnixMillis, Verdict, Workload};
+use zc_store::{SessionDetail, SessionSummary, TestLogRow, TestOutcome};
+use zc_tuner::{CoreStatus, Phase, SessionPhase, Tuner, TunerConfig, TunerStatus};
+
+use crate::shared::{Activity, SessionView, Shared, SupervisorView, VERSION, View, lock};
+use crate::sysinfo::{self, WatchdogDevice};
+use crate::tools::{self, ToolRow};
+
+#[derive(Debug, Serialize)]
+pub struct DaemonJson {
+    pub state: &'static str,
+    pub reason: Option<String>,
+    pub since_at: UnixMillis,
+    pub version: &'static str,
+    pub simulate: bool,
+}
+
+/// `session.phase`: the tuner's phase, validating with the stage's position among the
+/// enabled stages.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PhaseJson {
+    Preflight,
+    Searching,
+    Validating { stage: u8, of: u8, index: u8 },
+    Hunting,
+    Paused,
+    Quarantined,
+    Complete,
+}
+
+/// Upstream validation stages 4-7 are optional (transitions, spectrum, memory, soak);
+/// 1-3 always run.
+fn stage_enabled(cfg: &TunerConfig, stage: u8) -> bool {
+    match stage {
+        4 => cfg.validate_transitions,
+        5 => cfg.validate_spectrum,
+        6 => cfg.validate_memory,
+        7 => cfg.validate_soak,
+        _ => true,
+    }
+}
+
+pub fn phase_json(phase: SessionPhase, cfg: &TunerConfig) -> PhaseJson {
+    match phase {
+        SessionPhase::Preflight => PhaseJson::Preflight,
+        SessionPhase::Searching => PhaseJson::Searching,
+        SessionPhase::Validating { stage, of } => PhaseJson::Validating {
+            stage,
+            of,
+            index: (1..=stage)
+                .filter(|s| stage_enabled(cfg, *s))
+                .fold(0u8, |n, _| n.saturating_add(1)),
+        },
+        SessionPhase::Hunting => PhaseJson::Hunting,
+        SessionPhase::Paused => PhaseJson::Paused,
+        SessionPhase::Quarantined => PhaseJson::Quarantined,
+        SessionPhase::Complete => PhaseJson::Complete,
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionJson {
+    pub id: i64,
+    pub created_at: UnixMillis,
+    pub status: &'static str,
+    pub status_reason: Option<String>,
+    pub phase: PhaseJson,
+    pub reason: Option<String>,
+    pub validation_dirty: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TestJson {
+    pub id: u64,
+    pub label: String,
+    pub workload: Workload,
+    pub stressed: Vec<CoreId>,
+    pub co: BTreeMap<CoreId, CoOffset>,
+    pub freq_cap_mhz: Option<u32>,
+    pub started_at: UnixMillis,
+    pub duration_s: f64,
+    pub elapsed_s: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WaitJson {
+    pub reason: String,
+    pub until_at: UnixMillis,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CoreJson {
+    pub core: CoreId,
+    pub phase: Phase,
+    pub current: CoOffset,
+    pub best: Option<CoOffset>,
+    pub baseline: CoOffset,
+    pub provisional: bool,
+    pub in_test: bool,
+    pub crash_count: u32,
+    pub thermal_aborts: u32,
+    pub tested_s: f64,
+    pub hardening_tier: Option<usize>,
+}
+
+impl From<&CoreStatus> for CoreJson {
+    fn from(c: &CoreStatus) -> Self {
+        Self {
+            core: c.core,
+            phase: c.phase,
+            current: c.current,
+            best: c.best,
+            baseline: c.baseline,
+            provisional: c.provisional,
+            in_test: c.in_test,
+            crash_count: c.crash_count,
+            thermal_aborts: c.thermal_aborts,
+            tested_s: c.cumulative_test_time.as_secs_f64(),
+            hardening_tier: c.hardening_tier,
+        }
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct StatusJson {
+    /// Server time: clients count `until_at` and test progress against it.
+    pub at: UnixMillis,
+    pub daemon: DaemonJson,
+    pub session: Option<SessionJson>,
+    pub test: Option<TestJson>,
+    pub wait: Option<WaitJson>,
+    pub cores: Vec<CoreJson>,
+    pub telemetry: Telemetry,
+    pub tools: Vec<ToolRow>,
+    pub supervisor: SupervisorView,
+    pub watchdog: WatchdogDevice,
+}
+
+/// `daemon.state` and `daemon.reason`.
+pub fn daemon_state(
+    fatal: Option<&str>,
+    activity: &Activity,
+    fetching: bool,
+) -> (&'static str, Option<String>) {
+    if let Some(r) = fatal {
+        return ("error", Some(r.to_owned()));
+    }
+    match activity {
+        Activity::Starting => ("starting", None),
+        Activity::Idle if fetching => ("fetching_tools", None),
+        Activity::Idle => ("idle", None),
+        Activity::Running => ("running", None),
+        Activity::Waiting { .. } => ("waiting", None),
+        Activity::Paused(r) => ("paused", Some(r.clone())),
+        Activity::Quarantined(r) => ("quarantined", Some(r.clone())),
+        Activity::Complete => ("complete", None),
+    }
+}
+
+fn test_json(req: &TestRequest, started_at: UnixMillis, now: UnixMillis) -> TestJson {
+    TestJson {
+        id: req.id,
+        label: req.label.clone(),
+        workload: req.workload.clone(),
+        stressed: req.stressed.clone(),
+        co: req.co.clone(),
+        freq_cap_mhz: req.freq_cap_mhz,
+        started_at,
+        duration_s: req.duration.as_secs_f64(),
+        elapsed_s: now.0.saturating_sub(started_at.0) as f64 / 1000.0,
+    }
+}
+
+pub fn status(shared: &Shared) -> StatusJson {
+    let view: View = lock(&shared.view).clone();
+    let fatal = shared.fatal();
+    let tool_rows = shared.tools.as_deref().map(tools::rows).unwrap_or_default();
+    let (state, reason) = daemon_state(
+        fatal.as_deref(),
+        &view.activity,
+        tools::fetching(&tool_rows),
+    );
+    let now = UnixMillis::now();
+    let session = view.session.as_ref().map(|s| SessionJson {
+        id: s.id.0,
+        created_at: s.created_at,
+        status: s.status.as_str(),
+        status_reason: s.status_reason.clone(),
+        phase: s.phase,
+        reason: s.tuner.reason.clone(),
+        validation_dirty: s.tuner.validation_dirty,
+    });
+    let test = match (&view.activity, &view.session, view.test_started_at) {
+        (Activity::Running, Some(s), Some(started)) => s
+            .tuner
+            .outstanding
+            .as_ref()
+            .map(|req| test_json(req, started, now)),
+        _ => None,
+    };
+    let wait = match &view.activity {
+        Activity::Waiting { reason, until_at } => Some(WaitJson {
+            reason: reason.clone(),
+            until_at: *until_at,
+        }),
+        Activity::Starting
+        | Activity::Idle
+        | Activity::Running
+        | Activity::Paused(_)
+        | Activity::Quarantined(_)
+        | Activity::Complete => None,
+    };
+    let cores = view
+        .session
+        .as_ref()
+        .map(|s| s.tuner.cores.iter().map(CoreJson::from).collect())
+        .unwrap_or_default();
+    StatusJson {
+        at: now,
+        daemon: DaemonJson {
+            state,
+            reason,
+            since_at: view.since_at,
+            version: VERSION,
+            simulate: shared.simulate,
+        },
+        session,
+        test,
+        wait,
+        cores,
+        telemetry: lock(&shared.telemetry).clone(),
+        tools: tool_rows,
+        supervisor: lock(&shared.supervisor).clone(),
+        watchdog: shared.watchdog.clone(),
+    }
+}
+
+/// `validated` moved `margin` counts toward 0, never crossing it.
+pub fn recommended_bios(validated: CoOffset, margin: u32) -> CoOffset {
+    let m = i32::try_from(margin).unwrap_or(i32::MAX);
+    if validated < 0 {
+        validated.saturating_add(m).min(0)
+    } else {
+        validated.saturating_sub(m).max(0)
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResultCore {
+    pub core: CoreId,
+    pub phase: Phase,
+    pub validated: Option<CoOffset>,
+    pub provisional: bool,
+    pub recommended_bios: Option<CoOffset>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct ResultsJson {
+    pub session_id: i64,
+    pub complete: bool,
+    pub margin: u32,
+    pub cores: Vec<ResultCore>,
+    pub text: String,
+}
+
+pub fn results(session: &SessionView, margin: u32) -> ResultsJson {
+    let cores: Vec<ResultCore> = session
+        .tuner
+        .cores
+        .iter()
+        .map(|c| ResultCore {
+            core: c.core,
+            phase: c.phase,
+            validated: c.best,
+            provisional: c.provisional,
+            recommended_bios: c.best.map(|v| recommended_bios(v, margin)),
+        })
+        .collect();
+    let text = cores
+        .iter()
+        .map(|c| match c.recommended_bios {
+            Some(v) => format!("Core {}: {v}", c.core.0),
+            None => format!("Core {}: (not finished)", c.core.0),
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    ResultsJson {
+        session_id: session.id.0,
+        // A completed session whose validation did not (fully) run stays provisional: its
+        // values are not final (I9).
+        complete: session.tuner.phase == SessionPhase::Complete
+            && cores.iter().all(|c| !c.provisional),
+        margin,
+        cores,
+        text,
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionListItem {
+    pub id: i64,
+    pub created_at: UnixMillis,
+    pub updated_at: UnixMillis,
+    pub status: &'static str,
+    pub status_reason: Option<String>,
+    pub cpu_model: String,
+    pub bios_version: String,
+    pub cores_done: Option<usize>,
+    pub cores_total: Option<usize>,
+}
+
+/// The tuner status of a persisted snapshot, if it fits this machine's topology.
+pub fn snapshot_status(shared: &Shared, snap: zc_tuner::TunerSnapshot) -> Option<TunerStatus> {
+    Tuner::from_snapshot(snap, &shared.topo)
+        .ok()
+        .map(|t| t.status())
+}
+
+pub fn session_item(s: &SessionSummary, status: Option<&TunerStatus>) -> SessionListItem {
+    SessionListItem {
+        id: s.id.0,
+        created_at: s.created_at,
+        updated_at: s.updated_at,
+        status: s.status.as_str(),
+        status_reason: s.status_reason.clone(),
+        cpu_model: s.cpu_model.clone(),
+        bios_version: s.bios_version.clone(),
+        cores_done: status.map(|st| st.cores.iter().filter(|c| c.phase.is_terminal()).count()),
+        cores_total: status.map(|st| st.cores.len()),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct TestRowJson {
+    pub id: u64,
+    pub label: String,
+    pub verdict: String,
+    pub cores: Vec<CoreId>,
+    pub co: BTreeMap<CoreId, CoOffset>,
+    pub started_at: UnixMillis,
+    pub ended_at: Option<UnixMillis>,
+    pub message: Option<String>,
+}
+
+fn verdict_message(v: &Verdict) -> Option<String> {
+    match v {
+        Verdict::Pass | Verdict::Cancelled => None,
+        Verdict::Fail { message, .. }
+        | Verdict::Startup { message }
+        | Verdict::Apparatus { message } => Some(message.clone()),
+        Verdict::Thermal { max_c } => Some(format!("thermal stop at {max_c:.1} °C")),
+    }
+}
+
+fn test_row(t: &TestLogRow) -> TestRowJson {
+    let message = match &t.outcome {
+        TestOutcome::Report { report } => verdict_message(&report.verdict),
+        TestOutcome::Crash { evidence } => Some(if evidence.rebooted {
+            evidence
+                .kernel_errors
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "the machine crashed during the test".into())
+        } else {
+            "the daemon restarted during the test".into()
+        }),
+    };
+    TestRowJson {
+        id: t.request.id,
+        label: t.request.label.clone(),
+        verdict: t.verdict.clone(),
+        cores: t.cores.clone(),
+        co: t.request.co.clone(),
+        started_at: t.started_at,
+        ended_at: t.ended_at,
+        message,
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SessionDetailJson {
+    #[serde(flatten)]
+    pub item: SessionListItem,
+    pub cores: Vec<CoreJson>,
+    pub tests: Vec<TestRowJson>,
+}
+
+pub fn session_detail(shared: &Shared, d: SessionDetail) -> SessionDetailJson {
+    let status = snapshot_status(shared, d.snapshot);
+    SessionDetailJson {
+        item: session_item(&d.summary, status.as_ref()),
+        cores: status
+            .as_ref()
+            .map(|s| s.cores.iter().map(CoreJson::from).collect())
+            .unwrap_or_default(),
+        tests: d.tests.iter().rev().take(200).map(test_row).collect(),
+    }
+}
+
+#[derive(Debug, Serialize)]
+pub struct SystemCore {
+    pub core: CoreId,
+    pub cpus: Vec<u32>,
+    pub ccd: u8,
+    pub ccx: u8,
+    pub max_mhz: Option<u32>,
+}
+
+pub fn system(shared: &Shared) -> serde_json::Value {
+    let t = &shared.topo;
+    let cores: Vec<SystemCore> = t
+        .cores
+        .iter()
+        .map(|c| SystemCore {
+            core: c.id,
+            cpus: c.cpus.iter().map(|x| x.0).collect(),
+            ccd: c.ccd,
+            ccx: c.ccx,
+            max_mhz: c.max_mhz,
+        })
+        .collect();
+    serde_json::json!({
+        "cpu": {
+            "model": (!t.cores.is_empty()).then(|| t.cpu_model.clone()),
+            "generation": t.generation,
+            "cores": cores,
+            "x3d_ccds": t.x3d_ccds,
+        },
+        "smu": {
+            "version": shared.smu_version,
+            "co_range": shared.co_range.map(|(a, b)| [a, b]),
+        },
+        "bios": shared.bios,
+        "kernel": shared.kernel,
+        "boot_id": shared.boot.as_ref().map(|b| b.0.clone()),
+        "network": {
+            "hostname": sysinfo::hostname(),
+            "addresses": sysinfo::addresses(),
+        },
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validating_index_counts_only_enabled_stages() {
+        let index = |cfg: &TunerConfig, stage: u8| {
+            let of = cfg.validation_stage_count();
+            let PhaseJson::Validating { index, .. } =
+                phase_json(SessionPhase::Validating { stage, of }, cfg)
+            else {
+                panic!("validating maps to validating");
+            };
+            index
+        };
+        let all = TunerConfig::default();
+        assert_eq!((index(&all, 1), index(&all, 4), index(&all, 7)), (1, 4, 7));
+        let some = TunerConfig {
+            validate_transitions: false,
+            validate_memory: false,
+            ..TunerConfig::default()
+        };
+        // Stages 1, 2, 3, 5, 7 run: spectrum is the 4th, the soak the 5th of 5.
+        assert_eq!((index(&some, 5), index(&some, 7)), (4, 5));
+        assert_eq!(some.validation_stage_count(), 5);
+    }
+
+    #[test]
+    fn results_are_final_only_when_complete_and_validated() {
+        let core = |provisional| zc_tuner::CoreStatus {
+            core: CoreId(0),
+            phase: Phase::Hardened,
+            current: -20,
+            best: Some(-20),
+            baseline: 0,
+            provisional,
+            in_test: false,
+            crash_count: 0,
+            thermal_aborts: 0,
+            cumulative_test_time: std::time::Duration::ZERO,
+            hardening_tier: None,
+        };
+        let view = |phase, provisional| SessionView {
+            id: zc_store::SessionId(1),
+            created_at: UnixMillis(0),
+            status: zc_store::SessionStatus::Completed,
+            status_reason: None,
+            tuner: TunerStatus {
+                phase,
+                reason: None,
+                outstanding: None,
+                cores: vec![core(provisional)],
+                validation_dirty: false,
+            },
+            phase: PhaseJson::Complete,
+        };
+        assert!(results(&view(SessionPhase::Complete, false), 2).complete);
+        assert!(!results(&view(SessionPhase::Complete, true), 2).complete);
+        assert!(!results(&view(SessionPhase::Searching, false), 2).complete);
+    }
+
+    #[test]
+    fn recommended_value_moves_toward_zero_and_never_crosses_it() {
+        assert_eq!(recommended_bios(-39, 2), -37);
+        assert_eq!(recommended_bios(-39, 0), -39);
+        assert_eq!(recommended_bios(-1, 2), 0);
+        assert_eq!(recommended_bios(0, 2), 0);
+        assert_eq!(recommended_bios(5, 2), 3);
+        assert_eq!(recommended_bios(1, 10), 0);
+    }
+}

@@ -10,6 +10,10 @@
 //! parallel, half-load, transition and memory stages). A set can pass every isolated test and
 //! still fail only when combined, which is what validation exists to catch.
 //!
+//! Tests take no real time: report durations are simulated, but every timestamp the machine
+//! emits (`MceEvent::at`, `Telemetry::at`) is the wall clock at the simulated event, so it is
+//! comparable with the store's `begin_test` time (`CrashEvidence::pending_started`).
+//!
 //! A frequency-capped test (`TestRequest::freq_cap_mhz`, the curve hardening tier) is held to
 //! the same limits as an uncapped one: the model has no per-frequency limits.
 //!
@@ -48,8 +52,12 @@ use zc_core::{
 pub const SIM_CRASH_EXIT_CODE: i32 = 86;
 
 const STATE_FILE: &str = "sim-state.json";
-/// Simulated time a reboot takes.
-const REBOOT_MILLIS: u64 = 90_000;
+
+/// Every timestamp the simulator emits (machine checks, telemetry) is wall clock at the
+/// simulated event, so it compares correctly with the store's `begin_test` times.
+fn wall() -> u64 {
+    UnixMillis::now().0
+}
 
 /// Hidden stability limits of one core (most aggressive stable offset per load class).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -226,7 +234,6 @@ struct SimState {
     rng: SplitMix64,
     co: BTreeMap<CoreId, CoOffset>,
     boot: u32,
-    clock: u64,
     temp_c: f32,
     mce_log: Vec<MceEvent>,
     kernel_errors: BTreeMap<String, Vec<String>>,
@@ -267,7 +274,6 @@ impl SimMachine {
             rng: SplitMix64(cfg.seed),
             co: BTreeMap::new(),
             boot: 1,
-            clock: 1_765_000_000_000,
             temp_c: 40.0,
             mce_log: Vec::new(),
             kernel_errors: BTreeMap::new(),
@@ -412,7 +418,7 @@ impl SimMachine {
             st.co.insert(*core, *v);
         }
         let boot = st.boot_id();
-        let start = st.clock;
+        let start = wall();
         let duration_ms = u64::try_from(req.duration.as_millis()).unwrap_or(u64::MAX);
         let minutes = req.duration.as_secs_f64() / 60.0;
         let stressed: BTreeSet<CoreId> = req.stressed.iter().copied().collect();
@@ -440,12 +446,11 @@ impl SimMachine {
             return match inj {
                 Injection::Crash { mce_core } => {
                     let events = mce_core
-                        .map(|c| vec![self.mce_event(&boot, start, c, false)])
+                        .map(|c| vec![self.mce_event(&boot, wall(), c, false)])
                         .unwrap_or_default();
-                    self.reboot(&mut st, req, events)
+                    self.reboot(&mut st, req, start, events)
                 }
                 Injection::Thermal => {
-                    st.clock += duration_ms / 2;
                     let max_c = req.thermal.max_c + 1.0;
                     SimOutcome::Report(TestReport {
                         max_temp_c: Some(max_c),
@@ -477,7 +482,6 @@ impl SimMachine {
         }
 
         if st.rng.chance(self.cfg.thermal_trip_prob) {
-            st.clock += duration_ms / 2;
             let max_c = req.thermal.max_c + 1.0;
             return SimOutcome::Report(TestReport {
                 max_temp_c: Some(max_c),
@@ -500,11 +504,11 @@ impl SimMachine {
             if st.rng.chance(p_fail(beyond, minutes, factor)) {
                 if beyond >= self.cfg.crash_depth && st.rng.chance(self.cfg.crash_prob) {
                     let events = if st.rng.chance(self.cfg.crash_mce_prob) {
-                        vec![self.mce_event(&boot, start + duration_ms / 2, core, false)]
+                        vec![self.mce_event(&boot, wall(), core, false)]
                     } else {
                         Vec::new()
                     };
-                    return self.reboot(&mut st, req, events);
+                    return self.reboot(&mut st, req, start, events);
                 }
                 let class = if soak || st.rng.chance(0.2) {
                     FailClass::Mce { corrected: true }
@@ -527,13 +531,13 @@ impl SimMachine {
                 if st.rng.chance(p_fail(beyond, minutes, self.cfg.idle_factor)) {
                     if beyond >= self.cfg.crash_depth && st.rng.chance(self.cfg.crash_prob) {
                         let events = if st.rng.chance(self.cfg.crash_mce_prob) {
-                            vec![self.mce_event(&boot, start + duration_ms / 2, core, false)]
+                            vec![self.mce_event(&boot, wall(), core, false)]
                         } else {
                             Vec::new()
                         };
-                        return self.reboot(&mut st, req, events);
+                        return self.reboot(&mut st, req, start, events);
                     }
-                    let at = start + (duration_ms as f64 * st.rng.unit()) as u64;
+                    let at = wall();
                     foreign.push(self.mce_event(&boot, at, core, true));
                 }
             }
@@ -545,7 +549,6 @@ impl SimMachine {
         } else {
             (duration_ms as f64 * first_fail_frac) as u64
         };
-        st.clock += elapsed_ms;
         st.temp_c = heat;
         let (verdict, per_core) = match fails.first() {
             None => (
@@ -565,7 +568,7 @@ impl SimMachine {
         };
         for (core, class) in &fails {
             if let FailClass::Mce { corrected } = class {
-                let e = self.mce_event(&boot, start + elapsed_ms, *core, *corrected);
+                let e = self.mce_event(&boot, wall(), *core, *corrected);
                 st.mce_log.push(e);
             }
         }
@@ -573,7 +576,13 @@ impl SimMachine {
     }
 
     /// Hard crash: keep the dying boot's evidence, reboot (new boot id, CO back to 0).
-    fn reboot(&self, st: &mut SimState, req: &TestRequest, mce: Vec<MceEvent>) -> SimOutcome {
+    fn reboot(
+        &self,
+        st: &mut SimState,
+        req: &TestRequest,
+        started: u64,
+        mce: Vec<MceEvent>,
+    ) -> SimOutcome {
         let crashed = st.boot_id();
         let errors = match mce.first() {
             Some(_) => vec!["Kernel panic - not syncing: Fatal machine check".to_string()],
@@ -592,12 +601,12 @@ impl SimMachine {
         st.kernel_errors.insert(crashed.0.clone(), errors.clone());
         st.boot += 1;
         st.co.clear();
-        st.clock += REBOOT_MILLIS;
         st.temp_c = 40.0;
         st.crashes += 1;
         SimOutcome::Crash(CrashEvidence {
             pending: req.clone(),
             pending_boot: crashed,
+            pending_started: UnixMillis(started),
             rebooted: true,
             mce,
             kernel_errors: errors,
@@ -656,7 +665,7 @@ impl TelemetrySource for SimMachine {
             })
             .collect();
         Telemetry {
-            at: Some(UnixMillis(st.clock)),
+            at: Some(UnixMillis::now()),
             tctl_c: Some(st.temp_c),
             package_w: Some(st.temp_c * 1.5),
             vcore_v: Some(1.25),

@@ -494,12 +494,18 @@ class Sim:
 
     def _complete(self):
         s = self.s
+        unvalidated = s.get("unvalidated")  # finished without validation: values stay provisional
         s["phase"] = {"kind": "complete"}
-        s["status"], s["status_reason"] = "completed", None
+        s["status"], s["status_reason"] = "completed", unvalidated
+        s["reason"] = unvalidated
         for r in s["rows"]:
-            r.update(provisional=False, in_test=False, current=r["best"] if r["best"] is not None else r["baseline"])
+            r.update(provisional=bool(unvalidated), in_test=False,
+                     current=r["best"] if r["best"] is not None else r["baseline"])
         self.act = {"kind": "complete"}
-        self.log("info", None, f"Session {s['id']} complete: every core validated; results are final")
+        if unvalidated:
+            self.log("warn", None, f"Session {s['id']} finished, but the values are NOT validated: {unvalidated}")
+        else:
+            self.log("info", None, f"Session {s['id']} complete: every core validated; results are final")
         self.bump()
 
     # ----------------------------------------------------------------- the tuner script
@@ -714,7 +720,8 @@ class Sim:
         for c in order:
             yield from self.tune_core(c)
         if not cfg["auto_validate"]:
-            yield ("pause", "Search finished and auto_validate is off: resume to start validation")
+            s["unvalidated"] = "auto_validate is off, so no validation stage ran"
+            return
         s["validated_once"] = True
         yield from self.validation()
 
@@ -851,6 +858,7 @@ class Sim:
                 "validating": lambda: phase() == "validating" and self.s["phase"]["stage"] >= 4,
                 "hunting": lambda: phase() == "hunting",
                 "complete": lambda: False,
+                "complete_unvalidated": lambda: False,
                 "paused_owner": lambda: any(r["phase"] == "fine_search" for r in rows()),
                 "quarantined": lambda: any(r["phase"] == "coarse_search" and r["core"] > 1 for r in rows()),
             }
@@ -865,7 +873,10 @@ class Sim:
                 raise ApiError(400, f"unknown jump target {to!r}; one of: boot, fetching_tools, idle, error, paused, crash, "
                                     + ", ".join(preds))
             reset()
-            self.new_session(copy.deepcopy(self.config))
+            cfg = copy.deepcopy(self.config)
+            if to == "complete_unvalidated":
+                cfg["auto_validate"] = False
+            self.new_session(cfg)
             ff(preds[to])
             if to == "paused_owner":
                 self.pause()
@@ -1025,7 +1036,7 @@ class Handler(BaseHTTPRequestHandler):
         s = SIM.s
         if not s:
             raise ApiError(404, "no session")
-        complete = s["status"] == "completed"
+        complete = s["status"] == "completed" and not any(r["provisional"] for r in s["rows"] if r["core"] in s["order"])
         rows, lines = [], []
         for r in s["rows"]:
             if r["core"] not in s["order"]:

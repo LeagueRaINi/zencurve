@@ -39,5 +39,7 @@ pub(crate) fn hw_topology(codename: Codename, cores: &[(u32, u8)], all_online: b
         stepping: 0,
         cores: hw,
         all_online,
+        // k10temp sees exactly the CCDs the topology uses.
+        physical_ccds: Some(cores.iter().map(|&(_, ccd)| ccd).collect()),
     }
 }

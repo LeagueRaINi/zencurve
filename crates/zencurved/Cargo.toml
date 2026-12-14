@@ -8,6 +8,25 @@ rust-version.workspace = true
 
 [dependencies]
 zc-core.workspace = true
+zc-hw.workspace = true
+zc-smu.workspace = true
+zc-stress.workspace = true
+zc-tuner.workspace = true
+zc-store.workspace = true
+zc-sim.workspace = true
+zc-supervisor.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+tokio.workspace = true
+axum.workspace = true
+futures-util = { version = "0.3", default-features = false }
+rustix = { version = "1.1", features = ["fs"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+rusqlite.workspace = true
 
 [lints]
 workspace = true

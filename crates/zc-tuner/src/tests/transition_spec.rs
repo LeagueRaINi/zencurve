@@ -332,6 +332,44 @@ fn specific_transitions() {
                 false,
             ),
         ),
+        Row {
+            max: -30,
+            ..row(
+                "a midpoint probe never leaves max_offset",
+                (P::BackoffPreconfirm, 0, -29, Some(-29)),
+                (Some(-40), Some(-25)),
+                Act::Advance(true),
+                (
+                    P::BackoffPreconfirm,
+                    -30,
+                    Some(-29),
+                    Some(-40),
+                    Some(-29),
+                    0,
+                    0,
+                    false,
+                ),
+            )
+        },
+        Row {
+            max: -30,
+            ..row(
+                "a probe clamped onto the pass bound converges there",
+                (P::BackoffPreconfirm, 0, -30, Some(-30)),
+                (Some(-40), Some(-25)),
+                Act::Advance(true),
+                (
+                    P::Confirmed,
+                    -30,
+                    Some(-30),
+                    Some(-40),
+                    Some(-30),
+                    0,
+                    0,
+                    false,
+                ),
+            )
+        },
         row(
             "converged search settles on the proven pass bound",
             (P::BackoffPreconfirm, 0, -19, Some(-19)),

@@ -42,32 +42,49 @@ pub enum Codename {
     Zen5ShimadaPeak,
 }
 
-/// `(family, model_lo, model_hi, codename)`, first match wins (upstream `_MODEL_TABLE`).
+/// `(family, model_lo, model_hi, codename)`, first match wins.
+///
+/// Unlike upstream's 16-model blocks, the CO dies list only model ids known from a source,
+/// because the blocks are shared with server and future dies that must be refused (Milan
+/// 0x19/0x01, Genoa 0x19/0x11, Turin 0x1A/0x02, Zen 6 Threadripper 0x1A/0xA8):
+/// - ryzen_smu `smu_resolve_cpu_class` (amkillam rev d2983668300dd2a598e5a7dc40e71ce0678cc270,
+///   <https://github.com/amkillam/ryzen_smu/blob/d2983668300dd2a598e5a7dc40e71ce0678cc270/smu.c>):
+///   Chagall 0x08, Storm Peak 0x18, Vermeer 0x20/0x21, Rembrandt 0x40/0x44, Cezanne 0x50,
+///   Raphael 0x61, Phoenix 0x74, Hawk Point 0x75, Strix Point 0x24/0x60, Granite Ridge 0x44,
+///   Strix Halo 0x70;
+/// - upstream's InstLatx64 CPUID dumps (smu/commands.py): Shimada Peak 0x08 (B00F81),
+///   Phoenix2 0x78, Hawk Point 2 0x7C, Krackan 0x68.
+///
+/// Zen 2 (no Curve Optimizer, refused by zc-smu anyway) keeps the whole family.
 const MODEL_TABLE: &[(u32, u32, u32, Codename)] = &[
     (0x17, 0x31, 0x31, Codename::Zen2CastlePeak),
     (0x17, 0x00, 0xFF, Codename::Zen2Matisse),
-    (0x19, 0x00, 0x0F, Codename::Zen3Chagall),
-    (0x19, 0x10, 0x1F, Codename::Zen4StormPeak),
-    (0x19, 0x20, 0x2F, Codename::Zen3Vermeer),
-    (0x19, 0x40, 0x4F, Codename::Zen3Rembrandt),
-    (0x19, 0x50, 0x5F, Codename::Zen3Cezanne),
-    (0x19, 0x60, 0x6F, Codename::Zen4Raphael),
+    (0x19, 0x08, 0x08, Codename::Zen3Chagall),
+    (0x19, 0x18, 0x18, Codename::Zen4StormPeak),
+    (0x19, 0x20, 0x21, Codename::Zen3Vermeer),
+    (0x19, 0x40, 0x40, Codename::Zen3Rembrandt),
+    (0x19, 0x44, 0x44, Codename::Zen3Rembrandt),
+    (0x19, 0x50, 0x50, Codename::Zen3Cezanne),
+    (0x19, 0x61, 0x61, Codename::Zen4Raphael),
     (0x19, 0x74, 0x75, Codename::Zen4Phoenix),
-    (0x19, 0x70, 0x7F, Codename::Zen4Phoenix2),
-    (0x1A, 0x00, 0x0F, Codename::Zen5ShimadaPeak),
-    (0x1A, 0x20, 0x2F, Codename::Zen5StrixPoint),
-    (0x1A, 0x40, 0x4F, Codename::Zen5GraniteRidge),
-    (0x1A, 0x60, 0x6F, Codename::Zen5StrixPoint),
-    (0x1A, 0x70, 0x7F, Codename::Zen5StrixHalo),
+    (0x19, 0x78, 0x78, Codename::Zen4Phoenix2),
+    (0x19, 0x7C, 0x7C, Codename::Zen4Phoenix2),
+    (0x1A, 0x08, 0x08, Codename::Zen5ShimadaPeak),
+    (0x1A, 0x24, 0x24, Codename::Zen5StrixPoint),
+    (0x1A, 0x44, 0x44, Codename::Zen5GraniteRidge),
+    (0x1A, 0x60, 0x60, Codename::Zen5StrixPoint),
+    (0x1A, 0x68, 0x68, Codename::Zen5StrixPoint),
+    (0x1A, 0x70, 0x70, Codename::Zen5StrixHalo),
 ];
 
 impl Codename {
-    /// Upstream `detect_generation`: the model table plus the name-based adjustments it
-    /// cannot express (5800X3D shares Vermeer's block; Zen 5 Threadripper by name).
+    /// Upstream `detect_generation` with fail-closed routing: the model table, EPYC refused
+    /// by name (EPYC 4004 shares Raphael's model id but is a server part), and the 5800X3D
+    /// split from Vermeer by name.
     pub fn detect(family: u32, model: u32, model_name: &str) -> Option<Codename> {
         let name = model_name.to_ascii_lowercase();
-        if family == 0x1A && (name.contains("threadripper") || name.contains("shimada")) {
-            return Some(Codename::Zen5ShimadaPeak);
+        if name.contains("epyc") {
+            return None;
         }
         let found = MODEL_TABLE
             .iter()
@@ -217,12 +234,22 @@ mod tests {
             Codename::detect(6, 0x97, "12th Gen Intel(R) Core(TM) i9-12900K"),
             None
         );
-    }
-
-    #[test]
-    fn zen2_has_no_co_generation() {
-        assert_eq!(Codename::Zen2Matisse.generation(), None);
-        assert_eq!(Codename::Zen4Raphael.generation(), Some(Generation::Zen4));
-        assert_eq!(Codename::Zen3dWarhol.generation(), Some(Generation::Zen3));
+        // A Threadripper name does not route an unknown model (Zen 6 Threadripper 0x1A/0xA8).
+        assert_eq!(
+            Codename::detect(0x1A, 0xA8, "AMD Ryzen Threadripper PRO 9995WX next"),
+            None
+        );
+        // Server dies sharing a CO die's model block (Turin, Genoa, Milan; engineering-sample
+        // names, so only the model table can refuse them), and EPYC by name.
+        for (fam, model) in [(0x1A, 0x02), (0x19, 0x11), (0x19, 0x01)] {
+            assert_eq!(
+                Codename::detect(fam, model, "AMD Eng Sample: 100-000000894-04"),
+                None
+            );
+        }
+        assert_eq!(
+            Codename::detect(0x19, 0x61, "AMD EPYC 4564P 16-Core Processor"),
+            None
+        );
     }
 }

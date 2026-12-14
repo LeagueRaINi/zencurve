@@ -16,15 +16,22 @@
 //! - an unreadable fuse, a fuse disagreeing with the OS, or no verified fuse address refuses
 //!   per-core CO (fail closed beats tuning the wrong core).
 //!
-//! Gated on the generation's verified classic layout (`uniform_8core_ccds`); other dies and
-//! dense groups (> 8 cores per L3) keep the legacy core-id addressing.
+//! Only the generation's verified classic layout (`uniform_8core_ccds`) with every core in a
+//! known L3 group of at most 8 cores is mapped; heterogeneous or dense dies (Phoenix2, Hawk
+//! Point 2, Strix Point, Krackan, Strix Halo) and topologies without L3 information refuse
+//! rather than guess an address (invariants I3, I7).
+//!
+//! The CCD in the CO word is the PHYSICAL CCD index (ZenStates-Core Cpu.cs `MakeCoreMask`
+//! with `PhysicalCcd`), while the topology's `ccd` is the logical L3 rank. The two agree
+//! only when the populated CCD sites are exactly 0..n-1, which is verified from k10temp's
+//! `Tccd` sensors or the CCD enable fuses; anything else refuses.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use zc_core::{CoreId, HwError};
 use zc_hw::{HwTopology, SmnAccess};
 
-use crate::commands::{CCD_FUSE_SHIFT, CommandSet};
+use crate::commands::{CCD_FUSE_SHIFT, CcdFuse, CommandSet};
 
 /// Physical slots per CCD on every CO-capable classic layout (one 8-core CCX per CCD).
 const SLOTS_PER_CCD: u32 = 8;
@@ -40,55 +47,46 @@ fn slot_of(os_core_id: u32) -> u8 {
     u8::try_from(os_core_id % SLOTS_PER_CCD).unwrap_or(0)
 }
 
-/// Builds the map for every core of `hw`. Reads core-disable fuses over `smn` only when the
-/// numbering does not prove itself.
+/// Builds the map for every core of `hw`. Reads fuses over `smn` only when the topology
+/// does not prove itself.
 pub fn build_core_map(
     cmds: &CommandSet,
     hw: &HwTopology,
     smn: &dyn SmnAccess,
 ) -> Result<BTreeMap<CoreId, SlotAddr>, HwError> {
-    let cores: Vec<(CoreId, u32, u8)> = hw
-        .topology
-        .cores
-        .iter()
-        .zip(&hw.cores)
-        .map(|(info, h)| (info.id, h.os_core_id, info.ccd))
-        .collect();
-    let by_l3 = hw.cores.iter().all(|c| c.l3_id.is_some());
-    let window = |os: u32| u8::try_from(os / SLOTS_PER_CCD).unwrap_or(u8::MAX);
-    let legacy = || -> BTreeMap<CoreId, SlotAddr> {
-        cores
-            .iter()
-            .map(|&(id, os, ccd)| {
-                (
-                    id,
-                    SlotAddr {
-                        ccd: if by_l3 { ccd } else { window(os) },
-                        slot: slot_of(os),
-                    },
-                )
-            })
-            .collect()
-    };
-    if cores.is_empty() || !cmds.uniform_8core_ccds {
-        return Ok(legacy());
+    let name = cmds.codename;
+    if !cmds.uniform_8core_ccds {
+        return Err(HwError::Unsupported(format!(
+            "the per-core Curve Optimizer address space of {name} (heterogeneous or dense core \
+             complexes) is not verified: per-core CO stays disabled instead of guessing addresses"
+        )));
+    }
+    if hw.cores.is_empty() || hw.cores.iter().any(|c| c.l3_id.is_none()) {
+        return Err(HwError::Unsupported(
+            "the kernel does not expose the L3 cache of every core, so the CCD of each core is \
+             unknown: per-core CO stays disabled instead of guessing addresses"
+                .into(),
+        ));
     }
 
-    // Group by encode-CCD (L3 CCD when every core has one, else the core-id window),
-    // core ids ascending within each group.
+    // Group by CCD, core ids ascending within each group.
     let mut groups: BTreeMap<u8, Vec<(CoreId, u32)>> = BTreeMap::new();
-    for &(id, os, ccd) in &cores {
+    for (info, h) in hw.topology.cores.iter().zip(&hw.cores) {
         groups
-            .entry(if by_l3 { ccd } else { window(os) })
+            .entry(info.ccd)
             .or_default()
-            .push((id, os));
+            .push((info.id, h.os_core_id));
     }
     for members in groups.values_mut() {
         members.sort_by_key(|(_, os)| *os);
     }
     if groups.values().any(|m| m.len() > SLOTS_PER_CCD as usize) {
-        return Ok(legacy());
+        return Err(HwError::Unsupported(format!(
+            "an L3 group of {name} holds more than 8 cores (dense core complex): per-core CO \
+             stays disabled instead of guessing addresses"
+        )));
     }
+    verify_physical_ccds(cmds, hw, smn, groups.len())?;
 
     let offline_hint = if hw.all_online {
         ""
@@ -107,6 +105,58 @@ pub fn build_core_map(
         }
     }
     Ok(map)
+}
+
+/// Logical CCD i must be physical CCD i: the populated sites are exactly `0..n`.
+fn verify_physical_ccds(
+    cmds: &CommandSet,
+    hw: &HwTopology,
+    smn: &dyn SmnAccess,
+    n: usize,
+) -> Result<(), HwError> {
+    let name = cmds.codename;
+    let want: BTreeSet<u8> = (0..n).filter_map(|i| u8::try_from(i).ok()).collect();
+    if !cmds.chiplet {
+        // A monolithic die is CCD 0.
+        return if n == 1 {
+            Ok(())
+        } else {
+            Err(HwError::Unsupported(format!(
+                "{name} is a single die but the topology shows {n} L3 groups: per-core CO stays \
+                 disabled instead of guessing addresses"
+            )))
+        };
+    }
+    let (physical, source) = match (&hw.physical_ccds, cmds.ccd_fuse) {
+        (Some(tccd), _) if !tccd.is_empty() => (tccd.clone(), "k10temp Tccd sensors"),
+        (_, Some(fuse)) => {
+            let present = smn.read(fuse.present)?;
+            let down = smn.read(fuse.down)?;
+            if present == u32::MAX || down == u32::MAX {
+                return Err(HwError::Unsupported(format!(
+                    "the {name} CCD enable fuses are unreadable (all ones): per-core CO stays \
+                     disabled instead of guessing addresses"
+                )));
+            }
+            let map = CcdFuse::enabled(present, down);
+            let set = (0u8..8).filter(|i| map & (1 << i) != 0).collect();
+            (set, "CCD enable fuses")
+        }
+        _ => {
+            return Err(HwError::Unsupported(format!(
+                "cannot verify which physical CCDs of {name} are populated (no k10temp Tccd \
+                 sensors, no verified CCD fuse): per-core CO stays disabled instead of guessing \
+                 addresses"
+            )));
+        }
+    };
+    if physical == want {
+        return Ok(());
+    }
+    Err(HwError::Unsupported(format!(
+        "the {source} show physical CCDs {physical:?} but the CO addressing assumes {want:?}: \
+         per-core CO stays disabled instead of writing to the wrong CCD"
+    )))
 }
 
 /// Slots this group's numbering proves by itself; `None` means read the fuse.
@@ -154,6 +204,12 @@ fn fuse_group_slots(
              failed: {e}; per-core CO stays disabled instead of writing to the wrong cores"
         ))
     })?;
+    if word == u32::MAX {
+        return Err(HwError::Unsupported(format!(
+            "the CCD-{ccd} core-disable fuse ({addr:#010x}) is unreadable (all ones): per-core CO \
+             stays disabled instead of writing to the wrong cores"
+        )));
+    }
     let disabled = (word >> fuse.shift) & 0xFF;
     let live: Vec<u8> = (0u8..8).filter(|s| disabled & (1 << s) == 0).collect();
     if live.len() == want {
@@ -344,19 +400,86 @@ mod tests {
 
         let two: Vec<(u32, u8)> = (0..12).map(|c| (c, u8::from(c >= 6))).collect();
         let err = map_of(Codename::Zen3Cezanne, &two, &[(0, &[2, 3, 4, 5, 6, 7])]).err();
-        assert!(
-            matches!(&err, Some(HwError::Unsupported(m)) if m.contains("CCD 1")),
-            "{err:?}"
-        );
+        assert!(matches!(&err, Some(HwError::Unsupported(_))), "{err:?}");
         Ok(())
     }
 
     #[test]
-    fn heterogeneous_dies_keep_legacy_addressing() -> Result<(), HwError> {
+    fn heterogeneous_dies_refuse_instead_of_guessing() -> Result<(), HwError> {
         let cores: Vec<(u32, u8)> = (0..6).map(|c| (c, 0)).collect();
-        let (map, emu) = map_of(Codename::Zen5StrixPoint, &cores, &[])?;
-        assert_eq!(slots(&map), (0..6).map(|s| (0, s)).collect::<Vec<_>>());
-        assert!(emu.ops().is_empty());
+        for codename in [
+            Codename::Zen4Phoenix2,
+            Codename::Zen5StrixPoint,
+            Codename::Zen5StrixHalo,
+        ] {
+            let hw = hw_topology(codename, &cores, true);
+            let emu = SmuEmulator::new(codename)?;
+            let cmds = command_set(codename).ok_or_else(|| HwError::Other("no set".into()))?;
+            let err = build_core_map(&cmds, &hw, &emu).err();
+            assert!(
+                matches!(err, Some(HwError::Unsupported(_))),
+                "{codename}: {err:?}"
+            );
+            assert!(emu.ops().is_empty());
+        }
+        // No L3 information: the CCD of a core is a guess.
+        let mut hw = hw_topology(Codename::Zen4Raphael, &cores, true);
+        hw.cores[0].l3_id = None;
+        let emu = SmuEmulator::new(Codename::Zen4Raphael)?;
+        let cmds =
+            command_set(Codename::Zen4Raphael).ok_or_else(|| HwError::Other("no set".into()))?;
+        assert!(matches!(
+            build_core_map(&cmds, &hw, &emu),
+            Err(HwError::Unsupported(_))
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn logical_ccds_must_be_physical_ccds_0_to_n() -> Result<(), HwError> {
+        let raphael =
+            command_set(Codename::Zen4Raphael).ok_or_else(|| HwError::Other("no set".into()))?;
+        let one: Vec<(u32, u8)> = (0..8).map(|c| (c, 0)).collect();
+        let two: Vec<(u32, u8)> = (0..16).map(|c| (c, u8::from(c >= 8))).collect();
+
+        // k10temp shows only Tccd2: the one populated site is physical CCD 1.
+        let mut hw = hw_topology(Codename::Zen4Raphael, &one, true);
+        hw.physical_ccds = Some([1].into());
+        let emu = SmuEmulator::new(Codename::Zen4Raphael)?;
+        assert!(matches!(
+            build_core_map(&raphael, &hw, &emu),
+            Err(HwError::Unsupported(_))
+        ));
+
+        // Without k10temp, the Zen 4 CCD fuses decide.
+        let (present, down) = (0x0005_D3BC, 0x0005_D3C0);
+        let mut hw = hw_topology(Codename::Zen4Raphael, &two, true);
+        hw.physical_ccds = None;
+        let emu = SmuEmulator::new(Codename::Zen4Raphael)?.with_live_slots(&[(0, FULL), (1, FULL)]);
+        emu.preset_reg(present, 0b11 << 22);
+        emu.preset_reg(down, 0);
+        assert_eq!(build_core_map(&raphael, &hw, &emu)?.len(), 16);
+        // CCD 0 marked down, CCD 1 present: a single-CCD part on site 1.
+        let mut hw = hw_topology(Codename::Zen4Raphael, &one, true);
+        hw.physical_ccds = None;
+        let emu = SmuEmulator::new(Codename::Zen4Raphael)?;
+        emu.preset_reg(present, (0b11 << 22) | (0b01 << 30));
+        emu.preset_reg(down, 0);
+        assert!(matches!(
+            build_core_map(&raphael, &hw, &emu),
+            Err(HwError::Unsupported(_))
+        ));
+
+        // No k10temp and no verified CCD fuse: refuse.
+        let vermeer =
+            command_set(Codename::Zen3Vermeer).ok_or_else(|| HwError::Other("no set".into()))?;
+        let mut hw = hw_topology(Codename::Zen3Vermeer, &one, true);
+        hw.physical_ccds = None;
+        let emu = SmuEmulator::new(Codename::Zen3Vermeer)?;
+        assert!(matches!(
+            build_core_map(&vermeer, &hw, &emu),
+            Err(HwError::Unsupported(_))
+        ));
         Ok(())
     }
 }

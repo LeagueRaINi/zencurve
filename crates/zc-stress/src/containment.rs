@@ -27,8 +27,6 @@ use zc_core::CpuId;
 
 use crate::backend::{LaunchSpec, ReturnCode};
 
-/// Default test root (DESIGN.md I4).
-pub const DEFAULT_ROOT: &str = "/sys/fs/cgroup/zencurve.slice/zencurve-test";
 pub const DEFAULT_MOUNT: &str = "/sys/fs/cgroup";
 
 /// Exit codes of the helper itself (the payload never ran), `env(1)` style.
@@ -87,12 +85,6 @@ pub fn parse_cpu_ranges(text: &str) -> BTreeSet<u32> {
 pub struct Cgroups {
     mount: PathBuf,
     root: PathBuf,
-}
-
-impl Default for Cgroups {
-    fn default() -> Self {
-        Self::new(DEFAULT_MOUNT, DEFAULT_ROOT)
-    }
 }
 
 impl Cgroups {

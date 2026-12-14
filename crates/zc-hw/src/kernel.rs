@@ -3,9 +3,9 @@
 //! previous-boot forensics, boot ids.
 //!
 //! The journal is the single source of truth (upstream: the legacy machinecheck sysfs bank
-//! files are control registers, not counters). Queries use `_TRANSPORT=kernel` with an
-//! explicit `--boot=<id>`, never `-k` (which implies the current boot only and would hide
-//! the crashed boot's lines).
+//! files are control registers, not counters). Queries use `--merge` with the matches
+//! `_TRANSPORT=kernel` and `_BOOT_ID=<id>`, never `-k` (which implies the current boot only
+//! and would hide the crashed boot's lines); see [`Journal`] for why not `--boot`.
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -202,16 +202,6 @@ pub struct JournalEntry {
     pub message: String,
 }
 
-/// One boot as listed by `journalctl --list-boots -o json`.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BootRecord {
-    /// 0 = current boot, -1 = previous, ...
-    pub index: i64,
-    pub boot: BootId,
-    pub first_us: u64,
-    pub last_us: u64,
-}
-
 fn json_u64(v: &serde_json::Value) -> Option<u64> {
     match v {
         serde_json::Value::String(s) => s.parse().ok(),
@@ -258,28 +248,6 @@ pub fn parse_journal_json(text: &str) -> Vec<JournalEntry> {
         .collect()
 }
 
-/// Parses `journalctl --list-boots -o json`, sorted by index (oldest first).
-pub fn parse_list_boots(text: &str) -> Result<Vec<BootRecord>, HwError> {
-    let v: serde_json::Value = serde_json::from_str(text)
-        .map_err(|e| HwError::Other(format!("journalctl --list-boots: {e}")))?;
-    let items = v
-        .as_array()
-        .ok_or_else(|| HwError::Other("journalctl --list-boots: not an array".into()))?;
-    let mut out: Vec<BootRecord> = items
-        .iter()
-        .filter_map(|b| {
-            Some(BootRecord {
-                index: b.get("index")?.as_i64()?,
-                boot: BootId(normalize_boot_id(b.get("boot_id")?.as_str()?)?),
-                first_us: b.get("first_entry").and_then(json_u64).unwrap_or(0),
-                last_us: b.get("last_entry").and_then(json_u64).unwrap_or(0),
-            })
-        })
-        .collect();
-    out.sort_by_key(|b| b.index);
-    Ok(out)
-}
-
 /// The journal's boot id form: 32 lowercase hex digits (`/proc` adds dashes).
 pub fn normalize_boot_id(raw: &str) -> Option<String> {
     let id: String = raw
@@ -313,11 +281,21 @@ pub struct KernelQuery {
 }
 
 /// Source of journal records. The real one runs `journalctl`; tests use [`MemJournal`].
+///
+/// Every read merges all journal files (`--merge`): with `systemd.machine_id=firmware` a
+/// junk SMBIOS UUID gives every boot a new machine id, and a crashed boot's records sit in
+/// another machine's journal directory. journalctl refuses `--boot`/`--list-boots` together
+/// with `--merge`, so boots are selected by a `_BOOT_ID=` match and found by time instead.
 pub trait Journal: Send + Sync + std::fmt::Debug {
     /// Kernel-transport records of `q.boot`, oldest first.
     fn kernel_entries(&self, q: &KernelQuery) -> Result<Vec<JournalEntry>, HwError>;
-    /// Known boots, oldest first.
-    fn boots(&self) -> Result<Vec<BootRecord>, HwError>;
+    /// The oldest `limit` kernel-transport records of any boot at or after `after_us`
+    /// (realtime, microseconds), oldest first.
+    fn kernel_entries_after(
+        &self,
+        after_us: u64,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, HwError>;
 }
 
 /// `journalctl` subprocess with a deadline.
@@ -336,21 +314,38 @@ impl Default for Journalctl {
     }
 }
 
+/// Arguments every read starts with: all journal files merged, JSON.
+fn base_args() -> Vec<String> {
+    [
+        "-q",
+        "--no-pager",
+        "--merge",
+        "-o",
+        "json",
+        "--output-fields=MESSAGE,_TRANSPORT,_BOOT_ID",
+    ]
+    .map(str::to_owned)
+    .to_vec()
+}
+
 impl Journalctl {
-    /// Arguments of a kernel-record query.
+    /// Arguments of a kernel-record query of one boot.
     pub fn kernel_args(q: &KernelQuery) -> Vec<String> {
-        let mut args = vec![
-            "-q".to_owned(),
-            "--no-pager".to_owned(),
-            "-o".to_owned(),
-            "json".to_owned(),
-            "--output-fields=MESSAGE,_TRANSPORT,_BOOT_ID".to_owned(),
-            format!("--boot={}", q.boot.0),
-        ];
+        let mut args = base_args();
         if let Some(since) = q.since {
             // Whole seconds; the exact cut is applied to __REALTIME_TIMESTAMP afterwards.
             args.push(format!("--since=@{}", since.0 / 1000));
         }
+        args.push("_TRANSPORT=kernel".to_owned());
+        args.push(format!("_BOOT_ID={}", q.boot.0));
+        args
+    }
+
+    /// Arguments of the oldest `limit` kernel records from `after_us` on, any boot.
+    pub fn kernel_after_args(after_us: u64, limit: usize) -> Vec<String> {
+        let mut args = base_args();
+        args.push(format!("--since=@{}", after_us / 1_000_000));
+        args.push(format!("--lines=+{limit}"));
         args.push("_TRANSPORT=kernel".to_owned());
         args
     }
@@ -423,9 +418,13 @@ impl Journal for Journalctl {
         Ok(filter_entries(parse_journal_json(&text), q))
     }
 
-    fn boots(&self) -> Result<Vec<BootRecord>, HwError> {
-        let args = ["--no-pager", "--list-boots", "-o", "json"].map(str::to_owned);
-        parse_list_boots(&self.run(&args)?)
+    fn kernel_entries_after(
+        &self,
+        after_us: u64,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, HwError> {
+        let text = self.run(&Self::kernel_after_args(after_us, limit))?;
+        Ok(filter_after(parse_journal_json(&text), after_us, limit))
     }
 }
 
@@ -437,11 +436,17 @@ fn filter_entries(entries: Vec<JournalEntry>, q: &KernelQuery) -> Vec<JournalEnt
         .collect()
 }
 
+fn filter_after(mut entries: Vec<JournalEntry>, after_us: u64, limit: usize) -> Vec<JournalEntry> {
+    entries.retain(|e| e.kernel && e.realtime_us >= after_us);
+    entries.sort_by_key(|e| e.realtime_us);
+    entries.truncate(limit);
+    entries
+}
+
 /// In-memory journal for tests.
 #[derive(Debug, Default)]
 pub struct MemJournal {
     pub entries: Vec<JournalEntry>,
-    pub boots: Vec<BootRecord>,
     /// When set, every query fails with this message.
     pub fail: Option<String>,
 }
@@ -453,13 +458,15 @@ impl Journal for MemJournal {
         }
         Ok(filter_entries(self.entries.clone(), q))
     }
-    fn boots(&self) -> Result<Vec<BootRecord>, HwError> {
+    fn kernel_entries_after(
+        &self,
+        after_us: u64,
+        limit: usize,
+    ) -> Result<Vec<JournalEntry>, HwError> {
         if let Some(msg) = &self.fail {
             return Err(HwError::Other(msg.clone()));
         }
-        let mut b = self.boots.clone();
-        b.sort_by_key(|r| r.index);
-        Ok(b)
+        Ok(filter_after(self.entries.clone(), after_us, limit))
     }
 }
 
@@ -471,6 +478,10 @@ impl Journal for MemJournal {
 /// seconds after power-on); its records within this window count as evidence of the
 /// crashed boot. Later records belong to the new boot's own runtime.
 pub const EARLY_BOOT_WINDOW: Duration = Duration::from_secs(60);
+
+/// Kernel records read after a crashed boot's last one to find the next boot's early log
+/// (a 7700X logs ~1150 kernel lines in its first 10 s).
+pub const NEXT_BOOT_SCAN_LIMIT: usize = 20_000;
 
 /// [`KernelEvents`] over the systemd journal.
 #[derive(Debug)]
@@ -498,11 +509,6 @@ impl JournalKernelEvents {
             topo,
             boot,
         }
-    }
-
-    /// Boots the journal knows, oldest first.
-    pub fn boots(&self) -> Result<Vec<BootRecord>, HwError> {
-        self.journal.boots()
     }
 
     fn event(
@@ -571,40 +577,44 @@ impl KernelEvents for JournalKernelEvents {
 
     /// Machine checks and kernel errors of `boot`, plus what the following boot logged about
     /// it early on: machine checks banked across the reset, and an abnormal
-    /// "Previous system reset reason" (watchdog, sync flood, ...). Any journal failure is an
-    /// error.
+    /// "Previous system reset reason" (watchdog, sync flood, ...). The next boot is the
+    /// first other boot with kernel records after `boot`'s last one. Any journal failure,
+    /// and a boot without kernel records, is an error.
     fn previous_boot(&self, boot: &BootId) -> Result<(Vec<MceEvent>, Vec<String>), HwError> {
         let id = normalize_boot_id(&boot.0)
             .ok_or_else(|| HwError::Other(format!("malformed boot id {:?}", boot.0)))?;
         let boot = BootId(id);
         let mut seen = HashSet::new();
 
-        let d = self.decode(
-            &self.journal.kernel_entries(&KernelQuery {
-                boot: boot.clone(),
-                since: None,
-            })?,
-            &mut seen,
-        );
+        let entries = self.journal.kernel_entries(&KernelQuery {
+            boot: boot.clone(),
+            since: None,
+        })?;
+        let last_us = entries.iter().map(|e| e.realtime_us).max().ok_or_else(|| {
+            HwError::Other(format!(
+                "journal holds no kernel records of boot {}",
+                boot.0
+            ))
+        })?;
+        let d = self.decode(&entries, &mut seen);
         let mut mce = d.mce;
         let mut errors: Vec<String> = d.errors.into_iter().map(|e| e.message).collect();
 
-        let boots = self.journal.boots()?;
-        let next = boots
+        let after = self
+            .journal
+            .kernel_entries_after(last_us, NEXT_BOOT_SCAN_LIMIT)?;
+        if let Some(next) = after
             .iter()
-            .position(|b| b.boot == boot)
-            .and_then(|i| boots.get(i + 1));
-        if let Some(next) = next {
-            let entries = self.journal.kernel_entries(&KernelQuery {
-                boot: next.boot.clone(),
-                since: None,
-            })?;
+            .find(|e| e.boot != boot.0)
+            .map(|e| e.boot.clone())
+        {
             let window_us = u64::try_from(EARLY_BOOT_WINDOW.as_micros()).unwrap_or(u64::MAX);
-            let early: Vec<JournalEntry> = entries
-                .into_iter()
+            let mut next_entries = after.into_iter().filter(|e| e.boot == next).peekable();
+            let first_us = next_entries.peek().map_or(0, |e| e.realtime_us);
+            let early: Vec<JournalEntry> = next_entries
                 .filter(|e| match e.monotonic_us {
                     Some(m) => m <= window_us,
-                    None => e.realtime_us.saturating_sub(next.first_us) <= window_us,
+                    None => e.realtime_us.saturating_sub(first_us) <= window_us,
                 })
                 .collect();
             mce.extend(self.decode(&early, &mut seen).mce);
@@ -684,10 +694,8 @@ mod tests {
         entries.extend(parse_journal_json(include_str!(
             "../fixtures/journal/synthetic-current-boot.jsonl"
         )));
-        let boots = parse_list_boots(include_str!("../fixtures/journal/list-boots.json"))?;
         Ok(MemJournal {
             entries,
-            boots,
             fail: None,
         })
     }
@@ -854,15 +862,6 @@ mod tests {
     }
 
     #[test]
-    fn list_boots_parses_the_real_boot_table() -> Result<(), HwError> {
-        let boots = parse_list_boots(include_str!("../fixtures/journal/list-boots.json"))?;
-        assert_eq!(boots.len(), 17);
-        assert_eq!(boots.first().map(|b| b.index), Some(-16));
-        assert_eq!(boots.last().map(|b| b.boot.0.as_str()), Some(CURRENT));
-        Ok(())
-    }
-
-    #[test]
     fn boot_id_is_normalized_to_the_journal_form() -> Result<(), HwError> {
         assert_eq!(
             normalize_boot_id("7B79C162-A27D-4441-B7C9-A7465DA34C5B\n").as_deref(),
@@ -878,16 +877,26 @@ mod tests {
     }
 
     #[test]
-    fn journalctl_query_uses_transport_and_explicit_boot_never_k() {
+    fn journalctl_queries_merge_and_match_the_boot_never_k() {
         let args = Journalctl::kernel_args(&KernelQuery {
             boot: BootId(CRASHED.into()),
             since: Some(UnixMillis(1_797_265_000_123)),
         });
         assert!(args.contains(&"_TRANSPORT=kernel".to_owned()));
-        assert!(args.contains(&format!("--boot={CRASHED}")));
+        assert!(args.contains(&format!("_BOOT_ID={CRASHED}")));
         assert!(args.contains(&"--since=@1797265000".to_owned()));
         assert!(args.windows(2).any(|w| w[0] == "-o" && w[1] == "json"));
-        assert!(!args.iter().any(|a| a == "-k" || a == "--dmesg"));
+        let after = Journalctl::kernel_after_args(1_797_265_000_123_456, 500);
+        assert!(after.contains(&"--since=@1797265000".to_owned()));
+        assert!(after.contains(&"--lines=+500".to_owned()));
+        for a in [&args, &after] {
+            assert!(a.contains(&"--merge".to_owned()));
+            // journalctl rejects --boot/--list-boots together with --merge.
+            assert!(!a.iter().any(|x| x == "-k"
+                || x == "--dmesg"
+                || x.starts_with("--boot")
+                || x.starts_with("-b")));
+        }
     }
 
     // -- KernelEvents --------------------------------------------------------------------
@@ -954,9 +963,10 @@ mod tests {
         Ok(())
     }
 
-    fn entry(boot: &str, mono_s: u64, message: &str) -> JournalEntry {
+    /// A record `mono_s` into a boot that started `start_s` seconds after a fixed epoch.
+    fn entry(boot: &str, start_s: u64, mono_s: u64, message: &str) -> JournalEntry {
         JournalEntry {
-            realtime_us: 1_800_000_000_000_000 + mono_s * 1_000_000,
+            realtime_us: 1_800_000_000_000_000 + (start_s + mono_s) * 1_000_000,
             monotonic_us: Some(mono_s * 1_000_000),
             boot: boot.into(),
             kernel: true,
@@ -966,48 +976,49 @@ mod tests {
 
     #[test]
     fn banks_logged_early_in_the_next_boot_are_crash_evidence() -> Result<(), HwError> {
-        let (a, b) = ("a".repeat(32), "b".repeat(32));
+        let (a, b, c) = ("a".repeat(32), "b".repeat(32), "c".repeat(32));
         let journal = MemJournal {
             entries: vec![
                 entry(
                     &a,
+                    0,
                     300,
                     "watchdog: BUG: soft lockup - CPU#5 stuck for 26s! [mprime:999]",
                 ),
-                entry(&b, 3, ZEN_BLOCK_HEADER),
+                entry(&b, 1000, 3, ZEN_BLOCK_HEADER),
                 entry(
                     &b,
+                    1000,
                     3,
                     "[Hardware Error]: CPU:13 (19:61:2) MC5_STATUS[Over|UE|MiscV|-|PCC|-|-|-|-|-|-]: 0xbe00000000800400",
                 ),
                 entry(
                     &b,
+                    1000,
                     4,
                     "x86/amd: Previous system reset reason [0x02000800]: hardware watchdog timer expired",
                 ),
                 entry(
                     &b,
+                    1000,
                     900,
                     "[Hardware Error]: CPU:2 (19:61:2) MC0_STATUS[Over|CE|-|-|-|-|-|-|-|-|-]: 0x9c00000000000135",
                 ),
-            ],
-            boots: vec![
-                BootRecord {
-                    index: -1,
-                    boot: BootId(a.clone()),
-                    first_us: 0,
-                    last_us: 0,
-                },
-                BootRecord {
-                    index: 0,
-                    boot: BootId(b.clone()),
-                    first_us: 0,
-                    last_us: 0,
-                },
+                // A later boot's early records are not evidence of `a`.
+                entry(
+                    &c,
+                    5000,
+                    3,
+                    "[Hardware Error]: CPU:1 (19:61:2) MC0_STATUS[Over|UE|-|-|-|-|-|-|-|-|-]: 0xbc00000000000135",
+                ),
             ],
             fail: None,
         };
-        let ev = JournalKernelEvents::with_boot(Box::new(journal), topo_7700x(), BootId(b.clone()));
+        let ev = JournalKernelEvents::with_boot(Box::new(journal), topo_7700x(), BootId(c));
+        assert!(
+            ev.previous_boot(&BootId("d".repeat(32))).is_err(),
+            "no records of that boot"
+        );
         let (mce, errors) = ev.previous_boot(&BootId(a))?;
         assert_eq!(mce.len(), 1, "the late CE in the new boot is not evidence");
         assert_eq!(

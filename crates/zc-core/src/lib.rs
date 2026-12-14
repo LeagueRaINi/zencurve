@@ -100,7 +100,10 @@ impl Topology {
     }
 
     pub fn core_of_cpu(&self, cpu: CpuId) -> Option<CoreId> {
-        self.cores.iter().find(|c| c.cpus.contains(&cpu)).map(|c| c.id)
+        self.cores
+            .iter()
+            .find(|c| c.cpus.contains(&cpu))
+            .map(|c| c.id)
     }
 
     /// Logical CPUs of `ids`, ascending, without duplicates.
@@ -117,7 +120,11 @@ impl Topology {
     }
 
     pub fn all_cpus(&self) -> Vec<CpuId> {
-        let mut out: Vec<CpuId> = self.cores.iter().flat_map(|c| c.cpus.iter().copied()).collect();
+        let mut out: Vec<CpuId> = self
+            .cores
+            .iter()
+            .flat_map(|c| c.cpus.iter().copied())
+            .collect();
         out.sort_unstable();
         out
     }
@@ -249,15 +256,25 @@ pub enum FailClass {
 pub enum Verdict {
     Pass,
     /// A stability failure, charged to `core`.
-    Fail { core: CoreId, class: FailClass, message: String },
+    Fail {
+        core: CoreId,
+        class: FailClass,
+        message: String,
+    },
     /// Thermal stop: not a stability verdict, the tuner retries the same offset.
-    Thermal { max_c: f32 },
+    Thermal {
+        max_c: f32,
+    },
     /// The tool could not run at all (missing binary, bad config, instant exit with no
     /// stability evidence): an environment fault, never a stability verdict.
-    Startup { message: String },
+    Startup {
+        message: String,
+    },
     /// Stall, external kill, containment escape, unattributable machine check: retry the
     /// same step without a verdict.
-    Apparatus { message: String },
+    Apparatus {
+        message: String,
+    },
     /// Stopped by the owner (pause/stop) or by shutdown.
     Cancelled,
 }
@@ -299,10 +316,15 @@ pub struct CrashEvidence {
     pub pending: TestRequest,
     /// Boot the pending test started in.
     pub pending_boot: BootId,
+    /// When the pending test started (the store's `begin_test` time). Machine checks from
+    /// `pending_boot` logged before this belong to earlier, already-judged tests and are
+    /// not evidence about this crash; consumers must drop them.
+    pub pending_started: UnixMillis,
     /// True if the machine rebooted since (boot id differs); false = only the daemon died.
     pub rebooted: bool,
     /// Machine checks from the crashed boot and the early current boot (MCA banks survive a
-    /// warm reset and are logged on the next boot).
+    /// warm reset and are logged on the next boot). May contain events from before
+    /// `pending_started`; filter by (`boot`, `at`) before attributing.
     pub mce: Vec<MceEvent>,
     /// Other kernel errors from the crashed boot (panic, lockup, RCU stall lines).
     pub kernel_errors: Vec<String>,
@@ -347,7 +369,11 @@ pub enum HwError {
     #[error("SMU did not answer command {cmd:#x} (status {status:#x})")]
     Smu { cmd: u32, status: u32 },
     #[error("read-back mismatch on {core}: wrote {wrote}, read {read}")]
-    Readback { core: CoreId, wrote: CoOffset, read: CoOffset },
+    Readback {
+        core: CoreId,
+        wrote: CoOffset,
+        read: CoOffset,
+    },
     #[error("offset {0} outside the supported Curve Optimizer range")]
     OutOfRange(CoOffset),
     #[error("i/o: {0}")]
@@ -436,7 +462,10 @@ mod tests {
     fn cpu_core_mapping_round_trips_smt_siblings() {
         let t = topo();
         assert_eq!(t.core_of_cpu(CpuId(11)), Some(CoreId(3)));
-        assert_eq!(t.cpus_of(&[CoreId(3), CoreId(1)]), vec![CpuId(1), CpuId(3), CpuId(9), CpuId(11)]);
+        assert_eq!(
+            t.cpus_of(&[CoreId(3), CoreId(1)]),
+            vec![CpuId(1), CpuId(3), CpuId(9), CpuId(11)]
+        );
         assert_eq!(t.core_of_cpu(CpuId(16)), None);
     }
 

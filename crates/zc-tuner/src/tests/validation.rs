@@ -130,7 +130,7 @@ fn clean_completion_finalizes() {
 fn finalize_refuses_a_dirty_profile() {
     let mut t = validating(8);
     t.st.val.dirty = true;
-    let step = t.finalize_session(BTreeMap::new());
+    let step = t.finalize_session(BTreeMap::new(), true);
     assert!(matches!(step, Step::Stop));
     assert!(t.st.completed.is_none());
     assert!(matches!(t.next(), Command::Paused { .. }));
@@ -516,4 +516,72 @@ fn repeated_validation_thermal_stops_stop_honestly() {
         let _ = t.next(); // consume the wait (or see the pause)
     }
     assert!(matches!(t.next(), Command::Paused { .. }));
+}
+
+/// M1: a crash during validation (or an evidence back-off) never ends in a "clean pass":
+/// after the fruitless hunt, finishing the remaining stages orders a full re-pass.
+#[test]
+fn a_crash_during_validation_owes_a_clean_pass() {
+    let mut t = validating(7);
+    t.save_validation_pos();
+    let soak = run(&mut t);
+    assert!(matches!(soak.workload, Workload::Soak));
+    t.recover(&crash_evidence(&soak, true, Vec::new()));
+    assert_eq!(t.status().phase, SessionPhase::Hunting);
+    // Every hunt slot passes, then the remaining stages pass.
+    let restarted = loop {
+        let req = run(&mut t);
+        if t.st.val.stage == 1 {
+            break req;
+        }
+        t.record(&pass(req.id));
+    };
+    assert_eq!(
+        restarted.stressed,
+        vec![c(0)],
+        "a full stage-1 pass, not completion"
+    );
+    assert!(t.st.completed.is_none());
+}
+
+#[test]
+fn leaving_validation_for_evidence_marks_the_pass_dirty() {
+    let mut t = validating(5);
+    t.save_validation_pos();
+    let req = run(&mut t);
+    let mut r = pass(req.id);
+    r.foreign_mce = vec![mce(Some(c(6)), None, true, "m")];
+    t.record(&r);
+    assert!(t.st.saved.dirty);
+}
+
+/// M2 (I9): values are final only after every enabled validation stage passed; a single
+/// tuned core is validated too.
+#[test]
+fn completion_without_validation_stays_provisional() {
+    let one = |auto_validate| {
+        let mut t = tuner(
+            &topo_single_ccd(),
+            cfg_with(|c| {
+                c.cores_to_test = Some(vec![CoreId(0)]);
+                c.hardening_tiers.clear();
+                c.auto_validate = auto_validate;
+            }),
+        );
+        let core0 = cs_mut(&mut t, c(0));
+        core0.phase = Phase::Confirmed;
+        core0.best_offset = Some(-12);
+        core0.current_offset = -12;
+        core0.evidence.best_pass = Some(-12);
+        t
+    };
+    let mut off = one(false);
+    assert!(matches!(off.next(), Command::Complete { .. }));
+    assert!(off.status().cores.iter().all(|c| c.provisional));
+    let mut on = one(true);
+    assert!(matches!(on.next(), Command::Run(_)));
+    assert!(matches!(
+        on.status().phase,
+        SessionPhase::Validating { stage: 1, .. }
+    ));
 }

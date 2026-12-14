@@ -40,7 +40,10 @@ Every slice upholds these; each is backed by a test where it can be.
   During a test, `ctl`'s cpuset excludes every CPU of every stressed core. The process
   that judges a test never executes on a core under test (the 17:39 lesson: the judge was
   corrupted). The containment helper is the daemon binary itself (hidden subcommand), so
-  the image ships one binary.
+  the image ships one binary. Accepted limitation: in all-core validation stages every
+  core is stressed and `ctl` keeps all CPUs (an empty cpuset means "inherit"); there the
+  judge relies on the recovery ladder (I6) and on the persisted state, not on isolation.
+  The unit uses `DelegateSubgroup=ctl`, so a restarted daemon starts inside `ctl`.
 - **I5 Total outcomes.** Every external result (exit code, signal, parse, timeout, stall,
   I/O error) maps to exactly one `Verdict`. `Verdict`/`Command` matches are exhaustive,
   never `_ =>`. No `unwrap`/`expect` on external data. A `WorkloadRunner` returns a report

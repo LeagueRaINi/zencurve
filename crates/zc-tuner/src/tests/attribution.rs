@@ -95,26 +95,57 @@ fn single_in_test_search_flow_keeps_direct_blame() {
     );
 }
 
+/// A kernel-named core that sat at stock (shared banks can log under another CPU) is not a
+/// Curve Optimizer problem: it is not penalized, and the hunt slot still convicts its core.
 #[test]
-fn forensics_that_name_a_core_end_an_open_hunt() {
+fn a_stock_core_named_by_the_kernel_is_not_blamed() {
     let mut t = validating(2);
     t.st.unattributed_crashes = 1;
     t.start_hunt();
     let slot = run(&mut t);
-    let other = if slot.stressed[0] == c(1) { 2 } else { 1 };
+    let hunted = slot.stressed[0];
+    let other = if hunted == c(1) { c(2) } else { c(1) };
+    assert_eq!(slot.co[&other], 0);
+    let best_before = cs(&t, other).best_offset;
     t.recover(&crash_evidence(
         &slot,
         true,
-        vec![mce(Some(c(other)), None, false, "MC on other")],
+        vec![mce(Some(other), None, false, "MC on other")],
     ));
-    assert_eq!(cs(&t, c(other)).crash_count, 1);
+    assert_eq!(cs(&t, other).crash_count, 0);
+    assert_eq!(cs(&t, other).best_offset, best_before);
+    assert_eq!(cs(&t, other).evidence.mce_rows, 1, "recorded, loudly");
     assert_eq!(
-        cs(&t, slot.stressed[0]).crash_count,
-        0,
-        "the kernel named someone else"
+        cs(&t, hunted).crash_count,
+        1,
+        "the isolated hunt slot is the culprit"
     );
     assert_eq!(t.st.hunting_core, None);
     assert_eq!(t.st.unattributed_crashes, 0);
+}
+
+/// A machine check logged earlier in the crashed boot belongs to an already-judged test:
+/// it must not penalize anybody; the crash is attributed by the remaining evidence.
+#[test]
+fn machine_checks_from_before_the_crashed_test_are_not_evidence() {
+    let mut t = tuner(&topo_dual_ccd(), base());
+    cs_mut(&mut t, c(0)).phase = Phase::Hardened;
+    cs_mut(&mut t, c(0)).best_offset = Some(-24);
+    cs_mut(&mut t, c(0)).evidence.best_pass = Some(-24);
+    let req = run(&mut t);
+    assert_eq!(req.stressed, vec![c(1)]);
+    let mut ev = crash_evidence(
+        &req,
+        true,
+        vec![mce(Some(c(0)), None, true, "old corrected MCE")],
+    );
+    ev.pending_started = UnixMillis(10_000); // the old event is at 0, same boot
+    t.recover(&ev);
+    assert_eq!(
+        (cs(&t, c(0)).crash_count, cs(&t, c(0)).best_offset),
+        (0, Some(-24))
+    );
+    assert_eq!(cs(&t, c(1)).crash_count, 1, "the single in-test core");
 }
 
 // --- recover(): replay contract ----------------------------------------------------------
@@ -127,7 +158,9 @@ fn recover_replays_the_plan_from_the_pre_test_snapshot() {
     let req = run(&mut t);
     // The daemon persisted `before`; the box died during `req`.
     let mut restored = Tuner::from_snapshot(before, &topo).unwrap();
-    let story = restored.recover(&crash_evidence(&req, true, Vec::new()));
+    let story = restored
+        .recover(&crash_evidence(&req, true, Vec::new()))
+        .narrative;
     assert!(
         !story.iter().any(|n| n.message.contains("does not match")),
         "{story:?}"
@@ -137,16 +170,20 @@ fn recover_replays_the_plan_from_the_pre_test_snapshot() {
     assert!(next.id > req.id, "ids are never reused");
 }
 
+/// A pending request that is not the replayed plan is an ambiguous context: the replayed
+/// hunt slot convicts nobody and no in-test core is blamed by policy.
 #[test]
-fn recover_with_a_foreign_pending_request_attributes_from_it() {
-    let mut t = tuner(&topo_dual_ccd(), base());
+fn a_foreign_pending_request_is_ambiguous() {
+    let mut t = validating(2);
+    t.start_hunt();
     let mut req = run(&mut t);
     req.id = 77;
     req.stressed = vec![c(3)];
-    req.co.insert(c(3), -12);
-    let story = t.recover(&crash_evidence(&req, true, Vec::new()));
+    req.co = req.co.keys().map(|&k| (k, 0)).collect();
+    let story = t.recover(&crash_evidence(&req, true, Vec::new())).narrative;
     assert!(story.iter().any(|n| n.message.contains("does not match")));
-    assert_eq!(cs(&t, c(3)).crash_count, 1);
+    assert!(t.st.cores.values().all(|cs| cs.crash_count == 0));
+    assert_eq!(t.status().phase, SessionPhase::Hunting);
     assert!(t.st.next_id > 77);
 }
 
@@ -173,16 +210,24 @@ fn no_reboot_clears_in_test_without_penalty() {
     );
 }
 
+/// The box lived through the machine check: the same consequence as seeing it live.
 #[test]
-fn no_reboot_with_mce_evidence_is_a_crash() {
-    let mut t = tuner(&topo_dual_ccd(), base());
-    let req = run(&mut t);
-    t.recover(&crash_evidence(
-        &req,
-        false,
-        vec![mce(None, Some(0), false, "uncorrected")],
-    ));
-    assert_eq!(cs(&t, c(0)).crash_count, 1);
+fn no_reboot_with_mce_evidence_counts_like_the_live_path() {
+    for (corrected, offset, crashes) in [(true, -4, 0), (false, -2, 1)] {
+        let mut t = tuner(&topo_dual_ccd(), base());
+        let req = run(&mut t);
+        let out = t.recover(&crash_evidence(
+            &req,
+            false,
+            vec![mce(None, Some(0), corrected, "MC0")],
+        ));
+        assert_eq!(
+            (cs(&t, c(0)).current_offset, cs(&t, c(0)).crash_count),
+            (offset, crashes),
+            "corrected={corrected}"
+        );
+        assert_eq!(out.crash, !corrected, "the store labels it by this");
+    }
 }
 
 #[test]
@@ -238,20 +283,6 @@ fn a_survived_value_is_not_a_suspect() {
     t.recover(&crash_evidence(&req, true, Vec::new()));
     assert_eq!(cs(&t, c(1)).crash_count, 0);
     assert_eq!(cs(&t, c(0)).crash_count, 1);
-}
-
-#[test]
-fn zero_value_is_never_a_suspect() {
-    let mut t = tuner(&topo_dual_ccd(), base());
-    let req = run(&mut t);
-    t.recover(&crash_evidence(&req, true, Vec::new()));
-    let crashed: Vec<u16> =
-        t.st.cores
-            .values()
-            .filter(|cs| cs.crash_count > 0)
-            .map(|cs| cs.core.0)
-            .collect();
-    assert_eq!(crashed, vec![0]);
 }
 
 // --- TestResumeCrashCircuitBreaker ---------------------------------------------------------

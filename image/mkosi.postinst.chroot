@@ -25,14 +25,17 @@ systemctl mask boot.automount boot.mount efi.automount efi.mount
 # its package wants dracut-shutdown.service statically, so the preset cannot disable it.
 systemctl mask dracut-shutdown.service dracut-shutdown-onfailure.service
 
-# DESIGN.md §6: the kernel must provide the amd_node SMN debugfs (arch/x86/kernel/amd_node.c,
-# >= 6.15, built with AMD_NODE; debugfs must be enabled and mountable).
+# Kernel features zencurved depends on:
+#   >= 6.15, DEBUG_FS, DEBUG_FS_ALLOW_ALL, AMD_NODE   SMN debugfs (arch/x86/kernel/amd_node.c)
+#   CPUSETS                                           I4 containment (cpuset per test)
+#   X86_AMD_PSTATE                                    frequency cap via cpufreq scaling_max_freq
 kver=$(ls /usr/lib/modules | sort -V | tail -n 1)
 fail() { echo "zencurve: kernel $kver: $*" >&2; exit 1; }
 [ "$(printf '%s\n' 6.15 "$kver" | sort -V | head -n 1)" = 6.15 ] || fail "older than 6.15"
-for opt in CONFIG_DEBUG_FS=y CONFIG_DEBUG_FS_ALLOW_ALL=y CONFIG_AMD_NODE=y; do
+for opt in CONFIG_DEBUG_FS=y CONFIG_DEBUG_FS_ALLOW_ALL=y CONFIG_AMD_NODE=y CONFIG_CPUSETS=y \
+    CONFIG_X86_AMD_PSTATE=y; do
     grep -qx "$opt" "/usr/lib/modules/$kver/config" || fail "$opt not set"
 done
-echo "zencurve: kernel $kver: DEBUG_FS, DEBUG_FS_ALLOW_ALL and AMD_NODE set"
+echo "zencurve: kernel $kver: DEBUG_FS, DEBUG_FS_ALLOW_ALL, AMD_NODE, CPUSETS, X86_AMD_PSTATE set"
 # (build.sh checks the kernel image itself for the amd_smn_debugfs_enable parameter;
 # Debian's System.map is a stub.)

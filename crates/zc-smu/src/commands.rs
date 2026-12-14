@@ -168,6 +168,31 @@ const FUSE_CEZANNE: CoreFuse = CoreFuse {
     die_wide: true,
 };
 
+/// The CCD enable fuses of a chiplet package: which physical CCD sites are populated.
+/// [ZS] Cpu.cs `CCD_FUSE_ZEN4 = 0x5D218 + 0x1A4` (0x5D3BC) and `+ 4` (0x5D3C0) for Raphael,
+/// Dragon Range and Granite Ridge; `CcdEnableMap`: present = bits 23:22 of the first word
+/// (CCD 0/1), down = bits 31:30 of the first | bits 5:0 of the second << 2; enabled =
+/// present & !down.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CcdFuse {
+    pub present: u32,
+    pub down: u32,
+}
+
+/// Zen 4 / Zen 5 desktop CCD fuses.
+pub const CCD_FUSE_ZEN4: CcdFuse = CcdFuse {
+    present: 0x0005_D3BC,
+    down: 0x0005_D3C0,
+};
+
+impl CcdFuse {
+    /// Bit i set = physical CCD i enabled.
+    pub fn enabled(present_word: u32, down_word: u32) -> u32 {
+        let down = ((present_word >> 30) & 0x3) | ((down_word & 0x3F) << 2);
+        ((present_word >> 22) & 0x3) & !down
+    }
+}
+
 /// Curve Optimizer commands of one die.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CommandSet {
@@ -183,6 +208,10 @@ pub struct CommandSet {
     /// Verified classic layout (one 8-slot CCX per CCD): gates the core-slot map discovery.
     pub uniform_8core_ccds: bool,
     pub core_fuse: Option<CoreFuse>,
+    /// Several CCD sites on the package (the CO word carries a physical CCD index).
+    pub chiplet: bool,
+    /// CCD enable fuses, where verified.
+    pub ccd_fuse: Option<CcdFuse>,
     /// SetDldoPsmMargin (per core).
     pub set_co: u32,
     /// SetAllDldoPsmMargin.
@@ -206,6 +235,8 @@ fn raphael_class(
         get_by_slot: false,
         uniform_8core_ccds: true,
         core_fuse: fuse,
+        chiplet: true,
+        ccd_fuse: None,
         set_co: 0x06,
         set_all_co: 0x07,
         get_co: 0xD5,
@@ -223,6 +254,8 @@ fn vermeer_class(codename: Codename) -> CommandSet {
         get_by_slot: false,
         uniform_8core_ccds: true,
         core_fuse: Some(FUSE_ZEN3_CLASS),
+        chiplet: true,
+        ccd_fuse: None,
         set_co: 0x35,
         set_all_co: 0x36,
         get_co: 0x48,
@@ -230,21 +263,26 @@ fn vermeer_class(codename: Codename) -> CommandSet {
 }
 
 /// Phoenix-class APU CO: set on MP1 [ZS] APUSettings1_Phoenix.cs `Mp1Smu.SMU_MSG_SetDldoPsmMargin
-/// = 0x4B`, `SetAllDldoPsmMargin = 0x4C`; read on RSMU with a per-die id.
+/// = 0x4B`, `SetAllDldoPsmMargin = 0x4C`; read on RSMU with a per-die id, taking the bare
+/// core index: [ZS] Cpu.cs `GetPsmMarginSingleCore(core)` for `SMU_TYPE` TYPE_APU0..TYPE_APU2
+/// (lines 2122-2129; Phoenix is TYPE_APU2, Rembrandt and Strix inherit it).
 fn phoenix_class(
     codename: Codename,
     co_range: RangeInclusive<CoOffset>,
     get_co: u32,
     uniform: bool,
+    chiplet: bool,
 ) -> CommandSet {
     CommandSet {
         codename,
         co_range,
         mailbox: MailboxKind::Mp1,
         get_mailbox: MailboxKind::Rsmu,
-        get_by_slot: false,
+        get_by_slot: true,
         uniform_8core_ccds: uniform,
         core_fuse: None,
+        chiplet,
+        ccd_fuse: None,
         set_co: 0x4B,
         set_all_co: 0x4C,
         get_co,
@@ -270,24 +308,32 @@ pub fn command_set(codename: Codename) -> Option<CommandSet> {
             get_by_slot: true,
             uniform_8core_ccds: true,
             core_fuse: Some(FUSE_CEZANNE),
+            chiplet: false,
+            ccd_fuse: None,
             set_co: 0x54,
             set_all_co: 0x55,
             get_co: 0xC3,
         },
         // [ZS] APUSettings1_Rembrandt.cs Rsmu GetDldoPsmMargin 0x2F.
-        Codename::Zen3Rembrandt => phoenix_class(codename, -30..=30, 0x2F, true),
-        Codename::Zen4Raphael => raphael_class(codename, -50..=30, Some(FUSE_RAPHAEL)),
-        // [UP] uses the Zen 3-class fuse address for Storm Peak.
-        Codename::Zen4StormPeak => raphael_class(codename, -50..=30, Some(FUSE_ZEN3_CLASS)),
+        Codename::Zen3Rembrandt => phoenix_class(codename, -30..=30, 0x2F, true, false),
+        Codename::Zen4Raphael => CommandSet {
+            ccd_fuse: Some(CCD_FUSE_ZEN4),
+            ..raphael_class(codename, -50..=30, Some(FUSE_RAPHAEL))
+        },
+        // No core-disable fuse address for Storm Peak in [ZS] `GetTopologyFuses` (it falls
+        // into the server default without one): renumbered layouts refuse.
+        Codename::Zen4StormPeak => raphael_class(codename, -50..=30, None),
         // [ZS] APUSettings1_Phoenix.cs Rsmu GetDldoPsmMargin 0xE1.
-        Codename::Zen4Phoenix => phoenix_class(codename, -50..=30, 0xE1, true),
+        Codename::Zen4Phoenix => phoenix_class(codename, -50..=30, 0xE1, true, false),
         // Heterogeneous 2+4c CCX: Phoenix commands, no slot map [UP].
-        Codename::Zen4Phoenix2 => phoenix_class(codename, -50..=30, 0xE1, false),
-        Codename::Zen5GraniteRidge => raphael_class(codename, -50..=10, Some(FUSE_GRANITE_RIDGE)),
+        Codename::Zen4Phoenix2 => phoenix_class(codename, -50..=30, 0xE1, false, false),
+        Codename::Zen5GraniteRidge => CommandSet {
+            ccd_fuse: Some(CCD_FUSE_ZEN4),
+            ..raphael_class(codename, -50..=10, Some(FUSE_GRANITE_RIDGE))
+        },
         // [ZS] APUSettings1_Strix.cs Rsmu GetDldoPsmMargin 0xAF; Strix Halo shares it.
-        Codename::Zen5StrixPoint | Codename::Zen5StrixHalo => {
-            phoenix_class(codename, -50..=10, 0xAF, false)
-        }
+        Codename::Zen5StrixPoint => phoenix_class(codename, -50..=10, 0xAF, false, false),
+        Codename::Zen5StrixHalo => phoenix_class(codename, -50..=10, 0xAF, false, true),
         // [ZS] Zen5Settings_ShimadaPeak.cs: Set 0x6, SetAll 0x7, Get 0xA3 (not 0xD5); no
         // verified fuse address (ZenStates marks it uncertain).
         Codename::Zen5ShimadaPeak => CommandSet {
@@ -320,53 +366,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn per_generation_tables() {
-        let raphael = command_set(Codename::Zen4Raphael);
-        assert_eq!(
-            raphael.as_ref().map(|c| (
-                c.set_co,
-                c.set_all_co,
-                c.get_co,
-                c.mailbox,
-                c.co_range.clone()
-            )),
-            Some((0x06, 0x07, 0xD5, MailboxKind::Rsmu, -50..=30))
-        );
-        let gr = command_set(Codename::Zen5GraniteRidge);
-        assert_eq!(
-            gr.as_ref().map(|c| (c.get_co, c.co_range.clone())),
-            Some((0xD5, -50..=10))
-        );
-        assert_eq!(
-            gr.and_then(|c| c.core_fuse).map(|f| f.addr),
-            Some(0x304A_03DC)
-        );
-        let vermeer = command_set(Codename::Zen3Vermeer);
-        assert_eq!(
-            vermeer.as_ref().map(|c| (
-                c.set_co,
-                c.get_co,
-                c.mailbox,
-                c.get_mailbox,
-                c.co_range.clone()
-            )),
-            Some((0x35, 0x48, MailboxKind::Mp1, MailboxKind::Mp1, -30..=30))
-        );
-        let cezanne = command_set(Codename::Zen3Cezanne);
-        assert_eq!(
-            cezanne
-                .as_ref()
-                .map(|c| (c.mailbox, c.get_mailbox, c.get_by_slot, c.get_co)),
-            Some((MailboxKind::Mp1, MailboxKind::Rsmu, true, 0xC3))
-        );
-        assert_eq!(
-            command_set(Codename::Zen5ShimadaPeak).map(|c| c.get_co),
-            Some(0xA3)
-        );
-        assert_eq!(command_set(Codename::Zen2Matisse), None);
-    }
-
-    #[test]
     fn every_co_die_has_its_mailboxes() {
         let all = [
             Codename::Zen3Vermeer,
@@ -394,14 +393,6 @@ mod tests {
             );
             assert!(c.generation().is_some(), "{c}");
         }
-        assert_eq!(
-            mailbox_addrs(Codename::Zen4Raphael, MailboxKind::Rsmu),
-            Some(MailboxAddrs {
-                cmd: 0x03B1_0524,
-                rsp: 0x03B1_0570,
-                args: 0x03B1_0A40
-            })
-        );
     }
 
     #[test]

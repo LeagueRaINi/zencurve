@@ -13,10 +13,23 @@ ExecStart=/usr/bin/zencurved
 WatchdogSec=60
 Restart=always
 RestartSec=5s
-# I4: the daemon owns this cgroup subtree and splits it into its controller and
-# stress-payload sub-cgroups (cpuset per test, cgroup.kill on teardown).
+# I4: the daemon owns this cgroup subtree (all controllers, cpuset included): it moves
+# itself into <cgroup>/ctl and runs stress payloads in <cgroup>/test, each with its own
+# cpuset (cgroup.kill on teardown).
 Slice=zencurve.slice
 Delegate=yes
+# systemd starts the daemon directly in <unit>/ctl, so the unit cgroup itself never holds
+# a process: once cpuset is enabled in its subtree_control, attaching a restarted daemon
+# to the unit cgroup would fail (cgroup v2 no-internal-processes rule) and break the
+# daemon-restart recovery path (I6).
+DelegateSubgroup=ctl
+# Stop signals only the daemon (SIGTERM); it cancels the running test and tears its
+# payloads down itself, so a test ends as Cancelled. The default control-group mode would
+# SIGTERM the payloads at the same moment, and mprime/stressapptest exit 0 with a clean
+# summary on SIGTERM. Anything left after TimeoutStopSec still gets SIGKILL.
+KillMode=mixed
+# No sandboxing (ProtectKernelTunables=, ProtectSystem=, ...): the daemon writes the SMN
+# debugfs, cpufreq scaling_max_freq and its cgroups.
 
 [Install]
 WantedBy=multi-user.target

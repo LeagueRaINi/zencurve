@@ -251,7 +251,7 @@ fn scenario(name: &'static str, body: &str) -> Scenario {
             spectrum: false,
         },
         stressed: vec![0],
-        duration: ms(2500),
+        duration: ms(4000),
         tctl: Some(60.0),
         require_sensor: true,
         events: Vec::new(),
@@ -310,11 +310,8 @@ impl Scenario {
             fs::create_dir_all(&policy).map_err(|e| e.to_string())?;
             fs::write(policy.join("scaling_max_freq"), "5450000\n").map_err(|e| e.to_string())?;
         }
-        let root = PathBuf::from(format!(
-            "{MOUNT}/zc-stress-test/{}-{}",
-            std::process::id(),
-            self.name
-        ));
+        let _parent = ParentCgroup::enter();
+        let root = ParentCgroup::path().join(self.name);
         let cgroups = if self.uncontained {
             Cgroups::new(dir.path(), dir.path().join("lanes"))
         } else {
@@ -329,6 +326,7 @@ impl Scenario {
             timings: self.timings.clone(),
             proc_root: "/proc".into(),
             cpu_sysfs: sys,
+            msr_root: dir.path().join("no-msr"),
         };
         let runner = if self.idle_cpus {
             StressRunner::with_cpu_times(cfg, Box::new(IdleCpus::default()))
@@ -374,8 +372,14 @@ impl Scenario {
             )
         });
         let wall = started.elapsed();
-        // Every lane cgroup is gone: no stress process outlived the run.
-        let _ = fs::remove_dir(root.join("escape"));
+        // Every lane cgroup is gone, and an escaped payload is dead: no stress process
+        // outlived the run.
+        match fs::remove_dir(root.join("escape")) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("the escaped payload outlived the run ({e})"));
+            }
+            Ok(()) | Err(_) => {}
+        }
         match fs::remove_dir(&root) {
             Err(e) if !self.uncontained && e.kind() != std::io::ErrorKind::NotFound => {
                 return Err(format!("{}: lanes left behind ({e})", root.display()));
@@ -388,6 +392,33 @@ impl Scenario {
             work,
             dir,
         })
+    }
+}
+
+/// `<mount>/zc-stress-test-<pid>`, shared by the scenarios of this test binary and
+/// removed when the last one ends.
+struct ParentCgroup;
+
+static ACTIVE_SCENARIOS: Mutex<usize> = Mutex::new(0);
+
+impl ParentCgroup {
+    fn path() -> PathBuf {
+        PathBuf::from(format!("{MOUNT}/zc-stress-test-{}", std::process::id()))
+    }
+
+    fn enter() -> Self {
+        *ACTIVE_SCENARIOS.lock().expect("lock") += 1;
+        Self
+    }
+}
+
+impl Drop for ParentCgroup {
+    fn drop(&mut self) {
+        let mut active = ACTIVE_SCENARIOS.lock().expect("lock");
+        *active -= 1;
+        if *active == 0 {
+            let _ = fs::remove_dir(Self::path());
+        }
     }
 }
 
@@ -456,7 +487,7 @@ fn every_single_core_exit_path_maps_to_one_verdict() {
     if !contained_runs_possible() {
         return;
     }
-    let early = ms(2300); // detected before the 2.5 s deadline
+    let early = ms(3600); // detected before the 4 s deadline
     let fatal =
         r#"echo 'FATAL ERROR: Rounding was 0.5, expected less than 0.4' >> "$W/results.txt""#;
     let own = |after| vec![(ms(after), mce(Some(1), None))];
@@ -466,7 +497,7 @@ fn every_single_core_exit_path_maps_to_one_verdict() {
             scenario("pass", "burn"),
             Box::new(|ran: &Ran| {
                 expect(Expect::Pass)(ran)?;
-                if ran.wall < ms(2500) {
+                if ran.wall < ms(4000) {
                     return Err("ended before the deadline".into());
                 }
                 Ok(())
@@ -489,6 +520,38 @@ fn every_single_core_exit_path_maps_to_one_verdict() {
         (
             scenario("unknown_exit", "sleep 1; exit 3"),
             within(Expect::Exited(3), early),
+        ),
+        // stopping before the deadline is never a pass: a SIGTERM from outside (mprime
+        // exits 0 with a clean summary) or a clean exit of its own
+        (
+            scenario("external_sigterm", "sleep 1; kill -TERM $$"),
+            within(Expect::Apparatus("exited on its own"), early),
+        ),
+        (
+            scenario("clean_self_exit", "sleep 1; exit 0"),
+            within(Expect::Apparatus("exited on its own"), early),
+        ),
+        // the startup window is judged by the last poll that saw the payload alive: an
+        // exit at 0.8 s noticed at 1.2 s is still inside a 1 s window
+        (
+            Scenario {
+                timings: Timings {
+                    poll: ms(600),
+                    startup_window: ms(1000),
+                    ..fast()
+                },
+                ..scenario("exit_between_polls", "sleep 0.8; exit 3")
+            },
+            within(Expect::Startup("with no work done"), early),
+        ),
+        // an own-core machine check outranks a thermal stop
+        (
+            Scenario {
+                tctl: Some(104.0),
+                events: own(0),
+                ..scenario("thermal_then_mce", "burn")
+            },
+            within(Expect::Mce, early),
         ),
         // instant exits: evidence makes a failure, none makes a startup fault
         (
@@ -536,7 +599,7 @@ fn every_single_core_exit_path_maps_to_one_verdict() {
         // ignores SIGTERM: cgroup.kill ends it, the run still returns
         (
             scenario("timeout", "trap '' TERM; burn"),
-            within(Expect::Pass, ms(2500 + 300 + 1500)),
+            within(Expect::Pass, ms(4000 + 300 + 1500)),
         ),
         (
             Scenario {
@@ -580,7 +643,7 @@ fn every_single_core_exit_path_maps_to_one_verdict() {
             Box::new(|ran: &Ran| {
                 within(
                     Expect::Apparatus("Machine check without core attribution"),
-                    ms(2300),
+                    ms(3600),
                 )(ran)?;
                 match ran.report.foreign_mce.as_slice() {
                     [e] if e.core.is_none() && ran.report.unattributed_mce => Ok(()),
@@ -610,7 +673,7 @@ fn every_single_core_exit_path_maps_to_one_verdict() {
                 )
             },
             Box::new(|ran: &Ran| {
-                within(Expect::Cancelled, ms(2300))(ran)?;
+                within(Expect::Cancelled, ms(3600))(ran)?;
                 let during = fs::read_to_string(ran.work.join("core0/cap")).unwrap_or_default();
                 let after: Vec<String> = (0..3).map(|cpu| ran.scaling_max_freq(cpu)).collect();
                 (during.trim() == "3000000" && after.iter().all(|f| f == "5450000"))
@@ -634,7 +697,7 @@ fn every_single_core_exit_path_maps_to_one_verdict() {
         (
             scenario(
                 "escape",
-                r#"cg=$(sed -n 's/^0:://p' /proc/self/cgroup); mkdir "/sys/fs/cgroup${cg%/*}/escape"; echo $$ > "/sys/fs/cgroup${cg%/*}/escape/cgroup.procs"; burn"#,
+                r#"trap '' TERM; cg=$(sed -n 's/^0:://p' /proc/self/cgroup); mkdir "/sys/fs/cgroup${cg%/*}/escape"; echo $$ > "/sys/fs/cgroup${cg%/*}/escape/cgroup.procs"; burn"#,
             ),
             within(Expect::Apparatus("is not in cgroup"), early),
         ),

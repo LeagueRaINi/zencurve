@@ -396,7 +396,9 @@ mod tests {
     #[test]
     fn missing_sensors_are_none_not_errors() -> Result<(), HwError> {
         let dir = tempfile::tempdir()?;
-        FixtureMachine::r7_7700x().write(dir.path())?;
+        let mut m = FixtureMachine::r7_7700x();
+        m.tccd.clear();
+        m.write(dir.path())?;
         let topo = discover(dir.path())?.topology;
         let tel = SysTelemetry::new(dir.path(), &topo);
         assert!(!tel.has_cpu_temperature());

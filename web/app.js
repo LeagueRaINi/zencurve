@@ -424,8 +424,9 @@ function renderHeader() {
   const d = obj(s.daemon), sess = isObj(s.session) ? s.session : null;
   const st = str(d.state);
   const badge = $('#state-badge');
-  setText(badge, S.status ? stateLabel(st) : 'connecting');
-  badge.className = `badge st-${STATES[st]?.[1] ?? 'unknown'}`;
+  const unvalidated = st === 'complete' && !valuesFinal();
+  setText(badge, S.status ? (unvalidated ? 'finished, not validated' : stateLabel(st)) : 'connecting');
+  badge.className = `badge st-${unvalidated ? 'warn' : STATES[st]?.[1] ?? 'unknown'}`;
   const since = num(d.since_at);
   setAttr(badge, 'title', since != null ? `since ${fmtTime(since)}` : null);
   show($('#sim-badge'), d.simulate === true);
@@ -502,6 +503,7 @@ const NO_TEST = {
   paused: 'Paused: no test runs. Resume re-plans the interrupted test.',
   quarantined: 'Quarantined: no test runs until you resume or stop.',
   complete: 'Session complete. The results below are final.',
+  unvalidated: 'Session finished, but the values are NOT validated; see Results.',
   error: 'The daemon cannot operate; see the reason above.',
 };
 
@@ -514,7 +516,8 @@ function renderTest() {
   const tools = arr(s.tools).filter(isObj);
   show($('#test-tools'), st === 'fetching_tools' || tools.some((x) => x.state !== 'verified'));
   const rec = sessionRecord(isObj(s.session) ? s.session : null);
-  let none = t || w ? '' : S.status ? NO_TEST[st] ?? 'No test is running.' : 'Waiting for the daemon…';
+  const key = st === 'complete' && !valuesFinal() ? 'unvalidated' : st;
+  let none = t || w ? '' : S.status ? NO_TEST[key] ?? 'No test is running.' : 'Waiting for the daemon…';
   if (none && str(rec?.status) === 'stopped') none = `Session ${str(rec.id)} was stopped; every core is back at stock. Start begins a new session.`;
   setText($('#test-none'), none);
   show($('#test-none'), !!none);
@@ -771,6 +774,17 @@ async function loadSystem() {
 
 let resultsSeq = 0, resultsTimer = 0;
 
+/**
+ * Final only when the results say complete AND no core is provisional (I9). Before the
+ * results load, the status rows decide.
+ */
+function valuesFinal() {
+  const r = S.results;
+  const rows = arr(r ? r.cores : S.status?.cores).filter(isObj);
+  const complete = r ? r.complete === true : str(obj(S.status?.daemon).state) === 'complete';
+  return complete && rows.length > 0 && rows.every((c) => c.provisional === false);
+}
+
 function resultsKey(s) {
   if (!isObj(s.session)) return 'none';
   return JSON.stringify([s.session.id, obj(s.session.phase).kind, str(obj(s.daemon).state),
@@ -815,14 +829,20 @@ function renderResults() {
     body.replaceChildren();
     return;
   }
-  const complete = r.complete === true;
-  const stopped = str(S.sessionRecords.get(str(r.session_id))?.status) === 'stopped';
-  state.className = `final ${complete ? 'done' : 'provisional'}`;
-  setText(state, complete
+  const final = valuesFinal();
+  const rec = S.sessionRecords.get(str(r.session_id));
+  const stopped = str(rec?.status) === 'stopped';
+  const sess = obj(S.status?.session);
+  const finished = str(obj(sess.phase).kind) === 'complete' || str(rec?.status) === 'completed';
+  const why = (str(sess.reason) || str(rec?.status_reason) || 'not every core passed every validation stage').replace(/[.\s]+$/, '');
+  state.className = `final ${final ? 'done' : 'provisional'}`;
+  setText(state, final
     ? 'Final: every validation stage passed. Enter the BIOS values per core in the Curve Optimizer menu.'
     : stopped
       ? 'Provisional, not final: this session was stopped before it completed validation. Do not enter these values in the BIOS.'
-      : 'Provisional, not final: values can still change until the session completes every validation stage. Do not enter them in the BIOS yet.');
+      : finished
+        ? `Session finished, but these values are NOT validated: ${why}. Do not enter them in the BIOS as final values.`
+        : 'Provisional, not final: values can still change until the session completes every validation stage. Do not enter them in the BIOS yet.');
   const rows = arr(r.cores).filter(isObj);
   body.replaceChildren(...(rows.length ? rows.map((c) => {
     const prov = c.provisional !== false;

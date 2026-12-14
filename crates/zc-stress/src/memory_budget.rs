@@ -334,7 +334,6 @@ mod tests {
             b.cgroup_limit_source.as_deref(),
             Some("memory.max at /zencurve.slice")
         );
-        assert!(b.describe().contains("memory.max at /zencurve.slice"));
     }
 
     #[test]

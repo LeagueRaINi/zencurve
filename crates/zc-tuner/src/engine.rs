@@ -13,7 +13,8 @@ use crate::machine::Rules;
 use crate::order::{self, Cursors};
 use crate::state::{CoreState, Phase};
 use crate::{
-    Command, ConfigError, CoreStatus, Level, Narrative, SessionPhase, SnapshotError, TunerStatus,
+    Command, ConfigError, CoreStatus, Level, Narrative, RecoverOutcome, SessionPhase,
+    SnapshotError, TunerStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -25,7 +26,7 @@ use zc_core::{
 };
 
 /// Bump on any incompatible change of [`TunerSnapshot`]'s shape.
-pub const SNAPSHOT_VERSION: u32 = 2;
+pub const SNAPSHOT_VERSION: u32 = 3;
 
 /// Bound on planning hops in one `next()`; every hop either issues a test, stops, or moves a
 /// finite cursor, so hitting this is a bug and fails closed (pause).
@@ -139,6 +140,13 @@ pub(crate) struct State {
     /// Next preflight step (0 memory, 1 CPU); None once passed (or disabled). Never re-run
     /// after it passed.
     pub(crate) preflight_step: Option<u8>,
+    /// Every enabled validation stage passed in one clean pass: only then are the values
+    /// final (I9).
+    pub(crate) validated: bool,
+    /// The memory stage of the current pass could not run (the runner's message).
+    pub(crate) memory_skipped: Option<String>,
+    /// Why a completed session's values are still provisional.
+    pub(crate) provisional_reason: Option<String>,
     pub(crate) cursors: Cursors,
     pub(crate) consecutive_start_failures: u32,
     pub(crate) apparatus_fault_streak: u32,
@@ -206,6 +214,90 @@ impl TunerSnapshot {
             return Err(SnapshotError::Corrupt(
                 "preflight step beyond the last".into(),
             ));
+        }
+        if st.val.stage > 8 || st.saved.stage > 8 {
+            return Err(SnapshotError::Corrupt(format!(
+                "validation stage {} / saved {} beyond the finalize sentinel",
+                st.val.stage, st.saved.stage
+            )));
+        }
+        // Every offset-bearing field: known cores, inside the CO range, and nothing applied
+        // beyond max_offset except a core's own baseline.
+        let rules = Rules::new(&st.cfg);
+        let (lo, hi) = st.co_range;
+        let corrupt = |what: String| Err(SnapshotError::Corrupt(what));
+        let in_range = |v: CoOffset| (lo..=hi).contains(&v);
+        for cs in st.cores.values() {
+            let offsets = [
+                Some(cs.current_offset),
+                cs.best_offset,
+                Some(cs.baseline_offset),
+                cs.coarse_fail_offset,
+                cs.backoff_fail_bound,
+                cs.backoff_pass_bound,
+            ];
+            if offsets.into_iter().flatten().any(|v| !in_range(v)) {
+                return corrupt(format!(
+                    "{}: an offset outside the CO range {lo}..={hi}",
+                    cs.core
+                ));
+            }
+            for v in [Some(cs.current_offset), cs.best_offset]
+                .into_iter()
+                .flatten()
+            {
+                if rules.exceeds_max(v) && v != cs.baseline_offset {
+                    return corrupt(format!("{}: offset {v} beyond max_offset", cs.core));
+                }
+            }
+        }
+        let known = |c: &CoreId| st.cores.contains_key(c);
+        let ids = st
+            .val
+            .order
+            .iter()
+            .chain(st.val.halves.iter().flatten())
+            .chain(&st.val.requeue)
+            .chain(&st.val.under_stress)
+            .chain(&st.saved.requeue)
+            .chain(&st.hunt_queue)
+            .chain(st.hunting_core.as_ref())
+            .chain(st.co_survived.keys());
+        if let Some(c) = ids.into_iter().find(|c| !known(c)) {
+            return corrupt(format!("unknown {c} in the validation/hunt/survival state"));
+        }
+        if st.co_survived.values().any(|v| !in_range(*v)) {
+            return corrupt("co_survived outside the CO range".into());
+        }
+        if let Some(out) = &st.outstanding {
+            if out
+                .req
+                .stressed
+                .iter()
+                .chain(out.req.co.keys())
+                .any(|c| !known(c))
+            {
+                return corrupt(format!(
+                    "outstanding test {} names an unknown core",
+                    out.req.id
+                ));
+            }
+            if out.req.co.values().any(|v| !in_range(*v)) {
+                return corrupt(format!(
+                    "outstanding test {} applies an offset outside the CO range",
+                    out.req.id
+                ));
+            }
+        }
+        if let Some(profile) = &st.completed {
+            for (c, v) in profile {
+                let Some(cs) = st.cores.get(c) else {
+                    return corrupt(format!("completed profile names unknown {c}"));
+                };
+                if !in_range(*v) || (rules.exceeds_max(*v) && *v != cs.baseline_offset) {
+                    return corrupt(format!("completed profile: {c} at {v}"));
+                }
+            }
         }
         if let Some(out) = &st.outstanding
             && out.req.id >= st.next_id
@@ -354,6 +446,11 @@ impl Tuner {
             };
             if !co_range.contains(&start) {
                 errors.push(format!("{id}: start offset {start} outside the CO range"));
+            } else if Rules::new(&cfg).exceeds_max(start) {
+                errors.push(format!(
+                    "{id}'s current offset {start} is beyond max_offset {}: raise max_offset or reset the BIOS offset",
+                    cfg.max_offset
+                ));
             }
             cores.insert(id, CoreState::new(id, start));
         }
@@ -400,6 +497,9 @@ impl Tuner {
             quarantined: None,
             completed: None,
             preflight_step: preflight.then_some(0),
+            validated: false,
+            memory_skipped: None,
+            provisional_reason: None,
             cursors: Cursors::default(),
             consecutive_start_failures: 0,
             apparatus_fault_streak: 0,
@@ -523,8 +623,13 @@ impl Tuner {
     // Owner actions
     // ----------------------------------------------------------------------------------
 
-    /// Pause after the current test completes. Ignored for a quarantined session.
+    /// Pause after the current test completes. Ignored for a quarantined or completed
+    /// session.
     pub fn pause(&mut self, reason: &str) {
+        if self.st.completed.is_some() {
+            self.info(None, "Pause ignored: the session is complete.");
+            return;
+        }
         if self.st.quarantined.is_some() {
             self.info(
                 None,
@@ -581,9 +686,11 @@ impl Tuner {
             return;
         }
         self.reconcile_confirmed_evidence();
-        // A plain resume found no fresh crash: the crash-resume breaker resets.
-        self.st.resume_crash_streak = 0;
-        self.reenter();
+        // A hunt scheduled by a crash recovered while paused continues; recover() already
+        // counted that crash, so the breaker streak stays (a surviving test resets it).
+        if !self.st.hunting {
+            self.reenter();
+        }
         self.info(None, "Resumed session");
     }
 
@@ -1014,7 +1121,7 @@ impl Tuner {
             );
             return Step::Stop;
         }
-        if self.st.cfg.auto_validate && profile.len() > 1 {
+        if self.st.cfg.auto_validate && !profile.is_empty() {
             self.info(
                 None,
                 format!(
@@ -1025,7 +1132,12 @@ impl Tuner {
             self.enter_auto_validation(true);
             return Step::Continue;
         }
-        self.finalize_session(profile)
+        self.warn(
+            None,
+            "Validation is off: the session completes, but every value stays provisional until it passes the \
+             validation stages.",
+        );
+        self.finalize_session(profile, false)
     }
 
     fn profile(&self) -> BTreeMap<CoreId, CoOffset> {
@@ -1036,8 +1148,9 @@ impl Tuner {
             .collect()
     }
 
-    /// `_finalize_session`: DONE requires one final clean validation pass.
-    fn finalize_session(&mut self, profile: BTreeMap<CoreId, CoOffset>) -> Step {
+    /// `_finalize_session`: DONE requires one final clean validation pass. `validated`: every
+    /// enabled validation stage passed (I9: only then are the values final).
+    fn finalize_session(&mut self, profile: BTreeMap<CoreId, CoOffset>, validated: bool) -> Step {
         if self.st.val.dirty {
             self.error(
                 None,
@@ -1058,6 +1171,21 @@ impl Tuner {
             format!("Tuner complete — {} cores confirmed", profile.len()),
         );
         self.st.completed = Some(profile);
+        self.st.provisional_reason = if !validated {
+            Some("validation is off: the values were never validated".into())
+        } else {
+            self.st
+                .memory_skipped
+                .as_ref()
+                .map(|m| format!("memory validation could not run: {m}"))
+        };
+        self.st.validated = validated && self.st.provisional_reason.is_none();
+        if let Some(why) = self.st.provisional_reason.clone() {
+            self.warn(
+                None,
+                format!("Session complete, but every value stays provisional: {why}"),
+            );
+        }
         Step::Stop
     }
 
@@ -1152,6 +1280,10 @@ impl Tuner {
             }
             let owed = requeue.len();
             self.st.val.requeue = requeue;
+            if owed > 0 {
+                // An offset changed since its stage-1 pass: a back-off happened.
+                self.st.val.dirty = true;
+            }
             self.info(
                 None,
                 format!("Continuing validation at stage {stage} (position preserved; {owed} core(s) owe a solo re-test)"),
@@ -1444,7 +1576,7 @@ impl Tuner {
                 );
                 self.val_multi(7, cores, Workload::Soak, soak_secs, "soak")
             }
-            _ => {
+            8 => {
                 if self.st.val.dirty {
                     self.info(
                         None,
@@ -1464,17 +1596,26 @@ impl Tuner {
                 self.st.val.index = 0;
                 self.st.val.half = 0;
                 let profile = self.profile();
-                self.finalize_session(profile)
+                self.finalize_session(profile, true)
+            }
+            stage => {
+                self.pause_internal(format!("internal error: corrupt validation stage {stage}"));
+                Step::Stop
             }
         }
     }
 
-    /// `_skip_memory_stage`: a memory stage that cannot run is never a silicon verdict.
-    fn skip_memory_stage(&mut self, reason: &str) {
+    /// `_skip_memory_stage`: a memory stage that cannot run is never a silicon verdict, but
+    /// a pass without it is not a full validation either (I9): the values stay provisional.
+    fn skip_memory_stage(&mut self, message: &str) {
         self.warn(
             None,
-            format!("Validation stage 6 (memory load) skipped: {reason}. Not a stability verdict."),
+            format!(
+                "Validation stage 6 (memory load) skipped: the memory stress could not run ({message}). Not a \
+                 stability verdict, but the values stay provisional."
+            ),
         );
+        self.st.memory_skipped = Some(message.to_string());
         self.st.val.stage = 7;
         self.save_validation_pos();
         self.st.cont = Cont::ValidationNext;
@@ -1553,7 +1694,10 @@ impl Tuner {
                     v.stage = 5;
                     v.index = 0;
                 }
-                6 => v.stage = 7,
+                6 => {
+                    v.stage = 7;
+                    self.st.memory_skipped = None;
+                }
                 _ => {}
             }
             if stage == 2 {
@@ -1691,6 +1835,8 @@ impl Tuner {
     fn end_hunt_fruitless(&mut self) -> Step {
         self.st.hunting = false;
         self.st.hunting_core = None;
+        // The crash that started the hunt still happened: no clean-pass credit.
+        self.st.saved.dirty = true;
         self.st.unattributed_crashes += 1;
         let n = self.st.unattributed_crashes;
         if n >= self.st.cfg.max_unattributed_crash_hunts {
@@ -1746,6 +1892,7 @@ impl Tuner {
             }
         });
         self.st.unattributed_crashes = 0;
+        self.st.saved.dirty = true;
         self.st.hunting = false;
         self.st.flow = Flow::Running;
         self.st.cont = Cont::SearchNext;
@@ -2120,14 +2267,24 @@ impl Tuner {
         // Startup/environment fault: nothing ran, so it proves nothing about the resident
         // offsets; handled before the journal is marked survived.
         if let Outcome::Startup(msg) = &outcome {
-            if let TestCtx::Validation {
-                stage: 6,
-                requeue: false,
-                ..
-            } = ctx
-            {
-                self.skip_memory_stage(&format!("the memory stress could not run ({msg})"));
-                return;
+            match ctx {
+                TestCtx::Validation {
+                    stage: 6,
+                    requeue: false,
+                    ..
+                } => {
+                    self.skip_memory_stage(msg);
+                    return;
+                }
+                TestCtx::Hunt { core } => {
+                    // The slot never ran: it is owed again after the pause.
+                    self.st.hunt_queue.insert(0, core);
+                    self.st.hunting_core = None;
+                }
+                TestCtx::Validation { .. }
+                | TestCtx::Preflight { .. }
+                | TestCtx::Search { .. }
+                | TestCtx::Soak => {}
             }
             self.error(
                 Some(core),
@@ -2137,6 +2294,9 @@ impl Tuner {
             return;
         }
 
+        // An apparatus fault that ran for no time (e.g. the CO write failed) applied nothing:
+        // it proves no survival and does not reset the crash-resume breaker.
+        let nothing_ran = matches!(outcome, Outcome::Apparatus(_)) && report.elapsed.is_zero();
         // The box survived the test: every resident value is proven not-a-hard-crash, except
         // cores the kernel just named; an MCE naming no core taints the whole set.
         if unattributed_mce {
@@ -2145,7 +2305,7 @@ impl Tuner {
                 "Machine check without core attribution observed during the test — resident offsets stay \
                  unproven for this run.",
             );
-        } else {
+        } else if !nothing_ran {
             for (&c, &v) in &req.co {
                 if foreign.contains_key(&c) || !self.st.cores.contains_key(&c) {
                     continue;
@@ -2156,7 +2316,9 @@ impl Tuner {
                 }
             }
         }
-        self.st.resume_crash_streak = 0;
+        if !nothing_ran {
+            self.st.resume_crash_streak = 0;
+        }
 
         match &outcome {
             Outcome::Thermal { max_c } => {
@@ -2395,6 +2557,9 @@ impl Tuner {
             "Leaving validation: kernel evidence named other core(s); they must re-earn confirmation, then \
              validation restarts.",
         );
+        // A back-off happened: the pass is no longer clean.
+        self.st.val.dirty = true;
+        self.st.saved.dirty = true;
         self.st.val.stage = 0;
         self.st.val.in_requeue = false;
         self.st.flow = Flow::Running;
@@ -2596,8 +2761,9 @@ impl Tuner {
     // recover(): crash attribution (upstream resume + `_attribute_crash_after_reboot`)
     // ----------------------------------------------------------------------------------
 
-    /// After a crash mid-test (the store had a pending row).
-    pub fn recover(&mut self, evidence: &CrashEvidence) -> Vec<Narrative> {
+    /// After a crash mid-test (the store had a pending row). `RecoverOutcome::crash` tells
+    /// whether the interruption counted as a hardware crash (a reboot, or a crash penalty).
+    pub fn recover(&mut self, evidence: &CrashEvidence) -> RecoverOutcome {
         // The snapshot predates the crashed test's `next()`; replaying the plan (deterministic)
         // restores the flow context that issued it.
         if self.st.outstanding.is_none()
@@ -2611,27 +2777,23 @@ impl Tuner {
             }
         }
         let pending = &evidence.pending;
-        let out = self.st.outstanding.take();
-        let ctx = match out {
-            Some(o) if o.req.id == pending.id => Some(o.ctx),
-            Some(o) => {
+        let ctx = match self.st.outstanding.take() {
+            Some(o) if o.req == *pending => Some(o.ctx),
+            other => {
+                let planned =
+                    other.map_or_else(|| "nothing".to_string(), |o| format!("test {}", o.req.id));
                 self.warn(
                     None,
                     format!(
-                        "Pending test {} does not match the tuner's plan (test {}); attributing from the pending request alone.",
-                        pending.id, o.req.id
+                        "Pending test {} does not match the tuner's plan ({planned}); attributing from the pending \
+                         request alone, as an ambiguous context.",
+                        pending.id
                     ),
                 );
                 for cs in self.st.cores.values_mut() {
                     cs.in_test = pending.stressed.contains(&cs.core);
                 }
-                None
-            }
-            None => {
-                self.warn(None, format!("Pending test {} was not planned by this session state; attributing from the pending request alone.", pending.id));
-                for cs in self.st.cores.values_mut() {
-                    cs.in_test = pending.stressed.contains(&cs.core);
-                }
+                self.st.hunting_core = None;
                 None
             }
         };
@@ -2641,13 +2803,20 @@ impl Tuner {
 
         if self.st.quarantined.is_some() {
             self.clear_all_in_test();
-            return self.take_narrative();
+            return self.recover_outcome(false);
         }
 
         self.reconcile_confirmed_evidence();
+        let crashes_before = self.total_crashes();
 
+        // Only machine checks about this test: events of the crashed boot logged before it
+        // started belong to earlier tests that were already judged.
         let mut forensic: BTreeMap<CoreId, Vec<&MceEvent>> = BTreeMap::new();
-        for e in &evidence.mce {
+        for e in evidence
+            .mce
+            .iter()
+            .filter(|e| e.boot != evidence.pending_boot || e.at >= evidence.pending_started)
+        {
             if let Some(core) = self.core_of_event(e)
                 && self.st.cores.contains_key(&core)
             {
@@ -2655,9 +2824,7 @@ impl Tuner {
             }
         }
 
-        // A cold power cycle is a reboot, and it clears the machine-check banks: missing MCE
-        // evidence after one proves nothing, so attribution falls through to the rest.
-        let rebooted = evidence.rebooted || evidence.cold_cycle.is_some();
+        let rebooted = evidence.rebooted;
         if let Some(cc) = &evidence.cold_cycle {
             let at = cc.at.map(|t| format!(" at {}", t.0)).unwrap_or_default();
             self.warn(
@@ -2694,34 +2861,57 @@ impl Tuner {
             self.fail_preflight(&format!(
                 "the machine crashed during the {what}{evidence_note}"
             ));
-            return self.take_narrative();
+            return self.recover_outcome(true);
         }
 
-        if !rebooted && forensic.is_empty() {
-            // The daemon died, the box did not: not a hardware crash. Mirror upstream's
-            // `_rebooted_since` gate: clear the marks, no penalty, re-run the step.
+        if !rebooted {
+            if forensic.is_empty() {
+                // The daemon died, the box did not: not a hardware crash. Mirror upstream's
+                // `_rebooted_since` gate: clear the marks, no penalty, re-run the step.
+                self.clear_all_in_test();
+                self.st.hunting_core = None;
+                self.info(
+                    None,
+                    format!("Test {} was interrupted without a reboot — no crash; the step will be re-run.", pending.id),
+                );
+                self.reenter();
+                return self.recover_outcome(false);
+            }
+            // The box lived through the machine checks: the same consequence as seeing them
+            // live (corrected = one step back, uncorrected = crash-grade penalty).
+            self.warn(
+                None,
+                "The daemon restarted without a reboot, but kernel machine checks name cores — applying them as \
+                 hardware-error evidence.",
+            );
+            for (&core, events) in &forensic {
+                let Some(current) = self.st.cores.get(&core).map(|cs| cs.current_offset) else {
+                    continue;
+                };
+                let resident = pending.co.get(&core).copied().unwrap_or(current);
+                let corrected = events.iter().all(|e| e.corrected);
+                let detail = events
+                    .first()
+                    .map(|e| e.message.clone())
+                    .unwrap_or_default();
+                self.apply_mce_evidence(core, resident, corrected, &detail);
+            }
+            if self.st.saved.stage > 0 {
+                self.st.saved.dirty = true;
+            }
             self.clear_all_in_test();
             self.st.hunting_core = None;
-            self.st.resume_crash_streak = 0;
-            self.info(
-                None,
-                format!(
-                    "Test {} was interrupted without a reboot — no crash; the step will be re-run.",
-                    pending.id
-                ),
-            );
             self.reenter();
-            return self.take_narrative();
-        }
-        if !rebooted {
-            self.warn(None, "The daemon restarted without a reboot, but kernel machine checks name cores — treating them as crash evidence.");
+            let crash = self.total_crashes() > crashes_before;
+            return self.recover_outcome(crash);
         }
 
-        let validating_ctx = match &ctx {
-            Some(c) => c.all_offsets_live(),
-            None => self.st.flow == Flow::Validating,
-        };
+        let validating_ctx = ctx.as_ref().is_none_or(TestCtx::all_offsets_live);
         let (crashed, pending_hunt) = self.attribute_crash(&forensic, &pending.co, validating_ctx);
+        // A crash during validation invalidates any clean-pass credit.
+        if self.st.saved.stage > 0 {
+            self.st.saved.dirty = true;
+        }
 
         if !crashed.is_empty() || pending_hunt {
             let list: Vec<String> = crashed.iter().map(|c| c.0.to_string()).collect();
@@ -2737,46 +2927,57 @@ impl Tuner {
             let streak = self.st.resume_crash_streak;
             if streak >= self.st.cfg.resume_crash_quarantine_threshold {
                 self.quarantine(streak);
-                return self.take_narrative();
+                return self.recover_outcome(true);
             }
         } else {
             self.st.resume_crash_streak = 0;
-        }
-
-        // A reboot mid-validation with no evidence and nothing in test must not pass
-        // silently. (A pending row means the boot did not end cleanly.)
-        let incident = rebooted && crashed.is_empty() && !pending_hunt && validating_ctx;
-        if incident {
-            self.st.unattributed_crashes += 1;
-            let n = self.st.unattributed_crashes;
-            let max = self.st.cfg.max_unattributed_crash_hunts;
-            self.warn(
-                None,
-                format!(
-                    "The machine went down mid-validation with the profile live, but no kernel evidence names a \
-                     core and nothing was marked in-test — recorded unattributed incident {n}/{max}. The final \
-                     clean validation pass is owed again."
-                ),
-            );
-            self.st.saved.dirty = true;
-            if n >= max {
-                self.reenter();
-                self.pause_internal(
-                    "the machine keeps dying around validation with no attributable evidence"
-                        .into(),
-                );
-                return self.take_narrative();
-            }
         }
 
         if pending_hunt {
             self.info(None, "Resumed — starting crash hunt");
             self.reenter();
             self.start_hunt();
-            return self.take_narrative();
+            return self.recover_outcome(true);
         }
         self.reenter();
-        self.take_narrative()
+        self.recover_outcome(true)
+    }
+
+    /// The store's pending row exists but cannot be read: a test was interrupted, nothing
+    /// about it is known. Penalize nobody, owe a clean validation pass, pause with the reason.
+    pub fn recover_unreadable(&mut self, detail: &str) -> RecoverOutcome {
+        self.st.outstanding = None;
+        self.st.wait = None;
+        self.clear_all_in_test();
+        self.st.hunting_core = None;
+        if self.st.saved.stage > 0 {
+            self.st.saved.dirty = true;
+        }
+        if self.st.quarantined.is_none() && self.st.completed.is_none() {
+            self.reenter();
+            let reason = format!(
+                "a test was interrupted but its write-ahead record is unreadable ({detail}); no core was penalized — \
+                 check the kernel journal around the interruption, then resume"
+            );
+            self.error(None, reason.clone());
+            self.st.paused = Some(reason);
+        }
+        self.recover_outcome(true)
+    }
+
+    fn recover_outcome(&mut self, crash: bool) -> RecoverOutcome {
+        RecoverOutcome {
+            narrative: self.take_narrative(),
+            crash,
+        }
+    }
+
+    fn total_crashes(&self) -> u64 {
+        self.st
+            .cores
+            .values()
+            .map(|cs| u64::from(cs.crash_count))
+            .sum()
     }
 
     fn clear_all_in_test(&mut self) {
@@ -2793,45 +2994,56 @@ impl Tuner {
         resident_co: &BTreeMap<CoreId, CoOffset>,
         validating_ctx: bool,
     ) -> (Vec<CoreId>, bool) {
+        // 1. Kernel forensics: exactly the cores the kernel named, anchored at their resident
+        //    values. A named core at stock (CO 0) is not a Curve Optimizer problem: never
+        //    penalized, and the search for the culprit continues below.
         let mut crashed: Vec<CoreId> = Vec::new();
-        let mut pending_hunt = false;
-        if !forensic.is_empty() {
-            // 1. Kernel forensics: exactly the cores the kernel named, anchored at their
-            //    resident values.
-            for (&core, events) in forensic {
-                let Some(current) = self.st.cores.get(&core).map(|cs| cs.current_offset) else {
-                    continue;
-                };
-                let resident = resident_co.get(&core).copied().unwrap_or(current);
-                let any_mce_row = events.iter().any(|e| !e.message.is_empty());
-                let first = events
-                    .first()
-                    .map(|e| e.message.chars().take(120).collect::<String>())
-                    .unwrap_or_default();
-                let now = self
-                    .with_core(core, |rules, cs| {
-                        cs.current_offset = resident;
-                        if any_mce_row {
-                            cs.evidence.mce_rows += 1;
-                        }
-                        rules.apply_crash_penalty(cs, None, true);
-                        cs.current_offset
-                    })
-                    .unwrap_or(resident);
+        for (&core, events) in forensic {
+            let Some(current) = self.st.cores.get(&core).map(|cs| cs.current_offset) else {
+                continue;
+            };
+            let resident = resident_co.get(&core).copied().unwrap_or(current);
+            let first = events
+                .first()
+                .map(|e| e.message.chars().take(120).collect::<String>())
+                .unwrap_or_default();
+            if resident == 0 {
+                self.with_core(core, |_, cs| cs.evidence.mce_rows += 1);
                 self.error(
                     Some(core),
                     format!(
-                        "Kernel forensics: {core} named by {} MCE line(s) (e.g. '{first}') at offset {resident} — \
-                         crash penalty applied, now {now}.",
-                        events.len()
+                        "{core}: hardware error at STOCK settings (CO=0) — not a Curve Optimizer problem. Check \
+                         cooling, memory, or BIOS. ('{first}')"
                     ),
                 );
-                crashed.push(core);
+                continue;
             }
+            let now = self
+                .with_core(core, |rules, cs| {
+                    cs.current_offset = resident;
+                    cs.evidence.mce_rows += 1;
+                    rules.apply_crash_penalty(cs, None, true);
+                    cs.current_offset
+                })
+                .unwrap_or(resident);
+            self.error(
+                Some(core),
+                format!(
+                    "Kernel forensics: {core} named by {} MCE line(s) (e.g. '{first}') at offset {resident} — \
+                     crash penalty applied, now {now}.",
+                    events.len()
+                ),
+            );
+            crashed.push(core);
+        }
+        if !crashed.is_empty() {
             self.clear_all_in_test();
             self.st.hunting_core = None;
             self.st.unattributed_crashes = 0;
-        } else if let Some(core) = self
+            return (crashed, false);
+        }
+
+        if let Some(core) = self
             .st
             .hunting_core
             .filter(|c| self.st.cores.contains_key(c))
@@ -2845,39 +3057,40 @@ impl Tuner {
             self.clear_all_in_test();
             self.st.hunting_core = None;
             self.st.unattributed_crashes = 0;
-        } else {
-            let in_test: Vec<CoreId> = self
-                .st
-                .cores
-                .values()
-                .filter(|cs| cs.in_test)
-                .map(|cs| cs.core)
-                .collect();
-            let ambiguous = validating_ctx || in_test.len() > 1;
-            if !in_test.is_empty() && !ambiguous {
-                // 3. Single in-test core in the search flow (isolation mode).
-                crashed
-                    .extend(self.penalize_cores(&in_test, "single in-test core, isolation mode"));
-            } else if !in_test.is_empty() {
-                self.warn(
-                    None,
-                    format!(
-                        "Crash with {} core(s) under load in an all-offsets-live context — cannot attribute this by \
-                         policy without punishing an innocent core. Scheduling an isolated crash hunt instead of guessing.",
-                        in_test.len()
-                    ),
-                );
-                pending_hunt = true;
-            }
-            self.clear_all_in_test();
-            // 4. CO journal: resident values never proven survivable.
-            let journal = self.handle_journal_suspects(resident_co, &crashed);
-            if !journal.is_empty() {
-                crashed.extend(journal);
-                crashed.sort_unstable();
-                crashed.dedup();
-                pending_hunt = false;
-            }
+            return (crashed, false);
+        }
+
+        let in_test: Vec<CoreId> = self
+            .st
+            .cores
+            .values()
+            .filter(|cs| cs.in_test)
+            .map(|cs| cs.core)
+            .collect();
+        let ambiguous = validating_ctx || in_test.len() > 1;
+        let mut pending_hunt = false;
+        if !in_test.is_empty() && !ambiguous {
+            // 3. Single in-test core in the search flow (isolation mode).
+            crashed.extend(self.penalize_cores(&in_test, "single in-test core, isolation mode"));
+        } else if !in_test.is_empty() {
+            self.warn(
+                None,
+                format!(
+                    "Crash with {} core(s) under load in an all-offsets-live context — cannot attribute this by \
+                     policy without punishing an innocent core. Scheduling an isolated crash hunt instead of guessing.",
+                    in_test.len()
+                ),
+            );
+            pending_hunt = true;
+        }
+        self.clear_all_in_test();
+        // 4. CO journal: resident values never proven survivable.
+        let journal = self.handle_journal_suspects(resident_co, &crashed);
+        if !journal.is_empty() {
+            crashed.extend(journal);
+            crashed.sort_unstable();
+            crashed.dedup();
+            pending_hunt = false;
         }
         (crashed, pending_hunt)
     }
@@ -3005,7 +3218,7 @@ impl Tuner {
         } else if let Some(r) = &st.paused {
             (SessionPhase::Paused, Some(r.clone()))
         } else if st.completed.is_some() {
-            (SessionPhase::Complete, None)
+            (SessionPhase::Complete, st.provisional_reason.clone())
         } else {
             match st.flow {
                 Flow::Hunting => (SessionPhase::Hunting, None),
@@ -3020,7 +3233,7 @@ impl Tuner {
                 Flow::Running | Flow::Idle => (SessionPhase::Searching, None),
             }
         };
-        let provisional = st.completed.is_none();
+        let provisional = !st.validated;
         let cores = st
             .cores
             .values()

@@ -1,0 +1,91 @@
+//! systemd `Type=notify` protocol (no libsystemd): `READY=1`, `STOPPING=1`, and the
+//! service watchdog (I6), petted only while the orchestrator is demonstrably alive.
+
+use std::os::linux::net::SocketAddrExt;
+use std::os::unix::ffi::OsStrExt;
+use std::os::unix::net::{SocketAddr, UnixDatagram};
+use std::sync::Arc;
+use std::time::Duration;
+
+use crate::shared::Shared;
+
+/// Sends `msg` to `$NOTIFY_SOCKET` (path or `@abstract`). Not under systemd: no-op.
+pub fn notify(msg: &str) -> std::io::Result<()> {
+    let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
+        return Ok(());
+    };
+    let sock = UnixDatagram::unbound()?;
+    let bytes = path.as_bytes();
+    let addr = match bytes.strip_prefix(b"@") {
+        Some(name) => SocketAddr::from_abstract_name(name)?,
+        None => SocketAddr::from_pathname(&path)?,
+    };
+    sock.send_to_addr(msg.as_bytes(), &addr)?;
+    Ok(())
+}
+
+/// The petting interval: half of `WATCHDOG_USEC`, when the watchdog is meant for this
+/// process (`WATCHDOG_PID` absent or equal to `own_pid`).
+pub fn watchdog_interval(usec: Option<&str>, pid: Option<&str>, own_pid: u32) -> Option<Duration> {
+    if let Some(pid) = pid
+        && pid.trim().parse::<u32>().ok() != Some(own_pid)
+    {
+        return None;
+    }
+    let usec: u64 = usec?.trim().parse().ok()?;
+    (usec > 0).then(|| Duration::from_micros(usec / 2))
+}
+
+/// Pets the systemd watchdog every `interval` while the orchestrator is alive: it bumped
+/// its progress tick within a full watchdog period, or a test it started is still inside
+/// its deadline. Otherwise it stops petting and systemd restarts the daemon. Without an
+/// orchestrator (state `error`, serving only) the process being up is all there is.
+pub fn spawn_watchdog(shared: Arc<Shared>, orchestrated: bool) {
+    let interval = watchdog_interval(
+        std::env::var("WATCHDOG_USEC").ok().as_deref(),
+        std::env::var("WATCHDOG_PID").ok().as_deref(),
+        std::process::id(),
+    );
+    let Some(interval) = interval else {
+        return;
+    };
+    let stall = interval * 2;
+    let spawned = std::thread::Builder::new()
+        .name("watchdog".into())
+        .spawn(move || {
+            loop {
+                if !orchestrated || shared.orchestrator_alive(stall) {
+                    if let Err(e) = notify("WATCHDOG=1") {
+                        tracing::warn!("sd_notify WATCHDOG=1: {e}");
+                    }
+                } else {
+                    tracing::error!("orchestrator stalled: no longer petting the watchdog");
+                }
+                std::thread::sleep(interval);
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::error!("cannot start the watchdog thread: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn watchdog_interval_is_half_the_period_and_only_for_us() {
+        assert_eq!(
+            watchdog_interval(Some("60000000"), None, 7),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            watchdog_interval(Some("60000000"), Some("7"), 7),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(watchdog_interval(Some("60000000"), Some("8"), 7), None);
+        assert_eq!(watchdog_interval(Some("0"), None, 7), None);
+        assert_eq!(watchdog_interval(Some("garbage"), None, 7), None);
+        assert_eq!(watchdog_interval(None, None, 7), None);
+    }
+}

@@ -153,6 +153,7 @@ pub(super) fn crash_evidence(
         pending_boot: BootId("b1".into()),
         rebooted,
         mce: events,
+        pending_started: UnixMillis(0),
         kernel_errors: Vec::new(),
         cold_cycle: None,
     }

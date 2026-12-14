@@ -594,3 +594,102 @@ fn deterministic_limit_is_found_exactly() {
     };
     assert_eq!(profile[&c(0)], -17);
 }
+
+/// An apparatus fault that ran for no time applied nothing: no survival, no breaker reset.
+#[test]
+fn a_zero_elapsed_apparatus_fault_proves_nothing() {
+    let mut t = one_core(|_| {});
+    t.st.resume_crash_streak = 1;
+    let req = run(&mut t);
+    let mut r = report(
+        req.id,
+        Verdict::Apparatus {
+            message: "Curve Optimizer write failed".into(),
+        },
+    );
+    r.elapsed = Duration::ZERO;
+    t.record(&r);
+    assert!(t.st.co_survived.is_empty());
+    assert_eq!(t.st.resume_crash_streak, 1);
+}
+
+/// A corrupt snapshot fails closed at the boundary, field by field.
+#[test]
+fn corrupt_snapshots_are_refused() {
+    let mut t = tuner(&topo_dual_ccd(), base());
+    let _ = run(&mut t);
+    let good = serde_json::to_value(t.snapshot()).unwrap();
+    let cases: [(&str, &[&str], serde_json::Value); 5] = [
+        (
+            "validation stage past the sentinel",
+            &["state", "val", "stage"],
+            serde_json::json!(9),
+        ),
+        (
+            "completed beyond the CO range",
+            &["state", "completed"],
+            serde_json::json!({"0": -99}),
+        ),
+        (
+            "survival for an unknown core",
+            &["state", "co_survived"],
+            serde_json::json!({"42": -5}),
+        ),
+        (
+            "outstanding offset out of range",
+            &["state", "outstanding", "req", "co", "0"],
+            serde_json::json!(-99),
+        ),
+        (
+            "hunt queue naming an unknown core",
+            &["state", "hunt_queue"],
+            serde_json::json!([42]),
+        ),
+    ];
+    for (name, path, value) in cases {
+        let mut v = good.clone();
+        let mut slot = &mut v;
+        for key in path {
+            slot = &mut slot[*key];
+        }
+        *slot = value;
+        let snap: TunerSnapshot = serde_json::from_value(v).unwrap();
+        assert!(snap.validate().is_err(), "{name}");
+    }
+    assert!(
+        serde_json::from_value::<TunerSnapshot>(good)
+            .unwrap()
+            .validate()
+            .is_ok()
+    );
+}
+
+/// Owner actions never undo engine decisions: pausing a completed session is a no-op, and a
+/// crash recovered while paused keeps its hunt and its breaker count across resume.
+#[test]
+fn owner_actions_keep_engine_decisions() {
+    let mut done = one_core(|c| c.max_offset = -5);
+    let finished = loop {
+        match done.next() {
+            Command::Run(req) => {
+                done.record(&pass(req.id));
+            }
+            Command::Complete { .. } => break true,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(finished);
+    done.pause("owner");
+    assert!(matches!(done.next(), Command::Complete { .. }));
+
+    let mut t = tuner(&topo_dual_ccd(), base());
+    seed_validating(&mut t, 2);
+    let req = run(&mut t);
+    t.pause("owner");
+    t.recover(&crash_evidence(&req, true, Vec::new()));
+    assert!(t.st.hunting);
+    t.resume();
+    assert_eq!(t.status().phase, SessionPhase::Hunting);
+    assert_eq!(t.st.resume_crash_streak, 1);
+    assert_eq!(run(&mut t).stressed.len(), 1, "the hunt slot runs");
+}
