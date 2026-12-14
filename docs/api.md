@@ -18,22 +18,29 @@ Strings below are hashed as UTF-8; `‖` is concatenation; all hex is lowercase.
 
 ### Pairing code
 
-16 characters of `ABCDEFGHIJKLMNOPQRSTUVWXYZ234567` (80 bits), shown as
-`XXXX-XXXX-XXXX-XXXX`. Input is normalized: uppercase, `-` and whitespace removed. The
-secret `S` is the 16 ASCII bytes of the normalized code. `pairing_id` = first 16 hex
+20 characters of `ABCDEFGHIJKLMNOPQRSTUVWXYZ234567` (100 bits), shown as
+`XXXX-XXXX-XXXX-XXXX-XXXX`. Input is normalized: uppercase, `-` and whitespace removed.
+The secret `S` is the 20 ASCII bytes of the normalized code. `pairing_id` = first 16 hex
 chars of `SHA-256("zc-pair-id-v1\n" ‖ S)`.
 
 - **Console code:** always one, shown on tty1 as text and as a QR of
   `http://<primary IPv4>/#pair=<code without dashes>`. A URL fragment is not sent to the
-  server. It does not expire by time; it is replaced at daemon start and when used.
+  server. It is replaced at daemon start, when used, and every 5 minutes; the code it
+  replaced stays valid for 60 s more, so a scan in progress still works.
 - **Add-device codes:** registered by a paired device (`POST /api/devices/pairing`), valid
-  5 minutes, at most 4 pending.
+  5 minutes, at most 4 pending. Revoking a device drops the codes it registered.
 - Every code is single use.
+- **Device keys** expire after 30 days without an accepted request.
+- **Recovery at the machine:** tty1 lists the paired devices (name, last seen);
+  `zencurved forget-devices` in the tty2 root shell removes them all.
 
 ### POST /api/pair (open)
 
-Request `{ "pairing_id", "client_nonce": <32 hex>, "name": "Pixel 8", "mac": <64 hex> }`.
-`name`: 1-40 characters after trimming, no control characters.
+Request `{ "pairing_id", "client_nonce": <32 hex>, "name": "Pixel 8", "mac": <64 hex> }`
+with `Content-Type: application/json` (anything else is 415) and, if an `Origin` header is
+present, one that names this host (else 403). `name`: 1-40 characters after trimming, no
+control, format (bidi, zero-width), line or paragraph separator, private-use or
+unassigned characters.
 `mac` = `HMAC-SHA256(S, "zc-pair-v1\n" ‖ pairing_id ‖ "\n" ‖ client_nonce ‖ "\n" ‖ name)`.
 
 Response 200 `{ "device_id": <16 hex>, "server_nonce": <32 hex>, "confirm": <64 hex> }`.
@@ -45,46 +52,60 @@ Response 200 `{ "device_id": <16 hex>, "server_nonce": <32 hex>, "confirm": <64 
 Errors: 400 for a malformed `name` or `client_nonce`; 403
 `{"error":"pairing code not valid","code":"bad_pairing"}` for an unknown,
 used or expired code and for a wrong `mac` (same answer); 409 `device_limit` (16 devices);
-429 `rate_limited` with `Retry-After` (10 attempts per minute, all clients together).
+429 `rate_limited` with `Retry-After` after 10 failed attempts in a minute from the same
+client address. Only failures count and only for that address: a request with a correct
+`mac` is never refused by the limit.
 
 ### Signed requests
 
-`Authorization: ZC1 <device_id>:<counter>:<sig>`
+`Authorization: ZC1 <device_id>:<counter>:<epoch>:<t>:<sig>`
 
-`sig` = `HMAC-SHA256(K, "zc1\n" ‖ METHOD ‖ "\n" ‖ target ‖ "\n" ‖ counter ‖ "\n" ‖
-hex(SHA-256(body)))`. `METHOD` is uppercase, `target` is the path plus `?query` exactly as
-sent, `counter` is a decimal integer (1 to 2^53-1, no leading zeros), `body` the raw bytes
-(empty for none).
+`sig` = `HMAC-SHA256(K, "zc1\n" ‖ METHOD ‖ "\n" ‖ target ‖ "\n" ‖ counter ‖ "\n" ‖ epoch ‖
+"\n" ‖ t ‖ "\n" ‖ hex(SHA-256(body)))`. `METHOD` is uppercase, `target` is the path plus
+`?query` exactly as sent, `counter` and `t` are decimal integers of ASCII digits only (1
+to 2^53-1, no sign, no leading zeros), `body` the raw bytes (empty for none).
 
-The counter must be greater than the device's last accepted one. Clients send
-`max(last sent + 1, Date.now())`. The server, in this order:
-1. unknown or revoked `device_id`: 401 `"code":"unpaired"` (the UI forgets its key);
+- **Counter:** must be greater than the device's last accepted one. Clients send
+  `max(last sent + 1, Date.now())`.
+- **Clock:** `/api/status` carries `"clock": { "epoch": <8 hex>, "ms": <n> }`: `epoch` is
+  random per daemon start, `ms` the daemon's monotonic clock. A request names the current
+  `epoch` and the client's estimate of `ms` (last status value plus local time elapsed) as
+  `t`. A request is good for 120 s around the server's clock, so one that was sent but
+  never processed cannot be replayed later, and never after a daemon restart.
+
+The server, in this order:
+1. unknown, revoked or expired `device_id`: 401 `"code":"unpaired"` (the UI forgets its
+   key);
 2. `counter` not greater than the last accepted: 401 `"code":"stale_counter"` with
    `"last_counter": n` (the UI retries once with `n + 1`);
-3. reads the body (over 64 KiB: 413), checks `sig` in constant time: mismatch 401
-   `"code":"bad_signature"`;
-4. stores the counter durably (`devices.json` replaced atomically and fsynced) and only
-   then acts. A failed check never moves the counter.
+3. wrong `epoch`, or `t` more than 120 s from the server's clock: 401 `"code":"stale_time"`
+   with `"clock": { "epoch", "ms" }` (the UI retries once with it);
+4. reads the body (over 64 KiB: 413; not complete within 10 s: 408), checks `sig` in
+   constant time: mismatch 401 `"code":"bad_signature"`;
+5. stores the counter durably (`devices.json` replaced atomically and fsynced) and only
+   then acts. A failed check never moves the counter. If the counter cannot be stored,
+   the request fails with 500, except `pause` and `stop`, which proceed with the counter
+   held in memory (a full or dying stick must not block stopping).
 
-Steps 1 and 2 happen before a body is read. A malformed or missing header is 401
+Steps 1 to 3 happen before a body is read. A malformed or missing header is 401
 `"code":"unpaired"`.
 
-Test vector (code `K7QF-2M5X-PD4T-HW3A`):
+Test vector (code `K7QF-2M5X-PD4T-HW3A-Z6BN`, `epoch` `9f3a1c20`):
 
 | Value | Hex |
 |---|---|
-| `pairing_id` | `5e8bf8b78833d93a` |
+| `pairing_id` | `6aaf215b6b978af4` |
 | `client_nonce` | `000102030405060708090a0b0c0d0e0f` |
 | `name` | `Pixel 8` |
-| `mac` | `30782dbea6e36efc2bce35385f80e445aa19813637721b1a32821d2d00ac02b4` |
+| `mac` | `2e210134ab67f1ab84b20ee2b37f2cc29137049b6471576e9f6e3627e51309e4` |
 | `server_nonce` | `f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff` |
-| `K` | `415c3ff6b9130981fc7f300f6ed0d73db9e4b8002c3e15830e07a5a0bbac8f64` |
-| `confirm` for `device_id` `0123456789abcdef` | `0a0c5f8ddf019dfe0aca1f1a03a8e1f0a2ed5636efbd7b7da0e2ec406020c1ca` |
-| `sig`: `POST /api/session/pause`, counter `1765750142500`, body `{}` | `1d399605642f134269d0ac56b20fd07e73c063b8db617ff0d328d3f34d5f8f3f` |
-| `sig`: `GET /api/devices`, counter `1765750142501`, no body | `e9b65b6b0bb41bf8756428343f6158fde758df68fe26eeab8183e43c20ee98e8` |
-| `wrapped` for new code `ZENC2URVE5PAIR7Q`, counter `1765750142502` | `7afb966d64ea837e0c89319869140ba3` |
-| `sig`: `POST /api/devices/pairing`, that counter, body `{"wrapped":"7afb966d64ea837e0c89319869140ba3"}` | `fd892f4ab53bf8e3f5eeffaf16d7cdcd44eb6776e3452e6ea8bcee90ea3fff2a` |
-| `pairing_id` of the new code | `dba6c23e32aad35e` |
+| `K` | `972535063f3ef939055edbddef9bff9cf64265533cd3d4a898f491b23dccdd78` |
+| `confirm` for `device_id` `0123456789abcdef` | `db8a0ff9e5b3e5a9c553abfcddd718ff29d12911e4f653cdabf2b4f741427028` |
+| `sig`: `POST /api/session/pause`, counter `1765750142500`, `t` `86400000`, body `{}` | `410fff82938fb30a71c4ba6f9f31774ed3fb13113e99105d2b2b40f5602d4018` |
+| `sig`: `GET /api/devices`, counter `1765750142501`, `t` `86401000`, no body | `22eda9d63d179f981bf8b12a590778a32389d89e722fe1431700002caadd03c8` |
+| `wrapped` for new code `ZENC2URVE5PAIR7QCODE`, counter `1765750142502` | `e230566ad246134039e579b97b7d3e3040fca9c4` |
+| `sig`: `POST /api/devices/pairing`, that counter, `t` `86402000`, body `{"wrapped":"e230566ad246134039e579b97b7d3e3040fca9c4"}` | `fb13b7eaef998648f874f19848f03ca97d89b6e62d7a8f823ec11137d6164b4c` |
+| `pairing_id` of the new code | `8f3ed97479948a61` |
 
 ### Devices (signed)
 
@@ -93,12 +114,28 @@ Test vector (code `K7QF-2M5X-PD4T-HW3A`):
   signed request.
 - `PATCH /api/devices/{id}` `{ "name" }` → the device row.
 - `DELETE /api/devices/{id}` → `{}`. Deleting the own id unpairs this browser.
-- `POST /api/devices/pairing` `{ "wrapped": <32 hex> }` → `{ "pairing_id", "expires_at" }`.
+- `POST /api/devices/pairing` `{ "wrapped": <40 hex> }` → `{ "pairing_id", "expires_at" }`.
   The paired browser draws a fresh code with `crypto.getRandomValues`, sends
-  `wrapped` = code bytes XOR the first 16 bytes of
+  `wrapped` = code bytes XOR the first 20 bytes of
   `HMAC-SHA256(K, "zc-wrap-v1\n" ‖ counter)` (`counter` = this request's), and shows the
-  code as QR and text to the new device. 400 if the unwrapped bytes are not a code; 409
-  `"code":"too_many_codes"` with 4 codes pending.
+  code as QR and text to the new device. 400 if the unwrapped bytes are not a code or the
+  code is already pending; 409 `"code":"too_many_codes"` with 4 codes pending.
+
+`devices.json` that cannot be read or parsed: the daemon starts with no devices and says
+so on tty1 and in the log (I8); it does not exit.
+
+### Host header
+
+Requests whose `Host` is not an IP literal, the machine's hostname or `<hostname>.local`
+get 421 with a body that says to use the address shown on the machine. That keeps another
+website from reading the open endpoints through DNS rebinding.
+
+### Log lines and device names
+
+The event log is readable by anyone on the LAN, so it never contains a device name or a
+pairing code and does not announce pairing windows. Actions are logged as coming from "a
+paired device"; who is paired, and when each device was last seen, is in the signed device
+list and on tty1.
 
 ### Errors
 
@@ -111,7 +148,8 @@ here) with 400 (bad input), 401, 403, 404, 409 (state does not allow it), 412
 
 At most 16 connections per client address (more are closed at accept), 96 in total; 32
 event streams in total and 8 per address. A refused stream gets 503 with `Retry-After: 5`.
-Requests that send no header within 10 s are dropped.
+Requests that send no header within 10 s are dropped; a body that is not complete within
+10 s gets 408.
 
 ### Response headers
 
@@ -184,7 +222,8 @@ fine) and loads nothing from other origins.
     { "name": "stressapptest", "version": "system", "state": "verified", "progress": null, "error": null }
   ],
   "supervisor": { "present": false, "armed": false, "lost": false, "last": null },
-  "watchdog": { "device": "sp5100-tco", "timeout_s": 20 }
+  "watchdog": { "device": "sp5100-tco", "timeout_s": 20 },
+  "clock": { "epoch": "9f3a1c20", "ms": 86400000 }
 }
 ```
 
@@ -343,7 +382,7 @@ between the session's `max_offset` and the core's `baseline`.
 - If the core is part of the running test, that test is cancelled and re-planned, as on
   pause and resume. Every action makes the results provisional again (I9): a full clean
   validation pass is owed.
-- One log line names the action and the device that sent it.
+- One log line names the action.
 
 ## POST /api/session/options (signed)
 
@@ -361,7 +400,7 @@ user, so the machine stays on.
 
 Body `{ "action": "reboot" | "poweroff" }` → 202 `{}`, then, in this order:
 1. a running or waiting session is paused with the reason `<reboot|power-off> requested
-   from <device name>` (running test cancelled, offsets reverted). It stays paused after
+   from a paired device` (running test cancelled, offsets reverted). It stays paused after
    the next boot: no automatic resume.
 2. the store is flushed.
 3. a present supervisor must confirm `DISARM`. If it does not, nothing more happens and
@@ -369,11 +408,12 @@ Body `{ "action": "reboot" | "poweroff" }` → 202 `{}`, then, in this order:
 4. `systemctl --no-block reboot|poweroff`.
 
 409 while `daemon.state` is `starting` or while a power action is already under way;
-`start` and `resume` answer 409 during a power action too. 412 with the reason when the
-daemon runs without its store (`error` state after a store failure). With `--simulate`
-steps 1-3 run and step 4 only writes the log line `simulated <action>`.
+`start` and `resume` answer 409 during a power action too. It also works when the daemon
+runs without its store (`error` state after a store failure): there is no session to
+pause then, and steps 3 and 4 still run, so the machine can be rebooted from the UI. With
+`--simulate` steps 1-3 run and step 4 only writes the log line `simulated <action>`.
 
-## GET /api/fans, PUT /api/fans, POST /api/fans/{id}/identify
+## GET /api/fans, PUT /api/fans, POST /api/fans/{id}/identify, POST /api/fans/access
 
 Fan and pump headers of the board's Super I/O chip, through the kernel's hwmon interface
 (DESIGN.md I10). GET is open:
@@ -382,7 +422,11 @@ Fan and pump headers of the board's Super I/O chip, through the kernel's hwmon i
 {
   "available": true,
   "reason": null,
-  "applied": true,
+  "access": { "needed": false, "allowed": false, "active": false },
+  "sensors": [
+    { "id": "cpu", "label": "CPU (Tctl)", "temp_c": 61.2 },
+    { "id": "nct6799-temp2", "label": "CPUTIN", "temp_c": 38.0 }
+  ],
   "headers": [
     {
       "id": "nct6799-pwm2",
@@ -390,11 +434,19 @@ Fan and pump headers of the board's Super I/O chip, through the kernel's hwmon i
       "label": null,
       "name": "Pump",
       "rpm": 2890,
-      "duty_pct": 100,
+      "duty_pct": 71,
+      "target_pct": 71,
       "controllable": true,
       "reason": null,
-      "mode": "fixed",
-      "fixed_pct": 100,
+      "mode": "curve",
+      "fixed_pct": null,
+      "curve": {
+        "sources": ["cpu"],
+        "points": [[60, 50], [100, 100]],
+        "hysteresis_c": 3,
+        "ramp_pct_per_s": 8
+      },
+      "failsafe": false,
       "stalled": false
     }
   ]
@@ -402,34 +454,61 @@ Fan and pump headers of the board's Super I/O chip, through the kernel's hwmon i
 ```
 
 - `available` false with `reason` when no supported chip driver bound (unknown chip, or
-  the firmware reserves the chip's I/O ports); `headers` is then empty.
-- `applied`: fixed duties are being written right now (a session is running or waiting).
-  Otherwise every header is in the mode the BIOS left it in, whatever its setting.
+  the firmware reserves the chip's I/O ports); `headers` is then empty. `sensors` is
+  listed either way.
+- `access`: on many boards the firmware (ACPI) reserves the Super I/O chip's ports and the
+  kernel then refuses the driver. `needed`: that happened on this boot. `allowed`: the
+  owner switched on the kernel option `acpi_enforce_resources=lax` for the next boots.
+  `active`: this boot runs with it. The option lets the driver use ports the firmware
+  also uses, so it is off until the owner asks for it; boards the kernel knows a safe
+  access path for (most ASUS boards) do not need it.
+- `sensors`: every temperature the kernel exposes (CPU, board, memory modules, drives),
+  with its live value (`temp_c` null if unreadable). `cpu` is always the temperature the
+  tuner itself uses; other ids are `<chip>[-<instance>]-temp<n>` and stable across boots.
+  No GPU: its driver is not loaded in this image.
 - `id`: `<chip>-pwm<n>`, stable across boots on one board. `label`: the driver's name for
   the header, usually null. `name`: given by the owner, at most 24 characters.
 - `rpm` null without a tachometer signal. `duty_pct`: what the header is driven at now
-  (0-100, read back), null if unreadable.
+  (0-100, read back), null if unreadable. `target_pct`: what the setting asks for right
+  now, before the ramp limit; null in `bios` mode.
 - `controllable` false with `reason` when the header has no writable control, or when a
-  write for a fixed duty or an identify did not read back (a `bios` header is never
-  written, not even to probe it).
-- `mode`: `bios` (never written) | `fixed` (`fixed_pct` 20-100).
-- `stalled`: a fixed header that had a speed above 0 since its duty was applied has read
-  0 or nothing for 10 s. This pauses the session with the reason `<name or id> stopped
+  write did not read back (a `bios` header is never written, not even to probe it).
+- `mode`: `bios` (never written) | `fixed` (`fixed_pct` 20-100) | `curve`.
+- `curve`: the hottest readable sensor of `sources` (1-4 ids) is mapped through `points`
+  (2-8 pairs `[temp_c, duty_pct]`, temperatures 0-120 and strictly rising, duties 0-100
+  and not falling), linear between points, flat outside them. The duty rises at once and
+  falls only after the temperature dropped `hysteresis_c` (0-10, default 3) below where
+  it last rose. Changes are limited to `ramp_pct_per_s` (1-100, default 8).
+- `failsafe`: no sensor of the curve was readable for 10 s, so the header runs at 100 %
+  until one is; one log line when it starts and when it ends.
+- `stalled`: a `fixed` or `curve` header that was commanded to 20 % or more for 10 s, had
+  a speed above 0 since zencurve took it over, and has read 0 or nothing for those 10 s.
+  With a session running or waiting this pauses it with the reason `<name or id> stopped
   (0 RPM for 10 s at <n> %)`; the flag clears on resume or on the next PUT.
 
-PUT (signed): `{ "headers": { "<id>": { "mode": "bios" | "fixed", "fixed_pct": 100,
-"name": "Pump" } } }` → 200 with the GET body. Headers not named keep their setting;
-`name` null clears it. 400 for an unknown id, `fixed` on a header that is not
-controllable, or `fixed_pct` outside 20-100; 412 when not `available`. Takes effect at
-once when `applied`. Stored in `/var/lib/zencurve/fans.json` together with the machine id;
-on another machine every header starts as `bios`.
+Settings apply for as long as the daemon runs, session or not (I10).
+
+PUT (signed): `{ "headers": { "<id>": { "mode": "bios" | "fixed" | "curve", "fixed_pct":
+100, "curve": { ... }, "name": "Pump" } } }` → 200 with the GET body. Headers not named
+keep their setting; `name` null clears it; `hysteresis_c` and `ramp_pct_per_s` may be
+omitted. 400 `{ "error": "invalid fan settings", "errors": [..] }` for an unknown header
+or sensor id, a mode other than `bios` on a header that is not controllable, or values
+outside the ranges above; 412 when not `available`. Takes effect at once. Stored in
+`/var/lib/zencurve/fans.json` together with the machine id; on another machine every
+header starts as `bios`.
 
 `POST /api/fans/{id}/identify` (signed) → 202 `{}`: the header runs at 100 % for 8 s and
 returns to what it was doing. 400 unknown id or not controllable; 409 while that header
 is already being identified.
 
+`POST /api/fans/access` (signed) `{ "allow": true|false }` → 200 with the `access`
+object. It adds or removes a kernel command line add-on on the stick's EFI partition and
+takes effect at the next boot (`allowed` differs from `active` until then). 412 with the
+reason if the EFI partition cannot be written.
+
 The modes the BIOS left the headers in are saved under `/run/zencurve/` before the first
-write, so a restarted daemon still returns them to the true BIOS mode.
+write. `zencurved release-fans` restores them from that file alone; the unit runs it as
+`ExecStopPost`, so the BIOS has the fans back whenever the daemon is not running.
 
 ## Static files
 

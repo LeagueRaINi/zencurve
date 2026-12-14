@@ -64,12 +64,14 @@ Every slice upholds these; each is backed by a test where it can be.
   provisional until the session completes all validation stages. The final table lists
   BIOS core numbers, the validated offset, and the recommended BIOS value (default margin
   2 toward zero, adjustable in the UI).
-- **I10 Fans belong to the BIOS unless the owner says otherwise.** zencurve writes a fan
-  or pump header only when the owner set it to a fixed duty, only while a session is
-  running or waiting, and gives it back to the mode the BIOS left it in otherwise, on
-  every exit path and after a daemon restart. A fixed header that was spinning and stops
-  pauses the session with that reason. No curves, no coolant sensors: a fixed duty keeps
-  test conditions constant, and temperature curves are what the BIOS already has.
+- **I10 Fans are the owner's choice, and the BIOS's whenever zencurved is not running.**
+  zencurve writes a fan or pump header only when the owner set it to a fixed duty or a
+  temperature curve; any other header is never written, not even to probe it. Set headers
+  follow their setting for as long as the daemon runs. When it stops for any reason (clean
+  exit, crash, restart, power action) they return to the mode the BIOS left them in;
+  `ExecStopPost` does that for a daemon that died. A curve whose sensors cannot be read
+  drives its header at 100 %. A header that is commanded to spin, was spinning, and reads
+  0 RPM for 10 s pauses the session with that reason.
 
 ## 3. Architecture
 
@@ -187,8 +189,12 @@ as QR and text, the browser derives a per-device key from it, and every control 
 carries an HMAC over method, target, counter and body (`docs/api.md`, Auth). The code and
 the key never cross the network. Plain HTTP stays: no certificate is trusted for a LAN
 address, so this protects against other LAN hosts and passive sniffing, not against an
-attacker who rewrites the page in transit. No service worker, push or install prompt for
-the same reason; the UI ships a web manifest and icons for a home-screen shortcut only.
+attacker who rewrites the page in transit. The device key lives in the browser's storage
+for an HTTP origin (the machine's LAN address), so a LAN host that takes that address
+while the stick is unplugged and gets the owner to open it can read the key; keys expire
+after 30 days without use and can all be dropped at the machine. No service worker, push
+or install prompt for the same reason; the UI ships a web manifest and icons for a
+home-screen shortcut only.
 
 | Method | Path | Body / result |
 |---|---|---|
@@ -203,7 +209,7 @@ the same reason; the UI ships a web manifest and icons for a home-screen shortcu
 | POST | `/api/session/cores/{core}` | signed: exclude, include, retest from an offset |
 | POST | `/api/session/options` | signed: power off when the session completes |
 | POST | `/api/power` | signed: reboot / power off (pauses, disarms the supervisor first) |
-| GET/PUT | `/api/fans` | fan and pump headers: RPM, duty, BIOS or fixed duty (PUT signed) |
+| GET/PUT | `/api/fans` | fan and pump headers: RPM, duty, BIOS / fixed duty / temperature curve, sensors (PUT signed) |
 | POST | `/api/fans/{id}/identify` | signed: 8 s at full speed, to find which header is which |
 | POST | `/api/pair` | open: turn a pairing code into a device key |
 | GET/PATCH/DELETE | `/api/devices`, `/api/devices/{id}` | signed: list, rename, revoke |

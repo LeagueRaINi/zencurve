@@ -9,6 +9,9 @@ StartLimitIntervalSec=0
 [Service]
 Type=notify
 ExecStart=/usr/bin/zencurved
+# I10: whenever the daemon is not running (stopped, crashed, between restarts) every fan
+# and pump header it had taken over goes back to the mode the BIOS left it in.
+ExecStopPost=-/usr/bin/zencurved release-fans
 # I6: a hung daemon is killed and restarted (resume path, rebooted = false).
 WatchdogSec=60
 Restart=always
