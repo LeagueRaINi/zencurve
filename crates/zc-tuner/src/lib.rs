@@ -1,1 +1,137 @@
 //! Curve Optimizer tuner: pure state machine ported from linux-corecycler. See DESIGN.md.
+//!
+//! No I/O, no threads, no clocks: time arrives through [`zc_core::TestReport::elapsed`], the
+//! outside world through [`zc_core::TestReport`]s and [`zc_core::CrashEvidence`]. The daemon drives it:
+//! `next()` -> run the request -> `record()` (or, after a crash, `recover()`), persisting
+//! [`Tuner::snapshot`] with every result (DESIGN.md I2).
+//!
+//! Crash recovery contract: the snapshot persisted with the last finished test predates the
+//! `next()` that issued the crashed test. `recover()` replays that `next()` (deterministic)
+//! to restore the flow that issued it, checks the id against the pending request, then
+//! attributes the crash. If the ids differ it attributes from the pending request alone.
+
+mod config;
+mod engine;
+mod machine;
+mod order;
+mod state;
+
+pub use config::{HardeningTier, TestOrder, TierProfile, TunerConfig};
+pub use engine::{SNAPSHOT_VERSION, Tuner, TunerSnapshot};
+pub use state::Phase;
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::time::Duration;
+use zc_core::{CoOffset, CoreId, TestRequest};
+
+/// What the daemon does next.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Command {
+    Run(TestRequest),
+    /// Cooldown or settle time (thermal retry); the daemon sleeps, then calls next().
+    Wait {
+        duration: Duration,
+        reason: String,
+    },
+    Paused {
+        reason: String,
+    },
+    Quarantined {
+        reason: String,
+    },
+    Complete {
+        profile: BTreeMap<CoreId, CoOffset>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    Info,
+    Warn,
+    Error,
+}
+
+impl Level {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Level::Info => "info",
+            Level::Warn => "warn",
+            Level::Error => "error",
+        }
+    }
+}
+
+/// One line of the human-readable session story (persisted as an event).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Narrative {
+    pub level: Level,
+    pub core: Option<CoreId>,
+    pub message: String,
+}
+
+/// Session phase for the console and UI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum SessionPhase {
+    /// Checking the system is stable at stock CO before any search.
+    Preflight,
+    Searching,
+    /// `stage` is upstream's stage number (1-7); `of` the number of enabled stages.
+    Validating {
+        stage: u8,
+        of: u8,
+    },
+    Hunting,
+    Paused,
+    Quarantined,
+    Complete,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CoreStatus {
+    pub core: CoreId,
+    pub phase: Phase,
+    pub current: CoOffset,
+    pub best: Option<CoOffset>,
+    pub baseline: CoOffset,
+    /// True until the session completes every validation stage (I9).
+    pub provisional: bool,
+    pub in_test: bool,
+    pub crash_count: u32,
+    pub thermal_aborts: u32,
+    pub cumulative_test_time: Duration,
+    /// Index into `hardening_tiers` while hardening.
+    pub hardening_tier: Option<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TunerStatus {
+    pub phase: SessionPhase,
+    /// Why the session is paused or quarantined.
+    pub reason: Option<String>,
+    pub outstanding: Option<TestRequest>,
+    pub cores: Vec<CoreStatus>,
+    /// A back-off happened since the last clean validation pass: one clean pass is owed.
+    pub validation_dirty: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ConfigError {
+    #[error("invalid tuner config: {}", .0.join("; "))]
+    Invalid(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SnapshotError {
+    #[error("snapshot version {found}, expected {expected}")]
+    Version { found: u32, expected: u32 },
+    #[error("snapshot config: {0}")]
+    Config(ConfigError),
+    #[error("{0} is not in the topology")]
+    UnknownCore(CoreId),
+    #[error("corrupt snapshot: {0}")]
+    Corrupt(String),
+}

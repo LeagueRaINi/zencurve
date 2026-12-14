@@ -1,0 +1,480 @@
+// Ported from linux-corecycler src/corecycler/tuner/engine.py (GPL-3.0-or-later).
+//! The per-core transition relation: `_advance_core`, `_apply_crash_penalty` and their
+//! guards, as pure functions over one [`CoreState`]. docs/tuner-state-spec.md is the chart.
+
+use crate::config::TunerConfig;
+use crate::state::{CoreState, Phase};
+use zc_core::CoOffset;
+
+/// Direction-aware offset arithmetic for one configuration.
+#[derive(Debug, Clone, Copy)]
+pub struct Rules<'a> {
+    pub cfg: &'a TunerConfig,
+}
+
+impl<'a> Rules<'a> {
+    pub fn new(cfg: &'a TunerConfig) -> Self {
+        Self { cfg }
+    }
+
+    fn dir(&self) -> i32 {
+        self.cfg.direction
+    }
+
+    /// `offset` lies beyond `max_offset` in the configured direction.
+    pub fn exceeds_max(&self, offset: CoOffset) -> bool {
+        if self.dir() < 0 {
+            offset < self.cfg.max_offset
+        } else {
+            offset > self.cfg.max_offset
+        }
+    }
+
+    /// `offset` is at or past the core's baseline (toward less aggressive).
+    pub fn at_or_past_baseline(&self, offset: CoOffset, cs: &CoreState) -> bool {
+        if self.dir() < 0 {
+            offset >= cs.baseline_offset
+        } else {
+            offset <= cs.baseline_offset
+        }
+    }
+
+    /// `a` is more aggressive than `b`.
+    pub fn is_more_aggressive(&self, a: CoOffset, b: CoOffset) -> bool {
+        if self.dir() == -1 { a < b } else { a > b }
+    }
+
+    /// Coarse step, reduced to the fine step near `max_offset` for safety.
+    fn coarse_step(&self, cs: &CoreState) -> i32 {
+        let distance = (cs.current_offset - self.cfg.max_offset).abs();
+        if distance <= self.cfg.coarse_step * 2 {
+            self.cfg.fine_step
+        } else {
+            self.cfg.coarse_step
+        }
+    }
+
+    /// A confirmed backoff pass bound is a hard floor for the fail paths.
+    fn backoff_floor(&self, cs: &CoreState, new_offset: CoOffset) -> Option<CoOffset> {
+        cs.backoff_pass_bound
+            .filter(|&pb| self.is_more_aggressive(pb, new_offset))
+    }
+
+    fn settle_confirmed(cs: &mut CoreState, value: CoOffset) {
+        cs.phase = Phase::Confirmed;
+        cs.best_offset = Some(value);
+        cs.current_offset = value;
+    }
+
+    fn enter_hardening_or_confirmed(&self, cs: &mut CoreState) {
+        if self.cfg.hardening_tiers.is_empty() {
+            cs.phase = Phase::Confirmed;
+        } else {
+            cs.phase = Phase::HardeningT1;
+            cs.hardening_tier_index = 0;
+            cs.curve_point = 0;
+        }
+    }
+
+    /// One backoff step from `best` (or the floor / baseline when it would pass them).
+    fn backoff_step(&self, cs: &mut CoreState, best: CoOffset) {
+        let new_offset = best - self.dir() * self.cfg.fine_step;
+        if let Some(floor) = self.backoff_floor(cs, new_offset) {
+            Self::settle_confirmed(cs, floor);
+        } else if self.at_or_past_baseline(new_offset, cs) {
+            let b = cs.baseline_offset;
+            Self::settle_confirmed(cs, b);
+        } else {
+            cs.best_offset = Some(new_offset);
+            cs.current_offset = new_offset;
+        }
+    }
+
+    /// `_advance_core`: the verdict transition. Returns true when the verdict was a FAIL of
+    /// the very first coarse step of a core that never passed (upstream's
+    /// `_consecutive_start_failures` increment).
+    pub fn advance(&self, cs: &mut CoreState, passed: bool) -> bool {
+        let cfg = self.cfg;
+        let dir = self.dir();
+
+        // Hardening transitions, checked before the main match. A verdict concludes the
+        // tier, so a curve tier starts again from its first point.
+        if cs.phase.is_hardening() {
+            cs.curve_point = 0;
+            if passed {
+                let next_tier = cs.hardening_tier_index + 1;
+                if next_tier >= cfg.hardening_tiers.len() {
+                    cs.phase = Phase::Hardened;
+                } else {
+                    cs.hardening_tier_index = next_tier;
+                    // Alternate the T1/T2 labels for any number of tiers.
+                    cs.phase = if next_tier.is_multiple_of(2) {
+                        Phase::HardeningT1
+                    } else {
+                        Phase::HardeningT2
+                    };
+                }
+            } else {
+                let new_offset = cs.current_offset - dir * cfg.fine_step;
+                if self.at_or_past_baseline(new_offset, cs) {
+                    let b = cs.baseline_offset;
+                    cs.current_offset = b;
+                    cs.best_offset = Some(b);
+                    cs.phase = Phase::Hardened;
+                } else {
+                    // Stay at the current tier (a T2 fail retries T2, not T1).
+                    cs.current_offset = new_offset;
+                    cs.best_offset = Some(new_offset);
+                }
+            }
+            return false;
+        }
+
+        // Total-function normalization: a backoff row without best fails closed to baseline.
+        if cs.best_offset.is_none()
+            && matches!(
+                cs.phase,
+                Phase::BackoffPreconfirm | Phase::BackoffConfirming
+            )
+        {
+            cs.best_offset = Some(cs.baseline_offset);
+        }
+
+        // Contradictory-evidence guard: failures outrank passes.
+        if passed
+            && matches!(
+                cs.phase,
+                Phase::BackoffPreconfirm | Phase::BackoffConfirming
+            )
+            && self.handle_contradictory_pass(cs)
+        {
+            return false;
+        }
+
+        // Failures outrank passes: a FAIL less aggressive than the pass bound contradicts it
+        // (a crash penalty can push the search below the bound). Upstream keeps the bound,
+        // and the backoff floor then settles CONFIRMED on a value more aggressive than one
+        // that just failed.
+        if !passed
+            && matches!(
+                cs.phase,
+                Phase::BackoffPreconfirm | Phase::BackoffConfirming
+            )
+            && cs
+                .backoff_pass_bound
+                .is_some_and(|pb| self.is_more_aggressive(pb, cs.current_offset))
+        {
+            cs.backoff_pass_bound = None;
+        }
+
+        let mut start_failure = false;
+        match cs.phase {
+            Phase::NotStarted => {
+                cs.phase = Phase::CoarseSearch;
+                let base = if cfg.inherit_current && cs.current_offset != 0 {
+                    cs.current_offset
+                } else {
+                    cfg.start_offset
+                };
+                cs.current_offset = base + dir * cfg.coarse_step;
+                if self.exceeds_max(cs.current_offset) {
+                    cs.current_offset = cfg.max_offset;
+                }
+            }
+            Phase::CoarseSearch => {
+                if passed {
+                    cs.best_offset = Some(cs.current_offset);
+                    let next = cs.current_offset + dir * self.coarse_step(cs);
+                    if self.exceeds_max(next) {
+                        cs.phase = Phase::Settled;
+                    } else {
+                        cs.current_offset = next;
+                    }
+                } else {
+                    cs.coarse_fail_offset = Some(cs.current_offset);
+                    match cs.best_offset {
+                        None => {
+                            if cs.current_offset == cfg.start_offset + dir * cfg.coarse_step {
+                                start_failure = true;
+                            }
+                            cs.phase = Phase::Settled;
+                        }
+                        Some(best) => {
+                            cs.phase = Phase::FineSearch;
+                            cs.current_offset = best + dir * cfg.fine_step;
+                            if self.exceeds_max(cs.current_offset) {
+                                cs.current_offset = cfg.max_offset;
+                            }
+                            // Never re-test the known coarse-fail offset.
+                            if let Some(cf) = cs.coarse_fail_offset
+                                && ((dir < 0 && cs.current_offset <= cf)
+                                    || (dir > 0 && cs.current_offset >= cf))
+                            {
+                                cs.phase = Phase::Settled;
+                            }
+                        }
+                    }
+                }
+            }
+            Phase::FineSearch => {
+                if passed {
+                    cs.best_offset = Some(cs.current_offset);
+                    let next = cs.current_offset + dir * cfg.fine_step;
+                    let hits_fail = cs
+                        .coarse_fail_offset
+                        .is_some_and(|cf| (dir < 0 && next <= cf) || (dir > 0 && next >= cf));
+                    if hits_fail || self.exceeds_max(next) {
+                        cs.phase = Phase::Settled;
+                    } else {
+                        cs.current_offset = next;
+                    }
+                } else {
+                    cs.phase = Phase::Settled;
+                }
+            }
+            Phase::Settled => match cs.best_offset {
+                Some(best) => {
+                    cs.phase = Phase::Confirming;
+                    cs.current_offset = best;
+                }
+                None => Self::settle_confirmed(cs, cfg.start_offset),
+            },
+            Phase::Confirming => {
+                if passed {
+                    self.enter_hardening_or_confirmed(cs);
+                    cs.confirm_attempts = 0;
+                } else {
+                    cs.confirm_attempts += 1;
+                    if cs.confirm_attempts >= cfg.max_confirm_retries {
+                        cs.phase = Phase::FailedConfirm;
+                    }
+                }
+            }
+            Phase::FailedConfirm => match cs.best_offset {
+                Some(best) => {
+                    let new_best = best - dir * cfg.fine_step;
+                    if self.at_or_past_baseline(new_best, cs) {
+                        let b = cs.baseline_offset;
+                        Self::settle_confirmed(cs, b);
+                    } else {
+                        cs.best_offset = Some(new_best);
+                        cs.current_offset = new_best;
+                        cs.phase = Phase::BackoffPreconfirm;
+                        cs.backoff_mode = true;
+                        cs.confirm_attempts = 0;
+                        cs.consecutive_backoff_fails = 0;
+                    }
+                }
+                None => {
+                    let b = cs.baseline_offset;
+                    Self::settle_confirmed(cs, b);
+                }
+            },
+            Phase::BackoffPreconfirm => {
+                let best = cs.best_offset.unwrap_or(cs.baseline_offset);
+                if passed {
+                    // The value that just passed IS the proven best.
+                    cs.best_offset = Some(cs.current_offset);
+                    let had_pass_bound = cs.backoff_pass_bound.is_some();
+                    let pass_bound = cs.current_offset;
+                    cs.backoff_pass_bound = Some(pass_bound);
+                    match (had_pass_bound, cs.backoff_fail_bound) {
+                        (true, Some(fail_bound)) => {
+                            let gap = (fail_bound - pass_bound).abs();
+                            if gap <= cfg.fine_step {
+                                // Converged: settle at the PROVEN pass bound.
+                                Self::settle_confirmed(cs, pass_bound);
+                            } else {
+                                // Probe the midpoint as current only.
+                                cs.current_offset = pass_bound + dir * (gap / 2);
+                            }
+                        }
+                        (true, None) | (false, _) => {
+                            cs.phase = Phase::BackoffConfirming;
+                            cs.current_offset = pass_bound;
+                            cs.confirm_attempts = 0;
+                        }
+                    }
+                } else {
+                    cs.consecutive_backoff_fails += 1;
+                    if cs.consecutive_backoff_fails >= cfg.midpoint_jump_threshold {
+                        cs.backoff_fail_bound = Some(best);
+                        let midpoint = best - dir * ((best - cs.baseline_offset).abs() / 2);
+                        if let Some(floor) = self.backoff_floor(cs, midpoint) {
+                            Self::settle_confirmed(cs, floor);
+                        } else if self.at_or_past_baseline(midpoint, cs) || midpoint == best {
+                            let b = cs.baseline_offset;
+                            Self::settle_confirmed(cs, b);
+                        } else {
+                            cs.best_offset = Some(midpoint);
+                            cs.current_offset = midpoint;
+                            cs.consecutive_backoff_fails = 0;
+                        }
+                    } else {
+                        self.backoff_step(cs, best);
+                    }
+                }
+            }
+            Phase::BackoffConfirming => {
+                if passed {
+                    let pass_bound = cs.current_offset;
+                    cs.best_offset = Some(pass_bound);
+                    cs.backoff_pass_bound = Some(pass_bound);
+                    match cs.backoff_fail_bound {
+                        Some(fail_bound) => {
+                            let gap = (fail_bound - pass_bound).abs();
+                            if gap <= cfg.fine_step {
+                                cs.current_offset = pass_bound;
+                                self.enter_hardening_or_confirmed(cs);
+                            } else {
+                                cs.current_offset = pass_bound + dir * (gap / 2);
+                                cs.phase = Phase::BackoffPreconfirm;
+                            }
+                        }
+                        None => self.enter_hardening_or_confirmed(cs),
+                    }
+                } else {
+                    cs.phase = Phase::BackoffPreconfirm;
+                    let best = cs.best_offset.unwrap_or(cs.baseline_offset);
+                    self.backoff_step(cs, best);
+                }
+            }
+            Phase::Confirmed | Phase::Hardened | Phase::HardeningT1 | Phase::HardeningT2 => {}
+        }
+        start_failure
+    }
+
+    /// A PASS at/beyond the recorded fail bound is contradictory: the failure stands, the
+    /// pass may not widen the bounds; step back inside the fail bound. True when handled.
+    pub fn handle_contradictory_pass(&self, cs: &mut CoreState) -> bool {
+        let Some(fb) = cs.backoff_fail_bound else {
+            return false;
+        };
+        if self.is_more_aggressive(fb, cs.current_offset) {
+            return false;
+        }
+        let step_back = fb - self.dir() * self.cfg.fine_step;
+        if self.at_or_past_baseline(step_back, cs) {
+            let b = cs.baseline_offset;
+            Self::settle_confirmed(cs, b);
+        } else {
+            cs.phase = Phase::BackoffPreconfirm;
+            cs.current_offset = step_back;
+            if let Some(best) = cs.best_offset
+                && self.is_more_aggressive(best, step_back)
+            {
+                cs.best_offset = Some(step_back);
+            }
+        }
+        true
+    }
+
+    /// `_apply_crash_penalty`: backoff + hard fail bound (+ cooldown when `count_crash`).
+    /// `steps` overrides `crash_penalty_steps` (a corrected MCE backs off one step).
+    pub fn apply_crash_penalty(&self, cs: &mut CoreState, steps: Option<u32>, count_crash: bool) {
+        let crashed = cs.current_offset;
+        cs.curve_point = 0;
+        // fail_bound tracks the LEAST aggressive offset known to fail.
+        if cs
+            .backoff_fail_bound
+            .is_none_or(|fb| !self.is_more_aggressive(crashed, fb))
+        {
+            cs.backoff_fail_bound = Some(crashed);
+        }
+        // Failures outrank passes: a pass bound at or beyond the new fail bound is no longer
+        // proven (upstream keeps it, and the backoff floor would then settle on a value at
+        // least as aggressive as one that just failed).
+        if let (Some(pb), Some(fb)) = (cs.backoff_pass_bound, cs.backoff_fail_bound)
+            && !self.is_more_aggressive(fb, pb)
+        {
+            cs.backoff_pass_bound = None;
+        }
+        let steps =
+            i32::try_from(steps.unwrap_or(self.cfg.crash_penalty_steps)).unwrap_or(i32::MAX);
+        let penalty = steps.saturating_mul(self.cfg.fine_step);
+        let mut new_offset = crashed.saturating_sub(self.dir().saturating_mul(penalty));
+        // CO=0 is the only axiomatically safe state: never overshoot past it.
+        if self.is_more_aggressive(0, new_offset) {
+            new_offset = 0;
+        }
+        if self.at_or_past_baseline(crashed, cs) {
+            // The baseline itself crashed: descend it toward 0.
+            cs.baseline_offset = new_offset;
+            cs.current_offset = new_offset;
+        } else if self.at_or_past_baseline(new_offset, cs) {
+            cs.current_offset = cs.baseline_offset;
+        } else {
+            cs.current_offset = new_offset;
+        }
+        if count_crash {
+            cs.crash_count += 1;
+            cs.crash_cooldown = 2;
+        }
+        match cs.best_offset {
+            None => cs.best_offset = Some(cs.baseline_offset),
+            // A value resident at a crash can never remain best.
+            Some(best) if self.is_more_aggressive(best, cs.current_offset) => {
+                cs.best_offset = Some(cs.current_offset);
+            }
+            Some(_) => {}
+        }
+        match cs.phase {
+            Phase::CoarseSearch
+            | Phase::FineSearch
+            | Phase::Confirming
+            | Phase::Confirmed
+            | Phase::BackoffPreconfirm
+            | Phase::HardeningT1
+            | Phase::HardeningT2
+            | Phase::Hardened => {
+                cs.phase = Phase::BackoffPreconfirm;
+                cs.backoff_mode = true;
+            }
+            Phase::NotStarted
+            | Phase::Settled
+            | Phase::FailedConfirm
+            | Phase::BackoffConfirming => {}
+        }
+    }
+
+    /// `_backoff_core` (validation): best one fine step toward baseline. False when there is
+    /// nothing to give.
+    pub fn backoff_core(&self, cs: &mut CoreState) -> bool {
+        let Some(best) = cs.best_offset else {
+            return false;
+        };
+        if best == cs.baseline_offset {
+            return false;
+        }
+        let new_offset = best - self.dir() * self.cfg.fine_step;
+        let value = if self.at_or_past_baseline(new_offset, cs) {
+            cs.baseline_offset
+        } else {
+            new_offset
+        };
+        cs.best_offset = Some(value);
+        cs.current_offset = value;
+        true
+    }
+
+    /// Time budget for search phases: over budget settles at best (else baseline).
+    pub fn check_time_budget(&self, cs: &mut CoreState) -> bool {
+        if cs.cumulative_test_secs <= f64::from(self.cfg.max_core_time_seconds) {
+            return false;
+        }
+        cs.current_offset = cs.best_or_baseline();
+        cs.phase = Phase::Confirmed;
+        cs.backoff_mode = false;
+        true
+    }
+
+    /// Test time counts against the budget in search phases only.
+    pub fn accumulate_test_time(cs: &mut CoreState, secs: f64) {
+        if cs.phase.is_hardening() || cs.phase == Phase::Hardened {
+            return;
+        }
+        if secs.is_finite() && secs > 0.0 {
+            cs.cumulative_test_secs += secs;
+        }
+    }
+}

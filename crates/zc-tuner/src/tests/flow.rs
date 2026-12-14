@@ -1,0 +1,596 @@
+//! Search-flow and lifecycle behavior: ports of upstream tests/test_tuner_config.py,
+//! test_tuner_config_edges.py, test_thermal_safety.py (TestThermalTunerConfig),
+//! test_tuner_engine_phases.py (VerdictRouter, ApparatusFault, LifecycleGuards) and
+//! test_tuner_faults.py (TestApparatusBreaker, TestApparatusFaultIsNotAVerdict,
+//! TestStartupFailureIsNotAVerdict, TestThermalFailClosed, TestClosedLoopSimulation).
+
+use super::*;
+use crate::config::{HardeningTier, TestOrder, TierProfile};
+use std::collections::BTreeSet;
+use zc_core::{Backend, FftPreset, StressMode};
+
+fn one_core(f: impl FnOnce(&mut TunerConfig)) -> Tuner {
+    tuner(
+        &topo_single_ccd(),
+        cfg_with(|c| {
+            c.cores_to_test = Some(vec![CoreId(0)]);
+            f(c);
+        }),
+    )
+}
+
+// --- config --------------------------------------------------------------------------------
+
+#[test]
+fn from_json_fails_closed_on_wrong_typed_and_unknown_fields() {
+    let (cfg, dropped) = TunerConfig::from_json(
+        r#"{"coarse_step": "5", "fine_step": 2, "hardening_tiers": null, "bogus": 1, "max_offset": true,
+            "test_order": "zigzag", "stretch_threshold_pct": 4}"#,
+    );
+    assert_eq!(cfg.coarse_step, 5);
+    assert_eq!(cfg.fine_step, 2, "valid typed fields are kept");
+    assert_eq!(cfg.hardening_tiers, TunerConfig::default().hardening_tiers);
+    assert_eq!(cfg.max_offset, -50);
+    assert_eq!(cfg.test_order, TestOrder::Sequential);
+    assert_eq!(
+        cfg.stretch_threshold_pct, 4.0,
+        "a JSON int is accepted for a float field"
+    );
+    assert_eq!(
+        dropped,
+        vec![
+            "bogus",
+            "coarse_step",
+            "hardening_tiers",
+            "max_offset",
+            "test_order"
+        ]
+    );
+    let (cfg, dropped) = TunerConfig::from_json("not json");
+    assert_eq!(cfg, TunerConfig::default());
+    assert_eq!(dropped, vec!["<document>"]);
+    let (cfg, _) = TunerConfig::from_json("[1,2]");
+    assert_eq!(cfg, TunerConfig::default());
+}
+
+#[test]
+fn clamp_max_offset() {
+    let mut cfg = TunerConfig::default();
+    cfg.clamp_max_offset(&(-30..=30));
+    assert_eq!(cfg.max_offset, -30, "Zen 3 range");
+    let mut cfg = cfg_with(|c| c.max_offset = -20);
+    cfg.clamp_max_offset(&(-50..=30));
+    assert_eq!(cfg.max_offset, -20, "within range stays");
+    let mut cfg = cfg_with(|c| {
+        c.direction = 1;
+        c.max_offset = 50;
+    });
+    cfg.clamp_max_offset(&(-50..=30));
+    assert_eq!(cfg.max_offset, 30);
+}
+
+#[test]
+fn each_invalid_field_is_rejected() {
+    let cases: Vec<(&str, Box<dyn Fn(&mut TunerConfig)>)> = vec![
+        ("direction", Box::new(|c| c.direction = 0)),
+        ("coarse_step", Box::new(|c| c.coarse_step = 0)),
+        ("fine_step", Box::new(|c| c.fine_step = 0)),
+        ("fine_step (6)", Box::new(|c| c.fine_step = 6)),
+        (
+            "cores_to_test",
+            Box::new(|c| c.cores_to_test = Some(vec![])),
+        ),
+        (
+            "search_duration",
+            Box::new(|c| c.search_duration_seconds = 0),
+        ),
+        (
+            "confirm_duration",
+            Box::new(|c| c.confirm_duration_seconds = 0),
+        ),
+        ("crash_penalty", Box::new(|c| c.crash_penalty_steps = 11)),
+        (
+            "resume_crash",
+            Box::new(|c| c.resume_crash_quarantine_threshold = 0),
+        ),
+        ("hunt_slot", Box::new(|c| c.hunt_slot_seconds = 29)),
+        ("spectrum_slot", Box::new(|c| c.spectrum_slot_seconds = 601)),
+        ("soak_duration", Box::new(|c| c.soak_duration_seconds = 59)),
+        (
+            "max_unattributed",
+            Box::new(|c| c.max_unattributed_crash_hunts = 11),
+        ),
+        (
+            "apparatus_failure_streak must be 0-100",
+            Box::new(|c| c.apparatus_failure_streak = 101),
+        ),
+        (
+            "exceed max_confirm_retries",
+            Box::new(|c| c.apparatus_failure_streak = 2),
+        ),
+        (
+            "max_core_time",
+            Box::new(|c| c.max_core_time_seconds = 1799),
+        ),
+        ("max_temperature", Box::new(|c| c.max_temperature_c = 111.0)),
+        (
+            "max_temperature",
+            Box::new(|c| c.max_temperature_c = f64::NAN),
+        ),
+        (
+            "over_temp_grace",
+            Box::new(|c| c.over_temp_grace_seconds = -1.0),
+        ),
+        (
+            "over_temp_hard_margin",
+            Box::new(|c| c.over_temp_hard_margin_c = -1.0),
+        ),
+        (
+            "thermal_cooldown",
+            Box::new(|c| c.thermal_cooldown_seconds = f64::INFINITY),
+        ),
+        (
+            "validate_duration",
+            Box::new(|c| c.validate_duration_seconds = 0),
+        ),
+        ("midpoint", Box::new(|c| c.midpoint_jump_threshold = 0)),
+        (
+            "multiplier",
+            Box::new(|c| c.backoff_preconfirm_multiplier = 0.0),
+        ),
+        ("stretch", Box::new(|c| c.stretch_threshold_pct = -0.1)),
+    ];
+    for (needle, f) in cases {
+        let errors = cfg_with(|c| f(c)).validate();
+        assert!(
+            errors
+                .iter()
+                .any(|e| e.contains(needle.split(' ').next().unwrap_or(needle))),
+            "{needle}: {errors:?}"
+        );
+    }
+    assert!(
+        cfg_with(|c| c.apparatus_failure_streak = 0)
+            .validate()
+            .is_empty(),
+        "0 disables the breaker"
+    );
+    assert!(
+        cfg_with(|c| c.hardening_tiers.clear())
+            .validate()
+            .is_empty(),
+        "empty tiers are valid"
+    );
+}
+
+#[test]
+fn new_refuses_an_invalid_config_or_unknown_core() {
+    let topo = topo_single_ccd();
+    assert!(
+        Tuner::new(
+            cfg_with(|c| c.coarse_step = 0),
+            &topo,
+            CO_RANGE,
+            BTreeMap::new()
+        )
+        .is_err()
+    );
+    let err = Tuner::new(
+        cfg_with(|c| c.cores_to_test = Some(vec![CoreId(9)])),
+        &topo,
+        CO_RANGE,
+        BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("core 9"));
+}
+
+// --- requests ------------------------------------------------------------------------------
+
+#[test]
+fn next_is_idempotent_until_recorded() {
+    let mut t = tuner(&topo_dual_ccd(), base());
+    let a = run(&mut t);
+    let b = run(&mut t);
+    assert_eq!(a, b);
+    t.record(&pass(a.id));
+    let c2 = run(&mut t);
+    assert!(c2.id > a.id);
+}
+
+#[test]
+fn search_isolates_the_tested_core() {
+    let cfg = cfg_with(|c| c.inherit_current = true);
+    let mut t = Tuner::new(
+        cfg,
+        &topo_dual_ccd(),
+        CO_RANGE,
+        BTreeMap::from([(c(3), -7)]),
+    )
+    .unwrap();
+    let req = run(&mut t);
+    assert_eq!(req.stressed, vec![c(0)]);
+    assert_eq!(req.co.len(), 8);
+    assert_eq!(req.co[&c(0)], -5);
+    assert_eq!(req.co[&c(3)], -7, "other cores at their baselines");
+    assert_eq!(req.co[&c(1)], 0);
+    assert_eq!(req.duration, Duration::from_secs(60));
+    assert!(matches!(
+        req.workload,
+        Workload::Single {
+            spectrum: false,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn a_report_for_another_test_is_ignored() {
+    let mut t = tuner(&topo_dual_ccd(), base());
+    let req = run(&mut t);
+    let story = t.record(&pass(req.id + 5));
+    assert!(story.iter().any(|n| n.message.contains("ignored")));
+    assert_eq!(run(&mut t).id, req.id);
+}
+
+#[test]
+fn a_cancelled_test_is_re_planned_without_a_verdict() {
+    let mut t = tuner(&topo_dual_ccd(), base());
+    let req = run(&mut t);
+    t.record(&report(req.id, Verdict::Cancelled));
+    assert!(t.st.co_survived.is_empty(), "nothing was proven");
+    let again = run(&mut t);
+    assert!(again.id > req.id);
+    assert_eq!((again.stressed, again.co), (req.stressed, req.co));
+}
+
+// --- thermal -------------------------------------------------------------------------------
+
+#[test]
+fn a_thermal_stop_retries_the_same_offset_after_a_cooldown() {
+    let mut t = one_core(|_| {});
+    let req = run(&mut t);
+    t.record(&report(req.id, Verdict::Thermal { max_c: 97.0 }));
+    match t.next() {
+        Command::Wait { duration, .. } => assert_eq!(duration, Duration::from_secs(5)),
+        other => panic!("{other:?}"),
+    }
+    let again = run(&mut t);
+    assert_eq!(again.co, req.co);
+    assert_eq!(cs(&t, c(0)).thermal_aborts, 1);
+    assert_eq!(cs(&t, c(0)).phase, Phase::CoarseSearch, "no transition");
+}
+
+#[test]
+fn a_thermal_stop_defers_the_core_while_others_test() {
+    let mut t = tuner(&topo_dual_ccd(), base());
+    let req = run(&mut t);
+    t.record(&report(req.id, Verdict::Thermal { max_c: 97.0 }));
+    let _ = t.next();
+    assert_eq!(run(&mut t).stressed, vec![c(1)]);
+}
+
+#[test]
+fn repeated_thermal_stops_stop_with_a_reason() {
+    let mut t = one_core(|_| {});
+    for _ in 0..3 {
+        let req = run(&mut t);
+        t.record(&report(req.id, Verdict::Thermal { max_c: 97.0 }));
+        assert!(matches!(t.next(), Command::Wait { .. }));
+    }
+    let req = run(&mut t);
+    t.record(&report(req.id, Verdict::Thermal { max_c: 97.0 }));
+    match t.next() {
+        Command::Paused { reason } => assert!(reason.contains("thermal")),
+        other => panic!("{other:?}"),
+    }
+}
+
+// --- apparatus / startup ------------------------------------------------------------------
+
+#[test]
+fn a_stall_in_the_search_flow_retries_the_same_offset() {
+    let mut t = one_core(|_| {});
+    let req = run(&mut t);
+    t.record(&report(
+        req.id,
+        Verdict::Apparatus {
+            message: "stall".into(),
+        },
+    ));
+    let again = run(&mut t);
+    assert_eq!(again.co, req.co);
+    assert_eq!(cs(&t, c(0)).phase, Phase::CoarseSearch);
+    assert_eq!(cs(&t, c(0)).evidence.fail_streak, 0, "no verdict logged");
+}
+
+#[test]
+fn apparatus_faults_are_bounded_then_stop() {
+    let mut t = one_core(|_| {});
+    for _ in 0..3 {
+        let req = run(&mut t);
+        t.record(&report(
+            req.id,
+            Verdict::Apparatus {
+                message: "killed".into(),
+            },
+        ));
+    }
+    let req = run(&mut t);
+    t.record(&report(
+        req.id,
+        Verdict::Apparatus {
+            message: "killed".into(),
+        },
+    ));
+    assert!(matches!(t.next(), Command::Paused { .. }));
+    assert_eq!(cs(&t, c(0)).current_offset, -5, "no offset moved");
+}
+
+/// The retry caps count CONSECUTIVE non-verdicts, not lifetime ones.
+#[test]
+fn a_real_verdict_resets_the_thermal_and_apparatus_streaks() {
+    let mut t = one_core(|_| {});
+    for _ in 0..10 {
+        for v in [
+            Verdict::Thermal { max_c: 97.0 },
+            Verdict::Apparatus {
+                message: "stall".into(),
+            },
+            Verdict::Pass,
+        ] {
+            let req = run(&mut t);
+            t.record(&report(req.id, v));
+            if let Command::Wait { .. } = t.next() {}
+        }
+    }
+    assert!(matches!(t.next(), Command::Run(_)), "never tripped");
+    assert_eq!(
+        (cs(&t, c(0)).thermal_aborts, t.st.apparatus_fault_streak),
+        (0, 0)
+    );
+}
+
+#[test]
+fn a_startup_failure_pauses_without_a_verdict() {
+    let mut t = one_core(|_| {});
+    let req = run(&mut t);
+    t.record(&report(
+        req.id,
+        Verdict::Startup {
+            message: "mprime not found".into(),
+        },
+    ));
+    match t.next() {
+        Command::Paused { reason } => assert!(reason.contains("mprime not found")),
+        other => panic!("{other:?}"),
+    }
+    assert!(!cs(&t, c(0)).in_test);
+    assert!(t.st.co_survived.is_empty(), "nothing ran: nothing survived");
+    assert_eq!(cs(&t, c(0)).phase, Phase::CoarseSearch);
+    t.resume();
+    let again = run(&mut t);
+    assert_eq!(again.co, req.co);
+}
+
+// --- verdict details -----------------------------------------------------------------------
+
+#[test]
+fn a_pass_with_excess_clock_stretch_is_a_failure() {
+    let mut t = one_core(|_| {});
+    let req = run(&mut t);
+    let mut r = pass(req.id);
+    r.clock_stretch_pct = Some(5.0);
+    t.record(&r);
+    assert_eq!(
+        cs(&t, c(0)).phase,
+        Phase::Settled,
+        "first coarse step failed"
+    );
+    assert_eq!(cs(&t, c(0)).evidence.fail_streak, 1);
+}
+
+#[test]
+fn a_core_over_its_time_budget_settles_without_advancing() {
+    let mut t = one_core(|c| c.hardening_tiers.clear());
+    let req = run(&mut t);
+    {
+        let core0 = cs_mut(&mut t, c(0));
+        core0.cumulative_test_secs = 7190.0;
+        core0.best_offset = Some(-3);
+    }
+    t.record(&pass(req.id));
+    let core0 = cs(&t, c(0));
+    assert_eq!(core0.phase, Phase::Confirmed);
+    assert_eq!(core0.current_offset, -3);
+}
+
+/// Two cores failing their very first step in a row stop the session.
+#[test]
+fn abort_on_consecutive_start_failures() {
+    let mut t = tuner(
+        &topo_dual_ccd(),
+        cfg_with(|c| c.abort_on_consecutive_failures = 2),
+    );
+    let mut tested = BTreeSet::new();
+    let reason = loop {
+        match t.next() {
+            Command::Run(req) => {
+                tested.insert(req.stressed[0]);
+                t.record(&fail(req.id, req.stressed[0]));
+            }
+            Command::Paused { reason } => break reason,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(reason.contains("2 consecutive cores failed"), "{reason}");
+    assert_eq!(tested, BTreeSet::from([c(0), c(1)]));
+}
+
+// --- apparatus breaker ---------------------------------------------------------------------
+
+fn breaker_engine() -> Tuner {
+    let mut t = one_core(|c| {
+        c.apparatus_failure_streak = 3;
+        c.max_confirm_retries = 2;
+    });
+    let core0 = cs_mut(&mut t, c(0));
+    core0.phase = Phase::BackoffPreconfirm;
+    core0.current_offset = -20;
+    core0.best_offset = Some(-20);
+    core0.backoff_fail_bound = Some(-25);
+    core0.evidence.best_pass = Some(-18);
+    t
+}
+
+#[test]
+fn apparatus_breaker_trips_rolls_back_to_evidence_and_pauses() {
+    let mut t = breaker_engine();
+    for _ in 0..3 {
+        let req = run(&mut t);
+        t.record(&fail(req.id, c(0)));
+    }
+    let core0 = cs(&t, c(0));
+    assert_eq!(core0.phase, Phase::Confirming);
+    assert_eq!((core0.current_offset, core0.best_offset), (-18, Some(-18)));
+    assert_eq!(
+        (core0.backoff_fail_bound, core0.backoff_pass_bound),
+        (None, None)
+    );
+    assert!(matches!(t.next(), Command::Paused { .. }));
+}
+
+#[test]
+fn apparatus_breaker_below_threshold_and_pass_breaks_the_streak() {
+    let mut t = breaker_engine();
+    for _ in 0..2 {
+        let req = run(&mut t);
+        t.record(&fail(req.id, c(0)));
+    }
+    assert!(matches!(t.next(), Command::Run(_)));
+    let req = run(&mut t);
+    t.record(&pass(req.id));
+    assert_eq!(cs(&t, c(0)).evidence.fail_streak, 0);
+}
+
+#[test]
+fn crash_rows_do_not_count_toward_the_breaker() {
+    let mut t = breaker_engine();
+    for _ in 0..2 {
+        let req = run(&mut t);
+        t.record(&fail(req.id, c(0)));
+    }
+    let req = run(&mut t);
+    t.recover(&crash_evidence(&req, true, Vec::new()));
+    assert_eq!(cs(&t, c(0)).evidence.fail_streak, 2);
+}
+
+// --- lifecycle -----------------------------------------------------------------------------
+
+#[test]
+fn pause_takes_effect_after_the_current_test() {
+    let mut t = tuner(&topo_dual_ccd(), base());
+    let req = run(&mut t);
+    t.pause("owner asked");
+    assert!(matches!(t.next(), Command::Paused { .. }));
+    t.record(&pass(req.id));
+    assert_eq!(
+        cs(&t, c(0)).current_offset,
+        -10,
+        "the verdict was still applied"
+    );
+    assert_eq!(t.status().phase, SessionPhase::Paused);
+    assert_eq!(t.status().reason.as_deref(), Some("owner asked"));
+    t.resume();
+    assert_eq!(run(&mut t).co[&c(0)], -10);
+}
+
+#[test]
+fn complete_session_promotes_confirmed_cores_into_hardening() {
+    let mut t = one_core(|_| {});
+    let core0 = cs_mut(&mut t, c(0));
+    core0.phase = Phase::Confirmed;
+    core0.best_offset = Some(-12);
+    core0.current_offset = -12;
+    core0.evidence.best_pass = Some(-12);
+    let req = run(&mut t);
+    assert_eq!(cs(&t, c(0)).phase, Phase::HardeningT1);
+    assert_eq!(req.duration, Duration::from_secs(300));
+    match &req.workload {
+        Workload::Single {
+            spec,
+            spectrum: false,
+        } => {
+            assert_eq!(
+                (spec.backend, spec.mode, spec.fft),
+                (Backend::Mprime, StressMode::Avx2, FftPreset::Small)
+            );
+        }
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn spectrum_hardening_tier_runs_the_light_load_profile() {
+    let mut t = one_core(|c| {
+        c.hardening_tiers = vec![HardeningTier::new(
+            Backend::Mprime,
+            StressMode::Sse,
+            FftPreset::Small,
+            TierProfile::Spectrum,
+        )];
+    });
+    let core0 = cs_mut(&mut t, c(0));
+    core0.phase = Phase::HardeningT1;
+    core0.best_offset = Some(-12);
+    core0.current_offset = -12;
+    let req = run(&mut t);
+    assert!(matches!(
+        req.workload,
+        Workload::Single { spectrum: true, .. }
+    ));
+    assert_eq!(req.duration, Duration::from_secs(300 + 100 + 15));
+}
+
+/// Upstream TestClosedLoopSimulation, single core: all passes converge on max_offset,
+/// harden through every tier and complete (one core: nothing to cross-validate).
+#[test]
+fn all_passes_converge_to_the_limit_and_complete() {
+    let mut t = one_core(|c| c.max_offset = -30);
+    let mut tests = 0;
+    let profile = loop {
+        match t.next() {
+            Command::Run(req) => {
+                tests += 1;
+                t.record(&pass(req.id));
+                check_invariants(&t, "closed loop");
+            }
+            Command::Complete { profile } => break profile,
+            other => panic!("{other:?}"),
+        }
+        assert!(tests < 100);
+    };
+    assert_eq!(profile, BTreeMap::from([(c(0), -30)]));
+    assert_eq!(cs(&t, c(0)).phase, Phase::Hardened);
+}
+
+/// A limit at -17 (passes iff offset >= -17): the search settles exactly on it.
+#[test]
+fn deterministic_limit_is_found_exactly() {
+    let mut t = one_core(|c| c.hardening_tiers.clear());
+    let profile = loop {
+        match t.next() {
+            Command::Run(req) => {
+                let r = if req.co[&c(0)] >= -17 {
+                    pass(req.id)
+                } else {
+                    fail(req.id, c(0))
+                };
+                t.record(&r);
+            }
+            Command::Complete { profile } => break profile,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(profile[&c(0)], -17);
+}

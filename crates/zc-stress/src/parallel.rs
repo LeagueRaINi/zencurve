@@ -1,0 +1,61 @@
+// Ported from linux-corecycler src/corecycler/engine/parallel.py (GPL-3.0-or-later).
+//! Simultaneous per-core stress: one pinned process per core, all at once, a verdict per
+//! core. A failure on any lane stops the batch and is charged to exactly that core; lanes
+//! without a verdict when the batch stops stay absent instead of being invented.
+
+use std::path::Path;
+use std::time::Duration;
+
+use zc_core::{CoreInfo, FftPreset, StressMode};
+
+use crate::backend::{StressBackend, StressConfig};
+use crate::execution::{Batch, Lane, LaneVerdict, TestCtx, supervise};
+use crate::runner::Outcome;
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn run(
+    ctx: &mut TestCtx<'_>,
+    backend: &dyn StressBackend,
+    cores: &[&CoreInfo],
+    (mode, fft): (StressMode, FftPreset),
+    memory_mb: Option<u32>,
+    duration: Duration,
+    work_root: &Path,
+    phase: &str,
+) -> Outcome {
+    let lanes: Vec<Lane> = cores
+        .iter()
+        .map(|c| Lane {
+            core: c.id,
+            cpus: c.cpus.clone(),
+            work_dir: work_root.join(format!("core{}", c.id.0)),
+        })
+        .collect();
+    let config = |lane: &Lane| StressConfig {
+        mode,
+        fft,
+        threads: lane.cpus.len(),
+        memory_mb,
+    };
+    let batch = Batch {
+        backend,
+        lanes: &lanes,
+        config: &config,
+        duration,
+        phase,
+    };
+    let mut out = Outcome::default();
+    out.per_core.extend(
+        supervise(ctx, &batch)
+            .into_iter()
+            .filter_map(|(core, v)| Some((core, v?))),
+    );
+    for lane in &lanes {
+        let failed = out
+            .per_core
+            .get(&lane.core)
+            .is_some_and(|v| *v != LaneVerdict::Pass);
+        backend.cleanup(&lane.work_dir, failed);
+    }
+    out
+}

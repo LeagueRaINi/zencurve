@@ -1,0 +1,424 @@
+//! The [`WorkloadRunner`]: every `zc_core::Workload` over the ported engine, inside the
+//! runner's cgroup subtree, ending in exactly one verdict per test (DESIGN.md I5).
+//!
+//! Exit paths and their verdicts (tests in `tests/exit_paths.rs`):
+//!
+//! | Exit path | Verdict |
+//! |---|---|
+//! | ran to the deadline, killed by us, no error | `Pass` |
+//! | backend error file / parsed wrong result | `Fail { Computation }` |
+//! | unexplained nonzero exit after the startup window | `Fail { Computation }` (upstream "unknown") |
+//! | death by SIGILL/SIGTRAP/SIGABRT/SIGBUS/SIGFPE/SIGSEGV (or 128+N) | `Fail { Crashed }` |
+//! | machine check on a stressed core | `Fail { Mce }` |
+//! | instant exit with stability evidence (error file, computation, crash, MCE) | `Fail` |
+//! | instant exit without evidence; tool says "verdict unavailable" | `Startup` |
+//! | missing binary, bad config, no cgroup/cpuset, no temperature sensor | `Startup` |
+//! | temperature over the limit (grace / hard ceiling) | `Thermal` |
+//! | stall, external SIGKILL/SIGTERM, containment escape, unattributed MCE, sensor lost | `Apparatus` |
+//! | owner cancel | `Cancelled` |
+//! | kernel journal unreadable during the test | `Apparatus` |
+//! | `freq_cap_mhz` cannot be written and read back | `Startup` |
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
+
+use zc_core::{
+    Backend, CancelFlag, CoreId, CoreInfo, FftPreset, KernelEvents, StressMode, StressSpec,
+    TelemetrySource, TestReport, TestRequest, Topology, UnixMillis, Verdict, Workload,
+    WorkloadRunner,
+};
+
+use crate::backend::StressBackend;
+use crate::backend::mprime::Mprime;
+use crate::backend::stressapptest::{self, Stressapptest};
+use crate::backend::ycruncher::YCruncher;
+use crate::containment::{Cgroups, ContainHelper};
+use crate::execution::{CpuTimes, Env, LaneVerdict, ProcStat, TestCtx, Timings, WatchEnd, watch};
+use crate::freq::{self, FreqCap};
+use crate::memory_budget::{BudgetSources, memory_budget};
+use crate::tools::{self, Tools};
+use crate::{parallel, scheduler};
+
+/// Where the stress tools live.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Binaries {
+    /// The `mprime` executable.
+    pub mprime: PathBuf,
+    /// The extracted y-cruncher release (holds `Binaries/`).
+    pub y_cruncher: PathBuf,
+    /// The `stressapptest` executable.
+    pub stressapptest: PathBuf,
+}
+
+impl Binaries {
+    /// The pinned installs managed by `tools` plus Debian's stressapptest.
+    pub fn installed(tools: &Tools) -> Self {
+        Self {
+            mprime: tools.install_dir(&tools::mprime()).join("mprime"),
+            y_cruncher: tools.install_dir(&tools::y_cruncher()),
+            stressapptest: stressapptest::DEFAULT_BINARY.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct RunnerConfig {
+    /// Per-lane work directories (mprime writes its config and results here).
+    pub work_dir: PathBuf,
+    pub binaries: Binaries,
+    pub cgroups: Cgroups,
+    pub helper: ContainHelper,
+    pub timings: Timings,
+    /// `/proc`: CPU times, payload cgroup membership, meminfo.
+    pub proc_root: PathBuf,
+    /// `/sys/devices/system/cpu`: frequency caps.
+    pub cpu_sysfs: PathBuf,
+}
+
+impl RunnerConfig {
+    /// The image layout: work and tools under `data_dir` (`/var/lib/zencurve`), the
+    /// default cgroup root, upstream timings.
+    pub fn new(data_dir: &Path, helper: ContainHelper) -> Self {
+        Self {
+            work_dir: data_dir.join("work"),
+            binaries: Binaries::installed(&Tools::new(data_dir)),
+            cgroups: Cgroups::default(),
+            helper,
+            timings: Timings::default(),
+            proc_root: "/proc".into(),
+            cpu_sysfs: freq::DEFAULT_CPU_ROOT.into(),
+        }
+    }
+}
+
+#[derive(Debug)]
+pub struct StressRunner {
+    env: Env,
+    work_dir: PathBuf,
+    binaries: Binaries,
+    cpu_sysfs: PathBuf,
+}
+
+impl StressRunner {
+    pub fn new(cfg: RunnerConfig) -> Self {
+        let stat = ProcStat {
+            path: cfg.proc_root.join("stat"),
+        };
+        Self::with_cpu_times(cfg, Box::new(stat))
+    }
+
+    /// With another CPU-time source for stall detection.
+    pub fn with_cpu_times(cfg: RunnerConfig, cpu_times: Box<dyn CpuTimes>) -> Self {
+        Self {
+            env: Env {
+                cgroups: cfg.cgroups,
+                helper: cfg.helper,
+                timings: cfg.timings,
+                cpu_times,
+                proc_root: cfg.proc_root,
+            },
+            work_dir: cfg.work_dir,
+            binaries: cfg.binaries,
+            cpu_sysfs: cfg.cpu_sysfs,
+        }
+    }
+
+    fn backend(&self, spec: &StressSpec, topo: &Topology) -> Box<dyn StressBackend> {
+        match spec.backend {
+            Backend::Mprime => Box::new(Mprime::new(&self.binaries.mprime)),
+            Backend::YCruncher => {
+                Box::new(YCruncher::new(&self.binaries.y_cruncher, topo.generation))
+            }
+            Backend::Stressapptest => Box::new(Stressapptest::new(&self.binaries.stressapptest)),
+        }
+    }
+
+    /// Fail closed before any load (I7): no temperature, no cgroup, no launch.
+    fn refuse_stress(&self, req: &TestRequest, ctx: &TestCtx<'_>) -> Option<String> {
+        if req.thermal.require_sensor && ctx.telemetry.sample().tctl_c.is_none() {
+            return Some("no readable CPU temperature: refusing to stress (fail closed)".into());
+        }
+        if let Err(e) = self.env.cgroups.prepare() {
+            return Some(format!("{e}: refusing to run a stress payload uncontained"));
+        }
+        None
+    }
+
+    /// Upstream's memory budget over the lanes' cgroup, as `-M` per instance.
+    fn memory_share(&self, cores: &[&CoreInfo]) -> Result<u32, String> {
+        let threads = cores.iter().map(|c| c.cpus.len()).max().unwrap_or(1);
+        let launch_minimum = u32::try_from(threads)
+            .ok()
+            .and_then(stressapptest::minimum_memory_mb)
+            .ok_or_else(|| format!("no stressapptest size for {threads} copy threads"))?;
+        let lanes = self.env.cgroups.root_rel().map_err(|e| e.to_string())?;
+        let sources = BudgetSources {
+            proc_base: self.env.proc_root.clone(),
+            cgroup_base: self.env.cgroups.mount().to_path_buf(),
+        };
+        let instances = u64::try_from(cores.len()).unwrap_or(u64::MAX);
+        let budget = memory_budget(instances, u64::from(launch_minimum), &lanes, &sources)
+            .map_err(|e| e.to_string())?;
+        tracing::info!("memory stress budget: {}", budget.describe());
+        if !budget.fits() {
+            return Err(format!(
+                "{} MB per instance is below the per-instance floor of {} MB ({})",
+                budget.per_instance_mb,
+                budget.minimum_per_instance_mb,
+                budget.describe()
+            ));
+        }
+        Ok(u32::try_from(budget.per_instance_mb).unwrap_or(u32::MAX))
+    }
+
+    fn execute(&self, req: &TestRequest, topo: &Topology, ctx: &mut TestCtx<'_>) -> Outcome {
+        let mut cores: Vec<&CoreInfo> = Vec::new();
+        for id in &ctx.stressed {
+            match topo.core(*id) {
+                Some(core) if !core.cpus.is_empty() => cores.push(core),
+                Some(_) | None => return Outcome::refused(format!("{id} is not in the topology")),
+            }
+        }
+        if cores.is_empty() {
+            return Outcome::refused("the request stresses no core".into());
+        }
+        if ctx.cancel.is_cancelled() {
+            return Outcome::default();
+        }
+        let loaded = match req.workload {
+            Workload::Soak => false,
+            Workload::Single { .. }
+            | Workload::Parallel { .. }
+            | Workload::Transitions { .. }
+            | Workload::Memory { .. } => true,
+        };
+        if loaded && let Some(why) = self.refuse_stress(req, ctx) {
+            return Outcome::refused(why);
+        }
+        // Held until the workload is torn down; dropping it restores the previous caps.
+        let _cap = match req.freq_cap_mhz {
+            Some(mhz) => {
+                let ids: Vec<CoreId> = ctx.stressed.iter().copied().collect();
+                match FreqCap::apply(&self.cpu_sysfs, &topo.cpus_of(&ids), mhz) {
+                    Ok(cap) => Some(cap),
+                    Err(why) => {
+                        return Outcome::refused(format!(
+                            "frequency cap of {mhz} MHz not applied (fail closed): {why}"
+                        ));
+                    }
+                }
+            }
+            None => None,
+        };
+        let work = &self.work_dir;
+        match &req.workload {
+            Workload::Soak => soak(ctx, req),
+            Workload::Single { spec, spectrum } => {
+                let [core] = cores.as_slice() else {
+                    return Outcome::refused(format!(
+                        "a single-core workload stresses one core, not {}",
+                        cores.len()
+                    ));
+                };
+                let backend = self.backend(spec, topo);
+                scheduler::single(
+                    ctx,
+                    backend.as_ref(),
+                    core,
+                    spec,
+                    *spectrum,
+                    req.duration,
+                    work,
+                )
+            }
+            Workload::Parallel { spec } => {
+                let backend = self.backend(spec, topo);
+                let mode = (spec.mode, spec.fft);
+                parallel::run(
+                    ctx,
+                    backend.as_ref(),
+                    &cores,
+                    mode,
+                    None,
+                    req.duration,
+                    work,
+                    "parallel stress",
+                )
+            }
+            Workload::Transitions { spec } => {
+                let backend = self.backend(spec, topo);
+                scheduler::transitions(ctx, backend.as_ref(), &cores, spec, req.duration, work)
+            }
+            Workload::Memory { mb_per_core } => {
+                let mb = match mb_per_core {
+                    Some(mb) => *mb,
+                    None => match self.memory_share(&cores) {
+                        Ok(mb) => mb,
+                        Err(why) => {
+                            return Outcome::refused(format!("memory stress skipped: {why}"));
+                        }
+                    },
+                };
+                let backend = Stressapptest::new(&self.binaries.stressapptest);
+                let memory_work = work.join("memory");
+                let mode = (StressMode::Sse, FftPreset::Small);
+                parallel::run(
+                    ctx,
+                    &backend,
+                    &cores,
+                    mode,
+                    Some(mb),
+                    req.duration,
+                    &memory_work,
+                    "memory stress",
+                )
+            }
+        }
+    }
+}
+
+/// No synthetic load: watch the kernel error stream for the whole duration.
+fn soak(ctx: &mut TestCtx<'_>, req: &TestRequest) -> Outcome {
+    let env = ctx.env;
+    let end = watch(ctx, req.duration, env.timings.soak_poll, "soak", false);
+    let mut out = Outcome::default();
+    if !end.clean() {
+        out.absorb(end);
+    } else if !ctx.halted() {
+        out.per_core
+            .extend(ctx.stressed.iter().map(|c| (*c, LaneVerdict::Pass)));
+    }
+    out
+}
+
+/// Per-core verdicts plus at most one that belongs to no lane.
+#[derive(Debug, Default)]
+pub(crate) struct Outcome {
+    pub per_core: BTreeMap<CoreId, LaneVerdict>,
+    pub test_level: Option<LaneVerdict>,
+}
+
+impl Outcome {
+    pub(crate) fn refused(why: String) -> Self {
+        Self {
+            per_core: BTreeMap::new(),
+            test_level: Some(LaneVerdict::Startup(why)),
+        }
+    }
+
+    /// Nothing but passes so far.
+    pub(crate) fn is_clean(&self) -> bool {
+        self.test_level.is_none() && self.per_core.values().all(|v| *v == LaneVerdict::Pass)
+    }
+
+    pub(crate) fn absorb(&mut self, end: WatchEnd) {
+        for (core, verdict) in end.per_core {
+            self.per_core.entry(core).or_insert(verdict);
+        }
+        if self.test_level.is_none() {
+            self.test_level = end.test_level;
+        }
+    }
+}
+
+/// Lower ranks win: real evidence first, then the stops that retry the same step.
+fn rank(v: &LaneVerdict) -> Option<u8> {
+    match v {
+        LaneVerdict::Fail { .. } => Some(0),
+        LaneVerdict::Thermal { .. } => Some(1),
+        LaneVerdict::Apparatus(_) => Some(2),
+        LaneVerdict::Startup(_) => Some(3),
+        LaneVerdict::Pass => None,
+    }
+}
+
+/// The test's one verdict.
+fn overall(outcome: &Outcome, stressed: &BTreeSet<CoreId>, cancelled: bool) -> Verdict {
+    let fallback_core = stressed.first().copied().unwrap_or(CoreId(0));
+    let candidates = outcome
+        .per_core
+        .iter()
+        .map(|(core, v)| (*core, v))
+        .chain(outcome.test_level.iter().map(|v| (fallback_core, v)));
+    let worst = candidates
+        .filter_map(|(core, v)| Some((rank(v)?, core, v)))
+        .min_by_key(|(rank, _, _)| *rank);
+    if let Some((_, core, verdict)) = worst {
+        return verdict.clone().into_verdict(core);
+    }
+    if stressed
+        .iter()
+        .all(|c| outcome.per_core.get(c) == Some(&LaneVerdict::Pass))
+    {
+        return Verdict::Pass;
+    }
+    if cancelled {
+        return Verdict::Cancelled;
+    }
+    let missing: Vec<String> = stressed
+        .iter()
+        .filter(|c| !outcome.per_core.contains_key(c))
+        .map(ToString::to_string)
+        .collect();
+    Verdict::Apparatus {
+        message: format!(
+            "the test stopped before {} earned a verdict",
+            missing.join(", ")
+        ),
+    }
+}
+
+impl WorkloadRunner for StressRunner {
+    fn run(
+        &self,
+        req: &TestRequest,
+        topo: &Topology,
+        telemetry: &dyn TelemetrySource,
+        kernel: &dyn KernelEvents,
+        cancel: &CancelFlag,
+    ) -> TestReport {
+        let started = Instant::now();
+        let stressed: BTreeSet<CoreId> = req.stressed.iter().copied().collect();
+        let mut ctx = TestCtx::new(
+            &self.env,
+            topo,
+            telemetry,
+            kernel,
+            cancel,
+            stressed.clone(),
+            UnixMillis::now(),
+            req.thermal,
+        );
+        let outcome = self.execute(req, topo, &mut ctx);
+        let verdict = overall(&outcome, &stressed, cancel.is_cancelled());
+        let mut per_core: BTreeMap<CoreId, Verdict> = outcome
+            .per_core
+            .into_iter()
+            .map(|(core, v)| (core, v.into_verdict(core)))
+            .collect();
+        let single = match req.workload {
+            Workload::Single { .. } => true,
+            Workload::Parallel { .. }
+            | Workload::Transitions { .. }
+            | Workload::Memory { .. }
+            | Workload::Soak => false,
+        };
+        if single {
+            for core in &stressed {
+                per_core.entry(*core).or_insert_with(|| verdict.clone());
+            }
+        }
+        tracing::info!("test {} ({}): {verdict:?}", req.id, req.label);
+        TestReport {
+            test_id: req.id,
+            verdict,
+            per_core,
+            foreign_mce: ctx.foreign,
+            elapsed: started.elapsed(),
+            max_temp_c: ctx.max_temp,
+            clock_stretch_pct: None,
+            unattributed_mce: ctx.unattributed,
+        }
+    }
+}

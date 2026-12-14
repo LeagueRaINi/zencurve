@@ -1,0 +1,3061 @@
+// Ported from linux-corecycler src/corecycler/tuner/engine.py (GPL-3.0-or-later).
+//! The tuner orchestrator: test selection, verdict routing, thermal/apparatus/startup
+//! handling, crash attribution, the isolated crash hunt, quarantine and multi-core
+//! validation stages 1-7. Pure: no I/O, no threads, no clocks.
+//!
+//! Upstream drives this with Qt callbacks (`QTimer.singleShot(0, self._run_next)`); here the
+//! callback target is the persisted continuation [`Cont`] and [`Tuner::next`] runs it.
+//! Upstream's SQLite queries (test log, CO journal, session row) become running summaries in
+//! the snapshot ([`crate::CoreEvidence`], `co_survived`, the validation cursor).
+
+use crate::config::{HardeningTier, TierProfile, TunerConfig};
+use crate::machine::Rules;
+use crate::order::{self, Cursors};
+use crate::state::{CoreState, Phase};
+use crate::{
+    Command, ConfigError, CoreStatus, Level, Narrative, SessionPhase, SnapshotError, TunerStatus,
+};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::ops::RangeInclusive;
+use std::time::Duration;
+use zc_core::{
+    Backend, CoOffset, CoreId, CrashEvidence, FailClass, FftPreset, MceEvent, StressMode,
+    StressSpec, TestReport, TestRequest, ThermalLimits, Topology, Verdict, Workload,
+};
+
+/// Bump on any incompatible change of [`TunerSnapshot`]'s shape.
+pub const SNAPSHOT_VERSION: u32 = 2;
+
+/// Bound on planning hops in one `next()`; every hop either issues a test, stops, or moves a
+/// finite cursor, so hitting this is a bug and fails closed (pause).
+const PLAN_GUARD: usize = 4096;
+
+/// Upstream's in-memory `_status`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Flow {
+    Preflight,
+    Running,
+    Validating,
+    Hunting,
+    Idle,
+}
+
+/// What `next()` runs: the target of upstream's `QTimer.singleShot(0, ...)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Cont {
+    Preflight,
+    SearchNext,
+    ValidationNext,
+    Requeue,
+    HuntSlot,
+}
+
+/// Which flow issued a test.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub(crate) enum TestCtx {
+    /// Stock-stability check before the search: step 0 memory, step 1 all-core CPU.
+    Preflight {
+        step: u8,
+    },
+    Search {
+        core: CoreId,
+    },
+    Validation {
+        stage: u8,
+        core: CoreId,
+        requeue: bool,
+    },
+    Soak,
+    Hunt {
+        core: CoreId,
+    },
+}
+
+impl TestCtx {
+    /// All offsets live (validation, soak): a crash here is never attributed by policy.
+    fn all_offsets_live(&self) -> bool {
+        match self {
+            TestCtx::Validation { .. } | TestCtx::Soak => true,
+            TestCtx::Preflight { .. } | TestCtx::Search { .. } | TestCtx::Hunt { .. } => false,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Outstanding {
+    pub(crate) req: TestRequest,
+    pub(crate) ctx: TestCtx,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct PendingWait {
+    pub(crate) duration: Duration,
+    pub(crate) reason: String,
+}
+
+/// In-memory validation state (upstream `_validation_*`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct ValState {
+    /// 0 = not validating; 1-7 stages; 8 = finalize sentinel.
+    pub(crate) stage: u8,
+    pub(crate) index: usize,
+    pub(crate) half: usize,
+    pub(crate) dirty: bool,
+    pub(crate) requeue: Vec<CoreId>,
+    pub(crate) in_requeue: bool,
+    pub(crate) thermal_aborts: u32,
+    pub(crate) order: Vec<CoreId>,
+    pub(crate) halves: Vec<Vec<CoreId>>,
+    pub(crate) under_stress: Vec<CoreId>,
+}
+
+/// The persisted validation cursor (upstream `tuner_sessions.validation_*`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct SavedCursor {
+    pub(crate) stage: u8,
+    pub(crate) index: usize,
+    pub(crate) half: usize,
+    pub(crate) dirty: bool,
+    pub(crate) requeue: Vec<CoreId>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct State {
+    pub(crate) cfg: TunerConfig,
+    pub(crate) co_range: (CoOffset, CoOffset),
+    pub(crate) cores: BTreeMap<CoreId, CoreState>,
+    pub(crate) next_id: u64,
+    pub(crate) outstanding: Option<Outstanding>,
+    pub(crate) wait: Option<PendingWait>,
+    pub(crate) cont: Cont,
+    pub(crate) flow: Flow,
+    pub(crate) paused: Option<String>,
+    pub(crate) quarantined: Option<String>,
+    pub(crate) completed: Option<BTreeMap<CoreId, CoOffset>>,
+    /// Next preflight step (0 memory, 1 CPU); None once passed (or disabled). Never re-run
+    /// after it passed.
+    pub(crate) preflight_step: Option<u8>,
+    pub(crate) cursors: Cursors,
+    pub(crate) consecutive_start_failures: u32,
+    pub(crate) apparatus_fault_streak: u32,
+    pub(crate) val: ValState,
+    pub(crate) saved: SavedCursor,
+    pub(crate) hunting: bool,
+    pub(crate) hunt_queue: Vec<CoreId>,
+    pub(crate) hunting_core: Option<CoreId>,
+    pub(crate) unattributed_crashes: u32,
+    pub(crate) resume_crash_streak: u32,
+    /// Most aggressive CO value per core the machine survived a test with (the CO journal's
+    /// survived envelope). Absent = 0: stock is always safe; baselines must earn it.
+    pub(crate) co_survived: BTreeMap<CoreId, CoOffset>,
+    /// Narrative produced by `next()`/owner actions, handed out by the next
+    /// `record`/`recover`/`take_narrative`.
+    pub(crate) narrative: Vec<Narrative>,
+}
+
+/// Serializable full tuner state, persisted after every `record`/`recover` (I2).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TunerSnapshot {
+    version: u32,
+    state: State,
+}
+
+impl TunerSnapshot {
+    /// Persistence-boundary guard (write direction): the store refuses an insane snapshot.
+    pub fn validate(&self) -> Result<(), SnapshotError> {
+        if self.version != SNAPSHOT_VERSION {
+            return Err(SnapshotError::Version {
+                found: self.version,
+                expected: SNAPSHOT_VERSION,
+            });
+        }
+        let st = &self.state;
+        let errors = st.cfg.validate();
+        if !errors.is_empty() {
+            return Err(SnapshotError::Config(ConfigError::Invalid(errors)));
+        }
+        for (id, cs) in &st.cores {
+            if *id != cs.core {
+                return Err(SnapshotError::Corrupt(format!("{id} keyed as {}", cs.core)));
+            }
+            cs.check_sane().map_err(SnapshotError::Corrupt)?;
+            if cs.phase.is_hardening() {
+                let Some(tier) = st.cfg.hardening_tiers.get(cs.hardening_tier_index) else {
+                    return Err(SnapshotError::Corrupt(format!(
+                        "{}: hardening tier {} of {}",
+                        cs.core,
+                        cs.hardening_tier_index,
+                        st.cfg.hardening_tiers.len()
+                    )));
+                };
+                if tier.profile == TierProfile::Curve && cs.curve_point >= tier.points_pct.len() {
+                    return Err(SnapshotError::Corrupt(format!(
+                        "{}: curve point {} of {}",
+                        cs.core,
+                        cs.curve_point,
+                        tier.points_pct.len()
+                    )));
+                }
+            }
+        }
+        if st.preflight_step.is_some_and(|s| s > 1) {
+            return Err(SnapshotError::Corrupt(
+                "preflight step beyond the last".into(),
+            ));
+        }
+        if let Some(out) = &st.outstanding
+            && out.req.id >= st.next_id
+        {
+            return Err(SnapshotError::Corrupt(format!(
+                "outstanding test {} not below next id {}",
+                out.req.id, st.next_id
+            )));
+        }
+        if st.cores.is_empty() {
+            return Err(SnapshotError::Corrupt("no cores".into()));
+        }
+        Ok(())
+    }
+
+    /// Session id-independent summary for listings: the outstanding request, if any.
+    pub fn outstanding(&self) -> Option<&TestRequest> {
+        self.state.outstanding.as_ref().map(|o| &o.req)
+    }
+}
+
+/// A test the planner wants, before `issue` gives it an id and thermal limits.
+struct Planned {
+    label: String,
+    co: BTreeMap<CoreId, CoOffset>,
+    stressed: Vec<CoreId>,
+    workload: Workload,
+    secs: u64,
+    freq_cap_mhz: Option<u32>,
+}
+
+/// One planning hop.
+enum Step {
+    Issue(TestRequest, TestCtx),
+    Continue,
+    Stop,
+}
+
+/// Per-core MCE evidence about cores other than the tested one.
+#[derive(Debug, Clone, Default)]
+struct Foreign {
+    corrected: bool,
+    messages: Vec<String>,
+}
+
+/// A test result reduced to the classes upstream routes on.
+#[derive(Debug, Clone)]
+enum Outcome {
+    Pass,
+    Fail { class: FailClass, message: String },
+    Thermal { max_c: f32 },
+    Startup(String),
+    Apparatus(String),
+    Cancelled,
+}
+
+/// The Curve Optimizer tuner (DESIGN.md §3 "zc-tuner API").
+#[derive(Debug, Clone)]
+pub struct Tuner {
+    st: State,
+    ccd_of: BTreeMap<CoreId, u8>,
+    topo: Topology,
+}
+
+fn spec_label(spec: &StressSpec) -> String {
+    let backend = match spec.backend {
+        Backend::Mprime => "mprime",
+        Backend::YCruncher => "y-cruncher",
+        Backend::Stressapptest => "stressapptest",
+    };
+    let mode = match spec.mode {
+        StressMode::Sse => "SSE",
+        StressMode::Avx => "AVX",
+        StressMode::Avx2 => "AVX2",
+        StressMode::Avx512 => "AVX512",
+    };
+    let fft = match spec.fft {
+        FftPreset::Smallest => "smallest",
+        FftPreset::Small => "small",
+        FftPreset::Large => "large",
+        FftPreset::Huge => "huge",
+        FftPreset::All => "all",
+        FftPreset::Moderate => "moderate",
+        FftPreset::Heavy => "heavy",
+        FftPreset::HeavyShort => "heavy-short",
+    };
+    format!("{backend} {mode} {fft}")
+}
+
+fn secs_f64(secs: f64) -> Duration {
+    Duration::try_from_secs_f64(secs).unwrap_or(Duration::ZERO)
+}
+
+/// Total wall time of a spectrum test whose sustained part lasts `secs` (upstream: sustained
+/// `secs`, then 5 s load/idle bursts for a third of that, then a 15 s idle watch; zc-stress
+/// takes `duration` as the total).
+fn spectrum_total_secs(secs: u64) -> u64 {
+    secs + secs / 3 + 15
+}
+
+/// Pause reason prefix of a failed preflight (stock-stability check).
+const UNSTABLE_AT_STOCK: &str = "System is unstable at stock Curve Optimizer settings";
+
+impl Tuner {
+    // ----------------------------------------------------------------------------------
+    // Construction and persistence
+    // ----------------------------------------------------------------------------------
+
+    /// New session. `baselines`: each core's offset at session start (stock = 0); used as the
+    /// starting point only with `inherit_current` (upstream reads them from the SMU).
+    pub fn new(
+        mut cfg: TunerConfig,
+        topo: &Topology,
+        co_range: RangeInclusive<CoOffset>,
+        baselines: BTreeMap<CoreId, CoOffset>,
+    ) -> Result<Tuner, ConfigError> {
+        cfg.clamp_max_offset(&co_range);
+        let mut errors = cfg.validate();
+        if co_range.start() > co_range.end() {
+            errors.push(format!(
+                "empty CO range {}..={}",
+                co_range.start(),
+                co_range.end()
+            ));
+        }
+        let mut ids: Vec<CoreId> = match &cfg.cores_to_test {
+            Some(list) => list.clone(),
+            None => topo.cores.iter().map(|c| c.id).collect(),
+        };
+        ids.sort_unstable();
+        ids.dedup();
+        if ids.is_empty() {
+            errors.push("no cores to test".into());
+        }
+        for id in &ids {
+            if topo.core(*id).is_none() {
+                errors.push(format!("{id} is not in the topology"));
+            }
+        }
+        let mut cores = BTreeMap::new();
+        for id in ids {
+            let start = if cfg.inherit_current {
+                baselines.get(&id).copied().unwrap_or(cfg.start_offset)
+            } else {
+                cfg.start_offset
+            };
+            if !co_range.contains(&start) {
+                errors.push(format!("{id}: start offset {start} outside the CO range"));
+            }
+            cores.insert(id, CoreState::new(id, start));
+        }
+        if !co_range.contains(&cfg.start_offset) {
+            errors.push(format!(
+                "start_offset {} outside the CO range",
+                cfg.start_offset
+            ));
+        }
+        if !errors.is_empty() {
+            return Err(ConfigError::Invalid(errors));
+        }
+        let n = cores.len();
+        let msg = format!(
+            "Started tuner session — {n} cores, coarse step {}, fine step {}",
+            cfg.coarse_step, cfg.fine_step
+        );
+        let inherited = cfg.inherit_current.then(|| {
+            let list: Vec<String> = cores
+                .values()
+                .map(|c| format!("{}={}", c.core.0, c.baseline_offset))
+                .collect();
+            format!("Inherited current CO offsets: {}", list.join(", "))
+        });
+        let preflight = cfg.preflight;
+        let st = State {
+            cfg,
+            co_range: (*co_range.start(), *co_range.end()),
+            cores,
+            next_id: 1,
+            outstanding: None,
+            wait: None,
+            cont: if preflight {
+                Cont::Preflight
+            } else {
+                Cont::SearchNext
+            },
+            flow: if preflight {
+                Flow::Preflight
+            } else {
+                Flow::Running
+            },
+            paused: None,
+            quarantined: None,
+            completed: None,
+            preflight_step: preflight.then_some(0),
+            cursors: Cursors::default(),
+            consecutive_start_failures: 0,
+            apparatus_fault_streak: 0,
+            val: ValState::default(),
+            saved: SavedCursor::default(),
+            hunting: false,
+            hunt_queue: Vec::new(),
+            hunting_core: None,
+            unattributed_crashes: 0,
+            resume_crash_streak: 0,
+            co_survived: BTreeMap::new(),
+            narrative: Vec::new(),
+        };
+        let mut t = Tuner {
+            st,
+            ccd_of: ccd_map(topo),
+            topo: topo.clone(),
+        };
+        if let Some(m) = inherited {
+            t.info(None, m);
+        }
+        t.info(None, msg);
+        if preflight {
+            t.info(
+                None,
+                "Preflight: checking the system is stable at stock Curve Optimizer settings before tuning",
+            );
+        }
+        Ok(t)
+    }
+
+    /// Restore a persisted session. Validates the snapshot at the boundary (read direction).
+    pub fn from_snapshot(snap: TunerSnapshot, topo: &Topology) -> Result<Tuner, SnapshotError> {
+        snap.validate()?;
+        for id in snap.state.cores.keys() {
+            if topo.core(*id).is_none() {
+                return Err(SnapshotError::UnknownCore(*id));
+            }
+        }
+        Ok(Tuner {
+            st: snap.state,
+            ccd_of: ccd_map(topo),
+            topo: topo.clone(),
+        })
+    }
+
+    pub fn snapshot(&self) -> TunerSnapshot {
+        TunerSnapshot {
+            version: SNAPSHOT_VERSION,
+            state: self.st.clone(),
+        }
+    }
+
+    pub fn config(&self) -> &TunerConfig {
+        &self.st.cfg
+    }
+
+    /// The CO every tuned core should hold while no test runs: the baselines, or stock (0)
+    /// everywhere once quarantined (upstream forces CO=0 on quarantine).
+    pub fn resting_co(&self) -> BTreeMap<CoreId, CoOffset> {
+        let quarantined = self.st.quarantined.is_some();
+        self.st
+            .cores
+            .values()
+            .map(|cs| (cs.core, if quarantined { 0 } else { cs.baseline_offset }))
+            .collect()
+    }
+
+    /// Narrative produced since the last `record`/`recover`/`take_narrative` (by `next()`,
+    /// `pause()`, `resume()`); persist it with the snapshot.
+    pub fn take_narrative(&mut self) -> Vec<Narrative> {
+        std::mem::take(&mut self.st.narrative)
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Narrative helpers
+    // ----------------------------------------------------------------------------------
+
+    fn say(&mut self, level: Level, core: Option<CoreId>, message: impl Into<String>) {
+        self.st.narrative.push(Narrative {
+            level,
+            core,
+            message: message.into(),
+        });
+    }
+
+    fn info(&mut self, core: Option<CoreId>, message: impl Into<String>) {
+        self.say(Level::Info, core, message);
+    }
+
+    fn warn(&mut self, core: Option<CoreId>, message: impl Into<String>) {
+        self.say(Level::Warn, core, message);
+    }
+
+    fn error(&mut self, core: Option<CoreId>, message: impl Into<String>) {
+        self.say(Level::Error, core, message);
+    }
+
+    fn rules(&self) -> Rules<'_> {
+        Rules::new(&self.st.cfg)
+    }
+
+    fn with_core<R>(
+        &mut self,
+        core: CoreId,
+        f: impl FnOnce(Rules<'_>, &mut CoreState) -> R,
+    ) -> Option<R> {
+        let st = &mut self.st;
+        let rules = Rules::new(&st.cfg);
+        st.cores.get_mut(&core).map(|cs| f(rules, cs))
+    }
+
+    fn best_or_baseline(&self, core: CoreId) -> CoOffset {
+        self.st
+            .cores
+            .get(&core)
+            .map_or(0, CoreState::best_or_baseline)
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Owner actions
+    // ----------------------------------------------------------------------------------
+
+    /// Pause after the current test completes. Ignored for a quarantined session.
+    pub fn pause(&mut self, reason: &str) {
+        if self.st.quarantined.is_some() {
+            self.info(
+                None,
+                "Pause ignored: the session is quarantined and stays that way.",
+            );
+            return;
+        }
+        self.pause_internal(reason.to_string());
+    }
+
+    fn pause_internal(&mut self, reason: String) {
+        self.info(
+            None,
+            format!("Tuner paused — will stop after current test ({reason})"),
+        );
+        self.st.paused = Some(reason);
+    }
+
+    /// Upstream `abort()`: stop now, every flow reset; the owner resumes. Represented as a
+    /// pause with the reason (I8).
+    fn abort(&mut self, reason: String) {
+        for cs in self.st.cores.values_mut() {
+            cs.in_test = false;
+        }
+        self.st.val.under_stress.clear();
+        self.st.val.stage = 0;
+        self.st.val.in_requeue = false;
+        self.st.hunting = false;
+        self.st.hunt_queue.clear();
+        self.st.hunting_core = None;
+        self.st.flow = Flow::Idle;
+        self.st.cont = Cont::SearchNext;
+        self.st.wait = None;
+        self.error(None, format!("Tuner stopped: {reason}"));
+        self.st.paused = Some(reason);
+    }
+
+    /// Resume a paused (or quarantined) session.
+    pub fn resume(&mut self) {
+        if self.st.completed.is_some() {
+            self.info(None, "Resume ignored: the session is complete.");
+            return;
+        }
+        if self.st.quarantined.is_some() {
+            self.reengage_quarantined();
+        } else if self.st.paused.is_none() {
+            self.info(None, "Resume ignored: the session is not paused.");
+            return;
+        }
+        self.st.paused = None;
+        if self.st.outstanding.is_some() {
+            // The in-flight test finishes first; its flow continues unchanged.
+            self.info(None, "Resumed — the current test continues");
+            return;
+        }
+        self.reconcile_confirmed_evidence();
+        // A plain resume found no fresh crash: the crash-resume breaker resets.
+        self.st.resume_crash_streak = 0;
+        self.reenter();
+        self.info(None, "Resumed session");
+    }
+
+    /// Upstream `resume()` tail: in-memory flows restart from the persisted state; an
+    /// interrupted hunt is abandoned (validation re-exposes the instability); validation
+    /// continues from its persisted cursor once every core is terminal again. A preflight
+    /// that has not passed runs first.
+    fn reenter(&mut self) {
+        self.st.val.stage = 0;
+        self.st.val.in_requeue = false;
+        self.st.val.under_stress.clear();
+        self.st.hunting = false;
+        self.st.hunt_queue.clear();
+        self.st.hunting_core = None;
+        self.st.val.thermal_aborts = 0;
+        if self.st.preflight_step.is_some() {
+            self.st.flow = Flow::Preflight;
+            self.st.cont = Cont::Preflight;
+        } else {
+            self.st.flow = Flow::Running;
+            self.st.cont = Cont::SearchNext;
+        }
+    }
+
+    // ----------------------------------------------------------------------------------
+    // next(): planning
+    // ----------------------------------------------------------------------------------
+
+    /// What to do next. Deterministic for a given state; calling it again without `record`
+    /// returns the same Run request (same id).
+    #[allow(clippy::should_implement_trait)] // the name is the DESIGN.md §3 contract
+    pub fn next(&mut self) -> Command {
+        if let Some(reason) = &self.st.quarantined {
+            return Command::Quarantined {
+                reason: reason.clone(),
+            };
+        }
+        if let Some(reason) = &self.st.paused {
+            return Command::Paused {
+                reason: reason.clone(),
+            };
+        }
+        if let Some(out) = &self.st.outstanding {
+            return Command::Run(out.req.clone());
+        }
+        if let Some(profile) = &self.st.completed {
+            return Command::Complete {
+                profile: profile.clone(),
+            };
+        }
+        if let Some(w) = self.st.wait.take() {
+            return Command::Wait {
+                duration: w.duration,
+                reason: w.reason,
+            };
+        }
+        self.plan()
+    }
+
+    fn halt_command(&self) -> Command {
+        if let Some(reason) = &self.st.quarantined {
+            return Command::Quarantined {
+                reason: reason.clone(),
+            };
+        }
+        if let Some(reason) = &self.st.paused {
+            return Command::Paused {
+                reason: reason.clone(),
+            };
+        }
+        if let Some(profile) = &self.st.completed {
+            return Command::Complete {
+                profile: profile.clone(),
+            };
+        }
+        Command::Paused {
+            reason: "stopped".into(),
+        }
+    }
+
+    fn plan(&mut self) -> Command {
+        for _ in 0..PLAN_GUARD {
+            let step = match self.st.cont {
+                Cont::Preflight => self.run_preflight(),
+                Cont::SearchNext => self.run_next(),
+                Cont::ValidationNext => self.run_validation_next(),
+                Cont::Requeue => self.run_validation_requeue(),
+                Cont::HuntSlot => self.run_next_hunt_slot(),
+            };
+            match step {
+                Step::Issue(req, ctx) => {
+                    self.st.outstanding = Some(Outstanding {
+                        req: req.clone(),
+                        ctx,
+                    });
+                    return Command::Run(req);
+                }
+                Step::Continue => {}
+                Step::Stop => return self.halt_command(),
+            }
+        }
+        self.pause_internal("internal error: the planner did not converge".into());
+        self.halt_command()
+    }
+
+    /// Give a planned test its id and thermal limits.
+    fn issue(&mut self, ctx: TestCtx, plan: Planned) -> Step {
+        let Planned {
+            label,
+            co,
+            stressed,
+            workload,
+            secs,
+            freq_cap_mhz,
+        } = plan;
+        let id = self.st.next_id;
+        self.st.next_id += 1;
+        let cfg = &self.st.cfg;
+        let thermal = ThermalLimits {
+            max_c: cfg.max_temperature_c as f32,
+            grace: secs_f64(cfg.over_temp_grace_seconds),
+            hard_margin_c: cfg.over_temp_hard_margin_c as f32,
+            require_sensor: !cfg.allow_missing_thermal_sensor,
+        };
+        let req = TestRequest {
+            id,
+            label,
+            co,
+            stressed,
+            workload,
+            duration: Duration::from_secs(secs),
+            thermal,
+            freq_cap_mhz,
+        };
+        Step::Issue(req, ctx)
+    }
+
+    /// Search isolation: every other core at baseline, the tested core at `offset`.
+    fn isolation_co(&self, core: CoreId, offset: CoOffset) -> BTreeMap<CoreId, CoOffset> {
+        self.st
+            .cores
+            .values()
+            .map(|cs| {
+                (
+                    cs.core,
+                    if cs.core == core {
+                        offset
+                    } else {
+                        cs.baseline_offset
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// Validation: every core at its confirmed value (best, else baseline).
+    fn validation_co(&self, core: Option<CoreId>, offset: CoOffset) -> BTreeMap<CoreId, CoOffset> {
+        self.st
+            .cores
+            .values()
+            .map(|cs| {
+                (
+                    cs.core,
+                    if Some(cs.core) == core {
+                        offset
+                    } else {
+                        cs.best_or_baseline()
+                    },
+                )
+            })
+            .collect()
+    }
+
+    /// The core's current hardening tier, if it is in one.
+    fn tier_of(&self, cs: &CoreState) -> Option<&HardeningTier> {
+        if cs.phase.is_hardening() {
+            self.st.cfg.hardening_tiers.get(cs.hardening_tier_index)
+        } else {
+            None
+        }
+    }
+
+    /// `round(max_mhz * pct / 100)`.
+    fn curve_cap(&self, core: CoreId, pct: u32) -> Option<u32> {
+        let max = self.topo.core(core)?.max_mhz?;
+        u32::try_from((u64::from(max) * u64::from(pct) + 50) / 100).ok()
+    }
+
+    /// `_run_next` precondition: a core whose curve tier cannot run (maximum frequency
+    /// unknown) skips that tier, loudly.
+    fn skip_unrunnable_curve_tiers(&mut self) {
+        let ids: Vec<CoreId> = self.st.cores.keys().copied().collect();
+        for core in ids {
+            while let Some(cs) = self.st.cores.get(&core)
+                && let Some(tier) = self.tier_of(cs)
+                && tier.profile == TierProfile::Curve
+                && self.curve_cap(core, 100).is_none()
+            {
+                let tier_no = cs.hardening_tier_index + 1;
+                self.with_core(core, |rules, cs| rules.advance(cs, true));
+                self.warn(
+                    Some(core),
+                    format!(
+                        "{core}: curve hardening tier {tier_no} skipped — the core's maximum frequency is \
+                         unknown, so no curve point can be set"
+                    ),
+                );
+            }
+        }
+    }
+
+    /// `_run_next`: pick the next core, step it into its test phase, issue its test.
+    fn run_next(&mut self) -> Step {
+        let limit = self.st.cfg.abort_on_consecutive_failures;
+        if limit > 0 && self.st.consecutive_start_failures >= limit {
+            let msg = format!(
+                "{} consecutive cores failed at start offset {}",
+                self.st.consecutive_start_failures, self.st.cfg.start_offset
+            );
+            self.abort(msg);
+            return Step::Stop;
+        }
+        self.skip_unrunnable_curve_tiers();
+        let mut pick = order::pick_next_core(
+            self.st.cfg.test_order,
+            &self.st.cores,
+            &self.st.cursors,
+            &self.ccd_of,
+        );
+        let core = loop {
+            if let Some(core) = pick {
+                break core;
+            }
+            let cooling = self
+                .st
+                .cores
+                .values()
+                .any(|cs| cs.crash_cooldown > 0 && !cs.phase.is_terminal());
+            if !cooling {
+                return self.complete_session();
+            }
+            for cs in self.st.cores.values_mut() {
+                cs.crash_cooldown = cs.crash_cooldown.saturating_sub(1);
+            }
+            pick = order::pick_next_core(
+                self.st.cfg.test_order,
+                &self.st.cores,
+                &self.st.cursors,
+                &self.ccd_of,
+            );
+        };
+        order::decrement_cooldowns(&mut self.st.cores, core);
+        self.with_core(core, |rules, cs| {
+            if matches!(cs.phase, Phase::NotStarted | Phase::Settled) {
+                rules.advance(cs, false);
+            }
+            cs.in_test = true;
+        });
+        order::note_pick(&mut self.st.cursors, &self.ccd_of, core);
+        let Some(cs) = self.st.cores.get(&core).cloned() else {
+            return Step::Stop;
+        };
+        let cfg = &self.st.cfg;
+        let secs = match cs.phase {
+            Phase::Confirming
+            | Phase::BackoffConfirming
+            | Phase::HardeningT1
+            | Phase::HardeningT2 => u64::from(cfg.confirm_duration_seconds),
+            Phase::BackoffPreconfirm => {
+                (f64::from(cfg.search_duration_seconds) * cfg.backoff_preconfirm_multiplier) as u64
+            }
+            Phase::NotStarted
+            | Phase::CoarseSearch
+            | Phase::FineSearch
+            | Phase::Settled
+            | Phase::Confirmed
+            | Phase::FailedConfirm
+            | Phase::Hardened => u64::from(cfg.search_duration_seconds),
+        };
+        let (spec, spectrum, secs, cap, extra) = match self.tier_of(&cs) {
+            None => (cfg.base_spec(), false, secs, None, String::new()),
+            Some(tier) => match tier.profile {
+                TierProfile::Sustained => (tier.spec(), false, secs, None, String::new()),
+                TierProfile::Spectrum => (
+                    tier.spec(),
+                    true,
+                    spectrum_total_secs(secs),
+                    None,
+                    ", spectrum".into(),
+                ),
+                TierProfile::Curve => {
+                    let n = tier.points_pct.len();
+                    let pct = tier.points_pct.get(cs.curve_point).copied().unwrap_or(100);
+                    let cap = self.curve_cap(core, pct);
+                    let what = format!(
+                        ", curve point {}/{n}: {pct}% = {} MHz",
+                        cs.curve_point + 1,
+                        cap.map_or_else(|| "?".into(), |c| c.to_string())
+                    );
+                    (
+                        tier.spec(),
+                        false,
+                        u64::from(tier.curve_point_seconds),
+                        cap,
+                        what,
+                    )
+                }
+            },
+        };
+        let offset = cs.current_offset;
+        self.info(
+            Some(core),
+            format!(
+                "Testing {core} at offset {offset} (phase: {}{extra})",
+                cs.phase.as_str()
+            ),
+        );
+        let label = format!(
+            "{core} {} at {offset} ({}{extra})",
+            cs.phase.as_str(),
+            spec_label(&spec)
+        );
+        let co = self.isolation_co(core, offset);
+        let plan = Planned {
+            label,
+            co,
+            stressed: vec![core],
+            workload: Workload::Single { spec, spectrum },
+            secs,
+            freq_cap_mhz: cap,
+        };
+        self.issue(TestCtx::Search { core }, plan)
+    }
+
+    /// The preflight: every core at its baseline, a memory stress, then an all-core CPU
+    /// stress (mprime SSE large FFTs). Runs once per session, before any search.
+    fn run_preflight(&mut self) -> Step {
+        let Some(step) = self.st.preflight_step else {
+            self.st.flow = Flow::Running;
+            self.st.cont = Cont::SearchNext;
+            return Step::Continue;
+        };
+        let cores: Vec<CoreId> = self.st.cores.keys().copied().collect();
+        let co: BTreeMap<CoreId, CoOffset> = self
+            .st
+            .cores
+            .values()
+            .map(|cs| (cs.core, cs.baseline_offset))
+            .collect();
+        for cs in self.st.cores.values_mut() {
+            cs.in_test = true;
+        }
+        let n = cores.len();
+        let (workload, secs, what) = if step == 0 {
+            (
+                Workload::Memory { mb_per_core: None },
+                self.st.cfg.preflight_memory_seconds,
+                "memory stress".to_string(),
+            )
+        } else {
+            let spec = StressSpec {
+                backend: Backend::Mprime,
+                mode: StressMode::Sse,
+                fft: FftPreset::Large,
+            };
+            let what = format!("all-core CPU stress ({})", spec_label(&spec));
+            (
+                Workload::Parallel { spec },
+                self.st.cfg.preflight_cpu_seconds,
+                what,
+            )
+        };
+        self.info(
+            None,
+            format!(
+                "Preflight {}/2: {what} on all {n} cores at baseline CO",
+                step + 1
+            ),
+        );
+        let label = format!(
+            "preflight {}/2: {what} on {n} cores at baseline CO",
+            step + 1
+        );
+        let plan = Planned {
+            label,
+            co,
+            stressed: cores,
+            workload,
+            secs: u64::from(secs),
+            freq_cap_mhz: None,
+        };
+        self.issue(TestCtx::Preflight { step }, plan)
+    }
+
+    /// `_complete_session`: promote confirmed cores into hardening, then validate or finish.
+    fn complete_session(&mut self) -> Step {
+        if !self.st.cfg.hardening_tiers.is_empty() {
+            let mut promoted = 0usize;
+            for cs in self.st.cores.values_mut() {
+                if cs.phase == Phase::Confirmed {
+                    cs.phase = Phase::HardeningT1;
+                    cs.hardening_tier_index = 0;
+                    cs.curve_point = 0;
+                    promoted += 1;
+                }
+            }
+            if promoted > 0 {
+                self.info(
+                    None,
+                    format!("Promoting {promoted} confirmed core(s) to hardening"),
+                );
+                self.st.cont = Cont::SearchNext;
+                return Step::Continue;
+            }
+        }
+        let profile = self.profile();
+        let tiers = !self.st.cfg.hardening_tiers.is_empty();
+        let all_done = self.st.cores.values().all(|cs| {
+            if tiers {
+                cs.phase == Phase::Hardened
+            } else {
+                cs.phase.is_terminal()
+            }
+        });
+        if !all_done {
+            self.pause_internal(
+                "internal error: no core is testable yet the set is unfinished".into(),
+            );
+            return Step::Stop;
+        }
+        if self.st.cfg.auto_validate && profile.len() > 1 {
+            self.info(
+                None,
+                format!(
+                    "All {} cores confirmed — entering multi-core validation",
+                    profile.len()
+                ),
+            );
+            self.enter_auto_validation(true);
+            return Step::Continue;
+        }
+        self.finalize_session(profile)
+    }
+
+    fn profile(&self) -> BTreeMap<CoreId, CoOffset> {
+        self.st
+            .cores
+            .values()
+            .filter_map(|cs| cs.best_offset.map(|b| (cs.core, b)))
+            .collect()
+    }
+
+    /// `_finalize_session`: DONE requires one final clean validation pass.
+    fn finalize_session(&mut self, profile: BTreeMap<CoreId, CoOffset>) -> Step {
+        if self.st.val.dirty {
+            self.error(
+                None,
+                "Refusing to declare completion: a final clean validation pass is still owed. \
+                 Reverting to baselines and pausing — Resume to run the owed pass.",
+            );
+            self.save_validation_pos();
+            self.pause_internal("a final clean validation pass is owed".into());
+            return Step::Stop;
+        }
+        self.st.unattributed_crashes = 0;
+        self.st.val.stage = 0;
+        self.st.val.requeue.clear();
+        self.save_validation_pos();
+        self.st.flow = Flow::Idle;
+        self.info(
+            None,
+            format!("Tuner complete — {} cores confirmed", profile.len()),
+        );
+        self.st.completed = Some(profile);
+        Step::Stop
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Multi-core validation
+    // ----------------------------------------------------------------------------------
+
+    fn save_validation_pos(&mut self) {
+        let v = &self.st.val;
+        self.st.saved = SavedCursor {
+            stage: v.stage,
+            index: v.index,
+            half: v.half,
+            dirty: v.dirty,
+            requeue: v.requeue.clone(),
+        };
+    }
+
+    /// Two halves for stage 3: by CCD when there are several, else even/odd index.
+    fn split_into_halves(&self, cores: &[CoreId]) -> Vec<Vec<CoreId>> {
+        let mut groups: BTreeMap<u8, Vec<CoreId>> = BTreeMap::new();
+        for &c in cores {
+            groups
+                .entry(self.ccd_of.get(&c).copied().unwrap_or(0))
+                .or_default()
+                .push(c);
+        }
+        if groups.len() >= 2 {
+            let mid = groups.len() / 2;
+            let mut a = Vec::new();
+            let mut b = Vec::new();
+            for (i, (_, members)) in groups.into_iter().enumerate() {
+                if i < mid {
+                    a.extend(members)
+                } else {
+                    b.extend(members)
+                }
+            }
+            a.sort_unstable();
+            b.sort_unstable();
+            return vec![a, b];
+        }
+        let a = cores.iter().copied().step_by(2).collect();
+        let b = cores.iter().copied().skip(1).step_by(2).collect();
+        vec![a, b]
+    }
+
+    fn has_stage1_pass_at_current_best(&self, core: CoreId) -> bool {
+        self.st
+            .cores
+            .get(&core)
+            .and_then(|cs| {
+                cs.best_offset
+                    .map(|b| cs.evidence.stage1_passes.contains(&b))
+            })
+            .unwrap_or(false)
+    }
+
+    /// `_enter_auto_validation`: begin, or continue from the persisted cursor (`resume`).
+    fn enter_auto_validation(&mut self, resume: bool) {
+        self.st.flow = Flow::Validating;
+        let order: Vec<CoreId> = self.profile().keys().copied().collect();
+        self.st.val.halves = self
+            .split_into_halves(&order)
+            .into_iter()
+            .filter(|h| !h.is_empty())
+            .collect();
+        self.st.val.order = order;
+        self.st.val.thermal_aborts = 0;
+        self.st.val.in_requeue = false;
+        let saved = self.st.saved.clone();
+        if resume && saved.stage > 0 {
+            // Clamp below the soak (7) and the finalize sentinel (8): a resume re-runs
+            // synthetic stages, never lands straight in the soak.
+            let stage = saved.stage.min(6);
+            self.st.val.stage = stage;
+            self.st.val.index = saved.index.min(self.st.val.order.len());
+            self.st.val.half = saved.half.min(self.st.val.halves.len());
+            self.st.val.dirty = saved.dirty;
+            let mut requeue: Vec<CoreId> = Vec::new();
+            for c in saved.requeue {
+                if self.st.cores.contains_key(&c) && !requeue.contains(&c) {
+                    requeue.push(c);
+                }
+            }
+            if stage >= 2 {
+                for c in self.st.val.order.clone() {
+                    if !requeue.contains(&c) && !self.has_stage1_pass_at_current_best(c) {
+                        requeue.push(c);
+                    }
+                }
+            }
+            let owed = requeue.len();
+            self.st.val.requeue = requeue;
+            self.info(
+                None,
+                format!("Continuing validation at stage {stage} (position preserved; {owed} core(s) owe a solo re-test)"),
+            );
+            self.save_validation_pos();
+            self.st.cont = if owed > 0 {
+                Cont::Requeue
+            } else {
+                Cont::ValidationNext
+            };
+            return;
+        }
+        self.st.val.index = 0;
+        self.st.val.half = 0;
+        self.st.val.stage = 1;
+        self.st.val.dirty = false;
+        self.st.val.requeue.clear();
+        self.info(None, "Validation stage 1: per-core with all offsets live");
+        self.save_validation_pos();
+        self.st.cont = Cont::ValidationNext;
+    }
+
+    fn mark_under_stress(&mut self, cores: &[CoreId]) {
+        self.st.val.under_stress = cores.to_vec();
+        for c in cores {
+            if let Some(cs) = self.st.cores.get_mut(c) {
+                cs.in_test = true;
+            }
+        }
+    }
+
+    fn val_single(
+        &mut self,
+        stage: u8,
+        core: CoreId,
+        spectrum: bool,
+        secs: u32,
+        requeue: bool,
+    ) -> Step {
+        let offset = self.best_or_baseline(core);
+        let co = self.validation_co(Some(core), offset);
+        self.st.cursors.last_tested = Some(core);
+        self.mark_under_stress(&[core]);
+        let spec = self.st.cfg.base_spec();
+        let what = if requeue { "re-test" } else { "slot" };
+        let secs = if spectrum {
+            spectrum_total_secs(u64::from(secs))
+        } else {
+            u64::from(secs)
+        };
+        let label = format!(
+            "validation stage {stage} {what}: {core} at {offset}, all offsets live ({}{})",
+            spec_label(&spec),
+            if spectrum { ", spectrum" } else { "" }
+        );
+        let plan = Planned {
+            label,
+            co,
+            stressed: vec![core],
+            workload: Workload::Single { spec, spectrum },
+            secs,
+            freq_cap_mhz: None,
+        };
+        self.issue(
+            TestCtx::Validation {
+                stage,
+                core,
+                requeue,
+            },
+            plan,
+        )
+    }
+
+    fn val_multi(
+        &mut self,
+        stage: u8,
+        cores: Vec<CoreId>,
+        workload: Workload,
+        secs: u32,
+        what: &str,
+    ) -> Step {
+        let Some(&first) = cores.first() else {
+            // Nothing to stress (cannot happen with >1 profiled core): skip the step.
+            self.st.val.stage += 1;
+            self.save_validation_pos();
+            return Step::Continue;
+        };
+        let co = self.validation_co(None, 0);
+        self.st.cursors.last_tested = Some(first);
+        self.mark_under_stress(&cores);
+        let label = format!(
+            "validation stage {stage}: {what} on {} cores, all offsets live",
+            cores.len()
+        );
+        let ctx = if matches!(workload, Workload::Soak) {
+            TestCtx::Soak
+        } else {
+            TestCtx::Validation {
+                stage,
+                core: first,
+                requeue: false,
+            }
+        };
+        let plan = Planned {
+            label,
+            co,
+            stressed: cores,
+            workload,
+            secs: u64::from(secs),
+            freq_cap_mhz: None,
+        };
+        self.issue(ctx, plan)
+    }
+
+    /// `_run_validation_requeue`: solo re-tests owed after back-offs, then the stage reruns.
+    fn run_validation_requeue(&mut self) -> Step {
+        let Some(&core) = self.st.val.requeue.first() else {
+            self.st.val.in_requeue = false;
+            self.save_validation_pos();
+            self.st.cont = Cont::ValidationNext;
+            return Step::Continue;
+        };
+        self.st.val.in_requeue = true;
+        let stage = self.st.val.stage;
+        let owed = self.st.val.requeue.len();
+        let offset = self.best_or_baseline(core);
+        self.info(
+            Some(core),
+            format!("Validation re-test: {core} solo at {offset} ({owed} owed), then stage {stage} reruns"),
+        );
+        let secs = self.st.cfg.validate_duration_seconds;
+        self.val_single(stage, core, false, secs, true)
+    }
+
+    /// `_run_validation_next`: dispatch the current stage.
+    fn run_validation_next(&mut self) -> Step {
+        let cfg = &self.st.cfg;
+        let (transitions, spectrum, memory, soak) = (
+            cfg.validate_transitions,
+            cfg.validate_spectrum,
+            cfg.validate_memory,
+            cfg.validate_soak,
+        );
+        let validate_secs = cfg.validate_duration_seconds;
+        let spectrum_secs = cfg.spectrum_slot_seconds;
+        let soak_secs = cfg.soak_duration_seconds;
+        let spec = cfg.base_spec();
+        let n = self.st.val.order.len();
+        match self.st.val.stage {
+            0 => {
+                // Not validating (defensive: the continuation outlived its flow).
+                self.st.cont = Cont::SearchNext;
+                Step::Continue
+            }
+            1 => {
+                if self.st.val.index >= n {
+                    self.st.val.stage = 2;
+                    self.save_validation_pos();
+                    self.info(
+                        None,
+                        "Validation stage 1 passed — stage 2: all-core coverage",
+                    );
+                    return Step::Continue;
+                }
+                let core = self.st.val.order[self.st.val.index];
+                self.info(
+                    Some(core),
+                    format!(
+                        "Validation 1/{n}: {core} at offset {} (all offsets live)",
+                        self.best_or_baseline(core)
+                    ),
+                );
+                self.val_single(1, core, false, validate_secs, false)
+            }
+            2 => {
+                let cores = self.st.val.order.clone();
+                self.info(
+                    None,
+                    format!("Validation stage 2: stressing all {n} cores simultaneously"),
+                );
+                self.val_multi(
+                    2,
+                    cores,
+                    Workload::Parallel { spec },
+                    validate_secs,
+                    "all-core stress",
+                )
+            }
+            3 => {
+                let half_index = self.st.val.half;
+                let Some(half) = self.st.val.halves.get(half_index).cloned() else {
+                    self.st.val.stage = 4;
+                    self.save_validation_pos();
+                    self.info(None, "Validation stage 3 passed");
+                    return Step::Continue;
+                };
+                let label = if half_index == 0 { "A" } else { "B" };
+                let list: Vec<String> = half.iter().map(|c| c.0.to_string()).collect();
+                self.info(
+                    None,
+                    format!(
+                        "Validation stage 3{label}: cores [{}] loaded simultaneously, the other half idle at their offsets",
+                        list.join(", ")
+                    ),
+                );
+                self.val_multi(
+                    3,
+                    half,
+                    Workload::Parallel { spec },
+                    validate_secs,
+                    "half-core stress",
+                )
+            }
+            4 => {
+                if !transitions {
+                    self.st.val.stage = 5;
+                    self.save_validation_pos();
+                    return Step::Continue;
+                }
+                let cores = self.st.val.order.clone();
+                self.info(
+                    None,
+                    format!("Validation stage 4: rapid load/idle transitions on {n} cores"),
+                );
+                self.val_multi(
+                    4,
+                    cores,
+                    Workload::Transitions { spec },
+                    validate_secs,
+                    "rapid transitions",
+                )
+            }
+            5 => {
+                if !spectrum {
+                    self.st.val.stage = 6;
+                    self.save_validation_pos();
+                    return Step::Continue;
+                }
+                if self.st.val.index >= n {
+                    self.st.val.stage = 6;
+                    self.st.val.index = 0;
+                    self.save_validation_pos();
+                    self.info(None, "Validation stage 5 passed");
+                    return Step::Continue;
+                }
+                let core = self.st.val.order[self.st.val.index];
+                self.info(
+                    Some(core),
+                    format!(
+                        "Validation 5/{n}: {core} spectrum at {} (bursts + transitions + idle, all offsets live)",
+                        self.best_or_baseline(core)
+                    ),
+                );
+                self.val_single(5, core, true, spectrum_secs, false)
+            }
+            6 => {
+                if !memory {
+                    self.st.val.stage = 7;
+                    self.save_validation_pos();
+                    return Step::Continue;
+                }
+                let cores = self.st.val.order.clone();
+                self.info(
+                    None,
+                    format!(
+                        "Validation stage 6: memory-load stress on all {n} cores simultaneously"
+                    ),
+                );
+                self.val_multi(
+                    6,
+                    cores,
+                    Workload::Memory { mb_per_core: None },
+                    validate_secs,
+                    "memory-load stress",
+                )
+            }
+            7 => {
+                if !soak || self.st.val.dirty {
+                    // A dirty pass skips the soak; the final clean pass earns it.
+                    self.st.val.stage = 8;
+                    self.save_validation_pos();
+                    return Step::Continue;
+                }
+                let cores = self.st.val.order.clone();
+                self.info(
+                    None,
+                    format!(
+                        "Validation stage 7: real-world soak — watching the kernel error stream for {soak_secs}s with no synthetic load"
+                    ),
+                );
+                self.val_multi(7, cores, Workload::Soak, soak_secs, "soak")
+            }
+            _ => {
+                if self.st.val.dirty {
+                    self.info(
+                        None,
+                        "All stages passed, but cores were backed off along the way — running one final clean \
+                         validation pass to prove the finished profile.",
+                    );
+                    let v = &mut self.st.val;
+                    v.dirty = false;
+                    v.stage = 1;
+                    v.index = 0;
+                    v.half = 0;
+                    v.requeue.clear();
+                    self.save_validation_pos();
+                    return Step::Continue;
+                }
+                self.info(None, "All validation stages passed in one clean pass");
+                self.st.val.index = 0;
+                self.st.val.half = 0;
+                let profile = self.profile();
+                self.finalize_session(profile)
+            }
+        }
+    }
+
+    /// `_skip_memory_stage`: a memory stage that cannot run is never a silicon verdict.
+    fn skip_memory_stage(&mut self, reason: &str) {
+        self.warn(
+            None,
+            format!("Validation stage 6 (memory load) skipped: {reason}. Not a stability verdict."),
+        );
+        self.st.val.stage = 7;
+        self.save_validation_pos();
+        self.st.cont = Cont::ValidationNext;
+    }
+
+    /// `_find_most_aggressive_core`: deepest best offset that can still give.
+    fn find_most_aggressive_core(&self) -> Option<CoreId> {
+        let mut best: Option<(CoOffset, CoreId)> = None;
+        for cs in self.st.cores.values() {
+            if let Some(b) = cs.best_offset
+                && b != cs.baseline_offset
+                && best.is_none_or(|(abs, _)| b.abs() > abs)
+            {
+                best = Some((b.abs(), cs.core));
+            }
+        }
+        best.map(|(_, c)| c)
+    }
+
+    fn backoff_core(&mut self, core: CoreId) -> bool {
+        let Some((ok, old, new)) = self.with_core(core, |rules, cs| {
+            let old = cs.best_offset;
+            let ok = rules.backoff_core(cs);
+            (ok, old, cs.best_offset)
+        }) else {
+            return false;
+        };
+        if ok {
+            self.info(
+                Some(core),
+                format!(
+                    "Backed off {core}: offset {} (was {})",
+                    fmt_opt(new),
+                    fmt_opt(old)
+                ),
+            );
+        }
+        ok
+    }
+
+    /// `_on_validation_test_finished`.
+    fn on_validation_test_finished(&mut self, core: CoreId, passed: bool) {
+        if self.st.val.in_requeue {
+            if passed {
+                self.st.val.thermal_aborts = 0;
+                self.st.val.requeue.retain(|&c| c != core);
+                self.save_validation_pos();
+                self.st.cont = Cont::Requeue;
+                return;
+            }
+            self.st.val.dirty = true;
+            if !self.backoff_core(core) {
+                self.finalize_exhausted();
+                return;
+            }
+            self.save_validation_pos();
+            self.info(
+                Some(core),
+                format!("Validation re-test: {core} failed again — backed off one more step, retrying its solo slot"),
+            );
+            self.st.cont = Cont::Requeue;
+            return;
+        }
+        let stage = self.st.val.stage;
+        if passed {
+            self.st.val.thermal_aborts = 0;
+            let v = &mut self.st.val;
+            match stage {
+                1 | 5 => v.index += 1,
+                2 => {
+                    v.stage = 3;
+                    v.half = 0;
+                }
+                3 => v.half += 1,
+                4 => {
+                    v.stage = 5;
+                    v.index = 0;
+                }
+                6 => v.stage = 7,
+                _ => {}
+            }
+            if stage == 2 {
+                self.info(
+                    None,
+                    "Validation stage 2 passed — stage 3: alternating half-core load",
+                );
+            }
+            self.save_validation_pos();
+            self.st.cont = Cont::ValidationNext;
+            return;
+        }
+        // Back off the FAILING core; stage 4's batch verdict falls back to the deepest.
+        let target = match stage {
+            4 => self.find_most_aggressive_core(),
+            _ => Some(core),
+        };
+        let Some(target) = target.filter(|&t| self.backoff_core(t)) else {
+            self.finalize_exhausted();
+            return;
+        };
+        self.st.val.dirty = true;
+        if stage == 1 || stage == 5 {
+            self.info(
+                Some(target),
+                format!("Validation stage {stage}: {target} backed off — retrying its slot (position kept)"),
+            );
+            self.save_validation_pos();
+            self.st.cont = Cont::ValidationNext;
+            return;
+        }
+        self.st.val.requeue = vec![target];
+        self.info(
+            Some(target),
+            format!("Validation stage {stage} failed — {target} backed off; solo re-test, then stage {stage} reruns"),
+        );
+        self.save_validation_pos();
+        self.st.cont = Cont::Requeue;
+    }
+
+    /// `_finalize_exhausted`: validation failed with nothing left to give — fail closed.
+    fn finalize_exhausted(&mut self) {
+        self.error(
+            None,
+            "Validation failed and no core can be backed off further — the profile cannot be proven. \
+             Reverting all cores to baseline and pausing: failures reached baseline values, so either the \
+             baseline itself is unstable or something else on this machine interfered. Investigate, then \
+             Resume to retry validation.",
+        );
+        self.save_validation_pos();
+        self.pause_internal("validation failed with nothing left to back off".into());
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Crash hunt
+    // ----------------------------------------------------------------------------------
+
+    /// Higher = more suspect: prior kernel-error rows, crash history, deepest undervolt.
+    fn hunt_suspicion_key(&self, core: CoreId) -> (u32, u32, i64) {
+        let Some(cs) = self.st.cores.get(&core) else {
+            return (0, 0, i64::MIN);
+        };
+        let aggressiveness = i64::from(self.st.cfg.direction) * i64::from(cs.best_or_baseline());
+        (cs.evidence.mce_rows, cs.crash_count, aggressiveness)
+    }
+
+    /// `_start_hunt`: each core alone at its tuned value, every other core at stock.
+    fn start_hunt(&mut self) {
+        let mut order: Vec<CoreId> = self.st.cores.keys().copied().collect();
+        // Stable: equal suspicion keeps ascending core order (upstream sort(reverse=True)).
+        order.sort_by_key(|&c| std::cmp::Reverse(self.hunt_suspicion_key(c)));
+        let list: Vec<String> = order.iter().map(|c| c.0.to_string()).collect();
+        self.st.hunt_queue = order;
+        self.st.hunting = true;
+        self.st.val.stage = 0;
+        self.st.val.in_requeue = false;
+        self.st.val.thermal_aborts = 0;
+        self.st.flow = Flow::Hunting;
+        self.st.cont = Cont::HuntSlot;
+        self.info(
+            None,
+            format!(
+                "Crash hunt: isolated per-core slots ({}s stress + transitions + idle each), most suspect first: [{}]",
+                self.st.cfg.hunt_slot_seconds,
+                list.join(", ")
+            ),
+        );
+    }
+
+    fn run_next_hunt_slot(&mut self) -> Step {
+        if self.st.hunt_queue.is_empty() {
+            return self.end_hunt_fruitless();
+        }
+        let core = self.st.hunt_queue.remove(0);
+        let Some(target) = self.st.cores.get(&core).map(CoreState::best_or_baseline) else {
+            return Step::Continue;
+        };
+        self.st.hunting_core = Some(core);
+        self.with_core(core, |_, cs| {
+            cs.current_offset = target;
+            cs.in_test = true;
+        });
+        self.st.cursors.last_tested = Some(core);
+        self.info(
+            Some(core),
+            format!("Hunt slot: {core} at {target}, all other cores at stock"),
+        );
+        let co: BTreeMap<CoreId, CoOffset> = self
+            .st
+            .cores
+            .keys()
+            .map(|&c| (c, if c == core { target } else { 0 }))
+            .collect();
+        let spec = self.st.cfg.base_spec();
+        let secs = spectrum_total_secs(u64::from(self.st.cfg.hunt_slot_seconds));
+        let label = format!(
+            "crash hunt: {core} at {target}, others at stock ({}, spectrum)",
+            spec_label(&spec)
+        );
+        let plan = Planned {
+            label,
+            co,
+            stressed: vec![core],
+            workload: Workload::Single {
+                spec,
+                spectrum: true,
+            },
+            secs,
+            freq_cap_mhz: None,
+        };
+        self.issue(TestCtx::Hunt { core }, plan)
+    }
+
+    /// `_end_hunt_fruitless`: every slot passed — the crash stays honestly unattributed.
+    fn end_hunt_fruitless(&mut self) -> Step {
+        self.st.hunting = false;
+        self.st.hunting_core = None;
+        self.st.unattributed_crashes += 1;
+        let n = self.st.unattributed_crashes;
+        if n >= self.st.cfg.max_unattributed_crash_hunts {
+            self.warn(
+                None,
+                format!(
+                    "Crash hunt found no culprit ({n} unattributed crash(es) in a row). Pausing for your call \
+                     instead of guessing: check the kernel journal around the freeze, consider PSU/memory/thermals, \
+                     or lower max_offset, then Resume."
+                ),
+            );
+            self.pause_internal(format!(
+                "crash hunt found no culprit ({n} unattributed crashes in a row)"
+            ));
+            return Step::Stop;
+        }
+        self.info(
+            None,
+            "Crash hunt found no culprit — resuming validation; another unattributed crash will pause for your decision.",
+        );
+        self.enter_auto_validation(true);
+        Step::Continue
+    }
+
+    fn on_hunt_slot_finished(
+        &mut self,
+        core: CoreId,
+        passed: bool,
+        crash_grade: bool,
+        resident: CoOffset,
+        foreign: &BTreeMap<CoreId, Foreign>,
+        co: &BTreeMap<CoreId, CoOffset>,
+    ) {
+        self.st.hunting_core = None;
+        if !foreign.is_empty() {
+            // Other cores are at stock during a hunt: evidence logic handles them.
+            self.apply_foreign_evidence(foreign, co);
+        }
+        if passed {
+            self.st.cont = Cont::HuntSlot;
+            return;
+        }
+        self.warn(
+            Some(core),
+            format!("Crash hunt: {core} FAILED in isolation at {resident} — culprit found."),
+        );
+        self.with_core(core, |rules, cs| {
+            cs.current_offset = resident;
+            if crash_grade {
+                rules.apply_crash_penalty(cs, None, true);
+            } else {
+                rules.apply_crash_penalty(cs, Some(1), false);
+            }
+        });
+        self.st.unattributed_crashes = 0;
+        self.st.hunting = false;
+        self.st.flow = Flow::Running;
+        self.st.cont = Cont::SearchNext;
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Evidence
+    // ----------------------------------------------------------------------------------
+
+    fn core_of_event(&self, e: &MceEvent) -> Option<CoreId> {
+        e.core
+            .or_else(|| e.cpu.and_then(|cpu| self.topo.core_of_cpu(cpu)))
+    }
+
+    /// `_apply_mce_evidence`: corrected = one-step backoff, re-earn; uncorrected = full
+    /// crash penalty; at stock nothing moves (not a CO problem).
+    fn apply_mce_evidence(
+        &mut self,
+        core: CoreId,
+        resident: CoOffset,
+        corrected: bool,
+        detail: &str,
+    ) {
+        if !self.st.cores.contains_key(&core) {
+            return;
+        }
+        self.with_core(core, |_, cs| cs.evidence.mce_rows += 1);
+        if resident == 0 {
+            self.error(
+                Some(core),
+                format!(
+                    "{core}: hardware error at STOCK settings (CO=0) — not a Curve Optimizer problem. Check \
+                     cooling, memory, or BIOS. ({detail})"
+                ),
+            );
+            return;
+        }
+        let now = self
+            .with_core(core, |rules, cs| {
+                cs.current_offset = resident;
+                if corrected {
+                    rules.apply_crash_penalty(cs, Some(1), false);
+                } else {
+                    rules.apply_crash_penalty(cs, None, true);
+                }
+                cs.current_offset
+            })
+            .unwrap_or(resident);
+        if corrected {
+            self.warn(
+                Some(core),
+                format!(
+                    "{core}: corrected hardware error at offset {resident} — backed off one step to {now}; the \
+                     core must re-earn confirmation. ({detail})"
+                ),
+            );
+        } else {
+            self.error(
+                Some(core),
+                format!("{core}: UNCORRECTED hardware error at offset {resident} — crash-grade penalty applied, now {now}. ({detail})"),
+            );
+        }
+    }
+
+    fn apply_foreign_evidence(
+        &mut self,
+        foreign: &BTreeMap<CoreId, Foreign>,
+        co: &BTreeMap<CoreId, CoOffset>,
+    ) {
+        for (&core, info) in foreign {
+            let Some(current) = self.st.cores.get(&core).map(|cs| cs.current_offset) else {
+                continue;
+            };
+            let resident = co.get(&core).copied().unwrap_or(current);
+            let detail = info
+                .messages
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "kernel MCE".into());
+            self.apply_mce_evidence(core, resident, info.corrected, &detail);
+        }
+    }
+
+    /// Record a real test row's evidence for one core (upstream's test-log insert).
+    fn log_evidence(
+        &mut self,
+        core: CoreId,
+        offset: CoOffset,
+        passed: bool,
+        mce: bool,
+        stage1: bool,
+    ) {
+        self.with_core(core, |rules, cs| {
+            let ev = &mut cs.evidence;
+            if passed {
+                ev.fail_streak = 0;
+                if ev
+                    .best_pass
+                    .is_none_or(|b| rules.is_more_aggressive(offset, b))
+                {
+                    ev.best_pass = Some(offset);
+                }
+                if stage1 {
+                    ev.stage1_passes.insert(offset);
+                }
+            } else {
+                ev.fail_streak += 1;
+                if mce {
+                    ev.mce_rows += 1;
+                }
+            }
+        });
+    }
+
+    /// `_rollback_core_to_evidence`: most aggressive PROVEN pass, else baseline; re-confirm.
+    fn rollback_core_to_evidence(&mut self, core: CoreId) -> CoOffset {
+        self.with_core(core, |_, cs| {
+            let rollback = cs.evidence.best_pass.unwrap_or(cs.baseline_offset);
+            cs.current_offset = rollback;
+            cs.best_offset = Some(rollback);
+            cs.phase = Phase::Confirming;
+            cs.confirm_attempts = 0;
+            cs.curve_point = 0;
+            cs.backoff_mode = false;
+            cs.consecutive_backoff_fails = 0;
+            cs.backoff_fail_bound = None;
+            cs.backoff_pass_bound = None;
+            rollback
+        })
+        .unwrap_or(0)
+    }
+
+    /// `_apparatus_suspect`: an implausible fail streak means the apparatus lies.
+    fn apparatus_suspect(&mut self, core: CoreId) -> bool {
+        let threshold = self.st.cfg.apparatus_failure_streak;
+        let streak = self
+            .st
+            .cores
+            .get(&core)
+            .map_or(0, |cs| cs.evidence.fail_streak);
+        if threshold == 0 || streak < threshold {
+            return false;
+        }
+        let rollback = self.rollback_core_to_evidence(core);
+        self.error(
+            Some(core),
+            format!(
+                "APPARATUS SUSPECT: {core} failed {streak} consecutive tests while every step ADDED voltage — \
+                 implausible for healthy tooling. Rolled back to the most aggressive proven pass ({rollback}); \
+                 backoff bounds cleared; the core must re-confirm. Check the stress backend and log, fix the \
+                 cause, then Resume."
+            ),
+        );
+        self.pause_internal(format!(
+            "apparatus suspect on {core}: {streak} consecutive failures"
+        ));
+        true
+    }
+
+    /// `_reconcile_confirmed_evidence`: a terminal claim needs a pass at least as aggressive.
+    fn reconcile_confirmed_evidence(&mut self) {
+        let ids: Vec<CoreId> = self.st.cores.keys().copied().collect();
+        for core in ids {
+            let Some(cs) = self.st.cores.get(&core) else {
+                continue;
+            };
+            if !cs.phase.is_terminal() {
+                continue;
+            }
+            let Some(best) = cs.best_offset else { continue };
+            if best == cs.baseline_offset {
+                continue;
+            }
+            if cs
+                .evidence
+                .best_pass
+                .is_some_and(|proof| !self.rules().is_more_aggressive(best, proof))
+            {
+                continue;
+            }
+            let claimed = cs.phase;
+            let rollback = self.rollback_core_to_evidence(core);
+            self.warn(
+                Some(core),
+                format!(
+                    "EVIDENCE MISMATCH: {core} claimed {} at best={best} with no logged pass to back it — demoted \
+                     to re-confirm at {rollback}.",
+                    claimed.as_str()
+                ),
+            );
+        }
+    }
+
+    // ----------------------------------------------------------------------------------
+    // record(): verdict routing (upstream `_on_test_finished`)
+    // ----------------------------------------------------------------------------------
+
+    /// Feed the report of the outstanding Run request (`report.test_id` must match).
+    pub fn record(&mut self, report: &TestReport) -> Vec<Narrative> {
+        match self.st.outstanding.take() {
+            None => {
+                self.warn(
+                    None,
+                    format!(
+                        "Report for test {} ignored: no test is outstanding",
+                        report.test_id
+                    ),
+                );
+            }
+            Some(out) if out.req.id != report.test_id => {
+                let expected = out.req.id;
+                self.st.outstanding = Some(out);
+                self.warn(
+                    None,
+                    format!(
+                        "Report for test {} ignored: test {expected} is outstanding",
+                        report.test_id
+                    ),
+                );
+            }
+            Some(out) => self.on_test_finished(out, report),
+        }
+        self.take_narrative()
+    }
+
+    /// The reported core and its outcome. A failure on any stressed core outranks a pass
+    /// (upstream `_pick_report`).
+    fn classify(&self, req: &TestRequest, ctx: &TestCtx, report: &TestReport) -> (CoreId, Outcome) {
+        let primary = match ctx {
+            TestCtx::Search { core }
+            | TestCtx::Hunt { core }
+            | TestCtx::Validation { core, .. } => *core,
+            TestCtx::Soak | TestCtx::Preflight { .. } => {
+                req.stressed.first().copied().unwrap_or(CoreId(0))
+            }
+        };
+        let first_lane_fail = report.per_core.iter().find_map(|(c, v)| match v {
+            Verdict::Fail { class, message, .. } if req.stressed.contains(c) => Some((
+                *c,
+                Outcome::Fail {
+                    class: class.clone(),
+                    message: message.clone(),
+                },
+            )),
+            Verdict::Fail { .. }
+            | Verdict::Pass
+            | Verdict::Thermal { .. }
+            | Verdict::Startup { .. }
+            | Verdict::Apparatus { .. }
+            | Verdict::Cancelled => None,
+        });
+        match &report.verdict {
+            Verdict::Pass => first_lane_fail.unwrap_or((primary, Outcome::Pass)),
+            Verdict::Fail {
+                core,
+                class,
+                message,
+            } => {
+                let named = if req.stressed.contains(core) {
+                    *core
+                } else {
+                    primary
+                };
+                (
+                    named,
+                    Outcome::Fail {
+                        class: class.clone(),
+                        message: message.clone(),
+                    },
+                )
+            }
+            Verdict::Thermal { max_c } => (primary, Outcome::Thermal { max_c: *max_c }),
+            Verdict::Startup { message } => (primary, Outcome::Startup(message.clone())),
+            Verdict::Apparatus { message } => (primary, Outcome::Apparatus(message.clone())),
+            Verdict::Cancelled => (primary, Outcome::Cancelled),
+        }
+    }
+
+    /// Kernel events that named cores other than the tested ones, grouped by core; plus
+    /// whether a machine check named no core at all (taints the whole resident set).
+    fn foreign_evidence(
+        &self,
+        req: &TestRequest,
+        soak: bool,
+        report: &TestReport,
+    ) -> (BTreeMap<CoreId, Foreign>, bool) {
+        let mut out: BTreeMap<CoreId, Foreign> = BTreeMap::new();
+        let mut add = |core: CoreId, corrected: bool, message: &str| {
+            let e = out.entry(core).or_insert_with(|| Foreign {
+                corrected: true,
+                messages: Vec::new(),
+            });
+            e.corrected &= corrected;
+            e.messages.push(message.to_string());
+        };
+        for e in &report.foreign_mce {
+            let Some(core) = self.core_of_event(e) else {
+                continue;
+            };
+            if (!soak && req.stressed.contains(&core)) || !self.st.cores.contains_key(&core) {
+                continue;
+            }
+            add(core, e.corrected, &e.message);
+        }
+        if soak {
+            // A soak stresses nothing: an MCE verdict naming a core is evidence about it.
+            let verdicts = std::iter::once((None, &report.verdict))
+                .chain(report.per_core.iter().map(|(c, v)| (Some(*c), v)));
+            for (_, v) in verdicts {
+                if let Verdict::Fail {
+                    core,
+                    class: FailClass::Mce { corrected },
+                    message,
+                } = v
+                    && self.st.cores.contains_key(core)
+                {
+                    add(*core, *corrected, message);
+                }
+            }
+        }
+        for f in out.values_mut() {
+            f.messages.dedup();
+        }
+        (out, report.unattributed_mce)
+    }
+
+    fn on_test_finished(&mut self, out: Outstanding, report: &TestReport) {
+        let Outstanding { req, ctx } = out;
+        for c in &req.stressed {
+            if let Some(cs) = self.st.cores.get_mut(c) {
+                cs.in_test = false;
+            }
+        }
+        for c in std::mem::take(&mut self.st.val.under_stress) {
+            if let Some(cs) = self.st.cores.get_mut(&c) {
+                cs.in_test = false;
+            }
+        }
+        let soaking = ctx == TestCtx::Soak;
+        let preflight = matches!(ctx, TestCtx::Preflight { .. });
+        let (core, mut outcome) = self.classify(&req, &ctx, report);
+        let (foreign, unattributed_mce) = self.foreign_evidence(&req, soaking, report);
+        // Upstream's soak reports any kernel event as an MCE failure: an unattributable one
+        // is the soak's unattributed-incident path, not an apparatus retry. At stock settings
+        // (preflight) a machine check is exactly what the check looks for.
+        if (soaking || preflight)
+            && unattributed_mce
+            && let Outcome::Apparatus(message) = &outcome
+        {
+            outcome = Outcome::Fail {
+                class: FailClass::Mce { corrected: false },
+                message: message.clone(),
+            };
+        }
+
+        // Owner/shutdown cancellation: no verdict, nothing proven; the step is re-planned.
+        if let Outcome::Cancelled = outcome {
+            if let TestCtx::Hunt { core } = ctx {
+                self.st.hunt_queue.insert(0, core);
+                self.st.hunting_core = None;
+            }
+            self.info(
+                Some(core),
+                format!(
+                    "Test {} cancelled — no verdict; the step will be re-run",
+                    req.id
+                ),
+            );
+            return;
+        }
+
+        // Startup/environment fault: nothing ran, so it proves nothing about the resident
+        // offsets; handled before the journal is marked survived.
+        if let Outcome::Startup(msg) = &outcome {
+            if let TestCtx::Validation {
+                stage: 6,
+                requeue: false,
+                ..
+            } = ctx
+            {
+                self.skip_memory_stage(&format!("the memory stress could not run ({msg})"));
+                return;
+            }
+            self.error(
+                Some(core),
+                format!("{core}: test could not run — {msg}. Pausing (environment issue, not a stability verdict)."),
+            );
+            self.pause_internal(format!("test could not run: {msg}"));
+            return;
+        }
+
+        // The box survived the test: every resident value is proven not-a-hard-crash, except
+        // cores the kernel just named; an MCE naming no core taints the whole set.
+        if unattributed_mce {
+            self.warn(
+                None,
+                "Machine check without core attribution observed during the test — resident offsets stay \
+                 unproven for this run.",
+            );
+        } else {
+            for (&c, &v) in &req.co {
+                if foreign.contains_key(&c) || !self.st.cores.contains_key(&c) {
+                    continue;
+                }
+                let prev = self.st.co_survived.get(&c).copied().unwrap_or(0);
+                if self.rules().is_more_aggressive(v, prev) {
+                    self.st.co_survived.insert(c, v);
+                }
+            }
+        }
+        self.st.resume_crash_streak = 0;
+
+        match &outcome {
+            Outcome::Thermal { max_c } => {
+                self.on_thermal(core, *max_c, report.elapsed.as_secs_f64());
+                return;
+            }
+            Outcome::Apparatus(msg) => {
+                self.handle_apparatus_fault(core, msg, &foreign, &req.co);
+                return;
+            }
+            Outcome::Pass | Outcome::Fail { .. } | Outcome::Startup(_) | Outcome::Cancelled => {}
+        }
+
+        self.with_core(core, |_, cs| cs.thermal_aborts = 0);
+        self.st.apparatus_fault_streak = 0;
+
+        let (mut passed, mut class, mut message) = match outcome {
+            Outcome::Fail { class, message } => (false, Some(class), message),
+            Outcome::Pass
+            | Outcome::Thermal { .. }
+            | Outcome::Startup(_)
+            | Outcome::Apparatus(_)
+            | Outcome::Cancelled => (true, None, String::new()),
+        };
+        // Clock stretch: a "pass" with the core stretching badly is a failure.
+        let threshold = self.st.cfg.stretch_threshold_pct;
+        if passed
+            && threshold > 0.0
+            && let Some(pct) = report.clock_stretch_pct
+            && f64::from(pct) > threshold
+        {
+            passed = false;
+            class = Some(FailClass::ClockStretch { pct });
+            message = format!("clock stretch {pct:.1}% > {threshold:.1}% threshold");
+        }
+
+        if let TestCtx::Preflight { step } = ctx {
+            self.on_preflight_finished(
+                step,
+                core,
+                passed && !unattributed_mce,
+                &message,
+                unattributed_mce,
+            );
+            return;
+        }
+
+        let resident = req
+            .co
+            .get(&core)
+            .copied()
+            .unwrap_or_else(|| self.st.cores.get(&core).map_or(0, |cs| cs.current_offset));
+        let stage = match ctx {
+            TestCtx::Validation { stage, .. } => stage,
+            TestCtx::Soak => 7,
+            TestCtx::Preflight { .. } | TestCtx::Search { .. } | TestCtx::Hunt { .. } => 0,
+        };
+        if !soaking {
+            let mce = matches!(class, Some(FailClass::Mce { .. }));
+            self.log_evidence(core, resident, passed, mce, stage == 1);
+            if matches!(stage, 2 | 3 | 6) {
+                // Every other lane's stability verdict is evidence too.
+                for (&lane, v) in &report.per_core {
+                    if lane == core || !req.stressed.contains(&lane) {
+                        continue;
+                    }
+                    let offset = req
+                        .co
+                        .get(&lane)
+                        .copied()
+                        .unwrap_or_else(|| self.best_or_baseline(lane));
+                    match v {
+                        Verdict::Pass => self.log_evidence(lane, offset, true, false, false),
+                        Verdict::Fail { class, .. } => {
+                            self.log_evidence(
+                                lane,
+                                offset,
+                                false,
+                                matches!(class, FailClass::Mce { .. }),
+                                false,
+                            );
+                        }
+                        Verdict::Thermal { .. }
+                        | Verdict::Startup { .. }
+                        | Verdict::Apparatus { .. }
+                        | Verdict::Cancelled => {}
+                    }
+                }
+            }
+        }
+        let status = if passed { "PASS" } else { "FAIL" };
+        let stretch = report
+            .clock_stretch_pct
+            .filter(|p| *p > 0.0)
+            .map(|p| format!(" stretch:{p:.1}%"))
+            .unwrap_or_default();
+        let detail = if message.is_empty() {
+            String::new()
+        } else {
+            format!(" ({message})")
+        };
+        if !soaking {
+            self.say(
+                if passed { Level::Info } else { Level::Warn },
+                Some(core),
+                format!("{core} offset {resident}: {status}{stretch}{detail}"),
+            );
+        }
+        if passed {
+            self.st.consecutive_start_failures = 0;
+        }
+
+        // Apparatus breaker: search flow only.
+        if !passed && self.st.val.stage == 0 && !self.st.hunting && self.apparatus_suspect(core) {
+            return;
+        }
+
+        if let TestCtx::Hunt { .. } = ctx {
+            let crash_grade = matches!(class, Some(FailClass::Crashed { .. }));
+            self.on_hunt_slot_finished(core, passed, crash_grade, resident, &foreign, &req.co);
+            return;
+        }
+
+        if soaking {
+            self.on_soak_finished(passed, &foreign, &req.co, &message);
+            return;
+        }
+
+        // Hardware evidence about OTHER cores outranks the normal flow.
+        if !foreign.is_empty() {
+            self.apply_foreign_evidence(&foreign, &req.co);
+            if self.st.val.stage > 0 {
+                self.leave_validation_for_evidence();
+                return;
+            }
+        }
+
+        if self.st.val.stage > 0 {
+            self.on_validation_test_finished(core, passed);
+            return;
+        }
+
+        // A curve tier passes only when every point passed; a failing point fails the tier.
+        let more_points = self.st.cores.get(&core).is_some_and(|cs| {
+            self.tier_of(cs).is_some_and(|t| {
+                t.profile == TierProfile::Curve && cs.curve_point + 1 < t.points_pct.len()
+            })
+        });
+        if passed && more_points {
+            self.with_core(core, |_, cs| cs.curve_point += 1);
+            self.st.cont = Cont::SearchNext;
+            return;
+        }
+
+        let elapsed = report.elapsed.as_secs_f64();
+        let start_failure = self
+            .with_core(core, |rules, cs| {
+                Rules::accumulate_test_time(cs, elapsed);
+                if rules.check_time_budget(cs) {
+                    return Err(cs.current_offset);
+                }
+                Ok(rules.advance(cs, passed))
+            })
+            .unwrap_or(Ok(false));
+        match start_failure {
+            Err(settled) => self.warn(
+                Some(core),
+                format!(
+                    "{core}: time budget exceeded (> {}s) — settled at {settled}",
+                    self.st.cfg.max_core_time_seconds
+                ),
+            ),
+            Ok(true) => self.st.consecutive_start_failures += 1,
+            Ok(false) => {}
+        }
+        self.st.cont = Cont::SearchNext;
+    }
+
+    /// A preflight step's verdict. A failure is the system's, not any core's offset: nobody
+    /// is penalized and the session pauses until the owner fixes it.
+    fn on_preflight_finished(
+        &mut self,
+        step: u8,
+        core: CoreId,
+        passed: bool,
+        message: &str,
+        unattributed: bool,
+    ) {
+        let what = if step == 0 {
+            "memory stress"
+        } else {
+            "all-core CPU stress"
+        };
+        if !passed {
+            let detail = if unattributed {
+                format!("{what}: a machine check naming no core")
+            } else if message.is_empty() {
+                format!("{core}, {what}")
+            } else {
+                format!("{core}, {what}: {message}")
+            };
+            self.fail_preflight(&detail);
+            return;
+        }
+        self.st.val.thermal_aborts = 0;
+        if step == 0 {
+            self.st.preflight_step = Some(1);
+            self.info(None, "Preflight 1/2 passed: memory stable at stock CO");
+        } else {
+            self.st.preflight_step = None;
+            self.st.flow = Flow::Running;
+            self.st.cont = Cont::SearchNext;
+            self.info(
+                None,
+                "Preflight passed: the system is stable at stock CO — starting the search",
+            );
+        }
+    }
+
+    /// Pause on an unstable-at-stock system; the whole check is owed again on resume.
+    fn fail_preflight(&mut self, detail: &str) {
+        self.st.preflight_step = Some(0);
+        self.st.val.thermal_aborts = 0;
+        self.st.flow = Flow::Preflight;
+        self.st.cont = Cont::Preflight;
+        let reason = format!(
+            "{UNSTABLE_AT_STOCK} ({detail}): fix RAM/EXPO or other overclocks first; resume re-runs the check"
+        );
+        self.error(None, reason.clone());
+        self.st.paused = Some(reason);
+    }
+
+    fn leave_validation_for_evidence(&mut self) {
+        self.warn(
+            None,
+            "Leaving validation: kernel evidence named other core(s); they must re-earn confirmation, then \
+             validation restarts.",
+        );
+        self.st.val.stage = 0;
+        self.st.val.in_requeue = false;
+        self.st.flow = Flow::Running;
+        self.st.cont = Cont::SearchNext;
+    }
+
+    fn on_soak_finished(
+        &mut self,
+        passed: bool,
+        foreign: &BTreeMap<CoreId, Foreign>,
+        co: &BTreeMap<CoreId, CoOffset>,
+        message: &str,
+    ) {
+        if !foreign.is_empty() {
+            self.apply_foreign_evidence(foreign, co);
+            self.st.val.dirty = true;
+            self.save_validation_pos();
+            self.warn(
+                None,
+                "Soak found hardware evidence — leaving validation; the named core(s) re-earn confirmation first.",
+            );
+            // Upstream leaves `_validation_stage` at 7 here, which routes the next search
+            // result into the validation flow; the stage is cleared like the other
+            // evidence exit (the persisted cursor stays at 7).
+            self.st.val.stage = 0;
+            self.st.flow = Flow::Running;
+            self.st.cont = Cont::SearchNext;
+            return;
+        }
+        if passed {
+            self.info(None, "Real-world soak passed — no kernel events");
+            self.st.val.stage = 8;
+            self.save_validation_pos();
+            self.st.cont = Cont::ValidationNext;
+            return;
+        }
+        self.st.val.dirty = true;
+        self.st.unattributed_crashes += 1;
+        let n = self.st.unattributed_crashes;
+        self.save_validation_pos();
+        if n >= self.st.cfg.max_unattributed_crash_hunts {
+            self.warn(
+                None,
+                format!(
+                    "Soak saw an unattributed kernel event with no core named ({n} in a row): {message}. Pausing \
+                     for your call: check the kernel journal around the event, PSU/memory/thermals, or lower \
+                     max_offset, then Resume."
+                ),
+            );
+            self.pause_internal(format!(
+                "soak saw an unattributed kernel event ({n} in a row)"
+            ));
+            return;
+        }
+        self.warn(
+            None,
+            "Soak saw an unattributed kernel event — not a clean pass; re-proving the profile with a fresh validation pass.",
+        );
+        self.st.cont = Cont::ValidationNext;
+    }
+
+    fn set_wait(&mut self, reason: String) {
+        let duration = secs_f64(self.st.cfg.thermal_cooldown_seconds);
+        if !duration.is_zero() {
+            self.st.wait = Some(PendingWait { duration, reason });
+        }
+    }
+
+    /// Thermal stop: never a stability verdict. Cool down, retry the same step, bounded.
+    fn on_thermal(&mut self, core: CoreId, max_c: f32, elapsed: f64) {
+        let max_retries = self.st.cfg.max_thermal_retries;
+        if self.st.flow == Flow::Preflight {
+            self.st.val.thermal_aborts += 1;
+            let n = self.st.val.thermal_aborts;
+            if n > max_retries {
+                self.abort(
+                    "Preflight: thermal limit hit repeatedly at stock settings — cooling cannot sustain testing. \
+                     Improve cooling, then resume."
+                        .into(),
+                );
+                return;
+            }
+            self.warn(
+                None,
+                format!("Preflight: thermal stop ({max_c:.1} °C, {n}/{max_retries}) — cooling down, re-running the same check"),
+            );
+            self.set_wait("thermal cooldown before re-running the preflight check".into());
+            self.st.cont = Cont::Preflight;
+        } else if self.st.hunting {
+            self.st.val.thermal_aborts += 1;
+            if self.st.val.thermal_aborts > max_retries {
+                self.abort("Crash hunt: thermal limit hit repeatedly — cooling cannot sustain hunting. Fix cooling, then Resume.".into());
+                return;
+            }
+            self.st.hunt_queue.insert(0, core);
+            self.st.hunting_core = None;
+            self.info(Some(core), format!("Crash hunt: {core} thermal stop ({max_c:.1} °C) — cooling down, retrying the same slot"));
+            self.set_wait(format!(
+                "thermal cooldown before re-running the hunt slot for {core}"
+            ));
+            self.st.cont = Cont::HuntSlot;
+        } else if self.st.val.stage == 0 {
+            let (aborts, offset) = self
+                .with_core(core, |_, cs| {
+                    cs.thermal_aborts += 1;
+                    Rules::accumulate_test_time(cs, elapsed);
+                    (cs.thermal_aborts, cs.current_offset)
+                })
+                .unwrap_or((0, 0));
+            if aborts > max_retries {
+                self.abort(format!(
+                    "{core}: thermal limit hit {aborts} times at offset {offset} — cooling cannot sustain testing. \
+                     Lower load/ambient or improve cooling, then resume."
+                ));
+                return;
+            }
+            self.with_core(core, |_, cs| cs.crash_cooldown = cs.crash_cooldown.max(2));
+            self.warn(
+                Some(core),
+                format!(
+                    "{core} offset {offset}: thermal abort ({aborts}/{max_retries}, {max_c:.1} °C) — cooling down, will retry same offset"
+                ),
+            );
+            self.set_wait(format!("thermal cooldown after {core} hit the limit"));
+            self.st.cont = Cont::SearchNext;
+        } else {
+            self.st.val.thermal_aborts += 1;
+            let n = self.st.val.thermal_aborts;
+            if n > max_retries {
+                self.abort(
+                    "Validation: thermal limit hit repeatedly — cooling cannot sustain testing. Lower load/ambient \
+                     or improve cooling, then resume."
+                        .into(),
+                );
+                return;
+            }
+            self.warn(
+                Some(core),
+                format!("Validation: {core} thermal abort ({n}/{max_retries}) — cooling down, re-running the same step"),
+            );
+            self.set_wait("thermal cooldown before re-running the validation step".into());
+            self.st.cont = if self.st.val.in_requeue {
+                Cont::Requeue
+            } else {
+                Cont::ValidationNext
+            };
+        }
+    }
+
+    /// Apparatus fault: retry the same step without a verdict, bounded; evidence about
+    /// other cores still applies.
+    fn handle_apparatus_fault(
+        &mut self,
+        core: CoreId,
+        msg: &str,
+        foreign: &BTreeMap<CoreId, Foreign>,
+        co: &BTreeMap<CoreId, CoOffset>,
+    ) {
+        if !foreign.is_empty() {
+            self.apply_foreign_evidence(foreign, co);
+            if self.st.val.stage > 0 {
+                self.leave_validation_for_evidence();
+                return;
+            }
+        }
+        self.st.apparatus_fault_streak += 1;
+        let streak = self.st.apparatus_fault_streak;
+        let limit = self.st.cfg.max_apparatus_retries;
+        if streak > limit {
+            self.abort(format!(
+                "Stress apparatus failed {streak} times in a row ({msg}) — the environment cannot run this test, \
+                 and repeating it would prove nothing. Fix the cause (backend install, foreign load, \
+                 permissions), then Resume."
+            ));
+            return;
+        }
+        self.warn(
+            Some(core),
+            format!("{core}: apparatus fault ({msg}) — retrying the same step without a verdict ({streak}/{limit})"),
+        );
+        if self.st.flow == Flow::Preflight {
+            self.st.cont = Cont::Preflight;
+        } else if self.st.hunting {
+            self.st.hunt_queue.insert(0, core);
+            self.st.hunting_core = None;
+            self.st.cont = Cont::HuntSlot;
+        } else if self.st.val.stage > 0 {
+            self.st.cont = if self.st.val.in_requeue {
+                Cont::Requeue
+            } else {
+                Cont::ValidationNext
+            };
+        } else {
+            self.st.cont = Cont::SearchNext;
+        }
+    }
+
+    // ----------------------------------------------------------------------------------
+    // recover(): crash attribution (upstream resume + `_attribute_crash_after_reboot`)
+    // ----------------------------------------------------------------------------------
+
+    /// After a crash mid-test (the store had a pending row).
+    pub fn recover(&mut self, evidence: &CrashEvidence) -> Vec<Narrative> {
+        // The snapshot predates the crashed test's `next()`; replaying the plan (deterministic)
+        // restores the flow context that issued it.
+        if self.st.outstanding.is_none()
+            && self.st.quarantined.is_none()
+            && self.st.completed.is_none()
+        {
+            let paused = self.st.paused.take();
+            let _ = self.plan();
+            if self.st.paused.is_none() {
+                self.st.paused = paused;
+            }
+        }
+        let pending = &evidence.pending;
+        let out = self.st.outstanding.take();
+        let ctx = match out {
+            Some(o) if o.req.id == pending.id => Some(o.ctx),
+            Some(o) => {
+                self.warn(
+                    None,
+                    format!(
+                        "Pending test {} does not match the tuner's plan (test {}); attributing from the pending request alone.",
+                        pending.id, o.req.id
+                    ),
+                );
+                for cs in self.st.cores.values_mut() {
+                    cs.in_test = pending.stressed.contains(&cs.core);
+                }
+                None
+            }
+            None => {
+                self.warn(None, format!("Pending test {} was not planned by this session state; attributing from the pending request alone.", pending.id));
+                for cs in self.st.cores.values_mut() {
+                    cs.in_test = pending.stressed.contains(&cs.core);
+                }
+                None
+            }
+        };
+        // Ids are never reused.
+        self.st.next_id = self.st.next_id.max(pending.id.saturating_add(1));
+        self.st.wait = None;
+
+        if self.st.quarantined.is_some() {
+            self.clear_all_in_test();
+            return self.take_narrative();
+        }
+
+        self.reconcile_confirmed_evidence();
+
+        let mut forensic: BTreeMap<CoreId, Vec<&MceEvent>> = BTreeMap::new();
+        for e in &evidence.mce {
+            if let Some(core) = self.core_of_event(e)
+                && self.st.cores.contains_key(&core)
+            {
+                forensic.entry(core).or_default().push(e);
+            }
+        }
+
+        // A cold power cycle is a reboot, and it clears the machine-check banks: missing MCE
+        // evidence after one proves nothing, so attribution falls through to the rest.
+        let rebooted = evidence.rebooted || evidence.cold_cycle.is_some();
+        if let Some(cc) = &evidence.cold_cycle {
+            let at = cc.at.map(|t| format!(" at {}", t.0)).unwrap_or_default();
+            self.warn(
+                None,
+                format!(
+                    "The supervisor cold-cycled the machine{at} (cause {}, outcome {}): a cold cycle clears the \
+                     machine-check banks, so the absence of MCE evidence proves nothing; attributing from the \
+                     remaining evidence.",
+                    cc.cause, cc.outcome
+                ),
+            );
+        }
+
+        let preflight_ctx = match &ctx {
+            Some(c) => matches!(c, TestCtx::Preflight { .. }),
+            None => self.st.flow == Flow::Preflight,
+        };
+        if preflight_ctx && (rebooted || !forensic.is_empty()) {
+            // Every core was at its baseline: the crash indicts the system, never an offset.
+            self.clear_all_in_test();
+            let what = match &ctx {
+                Some(TestCtx::Preflight { step: 0 }) => "memory stress",
+                Some(TestCtx::Preflight { .. }) => "all-core CPU stress",
+                Some(_) | None => "preflight",
+            };
+            let named: Vec<String> = forensic.keys().map(|c| c.to_string()).collect();
+            let evidence_note = if !named.is_empty() {
+                format!(", machine checks on {}", named.join(", "))
+            } else if evidence.cold_cycle.is_some() {
+                ", after a cold power cycle".to_string()
+            } else {
+                String::new()
+            };
+            self.fail_preflight(&format!(
+                "the machine crashed during the {what}{evidence_note}"
+            ));
+            return self.take_narrative();
+        }
+
+        if !rebooted && forensic.is_empty() {
+            // The daemon died, the box did not: not a hardware crash. Mirror upstream's
+            // `_rebooted_since` gate: clear the marks, no penalty, re-run the step.
+            self.clear_all_in_test();
+            self.st.hunting_core = None;
+            self.st.resume_crash_streak = 0;
+            self.info(
+                None,
+                format!(
+                    "Test {} was interrupted without a reboot — no crash; the step will be re-run.",
+                    pending.id
+                ),
+            );
+            self.reenter();
+            return self.take_narrative();
+        }
+        if !rebooted {
+            self.warn(None, "The daemon restarted without a reboot, but kernel machine checks name cores — treating them as crash evidence.");
+        }
+
+        let validating_ctx = match &ctx {
+            Some(c) => c.all_offsets_live(),
+            None => self.st.flow == Flow::Validating,
+        };
+        let (crashed, pending_hunt) = self.attribute_crash(&forensic, &pending.co, validating_ctx);
+
+        if !crashed.is_empty() || pending_hunt {
+            let list: Vec<String> = crashed.iter().map(|c| c.0.to_string()).collect();
+            if crashed.is_empty() {
+                self.warn(None, "Resumed after an unattributed crash");
+            } else {
+                self.warn(
+                    None,
+                    format!("Resumed after crash (cores: [{}])", list.join(", ")),
+                );
+            }
+            self.st.resume_crash_streak += 1;
+            let streak = self.st.resume_crash_streak;
+            if streak >= self.st.cfg.resume_crash_quarantine_threshold {
+                self.quarantine(streak);
+                return self.take_narrative();
+            }
+        } else {
+            self.st.resume_crash_streak = 0;
+        }
+
+        // A reboot mid-validation with no evidence and nothing in test must not pass
+        // silently. (A pending row means the boot did not end cleanly.)
+        let incident = rebooted && crashed.is_empty() && !pending_hunt && validating_ctx;
+        if incident {
+            self.st.unattributed_crashes += 1;
+            let n = self.st.unattributed_crashes;
+            let max = self.st.cfg.max_unattributed_crash_hunts;
+            self.warn(
+                None,
+                format!(
+                    "The machine went down mid-validation with the profile live, but no kernel evidence names a \
+                     core and nothing was marked in-test — recorded unattributed incident {n}/{max}. The final \
+                     clean validation pass is owed again."
+                ),
+            );
+            self.st.saved.dirty = true;
+            if n >= max {
+                self.reenter();
+                self.pause_internal(
+                    "the machine keeps dying around validation with no attributable evidence"
+                        .into(),
+                );
+                return self.take_narrative();
+            }
+        }
+
+        if pending_hunt {
+            self.info(None, "Resumed — starting crash hunt");
+            self.reenter();
+            self.start_hunt();
+            return self.take_narrative();
+        }
+        self.reenter();
+        self.take_narrative()
+    }
+
+    fn clear_all_in_test(&mut self) {
+        for cs in self.st.cores.values_mut() {
+            cs.in_test = false;
+        }
+        self.st.val.under_stress.clear();
+    }
+
+    /// `_attribute_crash_after_reboot`: (penalized cores, pending hunt).
+    fn attribute_crash(
+        &mut self,
+        forensic: &BTreeMap<CoreId, Vec<&MceEvent>>,
+        resident_co: &BTreeMap<CoreId, CoOffset>,
+        validating_ctx: bool,
+    ) -> (Vec<CoreId>, bool) {
+        let mut crashed: Vec<CoreId> = Vec::new();
+        let mut pending_hunt = false;
+        if !forensic.is_empty() {
+            // 1. Kernel forensics: exactly the cores the kernel named, anchored at their
+            //    resident values.
+            for (&core, events) in forensic {
+                let Some(current) = self.st.cores.get(&core).map(|cs| cs.current_offset) else {
+                    continue;
+                };
+                let resident = resident_co.get(&core).copied().unwrap_or(current);
+                let any_mce_row = events.iter().any(|e| !e.message.is_empty());
+                let first = events
+                    .first()
+                    .map(|e| e.message.chars().take(120).collect::<String>())
+                    .unwrap_or_default();
+                let now = self
+                    .with_core(core, |rules, cs| {
+                        cs.current_offset = resident;
+                        if any_mce_row {
+                            cs.evidence.mce_rows += 1;
+                        }
+                        rules.apply_crash_penalty(cs, None, true);
+                        cs.current_offset
+                    })
+                    .unwrap_or(resident);
+                self.error(
+                    Some(core),
+                    format!(
+                        "Kernel forensics: {core} named by {} MCE line(s) (e.g. '{first}') at offset {resident} — \
+                         crash penalty applied, now {now}.",
+                        events.len()
+                    ),
+                );
+                crashed.push(core);
+            }
+            self.clear_all_in_test();
+            self.st.hunting_core = None;
+            self.st.unattributed_crashes = 0;
+        } else if let Some(core) = self
+            .st
+            .hunting_core
+            .filter(|c| self.st.cores.contains_key(c))
+        {
+            // 2. Persisted hunt slot: proof by isolation.
+            self.error(
+                Some(core),
+                format!("Crash during isolated hunt slot — {core} is the proven culprit (every other core was at stock)."),
+            );
+            crashed.extend(self.penalize_cores(&[core], "isolated hunt slot"));
+            self.clear_all_in_test();
+            self.st.hunting_core = None;
+            self.st.unattributed_crashes = 0;
+        } else {
+            let in_test: Vec<CoreId> = self
+                .st
+                .cores
+                .values()
+                .filter(|cs| cs.in_test)
+                .map(|cs| cs.core)
+                .collect();
+            let ambiguous = validating_ctx || in_test.len() > 1;
+            if !in_test.is_empty() && !ambiguous {
+                // 3. Single in-test core in the search flow (isolation mode).
+                crashed
+                    .extend(self.penalize_cores(&in_test, "single in-test core, isolation mode"));
+            } else if !in_test.is_empty() {
+                self.warn(
+                    None,
+                    format!(
+                        "Crash with {} core(s) under load in an all-offsets-live context — cannot attribute this by \
+                         policy without punishing an innocent core. Scheduling an isolated crash hunt instead of guessing.",
+                        in_test.len()
+                    ),
+                );
+                pending_hunt = true;
+            }
+            self.clear_all_in_test();
+            // 4. CO journal: resident values never proven survivable.
+            let journal = self.handle_journal_suspects(resident_co, &crashed);
+            if !journal.is_empty() {
+                crashed.extend(journal);
+                crashed.sort_unstable();
+                crashed.dedup();
+                pending_hunt = false;
+            }
+        }
+        (crashed, pending_hunt)
+    }
+
+    fn penalize_cores(&mut self, targets: &[CoreId], reason: &str) -> Vec<CoreId> {
+        let mut out = Vec::new();
+        for &core in targets {
+            let Some((was, now)) = self.with_core(core, |rules, cs| {
+                let was = cs.current_offset;
+                rules.apply_crash_penalty(cs, None, true);
+                (was, cs.current_offset)
+            }) else {
+                continue;
+            };
+            self.error(
+                Some(core),
+                format!("System reboot detected ({reason}). Offset {was} caused a hard crash on {core} — penalty applied, now {now}."),
+            );
+            out.push(core);
+        }
+        out
+    }
+
+    /// `_handle_journal_suspects`: non-zero resident values more aggressive than the proven
+    /// envelope were live when the box died.
+    fn handle_journal_suspects(
+        &mut self,
+        resident_co: &BTreeMap<CoreId, CoOffset>,
+        already: &[CoreId],
+    ) -> Vec<CoreId> {
+        let mut out = Vec::new();
+        for (&core, &value) in resident_co {
+            if value == 0 || already.contains(&core) || !self.st.cores.contains_key(&core) {
+                continue;
+            }
+            let survived = self.st.co_survived.get(&core).copied().unwrap_or(0);
+            if !self.rules().is_more_aggressive(value, survived) {
+                continue;
+            }
+            let now = self
+                .with_core(core, |rules, cs| {
+                    cs.current_offset = value;
+                    rules.apply_crash_penalty(cs, None, true);
+                    cs.in_test = false;
+                    cs.current_offset
+                })
+                .unwrap_or(value);
+            self.error(
+                Some(core),
+                format!(
+                    "Reboot detected. Offset {value} was resident on {core} and not proven survivable — treated as a \
+                     hard crash; now {now}."
+                ),
+            );
+            out.push(core);
+        }
+        out
+    }
+
+    /// `_quarantine_session`: the machine keeps dying on re-engage — stop, stock CO.
+    fn quarantine(&mut self, streak: u32) {
+        self.clear_all_in_test();
+        self.reenter();
+        self.st.flow = Flow::Idle;
+        let reason = format!(
+            "QUARANTINED after {streak} consecutive crash-resumes: no re-applied CO profile stays stable. All \
+             cores forced to stock (CO=0). The last offsets are unsafe on this machine — lower max_offset, \
+             improve cooling, or check BIOS PBO before tuning again."
+        );
+        self.error(None, reason.clone());
+        self.st.quarantined = Some(reason);
+    }
+
+    /// `_reengage_quarantined`: re-open on proven ground only.
+    fn reengage_quarantined(&mut self) {
+        let mut pulled: Vec<String> = Vec::new();
+        let st = &mut self.st;
+        let rules = Rules::new(&st.cfg);
+        for cs in st.cores.values_mut() {
+            let survived = st.co_survived.get(&cs.core).copied().unwrap_or(0);
+            let mut changed = false;
+            for v in [&mut cs.current_offset, &mut cs.baseline_offset] {
+                if rules.is_more_aggressive(*v, survived) {
+                    *v = survived;
+                    changed = true;
+                }
+            }
+            if let Some(b) = cs.best_offset
+                && rules.is_more_aggressive(b, survived)
+            {
+                cs.best_offset = Some(survived);
+                changed = true;
+            }
+            if changed {
+                pulled.push(cs.core.0.to_string());
+            }
+        }
+        st.resume_crash_streak = 0;
+        st.quarantined = None;
+        let what = if pulled.is_empty() {
+            "Every core was already at a proven offset.".to_string()
+        } else {
+            format!(
+                "Cores [{}] were holding offsets this machine never survived; they restart from their proven value.",
+                pulled.join(", ")
+            )
+        };
+        self.warn(
+            None,
+            format!(
+                "Re-opening a QUARANTINED session. {what} If it quarantines again, the real limits are lower than the search assumed."
+            ),
+        );
+    }
+
+    // ----------------------------------------------------------------------------------
+    // status()
+    // ----------------------------------------------------------------------------------
+
+    /// Read model for console and UI.
+    pub fn status(&self) -> TunerStatus {
+        let st = &self.st;
+        let (phase, reason) = if let Some(r) = &st.quarantined {
+            (SessionPhase::Quarantined, Some(r.clone()))
+        } else if let Some(r) = &st.paused {
+            (SessionPhase::Paused, Some(r.clone()))
+        } else if st.completed.is_some() {
+            (SessionPhase::Complete, None)
+        } else {
+            match st.flow {
+                Flow::Hunting => (SessionPhase::Hunting, None),
+                Flow::Validating => (
+                    SessionPhase::Validating {
+                        stage: st.val.stage.min(7),
+                        of: st.cfg.validation_stage_count(),
+                    },
+                    None,
+                ),
+                Flow::Preflight => (SessionPhase::Preflight, None),
+                Flow::Running | Flow::Idle => (SessionPhase::Searching, None),
+            }
+        };
+        let provisional = st.completed.is_none();
+        let cores = st
+            .cores
+            .values()
+            .map(|cs| CoreStatus {
+                core: cs.core,
+                phase: cs.phase,
+                current: cs.current_offset,
+                best: cs.best_offset,
+                baseline: cs.baseline_offset,
+                provisional,
+                in_test: cs.in_test,
+                crash_count: cs.crash_count,
+                thermal_aborts: cs.thermal_aborts,
+                cumulative_test_time: secs_f64(cs.cumulative_test_secs),
+                hardening_tier: cs.phase.is_hardening().then_some(cs.hardening_tier_index),
+            })
+            .collect();
+        TunerStatus {
+            phase,
+            reason,
+            outstanding: st.outstanding.as_ref().map(|o| o.req.clone()),
+            cores,
+            validation_dirty: st.val.dirty || st.saved.dirty,
+        }
+    }
+}
+
+fn fmt_opt(v: Option<CoOffset>) -> String {
+    v.map_or_else(|| "none".into(), |v| v.to_string())
+}
+
+fn ccd_map(topo: &Topology) -> BTreeMap<CoreId, u8> {
+    topo.cores.iter().map(|c| (c.id, c.ccd)).collect()
+}
+
+#[cfg(test)]
+#[path = "tests/mod.rs"]
+mod tests;
