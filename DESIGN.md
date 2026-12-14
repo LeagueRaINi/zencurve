@@ -191,9 +191,11 @@ generated on first boot, stored in `/var/lib/zencurve/token`, shown on the conso
   sysctl `kernel.panic_on_oops=1`.
 - systemd: `RuntimeWatchdogSec=20s`, `RebootWatchdogSec=2min`; journald persistent;
   networkd DHCP on every wired NIC; avahi publishes `zencurve.local`.
-- Services: `zencurve-tools.service` (fetch/verify stress tools when missing),
-  `zencurved.service` (Type=notify, WatchdogSec=60, Restart=always). No login on tty1;
-  root shell on tty2 for debugging.
+- Services: `zencurved.service` (Type=notify, WatchdogSec=60, Restart=always). The daemon
+  fetches/verifies missing stress tools itself at startup (progress in the UI; no session
+  starts until they verify). No login on tty1; root shell on tty2 for debugging.
+- Daemon CLI: `zencurved` (serve), `zencurved --simulate` (zc-sim instead of hardware, state
+  under a given directory), `zencurved probe` (read-only hardware report for smoke tests).
 - Packages: minimal: systemd, systemd-resolved, avahi-daemon, kmod, stressapptest,
   ca-certificates, NIC firmware (firmware-realtek, firmware-misc-nonfree), dmidecode.
 

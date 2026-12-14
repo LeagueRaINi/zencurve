@@ -1,0 +1,139 @@
+[22;32my-cruncher v0.8.7 Build 9547-gcc[01;37m
+
+Detecting Environment...
+
+Hardware Features:
+(*) Indicates it is used explicitly by y-cruncher.
+
+CPU Vendor:
+    AMD         = [01;32mYes[01;37m
+    Intel       = [01;31mNo[01;37m
+
+OS Features:
+  * 64-bit      = [01;32mYes[01;37m
+  * OS AVX      = [01;32mYes[01;37m
+  * OS AVX512   = [01;32mYes[01;37m
+
+Hardware Features:
+    MMX         = [01;32mYes[01;37m
+  * x64         = [01;32mYes[01;37m
+  * ABM         = [01;32mYes[01;37m
+    RDRAND      = [01;32mYes[01;37m
+    RDSEED      = [01;32mYes[01;37m
+  * BMI1        = [01;32mYes[01;37m
+  * BMI2        = [01;32mYes[01;37m
+  * ADX         = [01;32mYes[01;37m
+    PREFETCHW   = [01;32mYes[01;37m
+    PREFETCHWT1 = [01;31mNo[01;37m
+    RDPID       = [01;32mYes[01;37m
+    SERIALIZE   = [01;31mNo[01;37m
+    CLDEMOTE    = [01;31mNo[01;37m
+
+SIMD: 128-bit
+  * SSE         = [01;32mYes[01;37m
+  * SSE2        = [01;32mYes[01;37m
+  * SSE3        = [01;32mYes[01;37m
+  * SSSE3       = [01;32mYes[01;37m
+    SSE4a       = [01;32mYes[01;37m
+  * SSE4.1      = [01;32mYes[01;37m
+  * SSE4.2      = [01;32mYes[01;37m
+    PCLMULQDQ   = [01;32mYes[01;37m
+    AES         = [01;32mYes[01;37m
+    SHA         = [01;32mYes[01;37m
+    GFNI        = [01;32mYes[01;37m
+    SM3         = [01;31mNo[01;37m
+
+SIMD: 256-bit
+  * AVX             = [01;32mYes[01;37m
+    FMA4            = [01;31mNo[01;37m
+    XOP             = [01;31mNo[01;37m
+  * FMA3            = [01;32mYes[01;37m
+  * AVX2            = [01;32mYes[01;37m
+    VAES            = [01;32mYes[01;37m
+    VPCLMULQDQ      = [01;32mYes[01;37m
+  * AVX-GFNI        = [01;32mYes[01;37m
+    AVX-VNNI        = [01;31mNo[01;37m
+    AVX-VNNI_INT8   = [01;31mNo[01;37m
+    AVX-IFMA        = [01;31mNo[01;37m
+    AVX-NE-CONVERT  = [01;31mNo[01;37m
+    AVX-VNNI_INT16  = [01;31mNo[01;37m
+    SHA512          = [01;31mNo[01;37m
+    SM4             = [01;31mNo[01;37m
+
+SIMD: 512-bit
+  * AVX512-F                = [01;32mYes[01;37m
+    AVX512-CD               = [01;32mYes[01;37m
+    AVX512-PF               = [01;31mNo[01;37m
+    AVX512-ER               = [01;31mNo[01;37m
+  * AVX512-VL               = [01;32mYes[01;37m
+  * AVX512-BW               = [01;32mYes[01;37m
+  * AVX512-DQ               = [01;32mYes[01;37m
+    AVX512-VPOPCNTDQ        = [01;32mYes[01;37m
+    AVX512-4VNNIW           = [01;31mNo[01;37m
+    AVX512-4FMAPS           = [01;31mNo[01;37m
+  * AVX512-IFMA             = [01;32mYes[01;37m
+  * AVX512-VBMI             = [01;32mYes[01;37m
+    AVX512-VNNI             = [01;32mYes[01;37m
+  * AVX512-VBMI2            = [01;32mYes[01;37m
+    AVX512-BITALG           = [01;32mYes[01;37m
+    AVX512-VPCLMULQDQ       = [01;32mYes[01;37m
+    AVX512-VAES             = [01;32mYes[01;37m
+  * AVX512-GFNI             = [01;32mYes[01;37m
+    AVX512-BF16             = [01;32mYes[01;37m
+    AVX512-VP2INTERSECT     = [01;31mNo[01;37m
+    AVX512-FP16             = [01;31mNo[01;37m
+
+APX + AVX10:
+    APX-F           = [01;31mNo[01;37m
+    AVX10           = [01;31mNo[01;37m
+    AVX10/128       = [01;31mNo[01;37m
+    AVX10/256       = [01;31mNo[01;37m
+    AVX10/512       = [01;31mNo[01;37m
+
+AMX:
+    AMX-TILE        = [01;31mNo[01;37m
+    AMX-INT8        = [01;31mNo[01;37m
+    AMX-BF16        = [01;31mNo[01;37m
+    AMX-FP16        = [01;31mNo[01;37m
+    AMX-COMPLEX     = [01;31mNo[01;37m
+
+
+Auto-Selecting: 22-ZN4 ~ Kizuna
+
+/root/ycx/Binaries/22-ZN4 ~ Kizuna
+
+
+[01;33mLaunching y-cruncher...
+[22;32m================================================================
+
+[01;37mRunning from console...
+
+
+Checking processor/OS features...
+
+Required Features:
+[01;36m    x64, ABM, BMI1, BMI2, ADX,
+    SSE, SSE2, SSE3, SSSE3, SSE4.1, SSE4.2,
+    AVX, FMA3, AVX2,
+    AVX512-(F/CD/VL/BW/DQ/IFMA/VBMI/VBMI2/GFNI)
+
+[01;37m
+
+Reading Hardware Topology...
+
+Logical Cores:
+    0-15
+
+Physical Cores:
+    0-7
+
+NUMA Node 0:
+    0-15
+
+Scheduling Group 0:
+    0-15
+
+
+[01;31m
+Invalid Parameter: BOGUS
+[01;37m[39;49m[39;49m

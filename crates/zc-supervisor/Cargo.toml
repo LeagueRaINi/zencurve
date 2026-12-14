@@ -8,6 +8,14 @@ rust-version.workspace = true
 
 [dependencies]
 zc-core.workspace = true
+zc-supervisor-proto = { path = "../zc-supervisor-proto" }
+thiserror.workspace = true
+tracing.workspace = true
+rustix = { version = "1.1", features = ["termios", "fs", "event"] }
+
+[dev-dependencies]
+tempfile.workspace = true
+rustix = { version = "1.1", features = ["termios", "fs", "event", "pty"] }
 
 [lints]
 workspace = true

@@ -1,0 +1,36 @@
+[package]
+name = "esp32-supervisor"
+description = "zencurve ESP32-S3 supervisor: heartbeat watchdog that cold-cycles the PC through its front-panel header"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-3.0-or-later"
+rust-version = "1.95"
+publish = false
+
+[[bin]]
+name = "esp32-supervisor"
+path = "src/main.rs"
+test = false
+bench = false
+
+[dependencies]
+zc-supervisor-proto = { path = "../../crates/zc-supervisor-proto" }
+esp-hal = { version = "~1.2.2", features = ["esp32s3", "unstable"] }
+esp-bootloader-esp-idf = { version = "0.6.0", features = ["esp32s3"] }
+esp-storage = { version = "0.10.0", features = ["esp32s3"] }
+critical-section = "1.2.0"
+portable-atomic = "1.11"
+
+[profile.dev]
+# The default debug profile is too slow and too big for the device.
+opt-level = "s"
+
+[profile.release]
+codegen-units = 1
+debug = 2
+lto = "fat"
+opt-level = "s"
+panic = "abort"
+
+# Not a member of the zencurve host workspace (different target, toolchain and lints).
+[workspace]

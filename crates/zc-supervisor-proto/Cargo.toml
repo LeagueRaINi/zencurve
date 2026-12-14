@@ -1,0 +1,14 @@
+[package]
+name = "zc-supervisor-proto"
+description = "ESP32-S3 supervisor line protocol and device state machine (no_std; shared by firmware and host)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+# No dependencies: this crate also builds for xtensa-esp32s3-none-elf from
+# firmware/esp32-supervisor through a path dependency.
+[dependencies]
+
+[lints]
+workspace = true

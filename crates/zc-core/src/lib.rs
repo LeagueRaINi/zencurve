@@ -77,6 +77,9 @@ pub struct CoreInfo {
     pub cpus: Vec<CpuId>,
     pub ccd: u8,
     pub ccx: u8,
+    /// Highest frequency this core boosts to (cpufreq `cpuinfo_max_freq`), when known.
+    /// Per core: on Zen 4/5 the preferred cores boost higher than the rest.
+    pub max_mhz: Option<u32>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -211,6 +214,12 @@ pub struct TestRequest {
     pub workload: Workload,
     pub duration: Duration,
     pub thermal: ThermalLimits,
+    /// Cap the maximum frequency of every CPU of the stressed cores for the duration of
+    /// the test (cpufreq `scaling_max_freq`), to test a point below the top of the
+    /// voltage/frequency curve. The runner restores the previous caps on every exit path
+    /// and fails closed (`Verdict::Startup`) if a cap cannot be written and read back.
+    /// None = uncapped.
+    pub freq_cap_mhz: Option<u32>,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -227,6 +236,9 @@ pub enum FailClass {
     Crashed { signal: i32 },
     /// A machine check on the core under test.
     Mce { corrected: bool },
+    /// The stress process exited on its own with an unexplained nonzero code (no parsed
+    /// error, no crash signal). Counted as a failure, like upstream.
+    Exited { code: i32 },
     /// Effective clock fell more than the configured percentage below requested.
     ClockStretch { pct: f32 },
 }
@@ -275,6 +287,9 @@ pub struct TestReport {
     pub elapsed: Duration,
     pub max_temp_c: Option<f32>,
     pub clock_stretch_pct: Option<f32>,
+    /// A machine check during the test that names no core or CPU. Evidence of instability
+    /// somewhere, charged to nobody; the tuner decides what it means.
+    pub unattributed_mce: bool,
 }
 
 /// Collected at startup when the store holds a test that began but never finished: the box
@@ -291,6 +306,21 @@ pub struct CrashEvidence {
     pub mce: Vec<MceEvent>,
     /// Other kernel errors from the crashed boot (panic, lockup, RCU stall lines).
     pub kernel_errors: Vec<String>,
+    /// The supervisor power-cycled the machine (cold reset). A cold cycle clears the MCA
+    /// banks, so an absence of machine checks after one proves nothing.
+    pub cold_cycle: Option<ColdCycle>,
+}
+
+/// Last action of the external supervisor, as reported after the next boot.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ColdCycle {
+    pub at: Option<UnixMillis>,
+    /// Why it acted: the supervisor protocol's cause token ("heartbeat-timeout",
+    /// "boot-timeout", "host-request", "gave-up").
+    pub cause: String,
+    /// What happened: the protocol's outcome token ("power-on-confirmed",
+    /// "power-on-unconfirmed", "power-off-failed", "powered-off", "in-progress").
+    pub outcome: String,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -339,12 +369,13 @@ pub trait TelemetrySource: Send + Sync {
     fn sample(&self) -> Telemetry;
 }
 
-/// Kernel error stream: machine checks and other hardware/kernel errors.
+/// Kernel error stream: machine checks and other hardware/kernel errors. An unreadable
+/// source is an `Err`, never an empty (clean-looking) result (I7).
 pub trait KernelEvents: Send + Sync {
     /// Machine checks logged in the current boot at or after `since`.
-    fn mce_since(&self, since: UnixMillis) -> Vec<MceEvent>;
+    fn mce_since(&self, since: UnixMillis) -> Result<Vec<MceEvent>, HwError>;
     /// Machine checks and other kernel errors of a previous boot (crash forensics).
-    fn previous_boot(&self, boot: &BootId) -> (Vec<MceEvent>, Vec<String>);
+    fn previous_boot(&self, boot: &BootId) -> Result<(Vec<MceEvent>, Vec<String>), HwError>;
     fn current_boot(&self) -> BootId;
 }
 
@@ -394,6 +425,7 @@ mod tests {
                     cpus: vec![CpuId(u32::from(i)), CpuId(u32::from(i) + 8)],
                     ccd: 0,
                     ccx: 0,
+                    max_mhz: Some(5450),
                 })
                 .collect(),
             x3d_ccds: vec![],

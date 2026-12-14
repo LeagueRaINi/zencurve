@@ -1,0 +1,15 @@
+2026/12/14-21:56:42(CET) Log: Commandline - stressapptest -W -s 5 -m 2 -M 1
+2026/12/14-21:56:42(CET) Stats: SAT revision 1.0.11_autoconf, 64 bit binary
+2026/12/14-21:56:42(CET) Log: reproducible @ reproducible on Fri Jan  9 21:19:21 UTC 2026 from open source release
+2026/12/14-21:56:42(CET) Log: 1 nodes, 16 cpus.
+2026/12/14-21:56:42(CET) Log: Prefer plain malloc memory allocation.
+2026/12/14-21:56:42(CET) Log: Using mmap() allocation at 0x78c590500000.
+2026/12/14-21:56:42(CET) Stats: Starting SAT, 1M, 5 seconds
+2026/12/14-21:56:42(CET) Process Error: freepages < neededpages.
+2026/12/14-21:56:42(CET) Stats: Total: 1, Needed: 2, Marked free: 0
+2026/12/14-21:56:42(CET) Process Error: Initialize Pages failed
+2026/12/14-21:56:42(CET) Process Error: Sat::Initialize() failed
+2026/12/14-21:56:42(CET) 
+2026/12/14-21:56:42(CET) Status: FAIL - test encountered procedural errors
+2026/12/14-21:56:42(CET) 
+2026/12/14-21:56:42(CET) Process Error: Fatal issue encountered. See above logs for details.

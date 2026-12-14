@@ -1,0 +1,12 @@
+[Main thread Dec 14 21:49] Starting worker.
+[Worker Dec 14 21:49] Worker starting
+[Worker Dec 14 21:49] Beginning a continuous torture test on your computer.
+[Worker Dec 14 21:49] Please read stress.txt.  Hit ^C to end this test.
+[Worker Dec 14 21:49] Test 1 (thread 1 of 2), 120000 Lucas-Lehmer in-place iterations of M827279 using Pentium4 type-1 FFT length 40K, Pass1=32, Pass2=1280, clm=4.
+[Worker Dec 14 21:49] Test 1 (thread 2 of 2), 120000 Lucas-Lehmer in-place iterations of M827279 using Pentium4 type-1 FFT length 40K, Pass1=32, Pass2=1280, clm=4.
+[Worker Dec 14 21:49] Test 2 (thread 2 of 2), 120000 Lucas-Lehmer in-place iterations of M819199 using Pentium4 type-1 FFT length 40K, Pass1=32, Pass2=1280, clm=4.
+[Worker Dec 14 21:49] Test 2 (thread 1 of 2), 120000 Lucas-Lehmer in-place iterations of M819199 using Pentium4 type-1 FFT length 40K, Pass1=32, Pass2=1280, clm=4.
+[Main thread Dec 14 21:50] Stopping all worker windows.
+[Worker Dec 14 21:50] Torture Test completed 2 tests in 0 minutes - 0 errors, 0 warnings.
+[Worker Dec 14 21:50] Worker stopped.
+[Main thread Dec 14 21:50] Execution halted.
