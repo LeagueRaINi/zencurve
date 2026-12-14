@@ -72,7 +72,7 @@ Every slice upholds these; each is backed by a test where it can be.
  ├── ESP (FAT32): EFI/BOOT/BOOTX64.EFI = UKI (kernel + initrd + cmdline), no bootloader
  ├── root (erofs, read-only): Debian minimal + zencurved
  └── data (ext4, created by systemd-repart on first boot, fills the stick)
-       /var/lib/zencurve/{zencurve.db, tools/, token}   /var/log/journal (persistent)
+       /var/lib/zencurve/{zencurve.db, tools/, devices.json}   /var/log/journal (persistent)
 
  zencurved (root, systemd Type=notify, Restart=always)
  ├── orchestrator thread ── zc-tuner (pure state machine)
@@ -81,7 +81,7 @@ Every slice upholds these; each is backed by a test where it can be.
  │                      └── zc-stress (WorkloadRunner: mprime, y-cruncher, stressapptest)
  ├── telemetry thread ── zc-hw (hwmon, cpufreq, RAPL) + zc-hw::kernel (MCE from journal)
  ├── supervisor thread ── zc-supervisor (ESP32 heartbeat, optional)
- ├── console ── /dev/tty1 status screen (URL, token, per-core table)
+ ├── console ── /dev/tty1 status screen (URL, pairing QR + code, per-core table)
  └── HTTP :80 (axum) ── JSON API + SSE + embedded static web UI (web/)
 ```
 
@@ -176,8 +176,13 @@ loop:
 
 ## 5. HTTP API (zencurved, port 80)
 
-Reads are open on the LAN. Control needs `Authorization: Bearer <token>`; the token is
-generated on first boot, stored in `/var/lib/zencurve/token`, shown on the console.
+Reads are open on the LAN. Control needs a paired device: the console shows a pairing code
+as QR and text, the browser derives a per-device key from it, and every control request
+carries an HMAC over method, target, counter and body (`docs/api.md`, Auth). The code and
+the key never cross the network. Plain HTTP stays: no certificate is trusted for a LAN
+address, so this protects against other LAN hosts and passive sniffing, not against an
+attacker who rewrites the page in transit. No service worker, push or install prompt for
+the same reason; the UI ships a web manifest and icons for a home-screen shortcut only.
 
 | Method | Path | Body / result |
 |---|---|---|
@@ -187,8 +192,14 @@ generated on first boot, stored in `/var/lib/zencurve/token`, shown on the conso
 | GET | `/api/events?after=<id>&limit=<n>` | narrative log page |
 | GET | `/api/sessions`, `/api/sessions/{id}` | session list / detail with per-core history |
 | GET | `/api/system` | topology, CPU, BIOS, kernel, tool status, network addresses |
-| GET/PUT | `/api/config` | TunerConfig for the next session (PUT needs token) |
-| POST | `/api/session/start` `/pause` `/resume` `/stop` | token |
+| GET/PUT | `/api/config` | TunerConfig for the next session (PUT signed) |
+| POST | `/api/session/start` `/pause` `/resume` `/stop` | signed |
+| POST | `/api/session/cores/{core}` | signed: exclude, include, retest from an offset |
+| POST | `/api/session/options` | signed: power off when the session completes |
+| POST | `/api/power` | signed: reboot / power off (pauses, disarms the supervisor first) |
+| POST | `/api/pair` | open: turn a pairing code into a device key |
+| GET/PATCH/DELETE | `/api/devices`, `/api/devices/{id}` | signed: list, rename, revoke |
+| POST | `/api/devices/pairing` | signed: a paired device registers a code for another one |
 
 ## 6. Image (mkosi)
 

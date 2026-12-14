@@ -7,14 +7,111 @@ by core use the core number as a string key (JSON objects).
 
 ## Auth
 
-Reads are open on the LAN. Control endpoints (`PUT /api/config`, `POST /api/session/*`)
-require `Authorization: Bearer <token>`. The token is shown on the machine's console
-(tty1) and stored in `/var/lib/zencurve/token`. Missing/wrong token: `401
-{"error": "token required"}`.
+Reads (every `GET` except `/api/devices`) are open on the LAN. Everything that changes
+state, and the device list, needs a **signed request** from a **paired device**. There is
+no bearer token. Transport is plain HTTP, so nothing secret may ever be sent: the pairing
+code reaches the browser optically (QR or typed), keys are derived on both sides, requests
+are authenticated with HMAC-SHA256. `crypto.subtle` does not exist on plain-HTTP origins:
+the UI carries its own SHA-256/HMAC.
 
-Errors are `{"error": "<human readable>"}` with 400 (bad input), 401, 404, 409 (state does
-not allow it), 412 (precondition: tools missing, unsupported hardware), 413 (body over
-64 KiB), 500. The token is checked before a body is read.
+Strings below are hashed as UTF-8; `‖` is concatenation; all hex is lowercase.
+
+### Pairing code
+
+16 characters of `ABCDEFGHIJKLMNOPQRSTUVWXYZ234567` (80 bits), shown as
+`XXXX-XXXX-XXXX-XXXX`. Input is normalized: uppercase, `-` and whitespace removed. The
+secret `S` is the 16 ASCII bytes of the normalized code. `pairing_id` = first 16 hex
+chars of `SHA-256("zc-pair-id-v1\n" ‖ S)`.
+
+- **Console code:** always one, shown on tty1 as text and as a QR of
+  `http://<primary IPv4>/#pair=<code without dashes>`. A URL fragment is not sent to the
+  server. It does not expire by time; it is replaced at daemon start and when used.
+- **Add-device codes:** registered by a paired device (`POST /api/devices/pairing`), valid
+  5 minutes, at most 4 pending.
+- Every code is single use.
+
+### POST /api/pair (open)
+
+Request `{ "pairing_id", "client_nonce": <32 hex>, "name": "Pixel 8", "mac": <64 hex> }`.
+`name`: 1-40 characters after trimming, no control characters.
+`mac` = `HMAC-SHA256(S, "zc-pair-v1\n" ‖ pairing_id ‖ "\n" ‖ client_nonce ‖ "\n" ‖ name)`.
+
+Response 200 `{ "device_id": <16 hex>, "server_nonce": <32 hex>, "confirm": <64 hex> }`.
+- Device key `K` (32 bytes) =
+  `HMAC-SHA256(S, "zc-device-key-v1\n" ‖ client_nonce ‖ "\n" ‖ server_nonce)`.
+- `confirm` = `HMAC-SHA256(K, "zc-pair-confirm-v1\n" ‖ device_id)`. The client verifies
+  it, stores `device_id` and `K`, and removes the fragment from the address bar.
+
+Errors: 403 `{"error":"pairing code not valid","code":"bad_pairing"}` for an unknown,
+used or expired code and for a wrong `mac` (same answer); 409 `device_limit` (16 devices);
+429 `rate_limited` with `Retry-After` (10 attempts per minute, all clients together).
+
+### Signed requests
+
+`Authorization: ZC1 <device_id>:<counter>:<sig>`
+
+`sig` = `HMAC-SHA256(K, "zc1\n" ‖ METHOD ‖ "\n" ‖ target ‖ "\n" ‖ counter ‖ "\n" ‖
+hex(SHA-256(body)))`. `METHOD` is uppercase, `target` is the path plus `?query` exactly as
+sent, `counter` is a decimal integer (1 to 2^53-1, no leading zeros), `body` the raw bytes
+(empty for none).
+
+The counter must be greater than the device's last accepted one. Clients send
+`max(last sent + 1, Date.now())`. The server, in this order:
+1. unknown or revoked `device_id`: 401 `"code":"unpaired"` (the UI forgets its key);
+2. `counter` not greater than the last accepted: 401 `"code":"stale_counter"` with
+   `"last_counter": n` (the UI retries once with `n + 1`);
+3. reads the body (over 64 KiB: 413), checks `sig` in constant time: mismatch 401
+   `"code":"bad_signature"`;
+4. stores the counter durably (`devices.json` replaced atomically and fsynced) and only
+   then acts. A failed check never moves the counter.
+
+Steps 1 and 2 happen before a body is read. A malformed or missing header is 401
+`"code":"unpaired"`.
+
+Test vector (code `K7QF-2M5X-PD4T-HW3A`):
+
+| Value | Hex |
+|---|---|
+| `pairing_id` | `5e8bf8b78833d93a` |
+| `client_nonce` | `000102030405060708090a0b0c0d0e0f` |
+| `name` | `Pixel 8` |
+| `mac` | `30782dbea6e36efc2bce35385f80e445aa19813637721b1a32821d2d00ac02b4` |
+| `server_nonce` | `f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff` |
+| `K` | `415c3ff6b9130981fc7f300f6ed0d73db9e4b8002c3e15830e07a5a0bbac8f64` |
+| `confirm` for `device_id` `0123456789abcdef` | `0a0c5f8ddf019dfe0aca1f1a03a8e1f0a2ed5636efbd7b7da0e2ec406020c1ca` |
+| `sig`: `POST /api/session/pause`, counter `1765750142500`, body `{}` | `1d399605642f134269d0ac56b20fd07e73c063b8db617ff0d328d3f34d5f8f3f` |
+| `sig`: `GET /api/devices`, counter `1765750142501`, no body | `e9b65b6b0bb41bf8756428343f6158fde758df68fe26eeab8183e43c20ee98e8` |
+| `wrapped` for new code `ZENC2URVE5PAIR7Q`, counter `1765750142502` | `7afb966d64ea837e0c89319869140ba3` |
+| `sig`: `POST /api/devices/pairing`, that counter, body `{"wrapped":"7afb966d64ea837e0c89319869140ba3"}` | `fd892f4ab53bf8e3f5eeffaf16d7cdcd44eb6776e3452e6ea8bcee90ea3fff2a` |
+| `pairing_id` of the new code | `dba6c23e32aad35e` |
+
+### Devices (signed)
+
+- `GET /api/devices` → `{ "devices": [ { "id", "name", "created_at", "last_seen_at":
+  ms|null, "current": true|false } ], "max": 16 }`. `last_seen_at` moves on every accepted
+  signed request.
+- `PATCH /api/devices/{id}` `{ "name" }` → the device row.
+- `DELETE /api/devices/{id}` → `{}`. Deleting the own id unpairs this browser.
+- `POST /api/devices/pairing` `{ "wrapped": <32 hex> }` → `{ "pairing_id", "expires_at" }`.
+  The paired browser draws a fresh code with `crypto.getRandomValues`, sends
+  `wrapped` = code bytes XOR the first 16 bytes of
+  `HMAC-SHA256(K, "zc-wrap-v1\n" ‖ counter)` (`counter` = this request's), and shows the
+  code as QR and text to the new device. 400 if the unwrapped bytes are not a code.
+
+### Errors
+
+`{"error": "<human readable>", "code": "<machine readable>"}` (`code` only where named
+here) with 400 (bad input), 401, 403, 404, 409 (state does not allow it), 412
+(precondition: tools missing, unsupported hardware), 413 (body over 64 KiB), 429, 500,
+503.
+
+### Response headers
+
+Every response: `Content-Security-Policy: default-src 'self'; img-src 'self' data:;
+base-uri 'none'; form-action 'none'; frame-ancestors 'none'`, `X-Content-Type-Options:
+nosniff`, `Referrer-Policy: no-referrer`. Static files: `Cache-Control: no-cache`. The UI
+therefore has no inline scripts, no inline `style` attributes (CSSOM from scripts is
+fine) and loads nothing from other origins.
 
 ## GET /api/status
 
@@ -35,7 +132,8 @@ not allow it), 412 (precondition: tools missing, unsupported hardware), 413 (bod
     "status_reason": null,
     "phase": { "kind": "validating", "stage": 4, "of": 7 },
     "reason": null,
-    "validation_dirty": false
+    "validation_dirty": false,
+    "poweroff_when_done": false
   },
   "test": {
     "id": 120,
@@ -110,7 +208,9 @@ not allow it), 412 (precondition: tools missing, unsupported hardware), 413 (bod
   do not number the tier.
 - `cores[].phase`: `not_started` | `coarse_search` | `fine_search` | `settled` |
   `confirming` | `confirmed` | `failed_confirm` | `backoff_preconfirm` |
-  `backoff_confirming` | `hardening_t1` | `hardening_t2` | `hardened`. `best` may be null.
+  `backoff_confirming` | `hardening_t1` | `hardening_t2` | `hardened` | `excluded` (taken
+  out by the user: stays at `baseline`, is never the core under test, `best` null,
+  `provisional` false). `best` may be null.
   `provisional` stays true until the session completes all validation (I9).
 - `telemetry` fields may be null (sensor missing).
 - `tools[].state`: `missing` | `downloading` (`progress` 0..1) | `verified` | `failed`
@@ -145,7 +245,8 @@ last `log` id and the server replays the newer lines.
 
 `validated` = best proven offset (null if none yet). `recommended_bios` = `validated` moved
 `margin` counts toward 0, never crossing 0. `margin` 0-10, default 2. 404 if no session.
-`text` marks provisional values (`Core 0: -37 (provisional)`).
+`text` marks provisional values (`Core 0: -37 (provisional)`) and excluded cores
+(`Core 3: (excluded)`; `validated` and `recommended_bios` null).
 `complete` is true only when the session completed AND no core is provisional. A session
 can complete with provisional values (validation off, or a stage could not run): then
 `/api/status` shows `session.phase.kind` `complete`, `cores[].provisional` true and the
@@ -172,7 +273,8 @@ Detail: the list fields plus `"cores": [ <status core row> ]` and `"tests": [ { 
 null|"..." } ]` (newest 200). `crash`: the machine died mid-test (recovered after the
 reboot); `interrupted`: the daemon restarted mid-test without a reboot. Both have
 `ended_at: null`. `cores_done`/`cores_total` are null when the session's saved state does
-not fit this machine.
+not fit this machine. `GET /api/sessions/{id}?core=<n>` limits `tests` to the newest 200
+that stressed that core (the per-core offset history).
 
 ## GET /api/system
 
@@ -198,12 +300,12 @@ Any field the daemon cannot determine is null.
 
 GET: `{ "config": <TunerConfig>, "defaults": <TunerConfig> }`. TunerConfig is the
 zc-tuner config serialized as JSON (snake_case field names; see `crates/zc-tuner/src/config.rs`).
-PUT (token): body `<TunerConfig>` → 200 `{ "config": ..., "warnings": [..] }` or 400
+PUT (signed): body `<TunerConfig>` → 200 `{ "config": ..., "warnings": [..] }` or 400
 `{ "error": "invalid config", "errors": [..] }`. Applies to the NEXT session only.
 
 ## POST /api/session/start | pause | resume | stop
 
-All need the token.
+All signed.
 - `start`: body `{}` or `{ "config": <TunerConfig> }` → 200 `{ "session_id": n }`; 409 if
   a session is active (running/waiting/paused/quarantined); 412 if tools are not verified
   or the hardware is unsupported.
@@ -212,7 +314,54 @@ All need the token.
 - `resume`: 200 `{}`; 409 unless paused or quarantined.
 - `stop`: ends the session (status `stopped`, offsets back to stock); 409 if none.
 
+## POST /api/session/cores/{core} (signed)
+
+Body `{ "action": "exclude" }`, `{ "action": "include" }` or `{ "action": "retest",
+"from": -20 }` → 200 `{}`. 404 unknown core; 409 unless the session is running, waiting or
+paused; 409 for the action's own preconditions (below); 400 for `from` outside the range
+between the session's `max_offset` and the core's `baseline`.
+
+- `exclude`: the core leaves the session: phase `excluded`, offset back to `baseline`,
+  `best` cleared, never the core under test again. In all-core stages it is still stressed,
+  at `baseline`. 409 if it is the last core that is not excluded.
+- `include`: an excluded core returns as `not_started`. 409 if it is not excluded.
+- `retest`: the core's search starts again at `from`; `best` is cleared, crash and thermal
+  counters stay. 409 if it is excluded.
+- If the core is part of the running test, that test is cancelled and re-planned, as on
+  pause and resume. Every action makes the results provisional again (I9): a full clean
+  validation pass is owed.
+- One log line names the action and the device that sent it.
+
+## POST /api/session/options (signed)
+
+Body `{ "poweroff_when_done": true|false }` → 200 `{ "poweroff_when_done": <bool> }`; 409
+unless a session is running, waiting, paused or in the power-off grace below. Stored with
+the session, survives crashes and reboots, shown as `session.poweroff_when_done`.
+
+When that session reaches `complete` with the option set, the daemon shows `wait:
+{ "reason": "powering off", "until_at": <now + 60 s> }` and then powers off as
+`POST /api/power` does. Setting the option to false during the 60 s cancels it. Nothing
+but `complete` triggers it: a paused, quarantined, stopped or failed session needs the
+user, so the machine stays on.
+
+## POST /api/power (signed)
+
+Body `{ "action": "reboot" | "poweroff" }` → 202 `{}`, then, in this order:
+1. a running or waiting session is paused with the reason `<reboot|power-off> requested
+   from <device name>` (running test cancelled, offsets reverted). It stays paused after
+   the next boot: no automatic resume.
+2. the store is flushed.
+3. a present supervisor must confirm `DISARM`. If it does not, nothing more happens and
+   the log says why (an armed supervisor would power the PC back on).
+4. `systemctl --no-block reboot|poweroff`.
+
+409 while `daemon.state` is `starting` or while a power action is already under way. With
+`--simulate` steps 1-3 run and step 4 only writes the log line `simulated <action>`.
+
 ## Static files
 
 Everything else is the embedded web UI: `/` serves `index.html`; `.js` as
-`text/javascript` (ES modules), `.css` as `text/css`, `.svg` as `image/svg+xml`.
+`text/javascript` (ES modules), `.css` as `text/css`, `.svg` as `image/svg+xml`, `.png` as
+`image/png`, `.woff2` as `font/woff2`, `.webmanifest` as `application/manifest+json`.
+`/manifest.webmanifest` and the icons make a home-screen shortcut; there is no service
+worker (it needs HTTPS).
