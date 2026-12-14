@@ -1,0 +1,15 @@
+[Unit]
+Description=Report a zencurve data partition that could not be mounted
+# zencurved needs /var/lib/zencurve (RequiresMountsFor) and never starts without it; this
+# keeps that from being a silent stop (I8). The mount is nofail, so it is not ordered
+# before local-fs.target: wait for its job (and repart/fsck before it) to finish.
+After=var-lib-zencurve.mount systemd-repart.service local-fs.target
+ConditionPathIsMountPoint=!/var/lib/zencurve
+
+[Service]
+Type=oneshot
+ExecStart=/bin/sh /usr/lib/zencurve/data-missing.sh
+SyslogIdentifier=zencurve
+
+[Install]
+WantedBy=multi-user.target

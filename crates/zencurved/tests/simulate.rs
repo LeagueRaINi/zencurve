@@ -172,6 +172,52 @@ fn tmp() -> (tempfile::TempDir, PathBuf) {
     (t, dir)
 }
 
+/// A session of the simulated machine whose first test began (write-ahead row) and never
+/// finished: what a daemon that died mid-test leaves behind.
+fn interrupted_session(
+    dir: &Path,
+    cores: &[u16],
+) -> (SimMachine, zc_store::SessionId, zc_core::TestRequest) {
+    std::fs::create_dir_all(dir).unwrap();
+    let sim = SimMachine::new(SimConfig::seeded(SEED));
+    let cfg = TunerConfig {
+        cores_to_test: Some(cores.iter().map(|c| CoreId(*c)).collect()),
+        ..TunerConfig::default()
+    };
+    let mut tuner = Tuner::new(cfg.clone(), sim.topology(), sim.range(), BTreeMap::new()).unwrap();
+    let mut store = zc_store::Store::open(dir.join("zencurve.db")).unwrap();
+    // What the --simulate daemon records for itself.
+    let machine = zc_store::MachineInfo {
+        cpu_model: sim.topology().cpu_model.clone(),
+        bios_version: "simulated".into(),
+        kernel: String::new(),
+        machine_id: "simulated".into(),
+    };
+    let session = store
+        .create_session(&cfg, &tuner.snapshot(), &machine, UnixMillis::now())
+        .unwrap();
+    let TunerCommand::Run(req) = tuner.next() else {
+        panic!("a new session starts with a test");
+    };
+    store
+        .begin_test(session, &req, &sim.current_boot(), UnixMillis::now())
+        .unwrap();
+    (sim, session, req)
+}
+
+/// The first state past `starting`.
+fn started(d: &Daemon) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(20);
+    loop {
+        let (_, s) = d.call("GET", "/api/status", None, "");
+        if s["daemon"]["state"] != json!("starting") {
+            return s;
+        }
+        assert!(Instant::now() < deadline, "the daemon never started: {s}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
 #[test]
 fn control_needs_the_token_and_pause_needs_a_running_test() {
     let (_t, dir) = tmp();
@@ -272,6 +318,16 @@ fn a_simulated_session_survives_its_crashes_and_completes_validated() {
         after = page["next_after"].as_i64().unwrap();
     }
     assert!(recovered, "no event tells of the recovered crash");
+    // A client's ids (a stale tab after a data wipe) never move the server's log tail.
+    d.call("GET", "/api/events?after=900000000", None, "");
+    if let Ok(mut s) = TcpStream::connect(("127.0.0.1", d.port)) {
+        let _ = s.write_all(
+            b"GET /api/stream HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 900000000\r\n\r\n",
+        );
+        let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
+        let mut buf = [0u8; 4096];
+        let _ = s.read(&mut buf);
+    }
     let (_, tail) = d.call("GET", "/api/events?tail=3", None, "");
     let ids: Vec<i64> = tail["events"]
         .as_array()
@@ -296,33 +352,8 @@ fn a_simulated_session_survives_its_crashes_and_completes_validated() {
 #[test]
 fn a_daemon_restart_mid_test_is_no_crash() {
     let (_t, dir) = tmp();
-    std::fs::create_dir_all(&dir).unwrap();
-    let sim = SimMachine::new(SimConfig::seeded(SEED));
-    let cfg = TunerConfig {
-        cores_to_test: Some(vec![CoreId(0), CoreId(1)]),
-        ..TunerConfig::default()
-    };
-    let mut tuner = Tuner::new(cfg.clone(), sim.topology(), sim.range(), BTreeMap::new()).unwrap();
-    let mut store = zc_store::Store::open(dir.join("zencurve.db")).unwrap();
-    let session = store
-        .create_session(
-            &cfg,
-            &tuner.snapshot(),
-            "sim",
-            "sim",
-            "sim",
-            UnixMillis::now(),
-        )
-        .unwrap();
-    let TunerCommand::Run(req) = tuner.next() else {
-        panic!("a new session starts with a test");
-    };
     // The write-ahead row of the same (simulated) boot the restarted daemon will see.
-    store
-        .begin_test(session, &req, &sim.current_boot(), UnixMillis::now())
-        .unwrap();
-    drop(store);
-
+    let (_sim, session, req) = interrupted_session(&dir, &[0, 1]);
     let d = Daemon::start(&dir);
     let deadline = Instant::now() + Duration::from_secs(20);
     let tests = loop {
@@ -364,47 +395,15 @@ fn a_daemon_restart_mid_test_is_no_crash() {
 #[test]
 fn an_unreadable_interrupted_test_pauses_the_session() {
     let (_t, dir) = tmp();
-    std::fs::create_dir_all(&dir).unwrap();
-    let sim = SimMachine::new(SimConfig::seeded(SEED));
-    let cfg = TunerConfig {
-        cores_to_test: Some(vec![CoreId(0)]),
-        ..TunerConfig::default()
-    };
-    let mut tuner = Tuner::new(cfg.clone(), sim.topology(), sim.range(), BTreeMap::new()).unwrap();
+    interrupted_session(&dir, &[0]);
     let db = dir.join("zencurve.db");
-    let mut store = zc_store::Store::open(&db).unwrap();
-    let session = store
-        .create_session(
-            &cfg,
-            &tuner.snapshot(),
-            "sim",
-            "sim",
-            "sim",
-            UnixMillis::now(),
-        )
-        .unwrap();
-    let TunerCommand::Run(req) = tuner.next() else {
-        panic!("a new session starts with a test");
-    };
-    store
-        .begin_test(session, &req, &sim.current_boot(), UnixMillis::now())
-        .unwrap();
-    drop(store);
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute("UPDATE pending_test SET request_json = '{torn'", [])
         .unwrap();
 
     let d = Daemon::start(&dir);
-    let deadline = Instant::now() + Duration::from_secs(20);
-    let s = loop {
-        let (_, s) = d.call("GET", "/api/status", None, "");
-        if s["daemon"]["state"] != json!("starting") {
-            break s;
-        }
-        assert!(Instant::now() < deadline, "the daemon never started: {s}");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let s = started(&d);
     assert_eq!(s["daemon"]["state"], json!("paused"), "{s}");
     assert!(
         s["daemon"]["reason"]
@@ -424,32 +423,8 @@ fn an_unreadable_interrupted_test_pauses_the_session() {
 #[test]
 fn a_session_from_an_older_version_is_stopped_not_fatal() {
     let (_t, dir) = tmp();
-    std::fs::create_dir_all(&dir).unwrap();
-    let sim = SimMachine::new(SimConfig::seeded(SEED));
-    let cfg = TunerConfig {
-        cores_to_test: Some(vec![CoreId(0)]),
-        ..TunerConfig::default()
-    };
-    let mut tuner = Tuner::new(cfg.clone(), sim.topology(), sim.range(), BTreeMap::new()).unwrap();
+    interrupted_session(&dir, &[0]);
     let db = dir.join("zencurve.db");
-    let mut store = zc_store::Store::open(&db).unwrap();
-    let session = store
-        .create_session(
-            &cfg,
-            &tuner.snapshot(),
-            "sim",
-            "sim",
-            "sim",
-            UnixMillis::now(),
-        )
-        .unwrap();
-    let TunerCommand::Run(req) = tuner.next() else {
-        panic!("a new session starts with a test");
-    };
-    store
-        .begin_test(session, &req, &sim.current_boot(), UnixMillis::now())
-        .unwrap();
-    drop(store);
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute(
@@ -460,23 +435,16 @@ fn a_session_from_an_older_version_is_stopped_not_fatal() {
 
     let d = Daemon::start(&dir);
     let deadline = Instant::now() + Duration::from_secs(20);
-    let s = loop {
-        let (_, s) = d.call("GET", "/api/status", None, "");
-        if s["daemon"]["state"] != json!("starting") {
-            break s;
-        }
-        assert!(Instant::now() < deadline, "the daemon never started: {s}");
-        std::thread::sleep(Duration::from_millis(20));
-    };
+    let s = started(&d);
     assert_eq!(s["daemon"]["state"], json!("idle"), "{s}");
-    let (_, list) = d.call("GET", "/api/sessions", None, "");
-    assert_eq!(list["sessions"][0]["status"], json!("stopped"), "{list}");
+    // Still shown, with why (I8).
+    assert_eq!(s["session"]["status"], json!("stopped"), "{s}");
     assert!(
-        list["sessions"][0]["status_reason"]
+        s["session"]["status_reason"]
             .as_str()
             .unwrap()
             .contains("older zencurve version"),
-        "{list}"
+        "{s}"
     );
     let (code, body) = d.call("POST", "/api/session/start", Some(&token(&dir)), "{}");
     assert_eq!(code, 200, "{body}");
@@ -491,6 +459,49 @@ fn a_session_from_an_older_version_is_stopped_not_fatal() {
         assert!(Instant::now() < deadline, "the new session never ran: {s}");
         std::thread::sleep(Duration::from_millis(10));
     }
+}
+
+/// A session saved on another machine is never resumed here, even mid-test.
+#[test]
+fn a_session_from_another_machine_is_not_resumed() {
+    let (_t, dir) = tmp();
+    interrupted_session(&dir, &[0]);
+    rusqlite::Connection::open(dir.join("zencurve.db"))
+        .unwrap()
+        .execute("UPDATE sessions SET cpu_model = 'AMD Ryzen 9 9950X'", [])
+        .unwrap();
+    let d = Daemon::start(&dir);
+    let s = started(&d);
+    assert_eq!(s["daemon"]["state"], json!("idle"), "{s}");
+    assert_eq!(s["session"]["status"], json!("stopped"), "{s}");
+    assert!(
+        s["session"]["status_reason"]
+            .as_str()
+            .unwrap()
+            .contains("another machine"),
+        "{s}"
+    );
+}
+
+/// The same machine with another BIOS: the session's offsets may no longer hold.
+#[test]
+fn a_bios_change_pauses_the_session() {
+    let (_t, dir) = tmp();
+    interrupted_session(&dir, &[0]);
+    rusqlite::Connection::open(dir.join("zencurve.db"))
+        .unwrap()
+        .execute("UPDATE sessions SET bios_version = '1001'", [])
+        .unwrap();
+    let d = Daemon::start(&dir);
+    let s = started(&d);
+    assert_eq!(s["daemon"]["state"], json!("paused"), "{s}");
+    assert!(
+        s["daemon"]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("BIOS changed since this session started (1001 -> simulated)"),
+        "{s}"
+    );
 }
 
 /// A store that cannot be opened must not crash-loop silently (I8): the daemon serves the

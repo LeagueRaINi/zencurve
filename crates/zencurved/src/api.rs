@@ -70,7 +70,8 @@ pub struct SessionJson {
     pub created_at: UnixMillis,
     pub status: &'static str,
     pub status_reason: Option<String>,
-    pub phase: PhaseJson,
+    /// Null when the session's saved state cannot be loaded here.
+    pub phase: Option<PhaseJson>,
     pub reason: Option<String>,
     pub validation_dirty: bool,
 }
@@ -193,12 +194,12 @@ pub fn status(shared: &Shared) -> StatusJson {
         status: s.status.as_str(),
         status_reason: s.status_reason.clone(),
         phase: s.phase,
-        reason: s.tuner.reason.clone(),
-        validation_dirty: s.tuner.validation_dirty,
+        reason: s.tuner.as_ref().and_then(|t| t.reason.clone()),
+        validation_dirty: s.tuner.as_ref().is_some_and(|t| t.validation_dirty),
     });
-    let test = match (&view.activity, &view.session, view.test_started_at) {
-        (Activity::Running, Some(s), Some(started)) => s
-            .tuner
+    let tuner = view.session.as_ref().and_then(|s| s.tuner.as_ref());
+    let test = match (&view.activity, tuner, view.test_started_at) {
+        (Activity::Running, Some(t), Some(started)) => t
             .outstanding
             .as_ref()
             .map(|req| test_json(req, started, now)),
@@ -216,10 +217,8 @@ pub fn status(shared: &Shared) -> StatusJson {
         | Activity::Quarantined(_)
         | Activity::Complete => None,
     };
-    let cores = view
-        .session
-        .as_ref()
-        .map(|s| s.tuner.cores.iter().map(CoreJson::from).collect())
+    let cores = tuner
+        .map(|t| t.cores.iter().map(CoreJson::from).collect())
         .unwrap_or_default();
     StatusJson {
         at: now,
@@ -269,9 +268,10 @@ pub struct ResultsJson {
     pub text: String,
 }
 
-pub fn results(session: &SessionView, margin: u32) -> ResultsJson {
-    let cores: Vec<ResultCore> = session
-        .tuner
+/// `None` when the session's state cannot be loaded here (no values to show).
+pub fn results(session: &SessionView, margin: u32) -> Option<ResultsJson> {
+    let tuner = session.tuner.as_ref()?;
+    let cores: Vec<ResultCore> = tuner
         .cores
         .iter()
         .map(|c| ResultCore {
@@ -284,22 +284,22 @@ pub fn results(session: &SessionView, margin: u32) -> ResultsJson {
         .collect();
     let text = cores
         .iter()
-        .map(|c| match c.recommended_bios {
-            Some(v) => format!("Core {}: {v}", c.core.0),
-            None => format!("Core {}: (not finished)", c.core.0),
+        .map(|c| match (c.recommended_bios, c.provisional) {
+            (Some(v), false) => format!("Core {}: {v}", c.core.0),
+            (Some(v), true) => format!("Core {}: {v} (provisional)", c.core.0),
+            (None, _) => format!("Core {}: (not finished)", c.core.0),
         })
         .collect::<Vec<_>>()
         .join("\n");
-    ResultsJson {
+    Some(ResultsJson {
         session_id: session.id.0,
         // A completed session whose validation did not (fully) run stays provisional: its
         // values are not final (I9).
-        complete: session.tuner.phase == SessionPhase::Complete
-            && cores.iter().all(|c| !c.provisional),
+        complete: tuner.phase == SessionPhase::Complete && cores.iter().all(|c| !c.provisional),
         margin,
         cores,
         text,
-    }
+    })
 }
 
 #[derive(Debug, Serialize)]
@@ -493,18 +493,23 @@ mod tests {
             created_at: UnixMillis(0),
             status: zc_store::SessionStatus::Completed,
             status_reason: None,
-            tuner: TunerStatus {
+            tuner: Some(TunerStatus {
                 phase,
                 reason: None,
                 outstanding: None,
                 cores: vec![core(provisional)],
                 validation_dirty: false,
-            },
-            phase: PhaseJson::Complete,
+            }),
+            phase: Some(PhaseJson::Complete),
         };
-        assert!(results(&view(SessionPhase::Complete, false), 2).complete);
-        assert!(!results(&view(SessionPhase::Complete, true), 2).complete);
-        assert!(!results(&view(SessionPhase::Searching, false), 2).complete);
+        let r = |phase, provisional| results(&view(phase, provisional), 2).expect("loaded");
+        let done = r(SessionPhase::Complete, false);
+        assert!(done.complete);
+        assert_eq!(done.text, "Core 0: -18");
+        let provisional = r(SessionPhase::Complete, true);
+        assert!(!provisional.complete);
+        assert_eq!(provisional.text, "Core 0: -18 (provisional)");
+        assert!(!r(SessionPhase::Searching, false).complete);
     }
 
     #[test]

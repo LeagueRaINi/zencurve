@@ -28,6 +28,9 @@ DelegateSubgroup=ctl
 # SIGTERM the payloads at the same moment, and mprime/stressapptest exit 0 with a clean
 # summary on SIGTERM. Anything left after TimeoutStopSec still gets SIGKILL.
 KillMode=mixed
+# Headroom for LAN clients (the daemon also caps concurrent connections); running out of
+# descriptors would stop watchdog pets and the orchestrator's SMN/cgroup opens.
+LimitNOFILE=65536
 # No sandboxing (ProtectKernelTunables=, ProtectSystem=, ...): the daemon writes the SMN
 # debugfs, cpufreq scaling_max_freq and its cgroups.
 

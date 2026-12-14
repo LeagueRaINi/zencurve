@@ -26,7 +26,11 @@ use zc_core::{
 };
 
 /// Bump on any incompatible change of [`TunerSnapshot`]'s shape.
-pub const SNAPSHOT_VERSION: u32 = 3;
+pub const SNAPSHOT_VERSION: u32 = 4;
+
+/// Consecutive recoveries without a reboot (the daemon died, the box lived) that pause the
+/// session instead of re-running the step once more.
+const INTERRUPTION_LIMIT: u32 = 3;
 
 /// Bound on planning hops in one `next()`; every hop either issues a test, stops, or moves a
 /// finite cursor, so hitting this is a bug and fails closed (pause).
@@ -157,6 +161,9 @@ pub(crate) struct State {
     pub(crate) hunting_core: Option<CoreId>,
     pub(crate) unattributed_crashes: u32,
     pub(crate) resume_crash_streak: u32,
+    /// Recoveries in a row with `rebooted == false`; reset when a test finishes or the
+    /// machine really rebooted.
+    pub(crate) interrupted_streak: u32,
     /// Most aggressive CO value per core the machine survived a test with (the CO journal's
     /// survived envelope). Absent = 0: stock is always safe; baselines must earn it.
     pub(crate) co_survived: BTreeMap<CoreId, CoOffset>,
@@ -510,6 +517,7 @@ impl Tuner {
             hunting_core: None,
             unattributed_crashes: 0,
             resume_crash_streak: 0,
+            interrupted_streak: 0,
             co_survived: BTreeMap::new(),
             narrative: Vec::new(),
         };
@@ -2113,7 +2121,10 @@ impl Tuner {
                     ),
                 );
             }
-            Some(out) => self.on_test_finished(out, report),
+            Some(out) => {
+                self.st.interrupted_streak = 0;
+                self.on_test_finished(out, report);
+            }
         }
         self.take_narrative()
     }
@@ -2864,6 +2875,11 @@ impl Tuner {
             return self.recover_outcome(true);
         }
 
+        if rebooted {
+            self.st.interrupted_streak = 0;
+        } else {
+            self.st.interrupted_streak += 1;
+        }
         if !rebooted {
             if forensic.is_empty() {
                 // The daemon died, the box did not: not a hardware crash. Mirror upstream's
@@ -2875,6 +2891,7 @@ impl Tuner {
                     format!("Test {} was interrupted without a reboot — no crash; the step will be re-run.", pending.id),
                 );
                 self.reenter();
+                self.stop_repeated_interruptions(&pending.label);
                 return self.recover_outcome(false);
             }
             // The box lived through the machine checks: the same consequence as seeing them
@@ -2902,6 +2919,7 @@ impl Tuner {
             self.clear_all_in_test();
             self.st.hunting_core = None;
             self.reenter();
+            self.stop_repeated_interruptions(&pending.label);
             let crash = self.total_crashes() > crashes_before;
             return self.recover_outcome(crash);
         }
@@ -2941,6 +2959,21 @@ impl Tuner {
         }
         self.reenter();
         self.recover_outcome(true)
+    }
+
+    /// The daemon keeps dying without a reboot: re-running the step once more would only
+    /// kill it again, so pause with the reason instead.
+    fn stop_repeated_interruptions(&mut self, label: &str) {
+        let streak = self.st.interrupted_streak;
+        if streak < INTERRUPTION_LIMIT || self.st.quarantined.is_some() {
+            return;
+        }
+        let reason = format!(
+            "the daemon was interrupted {streak} times in a row during {label} without a reboot: something kills \
+             it deterministically; see the event log"
+        );
+        self.error(None, format!("Pausing: {reason}"));
+        self.pause_internal(reason);
     }
 
     /// The store's pending row exists but cannot be read: a test was interrupted, nothing

@@ -41,6 +41,9 @@ pub struct Platform {
     pub has_temperature: bool,
     /// `Err`: the daemon cannot operate (I7); the reason is shown as state `error`.
     pub machine: Result<Machine, String>,
+    /// The Curve Optimizer control whenever it works, even if a later check failed: an
+    /// interrupted test's offsets can still be reverted.
+    pub co: Option<Arc<dyn CoControl>>,
     pub smu_version: Option<String>,
     pub co_range: Option<(i32, i32)>,
     pub isolation: Option<Isolation>,
@@ -76,7 +79,7 @@ pub fn simulated(dir: &Path, seed: u64) -> Platform {
             let topo = sim.topology().clone();
             let range = sim.range();
             let machine = Machine {
-                co: sim.clone(),
+                co: Arc::clone(&sim) as Arc<dyn CoControl>,
                 kernel: sim.clone(),
                 telemetry: sim.clone(),
                 runner: Box::new(SimRunner::new(sim, dir.to_owned())),
@@ -97,6 +100,7 @@ pub fn simulated(dir: &Path, seed: u64) -> Platform {
         topo,
         telemetry,
         has_temperature: true,
+        co: machine.as_ref().ok().map(|m| m.co.clone()),
         machine,
         smu_version: Some("simulated".into()),
         co_range: range,
@@ -132,6 +136,7 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
     let telemetry: Arc<dyn TelemetrySource> = Arc::new(sys_tel);
     let mut smu_version = None;
     let mut co_range = None;
+    let mut usable_co: Option<Arc<dyn CoControl>> = None;
 
     let machine = (|| -> Result<Machine, String> {
         let hw = hw?;
@@ -154,6 +159,8 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
         let range = co.range();
         co_range = Some((*range.start(), *range.end()));
         read_all(&co, &topo).map_err(|f| f.to_string())?;
+        let co: Arc<dyn CoControl> = Arc::new(co);
+        usable_co = Some(co.clone());
         let kernel = JournalKernelEvents::new(Box::new(Journalctl::default()), topo.clone(), root)
             .map_err(|e| format!("kernel journal: {e}"))?;
         let iso = isolation
@@ -164,7 +171,7 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
         let cgroups = zc_stress::Cgroups::new(CGROUP_MOUNT, iso.test_root());
         let cfg = RunnerConfig::new(data_dir, helper, cgroups);
         Ok(Machine {
-            co: Arc::new(co),
+            co,
             kernel: Arc::new(kernel),
             runner: Box::new(StressRunner::new(cfg)),
             telemetry: telemetry.clone(),
@@ -176,6 +183,7 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
         telemetry,
         has_temperature,
         machine,
+        co: usable_co,
         smu_version,
         co_range,
         isolation: isolation.ok(),

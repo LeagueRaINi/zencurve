@@ -7,7 +7,7 @@ use std::sync::{Arc, MutexGuard};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, State};
 use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
 use axum::http::{HeaderMap, StatusCode, Uri};
@@ -41,6 +41,42 @@ impl IntoResponse for ApiError {
 /// How long a control request waits for the orchestrator (a cancelled test tears down
 /// within seconds).
 const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+/// Connections served at once; more wait in the kernel's accept queue (an unauthenticated
+/// LAN client must not exhaust the daemon's file descriptors).
+const MAX_CONNECTIONS: usize = 96;
+/// A client must send each request's headers within this, idle keep-alive included.
+const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Serves `app` on `listener`, at most `MAX_CONNECTIONS` at a time.
+pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+    let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
+    loop {
+        let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
+            return Ok(());
+        };
+        let stream = match listener.accept().await {
+            Ok((stream, _)) => stream,
+            Err(e) => {
+                // EMFILE and friends: back off instead of spinning.
+                tracing::warn!("accept: {e}");
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                continue;
+            }
+        };
+        let service = hyper_util::service::TowerToHyperService::new(app.clone());
+        tokio::spawn(async move {
+            let mut builder = hyper::server::conn::http1::Builder::new();
+            builder
+                .timer(hyper_util::rt::TokioTimer::new())
+                .header_read_timeout(HEADER_TIMEOUT);
+            let conn = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+            if let Err(e) = conn.await {
+                tracing::debug!("connection: {e}");
+            }
+            drop(permit);
+        });
+    }
+}
 
 pub fn router(shared: Arc<Shared>) -> Router {
     Router::new()
@@ -103,10 +139,11 @@ async fn results(State(shared): AppState, Query(q): Query<HashMap<String, String
         return Err(ApiError::new(400, "margin must be 0-10"));
     }
     let view = lock(&shared.view).clone();
-    let session = view
+    let results = view
         .session
+        .and_then(|s| api::results(&s, margin))
         .ok_or_else(|| ApiError::new(404, "no session"))?;
-    json_ok(api::results(&session, margin))
+    json_ok(results)
 }
 
 /// The HTTP side's store connection; without one (state `error`) the reason.
@@ -137,8 +174,11 @@ async fn events(State(shared): AppState, Query(q): Query<HashMap<String, String>
     let page = store(&shared)?
         .events_page(after, limit.clamp(1, 1000))
         .map_err(internal)?;
+    // Only ids of rows actually read may move the known tail (never a client's `after`).
+    if let Some(e) = page.last() {
+        shared.event_tail.fetch_max(e.id, Ordering::SeqCst);
+    }
     let next_after = page.last().map_or(after, |e| e.id);
-    shared.event_tail.fetch_max(next_after, Ordering::SeqCst);
     json_ok(json!({ "events": page, "next_after": next_after }))
 }
 
@@ -200,8 +240,20 @@ fn invalid_config(errors: Vec<String>) -> Response {
         .into_response()
 }
 
-async fn put_config(State(shared): AppState, headers: HeaderMap, body: Bytes) -> ApiResult {
+/// Largest accepted request body (a TunerConfig is a few KiB).
+const MAX_BODY: usize = 64 << 10;
+
+/// The body, read only after `authorize` (no unauthenticated buffering), at most
+/// `MAX_BODY`.
+async fn read_body(body: Body) -> Result<Bytes, ApiError> {
+    axum::body::to_bytes(body, MAX_BODY)
+        .await
+        .map_err(|_| ApiError::new(413, format!("request body larger than {MAX_BODY} bytes")))
+}
+
+async fn put_config(State(shared): AppState, headers: HeaderMap, body: Body) -> ApiResult {
     authorize(&shared, &headers)?;
+    let body = read_body(body).await?;
     let text = std::str::from_utf8(&body).map_err(|_| ApiError::new(400, "body is not UTF-8"))?;
     if !matches!(serde_json::from_str::<Value>(text), Ok(Value::Object(_))) {
         return Ok(invalid_config(vec![
@@ -249,8 +301,9 @@ fn running(shared: &Shared) -> bool {
     lock(&shared.view).activity == Activity::Running
 }
 
-async fn start(State(shared): AppState, headers: HeaderMap, body: Bytes) -> ApiResult {
+async fn start(State(shared): AppState, headers: HeaderMap, body: Body) -> ApiResult {
     authorize(&shared, &headers)?;
+    let body = read_body(body).await?;
     let body: Value = if body.iter().all(u8::is_ascii_whitespace) {
         json!({})
     } else {
@@ -280,9 +333,8 @@ async fn start(State(shared): AppState, headers: HeaderMap, body: Bytes) -> ApiR
 
 async fn pause(State(shared): AppState, headers: HeaderMap) -> ApiResult {
     authorize(&shared, &headers)?;
-    if running(&shared) {
-        shared.request_cancel();
-    }
+    // Also catches a test starting right now; consumed when the orchestrator handles it.
+    shared.request_cancel();
     command(&shared, Owner::Pause).await
 }
 
@@ -299,9 +351,7 @@ async fn resume(State(shared): AppState, headers: HeaderMap) -> ApiResult {
 
 async fn stop(State(shared): AppState, headers: HeaderMap) -> ApiResult {
     authorize(&shared, &headers)?;
-    if running(&shared) {
-        shared.request_cancel();
-    }
+    shared.request_cancel();
     command(&shared, Owner::Stop).await
 }
 
@@ -344,7 +394,8 @@ async fn stream(
 }
 
 /// One SSE client: `log` lines after `last` (or from now), `status` every second and on
-/// every change (coalesced to at most five per second).
+/// every change (coalesced to at most five per second). Only ids actually sent move the
+/// known tail; the client's `Last-Event-ID` never does.
 async fn pump(shared: Arc<Shared>, last: Option<i64>, tx: mpsc::Sender<Event>) {
     let mut changed = shared.changed.subscribe();
     let mut new_events = shared.events.subscribe();
@@ -367,6 +418,7 @@ async fn pump(shared: Arc<Shared>, last: Option<i64>, tx: mpsc::Sender<Event>) {
             };
             for e in &page {
                 after = e.id;
+                shared.event_tail.fetch_max(e.id, Ordering::SeqCst);
                 let Ok(ev) = Event::default()
                     .event("log")
                     .id(e.id.to_string())
@@ -382,7 +434,6 @@ async fn pump(shared: Arc<Shared>, last: Option<i64>, tx: mpsc::Sender<Event>) {
                 break;
             }
         }
-        shared.event_tail.fetch_max(after, Ordering::SeqCst);
         if let Ok(ev) = Event::default()
             .event("status")
             .json_data(api::status(&shared))

@@ -4,24 +4,34 @@
 use std::os::linux::net::SocketAddrExt;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::net::{SocketAddr, UnixDatagram};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::time::Duration;
 
 use crate::shared::Shared;
 
-/// Sends `msg` to `$NOTIFY_SOCKET` (path or `@abstract`). Not under systemd: no-op.
-pub fn notify(msg: &str) -> std::io::Result<()> {
+type NotifySocket = std::io::Result<Option<(UnixDatagram, SocketAddr)>>;
+
+/// The socket to `$NOTIFY_SOCKET` (path or `@abstract`), opened once: petting must not need
+/// a free file descriptor. `None` when not under systemd.
+static SOCKET: LazyLock<NotifySocket> = LazyLock::new(|| {
     let Some(path) = std::env::var_os("NOTIFY_SOCKET") else {
-        return Ok(());
+        return Ok(None);
     };
-    let sock = UnixDatagram::unbound()?;
     let bytes = path.as_bytes();
     let addr = match bytes.strip_prefix(b"@") {
         Some(name) => SocketAddr::from_abstract_name(name)?,
         None => SocketAddr::from_pathname(&path)?,
     };
-    sock.send_to_addr(msg.as_bytes(), &addr)?;
-    Ok(())
+    Ok(Some((UnixDatagram::unbound()?, addr)))
+});
+
+/// Sends `msg` to systemd. Not under systemd: no-op.
+pub fn notify(msg: &str) -> std::io::Result<()> {
+    match &*SOCKET {
+        Ok(Some((sock, addr))) => sock.send_to_addr(msg.as_bytes(), addr).map(|_| ()),
+        Ok(None) => Ok(()),
+        Err(e) => Err(std::io::Error::new(e.kind(), e.to_string())),
+    }
 }
 
 /// The petting interval: half of `WATCHDOG_USEC`, when the watchdog is meant for this

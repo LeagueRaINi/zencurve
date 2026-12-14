@@ -1,6 +1,7 @@
 # Applied by mkosi (systemctl preset-all) at build time. First match wins, so these
 # override Debian's and systemd's defaults.
 enable zencurved.service
+enable zencurve-data-check.service
 enable systemd-networkd.service
 enable systemd-resolved.service
 enable avahi-daemon.service

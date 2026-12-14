@@ -48,9 +48,12 @@ fn session(store: &mut Store, t: &Tuner) -> SessionId {
         .create_session(
             t.config(),
             &t.snapshot(),
-            "7700X",
-            "3854",
-            "6.16",
+            &MachineInfo {
+                cpu_model: "7700X".into(),
+                bios_version: "3854".into(),
+                kernel: "6.16".into(),
+                machine_id: "uuid-a".into(),
+            },
             UnixMillis(1_000),
         )
         .unwrap()
@@ -321,11 +324,12 @@ fn migrations_are_idempotent() {
     };
     for _ in 0..2 {
         let mut store = open(&dir);
-        assert_eq!(store.schema_versions().unwrap(), vec![1]);
+        assert_eq!(store.schema_versions().unwrap(), vec![1, 2]);
         assert_eq!(store.latest_session().unwrap().unwrap().id, sid);
         store
             .set_status(sid, SessionStatus::Paused, Some("owner"), UnixMillis(7))
             .unwrap();
+        store.set_bios_version(sid, "3901", UnixMillis(8)).unwrap();
     }
     let store = open(&dir);
     let s = store.latest_session().unwrap().unwrap();
@@ -333,6 +337,11 @@ fn migrations_are_idempotent() {
         (s.status, s.status_reason.as_deref()),
         (SessionStatus::Paused, Some("owner"))
     );
+    assert_eq!(s.bios_version, "3901");
+    assert!(matches!(
+        open(&dir).set_bios_version(SessionId(sid.0 + 1), "3901", UnixMillis(9)),
+        Err(StoreError::UnknownSession(_))
+    ));
 }
 
 /// A session saved by another build is recognized without a typed parse and stopped in one
@@ -394,4 +403,32 @@ fn a_session_from_another_build_is_stopped_without_touching_its_snapshot() {
         )
         .unwrap();
     assert_eq!(now, old);
+}
+
+/// A database from schema 1 upgrades in place: its sessions read back with an unknown
+/// (empty) machine id, new sessions record theirs.
+#[test]
+fn schema_1_sessions_upgrade_with_an_unknown_machine_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zencurve.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        conn.execute_batch(MIGRATIONS[0].1).unwrap();
+        conn.execute_batch(
+            "INSERT INTO schema_migrations VALUES (1, 0);
+             INSERT INTO sessions (created_at, updated_at, status, config_json, cpu_model, bios_version, kernel, snapshot_json)
+             VALUES (1, 1, 'stopped', '{}', '7700X', '3854', '6.16', '{}');",
+        )
+        .unwrap();
+    }
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.latest_session().unwrap().unwrap().machine_id, "");
+    let t = tuner();
+    let sid = session(&mut store, &t);
+    let s = store.latest_session().unwrap().unwrap();
+    assert_eq!((s.id, s.machine_id.as_str()), (sid, "uuid-a"));
 }

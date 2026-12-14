@@ -75,6 +75,9 @@ its filesystem to the new size.
 | 2 | `zencurve-root` | erofs (lz4hc), read-only | ~200 MiB | Debian trixie minimal + `zencurved`. Never written to. |
 | 3 | `zencurve-data` | ext4 | rest of the stick | Created by systemd-repart on first boot. Mounted at `/var/lib/zencurve` (database, downloaded stress tools, API token); its `journal/` directory is bind-mounted at `/var/log/journal` (persistent journal). |
 
+If partition 3 cannot be mounted (damaged stick, wiped filesystem), zencurved cannot start;
+`zencurve-data-check.service` then prints the reason on tty1 and in the journal.
+
 `/var` itself is a tmpfs. All state lives on partition 3: deleting it resets the stick to
 factory state (it is recreated empty on the next boot). Windows cannot read ext4; use the web
 UI or a Linux system to look at it.

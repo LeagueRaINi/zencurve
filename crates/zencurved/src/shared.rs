@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::sync::{oneshot, watch};
@@ -43,8 +43,9 @@ pub struct SessionView {
     /// The persisted status and its reason (I8).
     pub status: SessionStatus,
     pub status_reason: Option<String>,
-    pub tuner: TunerStatus,
-    pub phase: PhaseJson,
+    /// `None`: the session's saved state cannot be loaded here (shown, never run).
+    pub tuner: Option<TunerStatus>,
+    pub phase: Option<PhaseJson>,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +118,8 @@ pub struct Shared {
     pub has_temperature: bool,
     pub bios: Bios,
     pub kernel: Option<String>,
+    /// This machine's identity (DMI product UUID, else board serial; empty if unknown).
+    pub machine_id: String,
     pub watchdog: WatchdogDevice,
     /// Port the HTTP server listens on (console URLs).
     pub port: u16,
@@ -140,9 +143,12 @@ pub struct Shared {
     /// Highest event id known to exist.
     pub event_tail: AtomicI64,
 
-    /// Orchestrator liveness for the watchdog (Unix ms).
+    /// Monotonic base of the liveness clock (a wall-clock step must not fake or hide a
+    /// hang).
+    pub epoch: Instant,
+    /// Orchestrator liveness for the watchdog (ms since `epoch`).
     pub tick_ms: AtomicU64,
-    /// While a test runs: when it must have returned by (Unix ms), else 0.
+    /// While a test runs: when it must have returned by (ms since `epoch`), else 0.
     pub deadline_ms: AtomicU64,
 }
 
@@ -202,20 +208,41 @@ impl Shared {
         lock(&self.fatal).clone()
     }
 
-    pub fn tick(&self) {
-        self.tick_ms.store(UnixMillis::now().0, Ordering::SeqCst);
+    /// Adds to the error reason (or sets it).
+    pub fn amend_fatal(&self, extra: &str) {
+        tracing::error!("{extra}");
+        {
+            let mut f = lock(&self.fatal);
+            *f = Some(match f.take() {
+                Some(r) => format!("{r}; {extra}"),
+                None => extra.to_owned(),
+            });
+        }
+        self.bump();
     }
 
-    pub fn set_deadline(&self, deadline: Option<UnixMillis>) {
-        self.deadline_ms
-            .store(deadline.map_or(0, |d| d.0), Ordering::SeqCst);
+    fn mono_ms(&self) -> u64 {
+        u64::try_from(self.epoch.elapsed().as_millis()).unwrap_or(u64::MAX)
+    }
+
+    pub fn tick(&self) {
+        self.tick_ms.store(self.mono_ms(), Ordering::SeqCst);
+    }
+
+    /// While a test runs: it must have returned within `within`.
+    pub fn set_deadline(&self, within: Option<Duration>) {
+        let deadline = within.map_or(0, |d| {
+            self.mono_ms()
+                .saturating_add(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        });
+        self.deadline_ms.store(deadline, Ordering::SeqCst);
         self.tick();
     }
 
     /// The orchestrator bumped its tick within `stall`, or a test it runs is still within
     /// its deadline.
     pub fn orchestrator_alive(&self, stall: Duration) -> bool {
-        let now = UnixMillis::now().0;
+        let now = self.mono_ms();
         let deadline = self.deadline_ms.load(Ordering::SeqCst);
         if deadline != 0 && now <= deadline {
             return true;

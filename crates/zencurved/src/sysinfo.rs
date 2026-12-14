@@ -30,6 +30,15 @@ pub fn bios() -> Bios {
     }
 }
 
+/// This machine's identity: the DMI product UUID, else the board serial (empty if
+/// neither is readable). Tells a session saved on another machine apart (M4).
+pub fn machine_id() -> String {
+    ["product_uuid", "board_serial"]
+        .iter()
+        .find_map(|f| read_trim(format!("/sys/class/dmi/id/{f}")))
+        .unwrap_or_default()
+}
+
 pub fn kernel_release() -> Option<String> {
     read_trim("/proc/sys/kernel/osrelease")
 }

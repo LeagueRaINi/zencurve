@@ -163,6 +163,22 @@ journalctl -b -u zencurved -o cat --no-pager | sed -n '/^own cgroup/,/^DELEGATIO
 echo "ZC-PROBE-$((6 * 7))-END"
 EOF
 
+# Boot 3: the data partition exists but holds no filesystem (wiped), so fsck and the mount
+# fail. zencurved cannot start; zencurve-data-check.service must say so on tty1 (I8).
+cat >"$work/probe-missing.sh" <<'EOF'
+export SYSTEMD_PAGER= SYSTEMD_COLORS=0
+for i in $(seq 150); do
+    journalctl -b -t zencurve -o cat | grep -q 'data partition could not be mounted' && break
+    sleep 1
+done
+echo "mountpoint: $(findmnt -n /var/lib/zencurve >/dev/null && echo mounted || echo 'not mounted')"
+echo "journal: $(journalctl -b -t zencurve -o cat | tail -n 1)"
+echo "tty1: $(tr -s ' ' </dev/vcs1)"
+echo "zencurved: $(systemctl is-active zencurved)"
+systemctl --failed --no-legend --plain
+echo "ZC-PROBE-$((6 * 7))-END"
+EOF
+
 # Waits for multi-user and a little settling, runs the probe through the debug
 # shell on ttyS1, then powers the VM off from inside.
 drive() {
@@ -203,8 +219,8 @@ s.sendall(b"systemctl poweroff\n")
 EOF
 }
 
-boot() {
-    local n=$1
+boot() { # number [probe script]
+    local n=$1 probe=${2:-$work/probe.sh}
     log "boot $n"
     qemu-system-x86_64 \
         -machine q35 -accel tcg -cpu max -smp 4 -m 2048 \
@@ -221,7 +237,7 @@ boot() {
         -serial file:"$work/serial-$n.log" \
         -serial unix:"$work/shell-$n.sock",server=on,wait=off &
     local qemu=$!
-    if ! drive "$work/serial-$n.log" "$work/shell-$n.sock" "$work/probe.sh" "$work/probe-$n.txt" \
+    if ! drive "$work/serial-$n.log" "$work/shell-$n.sock" "$probe" "$work/probe-$n.txt" \
         "$boot_timeout" "$qemu"; then
         kill "$qemu" 2>/dev/null || true
         sed 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$work/serial-$n.log" >"$evidence/serial-$n.log" || true
@@ -272,6 +288,11 @@ truncate -s 5G "$work/disk.img"
 boot 2
 log "mprime in the image's root"
 mprime_check
+# Wipe the data partition (GPT entry kept) for boot 3.
+dev=$(losetup --find --show --partscan "$work/disk.img")
+blkdiscard -f "${dev}p3"
+losetup -d "$dev"
+boot 3 "$work/probe-missing.sh"
 
 for n in 1 2; do
     sed -n '/^## zencurved-probe$/,/^probe exit/p' "$evidence/probe-$n.txt" >"$evidence/zencurved-probe-$n.txt"
@@ -358,6 +379,10 @@ check "clean stop: no SIGKILL"                            probe-1.txt '^SIGKILL 
 check "started again after the stop"                      probe-1.txt '^started again: active$'
 check_py "started daemon answers /api/status"              "$(status_error probe-1.txt start)"
 check "one binary: zencurved, no separate helper"         probe-1.txt '^zencurve binaries: zencurved $'
+check "boot 3: wiped data partition is not mounted"       probe-3.txt '^mountpoint: not mounted$'
+check "boot 3: zencurved does not start"                  probe-3.txt '^zencurved: inactive$'
+check "boot 3: data-partition message in the journal"     probe-3.txt '^journal: zencurve: the data partition could not be mounted: var-lib-zencurve\.mount .*the tuner cannot run\. Re-flash the stick or check it in another PC\.$'
+check "boot 3: data-partition message on tty1"            probe-3.txt '^tty1: .*zencurve: the data partition could not be mounted: var-lib-zencurve\.mount .*Re-flash the stick or check it in another PC\.'
 check "zencurved's delegated cgroup has cpuset"           probe-1.txt '^unit cgroup /sys/fs/cgroup/zencurve\.slice/zencurved\.service controllers: .*cpuset'
 check "ctl/test sub-cgroups with disjoint cpusets"        probe-1.txt '^ctl cpuset 0-1, test cpuset 2-3$'
 check "payload confined to the test cpuset"               probe-1.txt '^payload Cpus_allowed_list:\s+2-3$'

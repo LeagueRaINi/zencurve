@@ -13,7 +13,8 @@ require `Authorization: Bearer <token>`. The token is shown on the machine's con
 {"error": "token required"}`.
 
 Errors are `{"error": "<human readable>"}` with 400 (bad input), 401, 404, 409 (state does
-not allow it), 412 (precondition: tools missing, unsupported hardware), 500.
+not allow it), 412 (precondition: tools missing, unsupported hardware), 413 (body over
+64 KiB), 500. The token is checked before a body is read.
 
 ## GET /api/status
 
@@ -89,7 +90,9 @@ not allow it), 412 (precondition: tools missing, unsupported hardware), 500.
   `reason` is non-null for `paused`, `quarantined`, `error`.
 - `session`: null when no session exists. It stays set after `stop` and after completion,
   until the next `start`. `status` / `status_reason`: as in `/api/sessions` (the stop or
-  pause reason stays visible, I8). `phase.kind`: `preflight` (system check at stock
+  pause reason stays visible, I8). A session this build or machine cannot load (another
+  machine's, another snapshot version) is shown stopped with its reason, `phase` null and
+  no `cores`. `phase.kind`: `preflight` (system check at stock
   offsets before tuning: all-core memory + CPU stress; a failure pauses with a "fix
   RAM/EXPO first" reason) | `searching` | `validating` | `hunting` | `paused` |
   `quarantined` | `complete`. For `validating`, `stage` is the upstream stage number
@@ -142,6 +145,7 @@ last `log` id and the server replays the newer lines.
 
 `validated` = best proven offset (null if none yet). `recommended_bios` = `validated` moved
 `margin` counts toward 0, never crossing 0. `margin` 0-10, default 2. 404 if no session.
+`text` marks provisional values (`Core 0: -37 (provisional)`).
 `complete` is true only when the session completed AND no core is provisional. A session
 can complete with provisional values (validation off, or a stage could not run): then
 `/api/status` shows `session.phase.kind` `complete`, `cores[].provisional` true and the
