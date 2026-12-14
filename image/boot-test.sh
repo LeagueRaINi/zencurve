@@ -85,6 +85,8 @@ api_status boot
 echo "ui: $(http / | grep -c zencurve) lines mention zencurve"
 echo "app.js: $(http /app.js | grep -i '^content-type:')"
 in_ctl daemon
+echo "unit file: $(grep '^LimitNOFILE=' /usr/lib/systemd/system/zencurved.service)"
+echo "daemon limits: $(grep '^Max open files' "/proc/$(main_pid)/limits")"
 echo "unit cgroup procs: [$(cat /sys/fs/cgroup/zencurve.slice/zencurved.service/cgroup.procs)]"
 echo "## zencurved-probe"
 zencurved probe; echo "probe exit $?"
@@ -369,6 +371,8 @@ check "unit: DelegateSubgroup=ctl"                        probe-1.txt '^Delegate
 check "unit: WatchdogSec=60"                              probe-1.txt '^WatchdogUSec=1min$'
 check "daemon runs in .../zencurved.service/ctl"          probe-1.txt '^daemon cgroup /zencurve\.slice/zencurved\.service/ctl$'
 check "unit cgroup holds no process"                      probe-1.txt '^unit cgroup procs: \[\]$'
+check "unit file: LimitNOFILE=65536"                      probe-1.txt '^unit file: LimitNOFILE=65536$'
+check "running daemon: open files limit 65536"            probe-1.txt '^daemon limits: Max open files +65536 +65536 +files'
 check "watchdog: same pid, active 80 s after start"       probe-1.txt '^after 80 s: pid ([0-9]+) -> \1, active, watchdog timeouts: 0$'
 check "SIGKILL: active again within 20 s, NRestarts +1"   probe-1.txt '^after SIGKILL: active after ([0-9]|1[0-9]|20)s, NRestarts delta 1$'
 check "restarted daemon back in .../ctl"                  probe-1.txt '^restarted cgroup /zencurve\.slice/zencurved\.service/ctl$'
