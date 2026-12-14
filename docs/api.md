@@ -175,7 +175,8 @@ fine) and loads nothing from other origins.
     "tctl_c": 71.5,
     "package_w": 88.1,
     "vcore_v": 1.21,
-    "core_mhz": { "0": 5450.0, "1": 5400.0 }
+    "core_mhz": { "0": 5450.0, "1": 5400.0 },
+    "fans": [ { "id": "nct6799-pwm2", "name": "Pump", "rpm": 2890, "duty_pct": 100 } ]
   },
   "tools": [
     { "name": "mprime", "version": "30.19b20", "state": "verified", "progress": null, "error": null },
@@ -220,7 +221,8 @@ fine) and loads nothing from other origins.
   out by the user: stays at `baseline`, is never the core under test, `best` null,
   `provisional` false). `best` may be null.
   `provisional` stays true until the session completes all validation (I9).
-- `telemetry` fields may be null (sensor missing).
+- `telemetry` fields may be null (sensor missing). `telemetry.fans`: every header that
+  reports a speed above 0 or is set to `fixed`; empty when fan control is unavailable.
 - `tools[].state`: `missing` | `downloading` (`progress` 0..1) | `verified` | `failed`
   (`error`).
 - `supervisor.armed`: the daemon is heartbeating, or the device may still be armed (a
@@ -370,6 +372,64 @@ Body `{ "action": "reboot" | "poweroff" }` → 202 `{}`, then, in this order:
 `start` and `resume` answer 409 during a power action too. 412 with the reason when the
 daemon runs without its store (`error` state after a store failure). With `--simulate`
 steps 1-3 run and step 4 only writes the log line `simulated <action>`.
+
+## GET /api/fans, PUT /api/fans, POST /api/fans/{id}/identify
+
+Fan and pump headers of the board's Super I/O chip, through the kernel's hwmon interface
+(DESIGN.md I10). GET is open:
+
+```json
+{
+  "available": true,
+  "reason": null,
+  "applied": true,
+  "headers": [
+    {
+      "id": "nct6799-pwm2",
+      "chip": "nct6799",
+      "label": null,
+      "name": "Pump",
+      "rpm": 2890,
+      "duty_pct": 100,
+      "controllable": true,
+      "reason": null,
+      "mode": "fixed",
+      "fixed_pct": 100,
+      "stalled": false
+    }
+  ]
+}
+```
+
+- `available` false with `reason` when no supported chip driver bound (unknown chip, or
+  the firmware reserves the chip's I/O ports); `headers` is then empty.
+- `applied`: fixed duties are being written right now (a session is running or waiting).
+  Otherwise every header is in the mode the BIOS left it in, whatever its setting.
+- `id`: `<chip>-pwm<n>`, stable across boots on one board. `label`: the driver's name for
+  the header, usually null. `name`: given by the owner, at most 24 characters.
+- `rpm` null without a tachometer signal. `duty_pct`: what the header is driven at now
+  (0-100, read back), null if unreadable.
+- `controllable` false with `reason` when the header has no writable control, or when a
+  write for a fixed duty or an identify did not read back (a `bios` header is never
+  written, not even to probe it).
+- `mode`: `bios` (never written) | `fixed` (`fixed_pct` 20-100).
+- `stalled`: a fixed header that had a speed above 0 since its duty was applied has read
+  0 or nothing for 10 s. This pauses the session with the reason `<name or id> stopped
+  (0 RPM for 10 s at <n> %)`; the flag clears on resume or on the next PUT.
+
+PUT (signed): `{ "headers": { "<id>": { "mode": "bios" | "fixed", "fixed_pct": 100,
+"name": "Pump" } } }` → 200 with the GET body. Headers not named keep their setting;
+`name` null clears it. 400 for an unknown id, `fixed` on a header that is not
+controllable, or `fixed_pct` outside 20-100; 412 when not `available`. Takes effect at
+once when `applied`. Stored in `/var/lib/zencurve/fans.json` together with the machine id;
+on another machine every header starts as `bios`.
+
+`POST /api/fans/{id}/identify` (signed) → 202 `{}`: the header runs at 100 % for 8 s and
+returns to what it was doing. 400 unknown id or not controllable; 409 while that header
+is already being identified.
+
+The modes the BIOS left the headers in are saved under `/run/zencurve/` before the first
+write, so a restarted daemon still returns them to the true BIOS mode.
 
 ## Static files
 

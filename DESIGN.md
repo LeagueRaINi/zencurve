@@ -64,6 +64,12 @@ Every slice upholds these; each is backed by a test where it can be.
   provisional until the session completes all validation stages. The final table lists
   BIOS core numbers, the validated offset, and the recommended BIOS value (default margin
   2 toward zero, adjustable in the UI).
+- **I10 Fans belong to the BIOS unless the owner says otherwise.** zencurve writes a fan
+  or pump header only when the owner set it to a fixed duty, only while a session is
+  running or waiting, and gives it back to the mode the BIOS left it in otherwise, on
+  every exit path and after a daemon restart. A fixed header that was spinning and stops
+  pauses the session with that reason. No curves, no coolant sensors: a fixed duty keeps
+  test conditions constant, and temperature curves are what the BIOS already has.
 
 ## 3. Architecture
 
@@ -197,6 +203,8 @@ the same reason; the UI ships a web manifest and icons for a home-screen shortcu
 | POST | `/api/session/cores/{core}` | signed: exclude, include, retest from an offset |
 | POST | `/api/session/options` | signed: power off when the session completes |
 | POST | `/api/power` | signed: reboot / power off (pauses, disarms the supervisor first) |
+| GET/PUT | `/api/fans` | fan and pump headers: RPM, duty, BIOS or fixed duty (PUT signed) |
+| POST | `/api/fans/{id}/identify` | signed: 8 s at full speed, to find which header is which |
 | POST | `/api/pair` | open: turn a pairing code into a device key |
 | GET/PATCH/DELETE | `/api/devices`, `/api/devices/{id}` | signed: list, rename, revoke |
 | POST | `/api/devices/pairing` | signed: a paired device registers a code for another one |
