@@ -63,10 +63,11 @@ fi
 log "staging mkosi config in $work/src"
 rm -rf "$work/src"
 mkdir -p "$work/src" "$work/workspace" "$work/cache/packages" "$work/output"
-cp -r "$image_dir"/{mkosi.conf,mkosi.extra,mkosi.repart,mkosi.sandbox,mkosi.postinst.chroot} "$work/src/"
+cp -r "$image_dir"/{mkosi.conf,mkosi.extra,mkosi.repart,mkosi.sandbox,mkosi.postinst.chroot,mkosi.finalize} "$work/src/"
 find "$work/src" -type d -exec chmod 0755 {} +
 find "$work/src" -type f -exec chmod 0644 {} +
-chmod 0755 "$work/src/mkosi.postinst.chroot"
+chmod 0755 "$work/src/mkosi.postinst.chroot" "$work/src/mkosi.finalize" \
+    "$work/src/mkosi.extra/usr/lib/zencurve/kernel-option"
 if crlf=$(grep -rlI $'\r' "$work/src"); then
     die "CRLF line endings (check git core.autocrlf / image/.gitattributes): $crlf"
 fi

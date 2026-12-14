@@ -73,7 +73,7 @@ its filesystem to the new size.
 |---|---|---|---|---|
 | 1 | `esp` | FAT32 | 260 MiB | `EFI/BOOT/BOOTX64.EFI`: unified kernel image (kernel, initrd, command line). No boot loader. |
 | 2 | `zencurve-root` | erofs (lz4hc), read-only | ~200 MiB | Debian trixie minimal + `zencurved`. Never written to. |
-| 3 | `zencurve-data` | ext4 | rest of the stick | Created by systemd-repart on first boot. Mounted at `/var/lib/zencurve` (database, downloaded stress tools, API token); its `journal/` directory is bind-mounted at `/var/log/journal` (persistent journal). |
+| 3 | `zencurve-data` | ext4 | rest of the stick | Created by systemd-repart on first boot. Mounted at `/var/lib/zencurve` (database with sessions, results and paired devices; downloaded stress tools); its `journal/` directory is bind-mounted at `/var/log/journal` (persistent journal). |
 
 If partition 3 cannot be mounted (damaged stick, wiped filesystem), zencurved cannot start;
 `zencurve-data-check.service` then prints the reason on tty1 and in the journal.
@@ -84,21 +84,36 @@ UI or a Linux system to look at it.
 
 ## Running system
 
-- **tty1** (default console): zencurved status screen. No login prompt.
+- **tty1** (default console): zencurved status screen with the pairing code as QR and
+  text. No login prompt.
 - **tty2** (Alt+F2): root shell, logged in automatically, for debugging.
 - **Network**: DHCP on every wired NIC (client identifier = MAC, so a router reservation
-  works); mDNS name `zencurve.local` via avahi. Web UI on port 80.
+  works); mDNS name `zencurve.local` via avahi. Web UI on port 80 (plain HTTP).
+- **Pairing**: reads are open on the LAN; control needs a paired device. Scanning the QR (or
+  typing the code) in the browser derives a per-device key from the code, and every control
+  request is signed with it (HMAC over method, target, counter and body). Neither the code
+  nor the key crosses the network. This protects against other LAN hosts and passive
+  sniffing, not against an attacker who rewrites the page in transit. Keys expire after 30
+  days without use and can all be dropped at the machine (DESIGN.md §5, `docs/api.md`).
 - **Kernel command line**: `root=PARTUUID=… systemd.machine_id=firmware amd_smn_debugfs_enable
   modprobe.blacklist=amdgpu,radeon,nouveau panic=10 softlockup_panic=1 loglevel=3
   efi_pstore.pstore_disable=1`; sysctl `kernel.panic_on_oops=1`. The machine ID comes from the
   board's SMBIOS UUID, so the journal of the previous boot is found after a crash.
+- **Fan control on boards that need `acpi_enforce_resources=lax`** (firmware reserves the
+  Super I/O ports and the board has no safe ASUS WMI path): off by default, switched from
+  the web UI. The image ships a systemd-stub add-on, `/usr/lib/zencurve/lax.addon.efi`,
+  whose only content is that parameter. `/usr/lib/zencurve/kernel-option allow` copies it
+  to `EFI/BOOT/BOOTX64.EFI.extra.d/` on the ESP, where systemd-stub appends it to the UKI's
+  command line from the next boot on; `deny` removes it; `status` reports it. The ESP is
+  mounted only for that moment. To undo it by hand, delete that file from the ESP.
 - **Watchdogs**: systemd pets the FCH hardware watchdog (`sp5100_tco`, loaded at boot):
   `RuntimeWatchdogSec=20s`, `RebootWatchdogSec=2min`. `zencurved.service` is `Type=notify`,
   `WatchdogSec=60`, `Restart=always`.
 - **zencurved** is the only zencurve binary (`/usr/bin/zencurved`; stress containment is a
   hidden subcommand of it). Its unit runs in `zencurve.slice` with `Delegate=yes`: the
   daemon owns `/sys/fs/cgroup/zencurve.slice/zencurved.service/` with the cpuset, cpu, io,
-  memory and pids controllers, moves itself into `ctl/` and runs stress payloads in `test/`.
+  memory and pids controllers; systemd starts it in `ctl/` (`DelegateSubgroup=ctl`) and it
+  runs stress payloads in `test/`.
   The unit has no sandboxing, so the daemon can write the SMN debugfs and cpufreq
   `scaling_max_freq` (amd-pstate, `CONFIG_X86_AMD_PSTATE=y`, active mode by default).
 - **Stress tools**: stressapptest and libstdc++ (for mprime) come with the image; mprime and
@@ -113,4 +128,5 @@ UI or a Linux system to look at it.
 | `mkosi.repart/` | build-time partitions: ESP and erofs root |
 | `mkosi.extra/` | files copied into the root: units, fstab, repart definition for the data partition, networkd/resolved/journald/logind/system drop-ins, sysctl, presets |
 | `mkosi.postinst.chroot` | presets and masks, sysusers, hwdb, empty machine-id, kernel config check |
+| `mkosi.finalize` | builds the `acpi_enforce_resources=lax` add-on with ukify (build host) |
 | `build.sh`, `boot-test.sh` | build and QEMU boot test (WSL builder, root) |

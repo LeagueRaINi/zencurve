@@ -82,6 +82,13 @@ in_ctl() { echo "$1 cgroup $(sed -n 's/^0:://p' "/proc/$(main_pid)/cgroup")"; }
 for i in $(seq 120); do [ "$(systemctl is-active zencurved)" = active ] && break; sleep 1; done
 echo "zencurved $(systemctl is-active zencurved), NRestarts=$(systemctl show zencurved -p NRestarts --value) before the kill"
 api_status boot
+# Fan control (I10): the Super I/O drivers the daemon modprobes itself must ship in the
+# image; in QEMU none binds, so /api/fans is unavailable with a reason and nothing fails.
+for m in nct6775 nct6775-core it87 nct6683 asus-ec-sensors; do
+    echo "module file $m: $(modinfo -n "$m" 2>&1)"
+done
+echo "api-fans: $(http /api/fans | sed '1,/^$/d' | tr -d '\n')"
+echo "failed units after daemon start: [$(systemctl --failed --no-legend --plain | tr '\n' ' ')]"
 echo "ui: $(http / | grep -c zencurve) lines mention zencurve"
 echo "app.js: $(http /app.js | grep -i '^content-type:')"
 in_ctl daemon
@@ -162,6 +169,16 @@ printf '[Service]\nType=exec\nWatchdogSec=0\nExecStart=\nExecStart=/bin/sh /run/
 systemctl daemon-reload; systemctl restart zencurved
 for i in $(seq 90); do journalctl -b -u zencurved -o cat | grep -q DELEGATION-DONE && break; sleep 1; done
 journalctl -b -u zencurved -o cat --no-pager | sed -n '/^own cgroup/,/^DELEGATION-DONE/p'
+echo "## kernel-option"
+# Boot 1 has no add-on: allow it. Boot 2 must then boot with it: deny it again (boot 3
+# checks it is gone).
+if grep -qw 'acpi_enforce_resources=lax' /proc/cmdline; then lax=yes action=deny; else lax=no action=allow; fi
+echo "cmdline lax: $lax"
+echo "kernel-option status before: $(/usr/lib/zencurve/kernel-option status 2>&1)"
+out=$(/usr/lib/zencurve/kernel-option "$action" 2>&1) && rc=0 || rc=$?
+echo "kernel-option $action: $out (exit $rc)"
+echo "kernel-option status after: $(/usr/lib/zencurve/kernel-option status 2>&1)"
+echo "esp mounted after: $(findmnt -n -S "$(lsblk -l -n -p -o NAME,PARTTYPE | awk 'tolower($2) == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" { print $1; exit }')" >/dev/null && echo yes || echo no)"
 echo "ZC-PROBE-$((6 * 7))-END"
 EOF
 
@@ -177,6 +194,7 @@ echo "mountpoint: $(findmnt -n /var/lib/zencurve >/dev/null && echo mounted || e
 echo "journal: $(journalctl -b -t zencurve -o cat | tail -n 1)"
 echo "tty1: $(tr -s ' ' </dev/vcs1)"
 echo "zencurved: $(systemctl is-active zencurved)"
+if grep -qw 'acpi_enforce_resources=lax' /proc/cmdline; then echo "cmdline lax: yes"; else echo "cmdline lax: no"; fi
 systemctl --failed --no-legend --plain
 echo "ZC-PROBE-$((6 * 7))-END"
 EOF
@@ -351,6 +369,19 @@ check_py "boot 1: /api/status JSON, state error + reason" "$(status_error probe-
 check_py "boot 2: /api/status JSON, state error + reason" "$(status_error probe-2.txt boot)"
 check "GET / serves the UI"                               probe-1.txt '^ui: [1-9][0-9]* lines mention zencurve'
 check "/app.js is text/javascript"                        probe-1.txt '^app\.js: [Cc]ontent-[Tt]ype: text/javascript'
+for m in nct6775 nct6775-core it87 nct6683 asus-ec-sensors; do
+    check "module $m in /lib/modules"                     probe-1.txt "^module file $m: (/usr)?/lib/modules/[^ ]+/kernel/drivers/hwmon/$m\.ko"
+done
+check_py "/api/fans: available false with a reason" '
+import json, sys
+for line in open(sys.argv[1] + "/probe-1.txt"):
+    if line.startswith("api-fans: "):
+        d = json.loads(line.split(": ", 1)[1])
+        available, reason, headers = d.get("available"), d.get("reason"), d.get("headers")
+        print(f"available={available} reason={reason} headers={headers}")
+        sys.exit(0 if available is False and reason and headers == [] else 1)
+sys.exit("no api-fans line")'
+check "no failed units after the daemon started"          probe-1.txt '^failed units after daemon start: \[\]$'
 check "zencurved probe exits 0 (boot 1)"                  probe-1.txt '^probe exit 0$'
 check "zencurved probe exits 0 (boot 2)"                  probe-2.txt '^probe exit 0$'
 check "probe: this boot's journal readable"               probe-2.txt '^journal \(this boot\): readable'
@@ -387,6 +418,16 @@ check "boot 3: wiped data partition is not mounted"       probe-3.txt '^mountpoi
 check "boot 3: zencurved does not start"                  probe-3.txt '^zencurved: inactive$'
 check "boot 3: data-partition message in the journal"     probe-3.txt '^journal: zencurve: the data partition could not be mounted: var-lib-zencurve\.mount .*the tuner cannot run\. Re-flash the stick or check it in another PC\.$'
 check "boot 3: data-partition message on tty1"            probe-3.txt '^tty1: .*zencurve: the data partition could not be mounted: var-lib-zencurve\.mount .*Re-flash the stick or check it in another PC\.'
+check "boot 1: no acpi_enforce_resources by default"      probe-1.txt '^cmdline lax: no$'
+check "boot 1: kernel-option status denied"               probe-1.txt '^kernel-option status before: denied$'
+check "boot 1: kernel-option allow succeeds"              probe-1.txt '^kernel-option allow: allowed \(exit 0\)$'
+check "boot 1: status allowed afterwards"                 probe-1.txt '^kernel-option status after: allowed$'
+check "boot 1: EFI partition not left mounted"            probe-1.txt '^esp mounted after: no$'
+check "boot 2: unsigned add-on applied by systemd-stub"   probe-2.txt '^cmdline lax: yes$'
+check "boot 2: kernel-option deny succeeds"               probe-2.txt '^kernel-option deny: denied \(exit 0\)$'
+check "boot 2: status denied afterwards"                  probe-2.txt '^kernel-option status after: denied$'
+check "boot 2: EFI partition not left mounted"            probe-2.txt '^esp mounted after: no$'
+check "boot 3: acpi_enforce_resources gone again"         probe-3.txt '^cmdline lax: no$'
 check "zencurved's delegated cgroup has cpuset"           probe-1.txt '^unit cgroup /sys/fs/cgroup/zencurve\.slice/zencurved\.service controllers: .*cpuset'
 check "ctl/test sub-cgroups with disjoint cpusets"        probe-1.txt '^ctl cpuset 0-1, test cpuset 2-3$'
 check "payload confined to the test cpuset"               probe-1.txt '^payload Cpus_allowed_list:\s+2-3$'

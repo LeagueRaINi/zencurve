@@ -1,0 +1,13 @@
+#!/bin/sh
+# Runs on the build host after the root is complete ($BUILDROOT), before the UKI is built.
+# Builds the systemd-stub add-on that adds acpi_enforce_resources=lax to the kernel command
+# line (fan control on boards whose firmware reserves the Super I/O ports, DESIGN.md I10).
+# It is shipped in the root and only takes effect once /usr/lib/zencurve/kernel-option
+# copies it next to the UKI on the EFI partition. Built with the image's own add-on stub,
+# so it matches the systemd-stub version in the UKI. No .uname section: it applies to any
+# kernel the stick boots.
+set -eu
+ukify build \
+    --stub "$BUILDROOT/usr/lib/systemd/boot/efi/addonx64.efi.stub" \
+    --cmdline 'acpi_enforce_resources=lax' \
+    --output "$BUILDROOT/usr/lib/zencurve/lax.addon.efi"

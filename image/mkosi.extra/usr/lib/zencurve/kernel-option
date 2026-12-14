@@ -1,0 +1,78 @@
+#!/bin/sh
+# kernel-option allow|deny|status
+#
+# Switches the kernel command line option acpi_enforce_resources=lax for the NEXT boots
+# (fan control on boards whose firmware reserves the Super I/O ports, DESIGN.md I10).
+# allow: copy /usr/lib/zencurve/lax.addon.efi to EFI/BOOT/BOOTX64.EFI.extra.d/ on the
+#        stick's EFI partition, where systemd-stub appends its .cmdline to the UKI's.
+# deny:  remove it.
+# status: print whether it is there.
+# Prints "allowed" or "denied" on stdout and exits 0; on failure a message on stderr, exit 1
+# (the EFI partition is then left unmounted and unchanged or in its previous state).
+# Whether the option is in effect for THIS boot is /proc/cmdline, not this file.
+#
+# The EFI partition (FAT, no journal) is mounted only for the moment of the change, on a
+# private mount point; writes go to a temporary name that systemd-stub ignores, are
+# fsynced, renamed into place, and the directory is fsynced before the unmount.
+set -eu
+
+ADDON=/usr/lib/zencurve/lax.addon.efi
+SUBDIR=EFI/BOOT/BOOTX64.EFI.extra.d
+NAME=zencurve-lax.addon.efi
+RUN=/run/zencurve
+MNT=$RUN/esp
+ESP_TYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
+
+die() { echo "kernel-option: $*" >&2; exit 1; }
+
+[ $# -eq 1 ] || die "usage: kernel-option allow|deny|status"
+case $1 in
+    allow | deny | status) action=$1 ;;
+    *) die "usage: kernel-option allow|deny|status" ;;
+esac
+[ "$action" != allow ] || [ -f "$ADDON" ] || die "$ADDON is missing from the image"
+
+# The EFI partition of the disk the root file system lives on.
+root=$(findmnt -n -o SOURCE /) || die "cannot find the root device"
+disk=$(lsblk -n -o PKNAME "$root") || die "cannot find the disk of $root"
+esp=$(lsblk -l -n -p -o NAME,PARTTYPE "/dev/$disk" |
+    awk -v t="$ESP_TYPE" 'tolower($2) == t { print $1; exit }')
+[ -n "$esp" ] || die "no EFI system partition on /dev/$disk"
+
+mkdir -p "$MNT"
+exec 9>"$RUN/kernel-option.lock"
+flock 9
+! mountpoint -q "$MNT" || umount "$MNT" || die "$MNT is mounted and cannot be unmounted"
+
+if [ "$action" = status ]; then opts=ro; else opts=rw; fi
+mount -t vfat -o "$opts,nosuid,nodev,noexec,umask=0077" "$esp" "$MNT" ||
+    die "cannot mount $esp"
+trap 'umount "$MNT" 2>/dev/null || umount -l "$MNT"' EXIT
+trap 'exit 1' HUP INT TERM
+
+dir=$MNT/$SUBDIR
+case $action in
+    status)
+        if [ -f "$dir/$NAME" ]; then state=allowed; else state=denied; fi
+        ;;
+    allow)
+        mkdir -p "$dir"
+        sync "$MNT/EFI/BOOT"
+        cp "$ADDON" "$dir/.$NAME.tmp"
+        sync "$dir/.$NAME.tmp"
+        mv -f "$dir/.$NAME.tmp" "$dir/$NAME"
+        sync "$dir"
+        state=allowed
+        ;;
+    deny)
+        if [ -d "$dir" ]; then
+            rm -f "$dir/$NAME" "$dir/.$NAME.tmp"
+            sync "$dir"
+        fi
+        state=denied
+        ;;
+esac
+
+trap - EXIT HUP INT TERM
+umount "$MNT" || die "cannot unmount $MNT"
+echo "$state"
