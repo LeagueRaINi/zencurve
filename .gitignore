@@ -1,0 +1,7 @@
+/target
+*.img
+*.raw
+/image/mkosi.output
+/image/mkosi.cache
+/image/mkosi.workspace
+/firmware/*/target

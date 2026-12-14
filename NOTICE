@@ -1,0 +1,8 @@
+zencurve
+Copyright (C) 2026 RaINi
+Licensed under the GNU General Public License v3.0 or later (see LICENSE).
+
+The tuner (crates/zc-tuner), stress backends (crates/zc-stress) and SMU command tables
+(crates/zc-smu) are ports of linux-corecycler by Daaboulex
+(https://github.com/Daaboulex/linux-corecycler), GPL-3.0-or-later, which credits
+CoreCycler by sp00n, ryzen_smu by leogx9r and amkillam, and ZenStates-Core by irusanov.

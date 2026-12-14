@@ -1,0 +1,14 @@
+[package]
+name = "zc-smu"
+description = "AMD SMU mailbox and per-core Curve Optimizer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zc-core.workspace = true
+zc-hw.workspace = true
+
+[lints]
+workspace = true

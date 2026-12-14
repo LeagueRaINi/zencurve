@@ -1,0 +1,424 @@
+//! Shared vocabulary of zencurve: every type and trait that crosses a crate boundary.
+//!
+//! Ownership: this crate is the contract between the slices (DESIGN.md §4). Additive
+//! changes only, and only through the integration owner.
+
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::fmt;
+use std::ops::RangeInclusive;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+// ---------------------------------------------------------------------------------------
+// Identity
+// ---------------------------------------------------------------------------------------
+
+/// A physical core, numbered the way the BIOS numbers it in the per-core Curve Optimizer
+/// menu ("Core 0" .. "Core N"). Every persisted row, log line, API field and UI label uses
+/// this. Never a Linux CPU number (DESIGN.md invariant I1).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CoreId(pub u16);
+
+impl fmt::Display for CoreId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "core {}", self.0)
+    }
+}
+
+/// A Linux logical CPU (`/sys/devices/system/cpu/cpuN`). Internal only: used for affinity,
+/// cpusets and decoding kernel messages, then mapped to [`CoreId`] at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct CpuId(pub u32);
+
+/// Curve Optimizer offset in counts. Negative = less voltage (undervolt), 0 = stock.
+pub type CoOffset = i32;
+
+/// Wall-clock time as milliseconds since the Unix epoch. Persisted and sent over the API.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct UnixMillis(pub u64);
+
+impl UnixMillis {
+    pub fn now() -> Self {
+        let d = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default();
+        Self(u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+    }
+}
+
+/// `/proc/sys/kernel/random/boot_id` of a boot. Distinguishes "the box rebooted" from
+/// "the daemon restarted".
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct BootId(pub String);
+
+// ---------------------------------------------------------------------------------------
+// Platform
+// ---------------------------------------------------------------------------------------
+
+/// CPU generations with per-core Curve Optimizer support.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Generation {
+    Zen3,
+    Zen4,
+    Zen5,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreInfo {
+    pub id: CoreId,
+    /// Logical CPUs of this core (SMT siblings), ascending.
+    pub cpus: Vec<CpuId>,
+    pub ccd: u8,
+    pub ccx: u8,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Topology {
+    pub cpu_model: String,
+    pub family: u32,
+    pub model: u32,
+    pub generation: Option<Generation>,
+    /// Enabled cores, ascending by [`CoreId`].
+    pub cores: Vec<CoreInfo>,
+    /// CCDs carrying 3D V-Cache (X3D parts).
+    pub x3d_ccds: Vec<u8>,
+}
+
+impl Topology {
+    pub fn core(&self, id: CoreId) -> Option<&CoreInfo> {
+        self.cores.iter().find(|c| c.id == id)
+    }
+
+    pub fn core_of_cpu(&self, cpu: CpuId) -> Option<CoreId> {
+        self.cores.iter().find(|c| c.cpus.contains(&cpu)).map(|c| c.id)
+    }
+
+    /// Logical CPUs of `ids`, ascending, without duplicates.
+    pub fn cpus_of(&self, ids: &[CoreId]) -> Vec<CpuId> {
+        let mut out: Vec<CpuId> = self
+            .cores
+            .iter()
+            .filter(|c| ids.contains(&c.id))
+            .flat_map(|c| c.cpus.iter().copied())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+
+    pub fn all_cpus(&self) -> Vec<CpuId> {
+        let mut out: Vec<CpuId> = self.cores.iter().flat_map(|c| c.cpus.iter().copied()).collect();
+        out.sort_unstable();
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------------------
+// Workloads
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Backend {
+    Mprime,
+    YCruncher,
+    Stressapptest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StressMode {
+    Sse,
+    Avx,
+    Avx2,
+    Avx512,
+}
+
+/// mprime torture FFT ranges (upstream `FFTPreset`, minus `custom`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FftPreset {
+    /// 4K-21K
+    Smallest,
+    /// 36K-248K
+    Small,
+    /// 426K-8192K
+    Large,
+    /// 8960K-65536K
+    Huge,
+    /// 4K-65536K
+    All,
+    /// 1344K-4096K
+    Moderate,
+    /// 4K-1344K
+    Heavy,
+    /// 4K-160K
+    HeavyShort,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct StressSpec {
+    pub backend: Backend,
+    pub mode: StressMode,
+    pub fft: FftPreset,
+}
+
+/// What load a test puts on the cores in [`TestRequest::stressed`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Workload {
+    /// One core, one stress process on all of its SMT threads. `spectrum` adds the light-load
+    /// profile: load bursts every 5 s instead of sustained load, then a 15 s idle watch.
+    Single { spec: StressSpec, spectrum: bool },
+    /// Every stressed core at once, one pinned process per core, a verdict per core.
+    Parallel { spec: StressSpec },
+    /// Rapid load/idle cycling across the stressed cores (idle <-> boost transitions).
+    Transitions { spec: StressSpec },
+    /// One memory stressor per stressed core; `mb_per_core` from the memory budget.
+    Memory { mb_per_core: Option<u32> },
+    /// No synthetic load: watch the kernel error stream for the whole duration.
+    Soak,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ThermalLimits {
+    /// Stop when Tctl stays above this for `grace`.
+    pub max_c: f32,
+    pub grace: Duration,
+    /// Stop at once above `max_c + hard_margin_c`.
+    pub hard_margin_c: f32,
+    /// Fail closed: refuse to run without a readable CPU temperature.
+    pub require_sensor: bool,
+}
+
+/// One test the tuner wants run. The executor applies `co` to EVERY core (cores absent from
+/// the map stay at their baseline), reads it back, then runs `workload` on `stressed`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestRequest {
+    /// Monotonic per session, never reused; the write-ahead key (invariant I2).
+    pub id: u64,
+    /// Human-readable, e.g. "core 3 confirm at -28 (mprime SSE small)".
+    pub label: String,
+    pub co: BTreeMap<CoreId, CoOffset>,
+    pub stressed: Vec<CoreId>,
+    pub workload: Workload,
+    pub duration: Duration,
+    pub thermal: ThermalLimits,
+}
+
+// ---------------------------------------------------------------------------------------
+// Verdicts and evidence
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum FailClass {
+    /// The backend detected a wrong result (rounding error, hash mismatch, ...).
+    Computation,
+    /// The stress process died by a signal that means instability (SIGILL, SIGFPE, SIGSEGV,
+    /// SIGBUS, SIGTRAP, SIGABRT).
+    Crashed { signal: i32 },
+    /// A machine check on the core under test.
+    Mce { corrected: bool },
+    /// Effective clock fell more than the configured percentage below requested.
+    ClockStretch { pct: f32 },
+}
+
+/// The outcome of a test, or of one core within a test. Exactly one per test (invariant I5).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Verdict {
+    Pass,
+    /// A stability failure, charged to `core`.
+    Fail { core: CoreId, class: FailClass, message: String },
+    /// Thermal stop: not a stability verdict, the tuner retries the same offset.
+    Thermal { max_c: f32 },
+    /// The tool could not run at all (missing binary, bad config, instant exit with no
+    /// stability evidence): an environment fault, never a stability verdict.
+    Startup { message: String },
+    /// Stall, external kill, containment escape, unattributable machine check: retry the
+    /// same step without a verdict.
+    Apparatus { message: String },
+    /// Stopped by the owner (pause/stop) or by shutdown.
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MceEvent {
+    pub boot: BootId,
+    pub at: UnixMillis,
+    pub cpu: Option<CpuId>,
+    /// Mapped from `cpu` through the topology when known.
+    pub core: Option<CoreId>,
+    pub bank: Option<u32>,
+    pub status: Option<u64>,
+    pub corrected: bool,
+    /// The kernel lines this event was decoded from.
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TestReport {
+    pub test_id: u64,
+    pub verdict: Verdict,
+    /// Per stressed core, for multi-core workloads; single-core tests carry one entry.
+    pub per_core: BTreeMap<CoreId, Verdict>,
+    /// Machine checks seen during the test on cores NOT under test.
+    pub foreign_mce: Vec<MceEvent>,
+    pub elapsed: Duration,
+    pub max_temp_c: Option<f32>,
+    pub clock_stretch_pct: Option<f32>,
+}
+
+/// Collected at startup when the store holds a test that began but never finished: the box
+/// died (or the daemon was killed) mid-test. Input to the tuner's crash attribution.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CrashEvidence {
+    pub pending: TestRequest,
+    /// Boot the pending test started in.
+    pub pending_boot: BootId,
+    /// True if the machine rebooted since (boot id differs); false = only the daemon died.
+    pub rebooted: bool,
+    /// Machine checks from the crashed boot and the early current boot (MCA banks survive a
+    /// warm reset and are logged on the next boot).
+    pub mce: Vec<MceEvent>,
+    /// Other kernel errors from the crashed boot (panic, lockup, RCU stall lines).
+    pub kernel_errors: Vec<String>,
+}
+
+// ---------------------------------------------------------------------------------------
+// Telemetry
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct Telemetry {
+    pub at: Option<UnixMillis>,
+    pub tctl_c: Option<f32>,
+    pub package_w: Option<f32>,
+    pub vcore_v: Option<f32>,
+    pub core_mhz: BTreeMap<CoreId, f32>,
+}
+
+// ---------------------------------------------------------------------------------------
+// Capabilities (implemented by zc-hw / zc-smu / zc-stress / zc-sim, consumed by the daemon)
+// ---------------------------------------------------------------------------------------
+
+#[derive(Debug, thiserror::Error)]
+pub enum HwError {
+    #[error("not supported on this system: {0}")]
+    Unsupported(String),
+    #[error("SMU did not answer command {cmd:#x} (status {status:#x})")]
+    Smu { cmd: u32, status: u32 },
+    #[error("read-back mismatch on {core}: wrote {wrote}, read {read}")]
+    Readback { core: CoreId, wrote: CoOffset, read: CoOffset },
+    #[error("offset {0} outside the supported Curve Optimizer range")]
+    OutOfRange(CoOffset),
+    #[error("i/o: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Other(String),
+}
+
+/// Per-core Curve Optimizer at runtime (lost at every reset).
+pub trait CoControl: Send + Sync {
+    /// Supported offsets, e.g. -50..=30 on Zen 4.
+    fn range(&self) -> RangeInclusive<CoOffset>;
+    fn get(&self, core: CoreId) -> Result<CoOffset, HwError>;
+    /// Writes and reads back; a mismatch is [`HwError::Readback`].
+    fn set(&self, core: CoreId, offset: CoOffset) -> Result<(), HwError>;
+}
+
+pub trait TelemetrySource: Send + Sync {
+    fn sample(&self) -> Telemetry;
+}
+
+/// Kernel error stream: machine checks and other hardware/kernel errors.
+pub trait KernelEvents: Send + Sync {
+    /// Machine checks logged in the current boot at or after `since`.
+    fn mce_since(&self, since: UnixMillis) -> Vec<MceEvent>;
+    /// Machine checks and other kernel errors of a previous boot (crash forensics).
+    fn previous_boot(&self, boot: &BootId) -> (Vec<MceEvent>, Vec<String>);
+    fn current_boot(&self) -> BootId;
+}
+
+/// Runs one [`TestRequest`] on the current CO state (the caller has already applied
+/// `req.co`). Must return a report for every request: no panic, no hang beyond
+/// `req.duration` + teardown (invariant I5).
+pub trait WorkloadRunner: Send + Sync {
+    fn run(
+        &self,
+        req: &TestRequest,
+        topo: &Topology,
+        telemetry: &dyn TelemetrySource,
+        kernel: &dyn KernelEvents,
+        cancel: &CancelFlag,
+    ) -> TestReport;
+}
+
+/// Cooperative cancellation shared between the daemon and a running test.
+#[derive(Debug, Clone, Default)]
+pub struct CancelFlag(Arc<AtomicBool>);
+
+impl CancelFlag {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::SeqCst);
+    }
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn topo() -> Topology {
+        Topology {
+            cpu_model: "AMD Ryzen 7 7700X 8-Core Processor".into(),
+            family: 0x19,
+            model: 0x61,
+            generation: Some(Generation::Zen4),
+            cores: (0..8u16)
+                .map(|i| CoreInfo {
+                    id: CoreId(i),
+                    cpus: vec![CpuId(u32::from(i)), CpuId(u32::from(i) + 8)],
+                    ccd: 0,
+                    ccx: 0,
+                })
+                .collect(),
+            x3d_ccds: vec![],
+        }
+    }
+
+    #[test]
+    fn cpu_core_mapping_round_trips_smt_siblings() {
+        let t = topo();
+        assert_eq!(t.core_of_cpu(CpuId(11)), Some(CoreId(3)));
+        assert_eq!(t.cpus_of(&[CoreId(3), CoreId(1)]), vec![CpuId(1), CpuId(3), CpuId(9), CpuId(11)]);
+        assert_eq!(t.core_of_cpu(CpuId(16)), None);
+    }
+
+    #[test]
+    fn verdict_json_is_tagged_for_the_api() {
+        let v = Verdict::Fail {
+            core: CoreId(6),
+            class: FailClass::Crashed { signal: 11 },
+            message: "SIGSEGV".into(),
+        };
+        let json = serde_json::to_string(&v).expect("serializes");
+        assert_eq!(
+            json,
+            r#"{"kind":"fail","core":6,"class":{"kind":"crashed","signal":11},"message":"SIGSEGV"}"#
+        );
+    }
+}

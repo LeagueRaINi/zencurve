@@ -1,0 +1,13 @@
+[package]
+name = "zc-tuner"
+description = "Curve Optimizer tuner state machine (port of linux-corecycler)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zc-core.workspace = true
+
+[lints]
+workspace = true

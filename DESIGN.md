@@ -1,0 +1,231 @@
+# zencurve: design
+
+A bootable USB image (memtest-style) that finds per-core Curve Optimizer offsets for AMD
+Zen 3/4/5 CPUs unattended, validates them as a set, and reports the values to enter in the
+BIOS. Status and control over a web UI on the LAN.
+
+Phase 1 scope: Curve Optimizer only. Out of scope: RAM overclocking, Curve Shaper, writing
+BIOS settings, Secure Boot, Wi-Fi.
+
+## 1. Decisions
+
+| Decision | Choice | Why |
+|---|---|---|
+| Tuner | Rust port of linux-corecycler's tuner (GPL-3.0-or-later, credited in NOTICE) | Proven search/attribution/validation logic, one program, no Python/Qt |
+| Image | mkosi, Debian trixie + trixie-backports kernel (>= 6.15) | Boring, glibc for mprime, firmware packages; 6.15 for the SMN debugfs |
+| Secure Boot | Must be off | No out-of-tree module, no lockdown, no MOK enrollment |
+| SMU access | Kernel SMN debugfs (`amd_smn_debugfs_enable`) | Serialized with the kernel's own SMN users (k10temp) by `smn_mutex`; raw PCI-config access would race them |
+| GPU | `modprobe.blacklist=amdgpu,radeon,nouveau`; console on the firmware framebuffer | A headless tuner needs no GPU driver; nothing can power the card down (the BACO lesson) |
+| Stress tools | mprime + y-cruncher fetched on first boot (pinned URL + sha256, cached on the data partition); stressapptest from Debian | Published images carry no third-party binaries |
+| Recovery | systemd pets the sp5100/FCH hardware watchdog; optional ESP32-S3 supervisor for cold power cycles | Warm reset covers OS hangs; cold cycle covers POST hangs and wedged devices |
+
+## 2. Invariants
+
+Every slice upholds these; each is backed by a test where it can be.
+
+- **I1 BIOS numbering.** Cores are [`CoreId`]: the index the BIOS shows in its per-core
+  Curve Optimizer menu. Linux CPU numbers never leave zc-hw/zc-stress internals.
+- **I2 Write-ahead.** Before the first SMU write of a test, the store durably holds a
+  pending row (full `TestRequest`, boot id, start time). The test's report and the tuner's
+  new snapshot are committed in one transaction that also deletes the pending row. A
+  pending row at startup means the previous test never finished: build `CrashEvidence`
+  and call `Tuner::recover` before anything else.
+- **I3 Evidence before policy.** Crash attribution follows upstream's priority list
+  (kernel MCE forensics, hunt slot, single in-test core, CO journal, else isolated crash
+  hunt). A guess is never written.
+- **I4 Controller isolation.** The daemon (all threads) runs in cgroup
+  `zencurve.slice/zencurve-ctl`; during a test its cpuset excludes every CPU of every
+  stressed core. Stress payloads run in `zencurve.slice/zencurve-test` with a cpuset of
+  exactly those CPUs and die with the test (`cgroup.kill`). The process that judges a test
+  never executes on a core under test (the 17:39 lesson: the judge was corrupted).
+- **I5 Total outcomes.** Every external result (exit code, signal, parse, timeout, stall,
+  I/O error) maps to exactly one `Verdict`. `Verdict`/`Command` matches are exhaustive,
+  never `_ =>`. No `unwrap`/`expect` on external data. A `WorkloadRunner` returns a report
+  for every request.
+- **I6 Recovery ladder.** Daemon hang: systemd `WatchdogSec` restarts it (resume path,
+  `rebooted = false`). Kernel hang: systemd stops petting the hardware watchdog, board
+  resets. Panic/oops/soft lockup: kernel reboots after 10 s. POST hang or no return within
+  the supervisor's boot grace: ESP32 cold power cycle.
+- **I7 Fail closed.** No readable CPU temperature: refuse to stress. Unknown CPU
+  generation or unreadable CO: refuse to start. CO write read-back mismatch: stop the test
+  as `Apparatus`, revert to baseline.
+- **I8 No silent stops.** Every pause, quarantine or stop persists a reason, shows it on
+  the console and in the UI, and the daemon keeps serving the UI afterwards.
+- **I9 Results are final only after validation.** The UI marks per-core values as
+  provisional until the session completes all validation stages. The final table lists
+  BIOS core numbers, the validated offset, and the recommended BIOS value (default margin
+  2 toward zero, adjustable in the UI).
+
+## 3. Architecture
+
+```text
+ USB stick
+ ├── ESP (FAT32): EFI/BOOT/BOOTX64.EFI = UKI (kernel + initrd + cmdline), no bootloader
+ ├── root (erofs, read-only): Debian minimal + zencurved
+ └── data (ext4, created by systemd-repart on first boot, fills the stick)
+       /var/lib/zencurve/{zencurve.db, tools/, token}   /var/log/journal (persistent)
+
+ zencurved (root, systemd Type=notify, Restart=always)
+ ├── orchestrator thread ── zc-tuner (pure state machine)
+ │                      ├── zc-store (SQLite, write-ahead)
+ │                      ├── zc-smu → zc-hw::smn (CO get/set)
+ │                      └── zc-stress (WorkloadRunner: mprime, y-cruncher, stressapptest)
+ ├── telemetry thread ── zc-hw (hwmon, cpufreq, RAPL) + zc-hw::kernel (MCE from journal)
+ ├── supervisor thread ── zc-supervisor (ESP32 heartbeat, optional)
+ ├── console ── /dev/tty1 status screen (URL, token, per-core table)
+ └── HTTP :80 (axum) ── JSON API + SSE + embedded static web UI (web/)
+```
+
+### Crates
+
+| Crate | Owns | Depends on |
+|---|---|---|
+| `zc-core` | Shared types and capability traits (`CoControl`, `TelemetrySource`, `KernelEvents`, `WorkloadRunner`) | - |
+| `zc-hw` | SMN debugfs access; topology (CoreId <-> CPUs); telemetry (k10temp, hwmon, cpufreq, RAPL); kernel event reader (journal/kmsg MCE decode, previous-boot forensics); boot id | core |
+| `zc-smu` | SMU mailbox over SMN; per-generation command tables; CO get/set; core-slot map (harvested cores); CO range | core, hw |
+| `zc-stress` | Backends (mprime, y-cruncher, stressapptest): config, launch, output parsing, error classes; runner with cgroup containment, thermal guard, MCE watch, stall detection, spectrum/transition/soak profiles; tool fetcher (pinned URL + sha256) | core |
+| `zc-tuner` | Port of linux-corecycler's tuner: config, per-core state machine, test order, crash penalty and attribution, apparatus breaker, hardening tiers, validation stages 1-7, crash hunt, quarantine | core |
+| `zc-store` | SQLite schema + migrations, write-ahead pending row, test log, events, sessions, results | core, tuner |
+| `zc-sim` | Simulated CPU for tests and `zencurved --simulate`: `CoControl`, `TelemetrySource`, `KernelEvents`, `WorkloadRunner` with hidden per-core limits and crash injection | core |
+| `zc-supervisor` | ESP32 serial protocol client, device discovery, heartbeat | core |
+| `zencurved` | Daemon: orchestrator loop, isolation cgroups, sd_notify watchdog, console, HTTP API, embedded web UI | all |
+
+### zc-tuner API (contract for the daemon)
+
+```rust
+pub struct Tuner { /* ... */ }
+
+impl Tuner {
+    /// New session. `baselines`: each core's offset at session start (stock = 0).
+    pub fn new(cfg: TunerConfig, topo: &Topology, co_range: RangeInclusive<CoOffset>,
+               baselines: BTreeMap<CoreId, CoOffset>) -> Result<Tuner, ConfigError>;
+    pub fn from_snapshot(snap: TunerSnapshot, topo: &Topology) -> Result<Tuner, SnapshotError>;
+    /// Serializable full state; persisted after every record/recover (I2).
+    pub fn snapshot(&self) -> TunerSnapshot;
+    /// What to do next. Deterministic for a given state. Calling it again without a
+    /// record() returns the same Run request (same id).
+    pub fn next(&mut self) -> Command;
+    /// Feed the report of the outstanding Run request (report.test_id must match).
+    pub fn record(&mut self, report: &TestReport) -> Vec<Narrative>;
+    /// After a crash mid-test (store had a pending row).
+    pub fn recover(&mut self, evidence: &CrashEvidence) -> Vec<Narrative>;
+    /// Owner actions.
+    pub fn pause(&mut self, reason: &str);
+    pub fn resume(&mut self);
+    /// Read model for console and UI.
+    pub fn status(&self) -> TunerStatus;
+}
+
+pub enum Command {
+    Run(TestRequest),
+    /// Cooldown or settle time (thermal retry); the daemon sleeps, then calls next().
+    Wait { duration: Duration, reason: String },
+    Paused { reason: String },
+    Quarantined { reason: String },
+    Complete { profile: BTreeMap<CoreId, CoOffset> },
+}
+
+pub struct Narrative { pub level: Level, pub core: Option<CoreId>, pub message: String }
+```
+
+`TunerStatus` carries: session phase (searching / validating stage N of M / hunting /
+paused / quarantined / complete) with its reason, the outstanding request, and per core:
+phase, current, best, provisional flag, crash count, thermal aborts, cumulative test time,
+hardening tier.
+
+### Daemon loop
+
+```text
+startup:
+  store.open; topology; smu (refuse on unsupported, I7); revert every core to baseline
+  if store.pending() -> evidence (kernel.previous_boot, mce, boot ids) -> tuner.recover
+                     -> store.finish_recovery(snapshot)   (one transaction, clears pending)
+loop:
+  match tuner.next():
+    Run(req)        -> store.begin_test(req, boot)  [durable]
+                    -> apply req.co to every core, read back (mismatch: Apparatus, revert)
+                    -> ctl cpuset := all CPUs minus req.stressed CPUs
+                    -> report = runner.run(req, ...)
+                    -> ctl cpuset := all CPUs; revert every core to baseline
+                    -> tuner.record(report); store.finish_test(report, snapshot, narrative)
+    Wait{d, why}    -> cancellable sleep
+    Paused / Quarantined -> revert to baseline, persist reason, idle until owner acts
+    Complete{p}     -> revert to baseline, persist results, idle
+```
+
+## 4. Persistence (zc-store)
+
+`/var/lib/zencurve/zencurve.db`, WAL, `synchronous=FULL`, migrations by version table.
+
+| Table | Content |
+|---|---|
+| `sessions` | id, created/updated, status, status_reason, config_json, cpu_model, bios_version, kernel, snapshot_json (TunerSnapshot) |
+| `pending_test` | at most one row: session, request_json, boot_id, started_at |
+| `test_log` | every finished test: session, request_json, report_json, verdict kind, core(s), offset(s), started/ended |
+| `events` | narrative log: id, session, at, level, core, message |
+| `mce_events` | decoded machine checks with boot id and attribution |
+
+## 5. HTTP API (zencurved, port 80)
+
+Reads are open on the LAN. Control needs `Authorization: Bearer <token>`; the token is
+generated on first boot, stored in `/var/lib/zencurve/token`, shown on the console.
+
+| Method | Path | Body / result |
+|---|---|---|
+| GET | `/api/status` | session phase + reason, outstanding test (label, workload, cores, started, duration), per-core rows, telemetry, supervisor, watchdog |
+| GET | `/api/stream` | SSE: `status` every second, `event` per narrative line |
+| GET | `/api/results` | per core: validated offset, provisional flag, recommended BIOS value; margin as query param `?margin=2` |
+| GET | `/api/events?after=<id>&limit=<n>` | narrative log page |
+| GET | `/api/sessions`, `/api/sessions/{id}` | session list / detail with per-core history |
+| GET | `/api/system` | topology, CPU, BIOS, kernel, tool status, network addresses |
+| GET/PUT | `/api/config` | TunerConfig for the next session (PUT needs token) |
+| POST | `/api/session/start` `/pause` `/resume` `/stop` | token |
+
+## 6. Image (mkosi)
+
+- Debian trixie, kernel from trixie-backports (>= 6.15), UKI as `EFI/BOOT/BOOTX64.EFI`.
+- Root: read-only erofs. Data: ext4 partition created/grown by systemd-repart on first
+  boot (label `zencurve-data`), mounted at `/var/lib/zencurve` and `/var/log/journal`.
+- Kernel command line: `amd_smn_debugfs_enable modprobe.blacklist=amdgpu,radeon,nouveau
+  panic=10 softlockup_panic=1 loglevel=3 efi_pstore.pstore_disable=1`;
+  sysctl `kernel.panic_on_oops=1`.
+- systemd: `RuntimeWatchdogSec=20s`, `RebootWatchdogSec=2min`; journald persistent;
+  networkd DHCP on every wired NIC; avahi publishes `zencurve.local`.
+- Services: `zencurve-tools.service` (fetch/verify stress tools when missing),
+  `zencurved.service` (Type=notify, WatchdogSec=60, Restart=always). No login on tty1;
+  root shell on tty2 for debugging.
+- Packages: minimal: systemd, systemd-resolved, avahi-daemon, kmod, stressapptest,
+  ca-certificates, NIC firmware (firmware-realtek, firmware-misc-nonfree), dmidecode.
+
+## 7. ESP32-S3 supervisor (optional)
+
+Hardware: ESP32-S3 on a USB header of the PC. Two optocouplers (PC817) in parallel with
+the case's power and reset switches (front-panel header), one optocoupler sensing the
+power LED. Firmware in Rust (esp-hal, no_std), USB-Serial-JTAG as the serial link.
+
+Protocol: text lines, `\n`-terminated, host -> device / device -> host.
+
+| Host | Device reply | Meaning |
+|---|---|---|
+| `HELLO <host-version>` | `HELLO <fw-version> <power:on/off>` | session start |
+| `ARM <timeout_s> <boot_grace_s>` | `OK` | heartbeat lost for timeout_s: cold cycle; after a cycle wait boot_grace_s for HELLO, else cycle again (max 3 in a row, then stay off) |
+| `HB <seq>` | `OK <seq>` | heartbeat |
+| `DISARM` | `OK` | stop supervising (clean shutdown, pause) |
+| `CYCLE` | `OK` | cold power cycle now |
+| `LAST` | `LAST <unix-or-uptime> <reason>` / `LAST none` | last action taken, for crash evidence |
+
+Cold cycle: hold power 6 s (forced off), wait 5 s, press 0.5 s, confirm via power LED.
+
+## 8. Testing
+
+- zc-tuner: port of upstream's transition-spec sweep and invariants (every phase x outcome
+  x offset scenario), property tests, scenario runs against zc-sim.
+- zc-sim: deterministic seeds; crash injection drops the in-flight request and drives
+  `recover()` like a reboot.
+- zc-hw / zc-smu: fake SMN backend emulating the mailbox; fixtures captured from a real
+  7700X (sysfs topology, MCE lines).
+- zc-stress: fixtures of backend output; fake binaries for exit codes, signals, stalls,
+  instant exits.
+- zencurved: `--simulate` end to end (crash = process exit + restart with a new simulated
+  boot id).
+- Hardware: boot the image on the 7700X.

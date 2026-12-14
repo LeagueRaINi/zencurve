@@ -1,0 +1,13 @@
+[package]
+name = "zc-stress"
+description = "Stress backends and the contained workload runner"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+zc-core.workspace = true
+
+[lints]
+workspace = true
