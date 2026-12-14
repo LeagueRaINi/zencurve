@@ -1,0 +1,14 @@
+# DHCP on every wired NIC (physical Ethernet only: no virtual links, no Wi-Fi).
+[Match]
+Type=ether
+Kind=!*
+
+[Network]
+DHCP=yes
+MulticastDNS=no
+LLMNR=no
+
+[DHCPv4]
+# The MAC, not the machine-id-derived DUID: the address stays stable across boots and a
+# router reservation by MAC works.
+ClientIdentifier=mac

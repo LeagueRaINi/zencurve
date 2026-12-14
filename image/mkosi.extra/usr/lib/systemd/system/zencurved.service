@@ -1,0 +1,22 @@
+[Unit]
+Description=zencurve Curve Optimizer tuner
+RequiresMountsFor=/var/lib/zencurve
+After=network.target
+# Restart=always without a start-rate limit: an unattended tuner must never end up
+# "failed" and silent (I8); RestartSec keeps a crash loop from spinning.
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+ExecStart=/usr/bin/zencurved
+# I6: a hung daemon is killed and restarted (resume path, rebooted = false).
+WatchdogSec=60
+Restart=always
+RestartSec=5s
+# I4: the daemon owns this cgroup subtree and splits it into its controller and
+# stress-payload sub-cgroups (cpuset per test, cgroup.kill on teardown).
+Slice=zencurve.slice
+Delegate=yes
+
+[Install]
+WantedBy=multi-user.target

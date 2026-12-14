@@ -1,0 +1,7 @@
+# Kernel >= 6.15 (amd_node SMN debugfs) comes from trixie-backports; mkosi.conf installs
+# linux-image-amd64/trixie-backports explicitly, everything else stays on trixie.
+Types: deb
+URIs: http://deb.debian.org/debian
+Suites: trixie-backports
+Components: main non-free-firmware
+Signed-By: /usr/share/keyrings/debian-archive-keyring.gpg

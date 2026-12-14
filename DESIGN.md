@@ -33,11 +33,14 @@ Every slice upholds these; each is backed by a test where it can be.
 - **I3 Evidence before policy.** Crash attribution follows upstream's priority list
   (kernel MCE forensics, hunt slot, single in-test core, CO journal, else isolated crash
   hunt). A guess is never written.
-- **I4 Controller isolation.** The daemon (all threads) runs in cgroup
-  `zencurve.slice/zencurve-ctl`; during a test its cpuset excludes every CPU of every
-  stressed core. Stress payloads run in `zencurve.slice/zencurve-test` with a cpuset of
-  exactly those CPUs and die with the test (`cgroup.kill`). The process that judges a test
-  never executes on a core under test (the 17:39 lesson: the judge was corrupted).
+- **I4 Controller isolation.** `zencurved.service` has `Delegate=yes`. At startup the
+  daemon moves itself (all threads) into `<own cgroup>/ctl` and enables cpuset for the
+  subtree; stress payloads run under `<own cgroup>/test` (zc-stress containment root) with
+  a cpuset of exactly the stressed cores' CPUs and die with the test (`cgroup.kill`).
+  During a test, `ctl`'s cpuset excludes every CPU of every stressed core. The process
+  that judges a test never executes on a core under test (the 17:39 lesson: the judge was
+  corrupted). The containment helper is the daemon binary itself (hidden subcommand), so
+  the image ships one binary.
 - **I5 Total outcomes.** Every external result (exit code, signal, parse, timeout, stall,
   I/O error) maps to exactly one `Verdict`. `Verdict`/`Command` matches are exhaustive,
   never `_ =>`. No `unwrap`/`expect` on external data. A `WorkloadRunner` returns a report

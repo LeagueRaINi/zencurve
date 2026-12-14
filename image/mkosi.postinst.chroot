@@ -1,0 +1,38 @@
+#!/bin/sh
+# Runs inside the image after packages and mkosi.extra are installed (before presets).
+set -eu
+
+# The root is read-only. An empty machine-id makes systemd bind-mount a transient one
+# (derived from the SMBIOS UUID, see systemd.machine_id=firmware in mkosi.conf); mkosi's
+# default "uninitialized" would make every boot a first boot and systemd-firstboot would
+# prompt on the console.
+: > /etc/machine-id
+
+# mkosi runs presets, sysusers and hwdb with the build host's systemd; the builder has none,
+# so do it here with the image's own tools. The root is read-only at runtime, so all of it
+# must be done at build time.
+systemctl preset-all            # usr/lib/systemd/system-preset/10-zencurve.preset
+systemd-sysusers
+systemd-hwdb update --usr
+# /etc is current: keep ConditionNeedsUpdate=/etc units from trying to write it at boot.
+touch /etc/.updated
+# tty1 is the zencurved status screen: no getty there (the preset enables getty@tty2 only).
+rm -f /etc/systemd/system/getty.target.wants/getty@tty1.service
+# Nothing at runtime needs the ESP; keep systemd-gpt-auto-generator from mounting the FAT
+# partition (a reset with it mounted leaves it dirty).
+systemctl mask boot.automount boot.mount efi.automount efi.mount
+# dracut only satisfies linux-image's initramfs dependency (the UKI carries mkosi's initrd);
+# its package wants dracut-shutdown.service statically, so the preset cannot disable it.
+systemctl mask dracut-shutdown.service dracut-shutdown-onfailure.service
+
+# DESIGN.md §6: the kernel must provide the amd_node SMN debugfs (arch/x86/kernel/amd_node.c,
+# >= 6.15, built with AMD_NODE; debugfs must be enabled and mountable).
+kver=$(ls /usr/lib/modules | sort -V | tail -n 1)
+fail() { echo "zencurve: kernel $kver: $*" >&2; exit 1; }
+[ "$(printf '%s\n' 6.15 "$kver" | sort -V | head -n 1)" = 6.15 ] || fail "older than 6.15"
+for opt in CONFIG_DEBUG_FS=y CONFIG_DEBUG_FS_ALLOW_ALL=y CONFIG_AMD_NODE=y; do
+    grep -qx "$opt" "/usr/lib/modules/$kver/config" || fail "$opt not set"
+done
+echo "zencurve: kernel $kver: DEBUG_FS, DEBUG_FS_ALLOW_ALL and AMD_NODE set"
+# (build.sh checks the kernel image itself for the amd_smn_debugfs_enable parameter;
+# Debian's System.map is a stub.)

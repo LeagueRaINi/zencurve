@@ -1,0 +1,7 @@
+# / is the read-only erofs partition (root= on the kernel command line).
+# /var is volatile; the only persistent state is the zencurve-data partition.
+tmpfs                                /var               tmpfs  mode=0755,nosuid,nodev  0 0
+# nofail: boot (console, tty2 shell) continues without the data partition; zencurved and
+# journal flushing require these mounts and stay down instead.
+/dev/disk/by-partlabel/zencurve-data /var/lib/zencurve  ext4   noatime,nofail,x-systemd.growfs,x-systemd.wants=systemd-repart.service,x-systemd.after=systemd-repart.service  0 2
+/var/lib/zencurve/journal            /var/log/journal   none   bind,nofail  0 0
