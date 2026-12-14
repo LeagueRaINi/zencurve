@@ -72,6 +72,13 @@ Every slice upholds these; each is backed by a test where it can be.
   `ExecStopPost` does that for a daemon that died. A curve whose sensors cannot be read
   drives its header at 100 %. A header that is commanded to spin, was spinning, and reads
   0 RPM for 10 s pauses the session with that reason.
+- **I11 Nothing crosses machines.** Everything that was learned on or chosen for one
+  machine (sessions, offsets, tuner config, fan settings, the fan kernel option) belongs
+  to that machine's profile and is used only when the same board and the same CPU boot
+  the stick again. On any other machine it is kept, readable as history, and never
+  applied. A CPU that cannot be proven to be the same one (same board and model, no
+  serial number, different per-core ratings) pauses the session and the owner decides.
+  Paired devices and downloaded tools belong to the stick.
 
 ## 3. Architecture
 
@@ -173,10 +180,14 @@ loop:
 ## 4. Persistence (zc-store)
 
 `/var/lib/zencurve/zencurve.db`, WAL, `synchronous=FULL`, migrations by version table.
+Settings that must work without the database live in files next to it:
+`machines/<key>/{fans.json, config.json, kernel-option}` per machine (I11) and
+`devices.json` for the stick.
 
 | Table | Content |
 |---|---|
-| `sessions` | id, created/updated, status, status_reason, config_json, cpu_model, bios_version, kernel, snapshot_json (TunerSnapshot) |
+| `machines` | id, key, name, board (vendor, name, id and how strong it is), cpu (model, family/model/stepping, id kind, id), first/last seen |
+| `sessions` | id, machine, created/updated, status, status_reason, config_json, cpu_model, bios_version, kernel, snapshot_json (TunerSnapshot) |
 | `pending_test` | at most one row: session, request_json, boot_id, started_at |
 | `test_log` | every finished test: session, request_json, report_json, verdict kind, core(s), offset(s), started/ended |
 | `events` | narrative log: id, session, at, level, core, message |
@@ -203,7 +214,9 @@ home-screen shortcut only.
 | GET | `/api/results` | per core: validated offset, provisional flag, recommended BIOS value; margin as query param `?margin=2` |
 | GET | `/api/events?after=<id>&limit=<n>` | narrative log page |
 | GET | `/api/sessions`, `/api/sessions/{id}` | session list / detail with per-core history |
-| GET | `/api/system` | topology, CPU, BIOS, kernel, tool status, network addresses |
+| GET | `/api/system` | topology, CPU, BIOS, kernel, tool status, network addresses, this machine's profile |
+| GET/PATCH | `/api/machines`, `/api/machines/{id}` | every machine this stick has run on, with its totals (PATCH signed: name) |
+| POST | `/api/machine` | signed: answer "same CPU or a new one" when it cannot be proven |
 | GET/PUT | `/api/config` | TunerConfig for the next session (PUT signed) |
 | POST | `/api/session/start` `/pause` `/resume` `/stop` | signed |
 | POST | `/api/session/cores/{core}` | signed: exclude, include, retest from an offset |

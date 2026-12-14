@@ -294,6 +294,9 @@ last `log` id and the server replays the newer lines.
 }
 ```
 
+`?session=<id>` returns the results of any past session, also of another machine's
+(history; `session_id` in the answer says which). Without it: this machine's latest.
+
 `validated` = best proven offset (null if none yet). `recommended_bios` = `validated` moved
 `margin` counts toward 0, never crossing 0. `margin` 0-10, default 2. 404 if no session.
 `text` marks provisional values (`Core 0: -37 (provisional)`) and excluded cores
@@ -313,8 +316,9 @@ max 1000.
 
 ## GET /api/sessions, GET /api/sessions/{id}
 
-List: `{ "sessions": [ { "id", "created_at", "updated_at", "status", "status_reason",
-"cpu_model", "bios_version", "cores_done", "cores_total" } ] }`, newest first. `status`:
+List: `{ "sessions": [ { "id", "machine", "created_at", "updated_at", "status",
+"status_reason", "cpu_model", "bios_version", "cores_done", "cores_total" } ] }`, newest
+first; `?machine=<id>` limits it to one machine. `status`:
 `running` | `paused` | `quarantined` | `completed` | `stopped`; `status_reason` is set for
 paused, quarantined and stopped.
 
@@ -341,11 +345,79 @@ that stressed that core (the per-core offset history).
   "bios": { "vendor": "American Megatrends Inc.", "version": "3854", "date": "04/03/2026", "board": "ROG STRIX X670E-E GAMING WIFI" },
   "kernel": "6.17.0-zencurve",
   "boot_id": "7b79c162-a27d-4441-b7c9-a7465da34c5b",
-  "network": { "hostname": "zencurve", "addresses": ["192.168.1.50"] }
+  "network": { "hostname": "zencurve", "addresses": ["192.168.1.50"] },
+  "machine": { "id": 2, "undecided": false }
 }
 ```
 
-Any field the daemon cannot determine is null.
+Any field the daemon cannot determine is null. `machine.id` is this machine's row in
+`/api/machines`; `undecided` is explained there.
+
+## Machines: GET /api/machines, PATCH /api/machines/{id}, POST /api/machine
+
+The stick keeps a profile for every machine it has run on (DESIGN.md I11). A machine is a
+board plus a CPU:
+
+- **Board:** the firmware's system UUID; if that is missing or a known placeholder, the
+  board serial; if that is a placeholder too, vendor and board name only (`"weak"`).
+- **CPU:** model, family/model/stepping and, where the processor and BIOS expose one, its
+  serial number (PPIN). Without a serial number the CPU's per-core performance ratings
+  (the fused preferred-core values) serve as a fingerprint: different ratings mean a
+  different chip or a BIOS that changed them, equal ratings prove nothing.
+
+```json
+{
+  "machines": [
+    {
+      "id": 2,
+      "current": true,
+      "name": null,
+      "label": "ASUS PRIME B650M-K · Ryzen 7 7700X",
+      "board": { "vendor": "ASUSTeK COMPUTER INC.", "name": "PRIME B650M-K", "id": "strong" },
+      "cpu": { "model": "AMD Ryzen 7 7700X 8-Core Processor", "id_kind": "fingerprint" },
+      "first_seen_at": 1765740000000,
+      "last_seen_at": 1765750142500,
+      "sessions": 3,
+      "last_completed_session": 3,
+      "tests": 1620,
+      "tested_s": 61200,
+      "crashes": 9
+    }
+  ]
+}
+```
+
+- `board.id`: `strong` | `weak`. `cpu.id_kind`: `ppin` | `fingerprint` | `none`. The
+  identifiers themselves are not served: reads are open on the LAN.
+- `name`: given by the owner (`PATCH`, signed, `{ "name": "…" | null }`, at most 40
+  characters, same character rules as device names); `label` is generated.
+- Totals cover the machine's sessions; `last_completed_session` null if none.
+
+Which profile a boot gets:
+1. Board and CPU serial number both match a profile: that profile.
+2. No profile matches the board and CPU model: a new profile. Nothing is carried over.
+3. Board and model match, the CPU has no serial number, and the ratings equal the
+   profile's: that profile.
+4. Board and model match but the serial number differs: a new profile (the CPU was
+   replaced).
+5. Board and model match, no serial number, ratings differ: `machine.undecided` true.
+   The daemon uses the existing profile's fan settings and kernel option (same board), but
+   a session of that profile is paused with the reason `the CPU's per-core ratings differ
+   from when this session was saved: the CPU was replaced or a BIOS update changed them`
+   and `start`/`resume` answer 409 until the owner answers `POST /api/machine` (signed):
+   `{ "cpu": "same" }` keeps the profile and records the new ratings; `{ "cpu": "new" }`
+   creates a new profile, and the old one's sessions become history. 409 if nothing is
+   undecided.
+
+What a profile holds, and what happens on another machine:
+
+| Data | Belongs to | On a machine without it |
+|---|---|---|
+| Sessions, tests, events, machine checks | machine | Listed as history; never resumed, no offset from them is written |
+| Tuner config for the next session | machine | Defaults |
+| Fan settings | machine | Every header on `bios` |
+| Fan kernel option (`access.allowed`) | machine | Not allowed. If the add-on is on the stick from another machine, the daemon removes it at start, does not load the fan controller's driver in this boot, and re-adds it when a machine that allowed it boots again (effective one boot later) |
+| Paired devices, downloaded tools | stick | Same everywhere |
 
 ## GET /api/config, PUT /api/config
 
