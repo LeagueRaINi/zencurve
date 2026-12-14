@@ -1,0 +1,189 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>zencurve</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231e3a8a'/%3E%3Cpath d='M5 24c5 0 6-14 11-14s6 8 11 8' fill='none' stroke='%2393c5fd' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='10' r='2.6' fill='%23fbbf24'/%3E%3C/svg%3E">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<a class="skip" href="#main">Skip to content</a>
+<header class="top">
+  <div class="top-id">
+    <h1 class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#1e3a8a"/><path d="M5 24c5 0 6-14 11-14s6 8 11 8" fill="none" stroke="#93c5fd" stroke-width="3" stroke-linecap="round"/><circle cx="16" cy="10" r="2.6" fill="#fbbf24"/></svg>zencurve</h1>
+    <p class="ident"><span id="cpu-model">CPU unknown</span> <span class="sep" aria-hidden="true">·</span> <span>BIOS <span id="bios">unknown</span></span></p>
+  </div>
+  <div class="top-state">
+    <p class="state-line">
+      <span id="state-badge" class="badge st-unknown">connecting</span>
+      <span id="sim-badge" class="badge st-sim" hidden>SIMULATION</span>
+      <span id="phase" class="phase"></span>
+      <span id="conn" class="conn" title="Connection to the daemon">connecting…</span>
+    </p>
+    <p id="reason" class="reason" hidden><strong id="reason-kind"></strong> <span id="reason-text"></span></p>
+    <p id="reason2" class="reason" hidden><strong id="reason2-kind">Session:</strong> <span id="reason2-text"></span></p>
+  </div>
+  <section class="controls" aria-labelledby="h-controls">
+    <h2 id="h-controls" class="sr-only">Controls</h2>
+    <div class="ctl-buttons">
+      <button type="button" class="btn primary" data-action="start" disabled>Start</button>
+      <button type="button" class="btn" data-action="pause" disabled>Pause</button>
+      <button type="button" class="btn" data-action="resume" disabled>Resume</button>
+      <button type="button" class="btn danger" data-action="stop" disabled>Stop</button>
+    </div>
+    <p id="ctl-hint" class="hint"></p>
+    <p id="ctl-msg" class="msg" role="status" aria-live="polite"></p>
+    <button type="button" id="forget-token" class="linkish" hidden>Forget saved token</button>
+  </section>
+</header>
+<div id="banner" class="banner" role="alert" hidden></div>
+<div id="announce" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+
+<main id="main" class="layout">
+  <div class="col col-main">
+    <section id="test-panel" class="panel" aria-labelledby="h-test">
+      <h2 id="h-test">Current test</h2>
+      <div id="test-none" class="empty"></div>
+      <div id="test-box" hidden>
+        <p id="test-label" class="test-label"></p>
+        <dl class="kv">
+          <div><dt>Workload</dt><dd id="test-workload"></dd></div>
+          <div><dt>Stressed</dt><dd id="test-cores"></dd></div>
+          <div id="test-cap-row" hidden><dt>Frequency cap</dt><dd id="test-cap"></dd></div>
+          <div><dt>Test</dt><dd id="test-id"></dd></div>
+        </dl>
+        <div class="prog">
+          <progress id="test-progress" max="1" value="0" aria-labelledby="test-time"></progress>
+          <span id="test-time" class="num"></span>
+        </div>
+        <h3 class="sub">Curve Optimizer map <span class="hint">(stressed cores highlighted)</span></h3>
+        <ul id="test-co" class="co-map"></ul>
+      </div>
+      <div id="wait-box" class="wait" hidden>
+        <p><strong>Cooldown</strong> <span id="wait-reason"></span></p>
+        <p class="num big" id="wait-left"></p>
+      </div>
+      <div id="test-tools" hidden>
+        <h3 class="sub">Stress tools</h3>
+        <ul class="tools" data-tools></ul>
+      </div>
+    </section>
+
+    <section id="cores-panel" class="panel" aria-labelledby="h-cores">
+      <h2 id="h-cores">Cores <span id="cores-count" class="hint"></span></h2>
+      <ul class="legend" aria-label="Phase colors">
+        <li class="ph-idle">not started</li><li class="ph-search">search</li><li class="ph-confirm">confirm</li><li class="ph-harden">harden</li><li class="ph-done">done</li><li class="ph-backoff">back-off</li><li class="ph-failed">failed</li><li class="lg-test">in test</li>
+      </ul>
+      <p id="cores-empty" class="empty" hidden></p>
+      <ul id="cores" class="cores"></ul>
+    </section>
+
+    <section id="results-panel" class="panel" aria-labelledby="h-results">
+      <h2 id="h-results">Results</h2>
+      <p id="results-state" class="final provisional"></p>
+      <div class="results-tools">
+        <div class="stepper" role="group" aria-labelledby="margin-label">
+          <span id="margin-label">Margin toward 0</span>
+          <button type="button" class="btn sq" id="margin-dec" aria-label="Decrease margin">−</button>
+          <input id="margin" type="number" min="0" max="10" step="1" value="2" inputmode="numeric" aria-labelledby="margin-label">
+          <button type="button" class="btn sq" id="margin-inc" aria-label="Increase margin">+</button>
+        </div>
+        <button type="button" class="btn" id="copy-results" disabled>Copy as text</button>
+        <span id="copy-msg" class="msg" role="status"></span>
+      </div>
+      <div class="table-wrap" id="results-table" hidden>
+        <table class="results">
+          <caption class="sr-only">Per-core results: BIOS core number, validated offset, recommended BIOS value</caption>
+          <thead><tr><th scope="col">Core</th><th scope="col">Phase</th><th scope="col" class="num">Validated</th><th scope="col" class="num">BIOS value</th></tr></thead>
+          <tbody id="results-body"></tbody>
+        </table>
+      </div>
+      <details id="results-text-box" hidden><summary>Show as text</summary><pre id="results-text" tabindex="0"></pre></details>
+    </section>
+
+    <section id="log-panel" class="panel" aria-labelledby="h-log">
+      <h2 id="h-log">Event log</h2>
+      <div class="log-tools">
+        <label>Level <select id="log-level"><option value="info">all</option><option value="warn">warnings + errors</option><option value="error">errors</option></select></label>
+        <label>Core <select id="log-core"><option value="">all</option><option value="none">daemon only</option></select></label>
+        <button type="button" class="btn small" id="log-newer" hidden></button>
+      </div>
+      <ol id="log" class="log" tabindex="0" aria-label="Event log, newest first"></ol>
+    </section>
+
+    <section id="config-panel" class="panel" aria-labelledby="h-config">
+      <h2 id="h-config">Tuner config</h2>
+      <p class="note">Changes apply to the <strong>next</strong> session; a running session keeps its config.</p>
+      <form id="config-form" novalidate></form>
+      <details id="config-raw-box">
+        <summary>Advanced: raw JSON</summary>
+        <label for="config-raw" class="sr-only">Raw TunerConfig JSON</label>
+        <textarea id="config-raw" rows="16" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
+        <div class="row-btns">
+          <button type="button" class="btn primary" id="config-save-raw">Save JSON</button>
+          <button type="button" class="btn" id="config-raw-to-form">Load into form</button>
+        </div>
+      </details>
+      <div id="config-msg" class="msg" role="status" aria-live="polite"></div>
+    </section>
+  </div>
+
+  <div class="col col-side">
+    <section id="telemetry-panel" class="panel" aria-labelledby="h-tele">
+      <h2 id="h-tele">Telemetry <span class="hint" id="tele-span"></span></h2>
+      <div class="metrics">
+        <div class="metric" data-m="tctl"><span class="m-label">Tctl</span><span class="m-val num"></span><svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><path/></svg><span class="m-range num"></span></div>
+        <div class="metric" data-m="power"><span class="m-label">Package power</span><span class="m-val num"></span><svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><path/></svg><span class="m-range num"></span></div>
+        <div class="metric" data-m="vcore"><span class="m-label">Vcore</span><span class="m-val num"></span><svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><path/></svg><span class="m-range num"></span></div>
+        <div class="metric" data-m="mhz"><span class="m-label">Max core clock</span><span class="m-val num"></span><svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><path/></svg><span class="m-range num"></span></div>
+      </div>
+      <h3 class="sub">Per-core clocks <span class="hint">(stressed cores highlighted)</span></h3>
+      <svg id="mhz-bars" class="bars" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="Per-core clocks"></svg>
+      <p id="mhz-axis" class="hint axis"></p>
+    </section>
+
+    <section id="system-panel" class="panel" aria-labelledby="h-system">
+      <h2 id="h-system">System</h2>
+      <dl class="kv" id="system-kv"></dl>
+      <h3 class="sub">Stress tools</h3>
+      <ul class="tools" data-tools></ul>
+    </section>
+
+
+    <section id="sessions-panel" class="panel" aria-labelledby="h-sessions">
+      <h2 id="h-sessions">Sessions</h2>
+      <ul id="sessions" class="sessions"></ul>
+    </section>
+  </div>
+</main>
+
+<dialog id="token-dialog" aria-labelledby="token-title">
+  <form method="dialog" id="token-form">
+    <h2 id="token-title">Control token</h2>
+    <p>Controls need the token shown on the machine's console (tty1). It is saved in this browser and sent only in the <code>Authorization</code> header.</p>
+    <p id="token-error" class="error" role="alert" hidden></p>
+    <label for="token-input">Token</label>
+    <input id="token-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required>
+    <label class="check"><input type="checkbox" id="token-show"> Show token</label>
+    <div class="row-btns">
+      <button value="ok" class="btn primary">Save and continue</button>
+      <button value="cancel" class="btn" formnovalidate>Cancel</button>
+    </div>
+  </form>
+</dialog>
+
+<dialog id="confirm-dialog" aria-labelledby="confirm-title">
+  <form method="dialog">
+    <h2 id="confirm-title">Stop the session?</h2>
+    <p id="confirm-text"></p>
+    <div class="row-btns">
+      <button value="cancel" class="btn">Keep running</button>
+      <button value="ok" class="btn danger" id="confirm-ok">Stop session</button>
+    </div>
+  </form>
+</dialog>
+</body>
+</html>
