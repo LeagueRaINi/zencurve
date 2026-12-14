@@ -18,9 +18,10 @@ use zc_core::{
 use zc_tuner::{Level, Narrative, RecoverOutcome, SnapshotError, TunerConfig, TunerSnapshot};
 
 /// Ordered schema migrations; `schema_migrations` records the applied versions.
-const MIGRATIONS: &[(i64, &str)] = &[(
-    1,
-    "CREATE TABLE sessions (
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        1,
+        "CREATE TABLE sessions (
         id            INTEGER PRIMARY KEY AUTOINCREMENT,
         created_at    INTEGER NOT NULL,
         updated_at    INTEGER NOT NULL,
@@ -79,7 +80,12 @@ const MIGRATIONS: &[(i64, &str)] = &[(
         attribution TEXT    NOT NULL
     );
     CREATE INDEX mce_events_session ON mce_events(session, id);",
-)];
+    ),
+    (
+        2,
+        "ALTER TABLE sessions ADD COLUMN machine_id TEXT NOT NULL DEFAULT '';",
+    ),
+];
 
 #[derive(Debug, thiserror::Error)]
 pub enum StoreError {
@@ -167,7 +173,18 @@ pub struct RawPending {
     pub started_at: UnixMillis,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// The machine a session is created on; the daemon refuses to resume a session elsewhere.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MachineInfo {
+    pub cpu_model: String,
+    pub bios_version: String,
+    pub kernel: String,
+    /// DMI product_uuid, else board serial; empty = unknown.
+    pub machine_id: String,
+}
+
+/// One session row, without its config/snapshot blobs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionSummary {
     pub id: SessionId,
     pub created_at: UnixMillis,
@@ -177,6 +194,9 @@ pub struct SessionSummary {
     pub cpu_model: String,
     pub bios_version: String,
     pub kernel: String,
+    /// Identity of the machine that created the session (DMI product_uuid, else board
+    /// serial); empty when unknown (sessions from before schema 2).
+    pub machine_id: String,
 }
 
 /// How a logged test ended.
@@ -308,18 +328,25 @@ impl Store {
         &mut self,
         config: &TunerConfig,
         snapshot: &TunerSnapshot,
-        cpu_model: &str,
-        bios: &str,
-        kernel: &str,
+        machine: &MachineInfo,
         at: UnixMillis,
     ) -> Result<SessionId> {
         snapshot.validate()?;
         let config_json = serde_json::to_string(config)?;
         let snapshot_json = serde_json::to_string(snapshot)?;
         self.conn.execute(
-            "INSERT INTO sessions (created_at, updated_at, status, config_json, cpu_model, bios_version, kernel, snapshot_json)
-             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-            params![millis(at), SessionStatus::Running.as_str(), config_json, cpu_model, bios, kernel, snapshot_json],
+            "INSERT INTO sessions (created_at, updated_at, status, config_json, cpu_model, bios_version, kernel, machine_id, snapshot_json)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                millis(at),
+                SessionStatus::Running.as_str(),
+                config_json,
+                machine.cpu_model,
+                machine.bios_version,
+                machine.kernel,
+                machine.machine_id,
+                snapshot_json
+            ],
         )?;
         Ok(SessionId(self.conn.last_insert_rowid()))
     }
@@ -510,6 +537,23 @@ impl Store {
         let n = self.conn.execute(
             "UPDATE sessions SET status = ?2, status_reason = ?3, updated_at = ?4 WHERE id = ?1",
             params![session.0, status.as_str(), reason, millis(at)],
+        )?;
+        if n == 0 {
+            return Err(StoreError::UnknownSession(session.0));
+        }
+        Ok(())
+    }
+
+    /// Record the BIOS the owner accepted for a session (resume after a BIOS change).
+    pub fn set_bios_version(
+        &mut self,
+        session: SessionId,
+        bios: &str,
+        at: UnixMillis,
+    ) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE sessions SET bios_version = ?2, updated_at = ?3 WHERE id = ?1",
+            params![session.0, bios, millis(at)],
         )?;
         if n == 0 {
             return Err(StoreError::UnknownSession(session.0));
@@ -742,7 +786,7 @@ impl Store {
     }
 }
 
-const SUMMARY_SELECT: &str = "SELECT id, created_at, updated_at, status, status_reason, cpu_model, bios_version, kernel FROM sessions";
+const SUMMARY_SELECT: &str = "SELECT id, created_at, updated_at, status, status_reason, cpu_model, bios_version, kernel, machine_id FROM sessions";
 
 struct RawSummary {
     id: i64,
@@ -753,6 +797,7 @@ struct RawSummary {
     cpu_model: String,
     bios_version: String,
     kernel: String,
+    machine_id: String,
 }
 
 impl RawSummary {
@@ -766,6 +811,7 @@ impl RawSummary {
             cpu_model: self.cpu_model,
             bios_version: self.bios_version,
             kernel: self.kernel,
+            machine_id: self.machine_id,
         })
     }
 }
@@ -780,6 +826,7 @@ fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawSummary> {
         cpu_model: r.get(5)?,
         bios_version: r.get(6)?,
         kernel: r.get(7)?,
+        machine_id: r.get(8)?,
     })
 }
 

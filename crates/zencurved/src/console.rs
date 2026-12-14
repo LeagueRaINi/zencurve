@@ -50,7 +50,8 @@ pub fn render(s: &StatusJson, urls: &[String], token: &str) -> String {
                 out,
                 "Session: #{}  {} ({})",
                 sess.id,
-                phase_text(sess.phase),
+                sess.phase
+                    .map_or_else(|| "cannot be loaded here".into(), phase_text),
                 sess.status
             );
             let reason = sess.reason.as_ref().or(sess.status_reason.as_ref());

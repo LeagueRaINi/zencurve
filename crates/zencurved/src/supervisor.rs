@@ -112,7 +112,10 @@ impl SupervisorCtl {
         if self.armed.is_some() || self.path.is_none() {
             return;
         }
-        if self.last_failure.is_some_and(|t| t.elapsed() < ARM_RETRY) {
+        if self
+            .last_arm_failure
+            .is_some_and(|t| t.elapsed() < ARM_RETRY)
+        {
             return;
         }
         if self.connection().is_none() {

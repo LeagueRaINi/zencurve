@@ -223,8 +223,20 @@ fn control_needs_the_token_and_pause_needs_a_running_test() {
     let (_t, dir) = tmp();
     let d = Daemon::start(&dir);
     d.call("GET", "/api/status", None, "");
-    let (code, body) = d.call("POST", "/api/session/start", None, "{}");
-    assert_eq!((code, body), (401, json!({ "error": "token required" })));
+    for (method, path) in [
+        ("POST", "/api/session/start"),
+        ("POST", "/api/session/pause"),
+        ("POST", "/api/session/resume"),
+        ("POST", "/api/session/stop"),
+        ("PUT", "/api/config"),
+    ] {
+        let (code, body) = d.call(method, path, None, "{}");
+        assert_eq!(
+            (code, body),
+            (401, json!({ "error": "token required" })),
+            "{path}"
+        );
+    }
     let (code, _) = d.call(
         "POST",
         "/api/session/start",

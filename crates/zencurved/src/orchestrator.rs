@@ -9,10 +9,10 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 use zc_core::{
-    CancelFlag, CoOffset, CoreId, CrashEvidence, TestReport, TestRequest, Topology, UnixMillis,
-    Verdict,
+    CancelFlag, CoControl, CoOffset, CoreId, CrashEvidence, TestReport, TestRequest, Topology,
+    UnixMillis, Verdict,
 };
-use zc_store::{PendingTest, SessionId, SessionStatus, Store};
+use zc_store::{MachineInfo, PendingTest, SessionId, SessionStatus, SessionSummary, Store};
 use zc_tuner::{
     Command, ConfigError, Level, Narrative, SNAPSHOT_VERSION, SessionPhase, Tuner, TunerConfig,
 };
@@ -29,6 +29,9 @@ use crate::tools;
 const TEARDOWN_GRACE: Duration = Duration::from_secs(120);
 const OWNER_PAUSE: &str = "Paused by the owner";
 const OWNER_STOP: &str = "Stopped by the owner";
+/// Exit status after a store failure: systemd restarts the daemon into the recovery path
+/// (bounded by the tuner's interruption counter) instead of a sticky error.
+const STORE_FAILURE_EXIT: i32 = 70;
 
 /// A persisted session as this build sees it.
 enum Load {
@@ -45,6 +48,8 @@ struct Loaded {
     /// As persisted, with its reason (I8). `Stopped`: kept for display, never run.
     status: SessionStatus,
     status_reason: Option<String>,
+    /// BIOS version the session's offsets were found under.
+    bios_version: String,
 }
 
 impl Loaded {
@@ -73,6 +78,8 @@ pub struct Orchestrator {
     shared: Arc<Shared>,
     /// `None`: the daemon cannot operate (state `error`).
     machine: Option<Machine>,
+    /// The Curve Optimizer control when usable, even without a `machine` (reverts).
+    co: Option<Arc<dyn CoControl>>,
     store: Store,
     topo: Topology,
     rx: Receiver<OwnerMsg>,
@@ -80,6 +87,8 @@ pub struct Orchestrator {
     supervisor: SupervisorCtl,
     connect_supervisor: bool,
     session: Option<Loaded>,
+    /// A session that cannot be loaded here, shown with its status and reason (I8).
+    unloadable: Option<SessionView>,
     /// The session was loaded paused or complete at startup and nothing changed it since:
     /// after a reboot the cores hold the BIOS values, which are its resting state, so
     /// they are not rewritten (a quarantined session is: "forced to stock").
@@ -94,8 +103,19 @@ impl std::fmt::Debug for Orchestrator {
     }
 }
 
-fn store_err(e: zc_store::StoreError) -> String {
-    format!("store: {e}")
+/// Store failures are not sticky: exit non-zero so `Restart=always` takes the recovery
+/// path (an interrupted test is recovered as such, bounded by the tuner's counter).
+fn store_failed(e: impl std::fmt::Display) -> ! {
+    tracing::error!("store failure, restarting the daemon: {e}");
+    let _ = crate::notify::notify("STOPPING=1");
+    std::process::exit(STORE_FAILURE_EXIT)
+}
+
+fn must<T>(r: zc_store::Result<T>) -> T {
+    match r {
+        Ok(v) => v,
+        Err(e) => store_failed(e),
+    }
 }
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
@@ -131,8 +151,9 @@ fn after(d: Duration) -> UnixMillis {
     )
 }
 
-/// One test on the machine: `req.co` on every core (the others at rest), read back by
-/// `set`; the controller fenced off the stressed cores; the runner; the fence lifted.
+/// One test on the machine (I4): the controller fenced off the stressed cores FIRST, then
+/// `req.co` on every core (the others at rest, read back by `set`), then the runner. The
+/// caller reverts the offsets and only then lifts the fence.
 fn execute(
     machine: &Machine,
     topo: &Topology,
@@ -142,23 +163,20 @@ fn execute(
     req: &TestRequest,
     cancel: &CancelFlag,
 ) -> TestReport {
-    let mut targets = resting.clone();
-    targets.extend(req.co.iter().map(|(c, v)| (*c, *v)));
-    if let Err(e) = apply(machine.co.as_ref(), &targets) {
-        return apparatus(req, format!("Curve Optimizer write failed: {e}"));
-    }
     if let Some(iso) = isolation
         && let Err(e) = iso.exclude(&topo.cpus_of(&req.stressed))
     {
-        if let Err(e) = iso.restore() {
-            tracing::error!("restoring the controller cpuset: {e}");
-        }
         return apparatus(
             req,
             format!("cannot fence the controller off the stressed cores: {e}"),
         );
     }
-    shared.set_deadline(Some(after(req.duration.saturating_add(TEARDOWN_GRACE))));
+    let mut targets = resting.clone();
+    targets.extend(req.co.iter().map(|(c, v)| (*c, *v)));
+    if let Err(e) = apply(machine.co.as_ref(), &targets) {
+        return apparatus(req, format!("Curve Optimizer write failed: {e}"));
+    }
+    shared.set_deadline(Some(req.duration.saturating_add(TEARDOWN_GRACE)));
     let report = machine.runner.run(
         req,
         topo,
@@ -167,11 +185,6 @@ fn execute(
         cancel,
     );
     shared.set_deadline(None);
-    if let Some(iso) = isolation
-        && let Err(e) = iso.restore()
-    {
-        tracing::error!("restoring the controller cpuset: {e}");
-    }
     report
 }
 
@@ -179,6 +192,7 @@ impl Orchestrator {
     pub fn new(
         shared: Arc<Shared>,
         machine: Option<Machine>,
+        co: Option<Arc<dyn CoControl>>,
         store: Store,
         rx: Receiver<OwnerMsg>,
         isolation: Option<Isolation>,
@@ -189,11 +203,13 @@ impl Orchestrator {
             supervisor: SupervisorCtl::absent(shared.clone()),
             shared,
             machine,
+            co,
             store,
             rx,
             isolation,
             connect_supervisor,
             session: None,
+            unloadable: None,
             boot_parked: false,
         }
     }
@@ -201,9 +217,9 @@ impl Orchestrator {
     /// Every tuned core at rest (`resting_co()`; stock once quarantined), whatever it holds
     /// now (after a reboot: the BIOS values).
     fn rest(&self) -> Result<(), String> {
-        match (&self.machine, &self.session) {
-            (Some(m), Some(s)) => {
-                apply(m.co.as_ref(), &s.tuner.resting_co()).map_err(|f| rest_error(&f))
+        match (&self.co, &self.session) {
+            (Some(co), Some(s)) => {
+                apply(co.as_ref(), &s.tuner.resting_co()).map_err(|f| rest_error(&f))
             }
             (None, _) | (_, None) => Ok(()),
         }
@@ -211,46 +227,70 @@ impl Orchestrator {
 
     pub fn run(mut self) {
         self.shared.tick();
-        if self.machine.is_some() {
-            if self.connect_supervisor {
-                self.supervisor = SupervisorCtl::connect(self.shared.clone());
-            }
-            if let Err(e) = self.startup() {
-                self.shared.set_fatal(e);
-            }
-        } else {
-            self.load_latest();
+        // Even a failed daemon talks to the supervisor: it may be armed from before (B1).
+        if self.connect_supervisor {
+            self.supervisor = SupervisorCtl::connect(self.shared.clone());
+        }
+        if let Err(e) = self.startup() {
+            self.shared.set_fatal(e);
         }
         self.main_loop();
         self.shutdown();
     }
 
     /// Crash recovery first (I2), before anything else touches the SMU; then the latest
-    /// session, its cores back at rest.
+    /// session.
     fn startup(&mut self) -> Result<(), String> {
         match self.store.pending() {
-            Ok(Some(p)) => self.recover(p)?,
+            Ok(Some(p)) if self.machine.is_some() => self.recover(p)?,
+            Ok(Some(p)) => self.record_interruption(p)?,
             Ok(None) => {}
-            // Only a row that does not parse is discarded; any other failure is fatal.
-            Err(e @ zc_store::StoreError::Json(_)) => self.recover_unreadable(&e)?,
-            Err(e) => return Err(store_err(e)),
+            // Only a row that does not parse is discarded.
+            Err(e @ zc_store::StoreError::Json(_)) if self.machine.is_some() => {
+                self.recover_unreadable(&e)?;
+            }
+            Err(zc_store::StoreError::Json(e)) => self.shared.amend_fatal(&format!(
+                "an interrupted test's record is unreadable ({e}): its offsets may still be applied, reboot to clear them"
+            )),
+            Err(e) => store_failed(e),
         }
         // No CO write here: an active session's first test sets every core, a quarantined
         // one is forced to stock by `settle`, paused/complete ones keep the BIOS values.
         self.load_latest();
+        self.check_bios();
         Ok(())
+    }
+
+    /// The interrupted test's cores to stock, when its session cannot be loaded (so no
+    /// resting values are known) and its offsets may still be applied (same boot).
+    fn revert_to_stock(&self, cores: impl IntoIterator<Item = CoreId>) -> Result<(), String> {
+        let targets: BTreeMap<CoreId, CoOffset> = cores.into_iter().map(|c| (c, 0)).collect();
+        let result = match &self.co {
+            Some(co) => apply(co.as_ref(), &targets).map_err(|f| f.to_string()),
+            None => Err("the Curve Optimizer is not usable".into()),
+        };
+        result.map_err(|e| {
+            format!(
+                "an interrupted test's offsets may still be applied and could not be reverted ({e}): reboot required"
+            )
+        })
     }
 
     fn recover(&mut self, p: PendingTest) -> Result<(), String> {
         let Some(machine) = &self.machine else {
             return Ok(());
         };
-        let mut tuner = match self.load_tuner(p.session)? {
-            Load::Tuner(t) => *t,
-            Load::Unloadable(reason) => return self.stop_unloadable(p.session, &reason),
-        };
         let current = machine.kernel.current_boot();
         let rebooted = current != p.boot;
+        let mut tuner = match self.load_tuner(p.session)? {
+            Load::Tuner(t) => *t,
+            Load::Unloadable(reason) => {
+                if !rebooted {
+                    self.revert_to_stock(p.request.co.keys().copied())?;
+                }
+                return self.stop_unloadable(p.session, &reason);
+            }
+        };
         let mut narrative = vec![Narrative {
             level: Level::Warn,
             core: None,
@@ -314,24 +354,83 @@ impl Orchestrator {
         let mut outcome = tuner.recover(&evidence);
         narrative.append(&mut outcome.narrative);
         outcome.narrative = narrative;
-        self.store
-            .finish_recovery(
-                p.session,
-                &evidence,
-                &tuner.snapshot(),
-                &outcome,
-                UnixMillis::now(),
-            )
-            .map_err(store_err)?;
+        must(self.store.finish_recovery(
+            p.session,
+            &evidence,
+            &tuner.snapshot(),
+            &outcome,
+            UnixMillis::now(),
+        ));
         self.shared.bump_events();
-        self.adopt(p.session, tuner)
+        self.adopt(p.session, tuner);
+        Ok(())
+    }
+
+    /// No machine (state `error`) and a test interrupted in THIS boot: revert what can be
+    /// reverted and record the interruption (no reboot, so nobody is charged a crash).
+    /// A test of an earlier boot waits for a working machine (its crash evidence needs the
+    /// journal).
+    fn record_interruption(&mut self, p: PendingTest) -> Result<(), String> {
+        if self.shared.boot.as_ref() != Some(&p.boot) {
+            return Ok(());
+        }
+        let still_applied = format!(
+            "test {} was interrupted in this boot and its offsets may still be applied: reboot to clear them",
+            p.request.id
+        );
+        // Without a machine the topology may be missing: an unloadable session proves
+        // nothing here, so it is neither stopped nor its row dropped.
+        let Load::Tuner(tuner) = self.load_tuner(p.session)? else {
+            if self.revert_to_stock(p.request.co.keys().copied()).is_err() {
+                self.shared.amend_fatal(&still_applied);
+            }
+            return Ok(());
+        };
+        let mut tuner = *tuner;
+        let reverted = self
+            .co
+            .as_ref()
+            .is_some_and(|co| apply(co.as_ref(), &tuner.resting_co()).is_ok());
+        if !reverted {
+            self.shared.amend_fatal(&still_applied);
+        }
+        let evidence = CrashEvidence {
+            pending: p.request.clone(),
+            pending_boot: p.boot.clone(),
+            pending_started: p.started_at,
+            rebooted: false,
+            mce: Vec::new(),
+            kernel_errors: Vec::new(),
+            cold_cycle: None,
+        };
+        let mut outcome = tuner.recover(&evidence);
+        let mut narrative = vec![Narrative {
+            level: Level::Warn,
+            core: None,
+            message: format!(
+                "Test {} ({}) was interrupted: the daemon restarted without a reboot and cannot operate",
+                p.request.id, p.request.label
+            ),
+        }];
+        narrative.append(&mut outcome.narrative);
+        outcome.narrative = narrative;
+        must(self.store.finish_recovery(
+            p.session,
+            &evidence,
+            &tuner.snapshot(),
+            &outcome,
+            UnixMillis::now(),
+        ));
+        self.shared.bump_events();
+        self.adopt(p.session, tuner);
+        Ok(())
     }
 
     /// The write-ahead row exists but cannot be read: a test was interrupted, nothing about
     /// it is known. Log its raw columns, drop it, penalize nobody; the tuner pauses the
     /// session with the reason (the next `settle` puts the cores at rest).
     fn recover_unreadable(&mut self, e: &zc_store::StoreError) -> Result<(), String> {
-        let Some(raw) = self.store.pending_raw().map_err(store_err)? else {
+        let Some(raw) = must(self.store.pending_raw()) else {
             return Ok(());
         };
         let detail = format!(
@@ -341,7 +440,18 @@ impl Orchestrator {
         tracing::error!("unreadable write-ahead row: {detail}");
         let mut tuner = match self.load_tuner(raw.session)? {
             Load::Tuner(t) => *t,
-            Load::Unloadable(reason) => return self.stop_unloadable(raw.session, &reason),
+            Load::Unloadable(reason) => {
+                if self
+                    .shared
+                    .boot
+                    .as_ref()
+                    .is_some_and(|b| b.0 == raw.boot_id)
+                {
+                    // Which cores the test touched is unknown: all of them to stock.
+                    self.revert_to_stock(self.topo.cores.iter().map(|c| c.id))?;
+                }
+                return self.stop_unloadable(raw.session, &reason);
+            }
         };
         let mut outcome = tuner.recover_unreadable(&detail);
         // The tuner's pause reason carries `detail` (the raw row) into the event log.
@@ -353,27 +463,49 @@ impl Orchestrator {
                     .into(),
         }];
         narrative.append(&mut outcome.narrative);
-        self.store
-            .discard_pending_and_park(
-                raw.session,
-                &tuner.snapshot(),
-                &narrative,
-                UnixMillis::now(),
-            )
-            .map_err(store_err)?;
+        must(self.store.discard_pending_and_park(
+            raw.session,
+            &tuner.snapshot(),
+            &narrative,
+            UnixMillis::now(),
+        ));
         self.shared.bump_events();
-        self.adopt(raw.session, tuner)
+        self.adopt(raw.session, tuner);
+        Ok(())
     }
 
-    /// The session's tuner, or why this build cannot run it here. `Err`: the store failed.
+    fn summary(&self, id: SessionId) -> Option<SessionSummary> {
+        must(self.store.sessions()).into_iter().find(|s| s.id == id)
+    }
+
+    /// The session's tuner, or why this build or this machine cannot run it.
     fn load_tuner(&self, session: SessionId) -> Result<Load, String> {
+        // M4: another machine's session is never resumed here (only a working machine
+        // knows what "here" is).
+        if self.machine.is_some()
+            && let Some(s) = self.summary(session)
+        {
+            let here = &self.shared.machine_id;
+            let other_id = !s.machine_id.is_empty() && !here.is_empty() && s.machine_id != *here;
+            if s.cpu_model != self.topo.cpu_model || other_id {
+                return Ok(Load::Unloadable(format!(
+                    "Saved on another machine ({}/{}); start a new session",
+                    s.cpu_model,
+                    if s.machine_id.is_empty() {
+                        "unknown id"
+                    } else {
+                        &s.machine_id
+                    }
+                )));
+            }
+        }
         let snap = match self.store.session_snapshot(session) {
             Ok(Some(s)) => s,
             Ok(None) => return Err(format!("unknown session {}", session.0)),
             Err(e @ zc_store::StoreError::Json(_)) => {
                 return Ok(Load::Unloadable(self.unloadable_reason(session, &e)));
             }
-            Err(e) => return Err(store_err(e)),
+            Err(e) => store_failed(e),
         };
         match Tuner::from_snapshot(snap, &self.topo) {
             Ok(t) => Ok(Load::Tuner(Box::new(t))),
@@ -382,7 +514,7 @@ impl Orchestrator {
     }
 
     fn unloadable_reason(&self, session: SessionId, e: &dyn std::fmt::Display) -> String {
-        match self.store.snapshot_version(session).ok().flatten() {
+        match must(self.store.snapshot_version(session)) {
             Some(v) if v != SNAPSHOT_VERSION => format!(
                 "Saved by {} zencurve version (snapshot v{v}, this build reads v{SNAPSHOT_VERSION}); start a new session",
                 if v < SNAPSHOT_VERSION {
@@ -399,24 +531,32 @@ impl Orchestrator {
 
     /// A session that can never run here (another build's or another machine's): stop it
     /// with the reason and drop its write-ahead row in one go, rather than block every new
-    /// session behind the row. Its saved state stays untouched.
+    /// session behind the row. Its saved state stays untouched; it stays shown (I8).
     fn stop_unloadable(&mut self, session: SessionId, reason: &str) -> Result<(), String> {
         tracing::warn!("session {}: {reason}", session.0);
-        self.store
-            .discard_pending_and_stop(session, reason, UnixMillis::now())
-            .map_err(store_err)?;
+        must(
+            self.store
+                .discard_pending_and_stop(session, reason, UnixMillis::now()),
+        );
         self.shared.bump_events();
+        self.show_unloadable(session);
         Ok(())
     }
 
+    fn show_unloadable(&mut self, session: SessionId) {
+        self.unloadable = self.summary(session).map(|s| SessionView {
+            id: s.id,
+            created_at: s.created_at,
+            status: s.status,
+            status_reason: s.status_reason,
+            tuner: None,
+            phase: None,
+        });
+    }
+
     /// Makes `tuner` the loaded session `id`, with its persisted status.
-    fn adopt(&mut self, id: SessionId, tuner: Tuner) -> Result<(), String> {
-        let summary = self
-            .store
-            .sessions()
-            .map_err(store_err)?
-            .into_iter()
-            .find(|s| s.id == id);
+    fn adopt(&mut self, id: SessionId, tuner: Tuner) {
+        let summary = self.summary(id);
         self.session = Some(Loaded {
             id,
             created_at: summary
@@ -426,28 +566,22 @@ impl Orchestrator {
             status: summary
                 .as_ref()
                 .map_or(SessionStatus::Running, |s| s.status),
-            status_reason: summary.and_then(|s| s.status_reason),
+            status_reason: summary.as_ref().and_then(|s| s.status_reason.clone()),
+            bios_version: summary.map(|s| s.bios_version).unwrap_or_default(),
         });
-        Ok(())
     }
 
     /// The latest session, to resume (the tuner itself remembers paused / quarantined /
     /// complete) or, when stopped, to show.
     fn load_latest(&mut self) {
-        if self.session.is_some() {
+        if self.session.is_some() || self.unloadable.is_some() {
             return;
         }
-        let latest = match self.store.latest_session() {
-            Ok(Some(s)) => s,
-            Ok(None) => return,
-            Err(e) => {
-                tracing::error!("reading the latest session: {e}");
-                return;
-            }
+        let Some(latest) = must(self.store.latest_session()) else {
+            return;
         };
         let stopped = latest.status == SessionStatus::Stopped;
-        let latest_id = latest.id;
-        match self.load_tuner(latest_id) {
+        match self.load_tuner(latest.id) {
             Ok(Load::Tuner(tuner)) => {
                 self.boot_parked = !stopped
                     && matches!(
@@ -460,34 +594,65 @@ impl Orchestrator {
                     tuner: *tuner,
                     status: latest.status,
                     status_reason: latest.status_reason,
+                    bios_version: latest.bios_version,
                 });
             }
             // Only a working machine proves the state unusable (an error state may have
             // left the topology empty).
             Ok(Load::Unloadable(reason)) if self.machine.is_some() && !stopped => {
-                if let Err(e) = self.stop_unloadable(latest_id, &reason) {
+                if let Err(e) = self.stop_unloadable(latest.id, &reason) {
                     tracing::error!("{e}");
                 }
             }
             Ok(Load::Unloadable(reason)) => {
-                tracing::warn!("session {} not loaded: {reason}", latest_id.0);
+                tracing::warn!("session {} not loaded: {reason}", latest.id.0);
+                self.show_unloadable(latest.id);
             }
-            Err(e) => tracing::error!("session {}: {e}", latest_id.0),
+            Err(e) => tracing::error!("session {}: {e}", latest.id.0),
+        }
+    }
+
+    /// M4: offsets found under another BIOS may no longer hold: pause until the owner says
+    /// otherwise (resume records the new BIOS).
+    fn check_bios(&mut self) {
+        let Some(now) = self.shared.bios.version.clone().filter(|v| !v.is_empty()) else {
+            return;
+        };
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        if s.stopped() || s.bios_version.is_empty() || s.bios_version == now {
+            return;
+        }
+        if !matches!(
+            s.phase(),
+            SessionPhase::Complete | SessionPhase::Quarantined
+        ) {
+            let reason = format!(
+                "BIOS changed since this session started ({} -> {now}): offsets may no longer be valid; resume to continue or start a new session",
+                s.bios_version
+            );
+            s.tuner.pause(&reason);
+            self.persist_aside();
+            self.set_status(SessionStatus::Paused, Some(&reason));
         }
     }
 
     fn publish(&self, activity: Activity, test_started_at: Option<UnixMillis>) {
-        let session = self.session.as_ref().map(|s| {
-            let tuner = s.tuner.status();
-            SessionView {
-                id: s.id,
-                created_at: s.created_at,
-                status: s.status,
-                status_reason: s.status_reason.clone(),
-                phase: phase_json(tuner.phase, s.tuner.config()),
-                tuner,
+        let session = match &self.session {
+            Some(s) => {
+                let tuner = s.tuner.status();
+                Some(SessionView {
+                    id: s.id,
+                    created_at: s.created_at,
+                    status: s.status,
+                    status_reason: s.status_reason.clone(),
+                    phase: Some(phase_json(tuner.phase, s.tuner.config())),
+                    tuner: Some(tuner),
+                })
             }
-        });
+            None => self.unloadable.clone(),
+        };
         self.shared.publish(activity, session, test_started_at);
     }
 
@@ -568,12 +733,10 @@ impl Orchestrator {
         };
         s.status = status;
         s.status_reason = reason.map(str::to_owned);
-        if let Err(e) = self
-            .store
-            .set_status(s.id, status, reason, UnixMillis::now())
-        {
-            self.shared.set_fatal(store_err(e));
-        }
+        must(
+            self.store
+                .set_status(s.id, status, reason, UnixMillis::now()),
+        );
     }
 
     /// Snapshot + narrative outside a test (after a non-Run `next()`, pause, resume).
@@ -582,12 +745,10 @@ impl Orchestrator {
             return;
         };
         let narrative = s.tuner.take_narrative();
-        if let Err(e) =
+        must(
             self.store
-                .save_snapshot(s.id, &s.tuner.snapshot(), &narrative, UnixMillis::now())
-        {
-            self.shared.set_fatal(store_err(e));
-        }
+                .save_snapshot(s.id, &s.tuner.snapshot(), &narrative, UnixMillis::now()),
+        );
         if !narrative.is_empty() {
             self.shared.bump_events();
         }
@@ -601,16 +762,10 @@ impl Orchestrator {
         let resting = s.tuner.resting_co();
         // I2: durable before the first SMU write.
         let boot = machine.kernel.current_boot();
-        if let Err(e) = self
-            .store
-            .begin_test(session, &req, &boot, UnixMillis::now())
-        {
-            self.shared.set_fatal(format!(
-                "store: cannot record the start of test {}: {e}",
-                req.id
-            ));
-            return;
-        }
+        must(
+            self.store
+                .begin_test(session, &req, &boot, UnixMillis::now()),
+        );
         self.supervisor.arm();
         let cancel = CancelFlag::new();
         {
@@ -634,7 +789,13 @@ impl Orchestrator {
         let Some(s) = self.session.as_mut() else {
             return;
         };
+        // Offsets back at rest BEFORE the controller may use the stressed cores again (I4).
         let reverted = apply(machine.co.as_ref(), &s.tuner.resting_co());
+        if let Some(iso) = &self.isolation
+            && let Err(e) = iso.restore()
+        {
+            tracing::error!("restoring the controller cpuset: {e}");
+        }
         let mut narrative = s.tuner.record(&report);
         match reverted {
             Ok(()) => {}
@@ -648,25 +809,24 @@ impl Orchestrator {
                 narrative.extend(s.tuner.take_narrative());
             }
         }
-        if let Err(e) = self.store.finish_test(
+        must(self.store.finish_test(
             session,
             &report,
             &s.tuner.snapshot(),
             &narrative,
             UnixMillis::now(),
-        ) {
-            self.shared.set_fatal(format!(
-                "store: cannot record the result of test {}: {e}",
-                req.id
-            ));
-        }
+        ));
         self.shared.bump_events();
     }
 
-    /// Blocks until one owner command was handled or shutdown.
+    /// Blocks until one owner command was handled or shutdown. Parked: a `DISARM` the
+    /// supervisor still owes is retried here.
     fn idle(&mut self) {
         loop {
             self.shared.tick();
+            if self.supervisor.disarm_pending() {
+                self.supervisor.disarm();
+            }
             match self.rx.recv_timeout(Duration::from_secs(1)) {
                 Ok(msg) => {
                     self.handle(msg);
@@ -712,13 +872,17 @@ impl Orchestrator {
     }
 
     fn handle(&mut self, msg: OwnerMsg) {
+        let cancels = matches!(msg.cmd, Owner::Pause | Owner::Stop);
         let reply = match msg.cmd {
             Owner::Start(cfg) => self.start(cfg),
             Owner::Pause => self.pause(),
             Owner::Resume => self.resume(),
             Owner::Stop => self.stop(),
         };
-        lock(&self.shared.cancel).requested = false;
+        // Only the command that asked for the cancel consumes it.
+        if cancels {
+            lock(&self.shared.cancel).requested = false;
+        }
         if let Some(tx) = msg.reply {
             // The requester may have given up; nothing to do then.
             let _ = tx.send(reply);
@@ -771,18 +935,15 @@ impl Orchestrator {
                 }
             })?;
         let now = UnixMillis::now();
-        let bios = self.shared.bios.version.clone().unwrap_or_default();
-        let kernel = self.shared.kernel.clone().unwrap_or_default();
+        let info = MachineInfo {
+            cpu_model: self.topo.cpu_model.clone(),
+            bios_version: self.shared.bios.version.clone().unwrap_or_default(),
+            kernel: self.shared.kernel.clone().unwrap_or_default(),
+            machine_id: self.shared.machine_id.clone(),
+        };
         let id = self
             .store
-            .create_session(
-                &cfg,
-                &tuner.snapshot(),
-                &self.topo.cpu_model,
-                &bios,
-                &kernel,
-                now,
-            )
+            .create_session(&cfg, &tuner.snapshot(), &info, now)
             .map_err(internal)?;
         let narrative = tuner.take_narrative();
         self.store
@@ -795,7 +956,9 @@ impl Orchestrator {
             tuner,
             status: SessionStatus::Running,
             status_reason: None,
+            bios_version: info.bios_version,
         });
+        self.unloadable = None;
         self.boot_parked = false;
         self.publish(Activity::Idle, None);
         Ok(json!({ "session_id": id.0 }))
@@ -828,6 +991,17 @@ impl Orchestrator {
             return Err(ApiError::new(412, reason));
         }
         s.tuner.resume();
+        // The owner accepts the current BIOS for this session's offsets.
+        if let Some(bios) = self
+            .shared
+            .bios
+            .version
+            .clone()
+            .filter(|b| *b != s.bios_version)
+        {
+            must(self.store.set_bios_version(s.id, &bios, UnixMillis::now()));
+            s.bios_version = bios;
+        }
         self.boot_parked = false;
         self.persist_aside();
         self.set_status(SessionStatus::Running, None);
@@ -867,6 +1041,11 @@ impl Orchestrator {
         Ok(json!({}))
     }
 
+    #[cfg(test)]
+    fn tuner(&self) -> Option<&Tuner> {
+        self.session.as_ref().map(|s| &s.tuner)
+    }
+
     /// Clean shutdown (SIGTERM): no test runs any more; cores at rest, supervisor
     /// disarmed, controller cpuset whole.
     fn shutdown(&mut self) {
@@ -882,5 +1061,303 @@ impl Orchestrator {
         {
             tracing::error!("shutdown: {e}");
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::path::PathBuf;
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicI64, AtomicU64};
+    use std::sync::mpsc::{self, Sender};
+    use zc_core::{
+        BootId, FailClass, HwError, KernelEvents, MceEvent, Telemetry, TelemetrySource,
+        WorkloadRunner,
+    };
+
+    const BOOT: &str = "boot-1";
+
+    type Offsets = BTreeMap<CoreId, CoOffset>;
+
+    /// CO control recording every write and whether the write-ahead row existed then.
+    struct RecCo {
+        db: PathBuf,
+        now: Mutex<BTreeMap<CoreId, CoOffset>>,
+        /// (core, value, pending row present)
+        sets: Mutex<Vec<(CoreId, CoOffset, bool)>>,
+    }
+
+    impl CoControl for RecCo {
+        fn range(&self) -> std::ops::RangeInclusive<CoOffset> {
+            -50..=30
+        }
+        fn get(&self, core: CoreId) -> Result<CoOffset, HwError> {
+            Ok(lock(&self.now).get(&core).copied().unwrap_or(0))
+        }
+        fn set(&self, core: CoreId, offset: CoOffset) -> Result<(), HwError> {
+            let pending = Store::open(&self.db).unwrap().pending().unwrap().is_some();
+            lock(&self.sets).push((core, offset, pending));
+            lock(&self.now).insert(core, offset);
+            Ok(())
+        }
+    }
+
+    /// Scripted verdicts; records the offsets live while each test runs.
+    struct Script {
+        co: Arc<RecCo>,
+        verdicts: Mutex<VecDeque<Verdict>>,
+        /// (offsets the request wanted, offsets live when the runner ran)
+        seen: Mutex<Vec<(Offsets, Offsets)>>,
+    }
+
+    impl WorkloadRunner for Script {
+        fn run(
+            &self,
+            req: &TestRequest,
+            _: &Topology,
+            _: &dyn TelemetrySource,
+            _: &dyn KernelEvents,
+            cancel: &CancelFlag,
+        ) -> TestReport {
+            lock(&self.seen).push((req.co.clone(), lock(&self.co.now).clone()));
+            let verdict = if cancel.is_cancelled() {
+                Verdict::Cancelled
+            } else {
+                lock(&self.verdicts).pop_front().unwrap_or(Verdict::Pass)
+            };
+            TestReport {
+                test_id: req.id,
+                verdict,
+                per_core: BTreeMap::new(),
+                foreign_mce: Vec::new(),
+                elapsed: req.duration,
+                max_temp_c: Some(60.0),
+                clock_stretch_pct: None,
+                unattributed_mce: false,
+            }
+        }
+    }
+
+    struct Quiet;
+
+    impl KernelEvents for Quiet {
+        fn mce_since(&self, _: UnixMillis) -> Result<Vec<MceEvent>, HwError> {
+            Ok(Vec::new())
+        }
+        fn previous_boot(&self, _: &BootId) -> Result<(Vec<MceEvent>, Vec<String>), HwError> {
+            Ok((Vec::new(), Vec::new()))
+        }
+        fn current_boot(&self) -> BootId {
+            BootId(BOOT.into())
+        }
+    }
+
+    impl TelemetrySource for Quiet {
+        fn sample(&self) -> Telemetry {
+            Telemetry::default()
+        }
+    }
+
+    fn shared(topo: &Topology, db: &std::path::Path, tx: Sender<OwnerMsg>) -> Arc<Shared> {
+        Arc::new(Shared {
+            simulate: true,
+            topo: topo.clone(),
+            co_range: Some((-50, 30)),
+            smu_version: None,
+            boot: Some(BootId(BOOT.into())),
+            token: "t".into(),
+            data_dir: db.parent().unwrap().to_owned(),
+            tools: None,
+            has_temperature: true,
+            bios: crate::sysinfo::Bios::default(),
+            kernel: None,
+            machine_id: String::new(),
+            watchdog: crate::sysinfo::WatchdogDevice::default(),
+            port: 0,
+            fatal: Mutex::new(None),
+            view: Mutex::new(Shared::initial_view()),
+            telemetry: Mutex::new(Telemetry::default()),
+            supervisor: Mutex::new(crate::shared::SupervisorView::default()),
+            next_config: Mutex::new(TunerConfig::default()),
+            store: None,
+            commands: tx,
+            cancel: Mutex::new(crate::shared::CancelSlot::default()),
+            // Anything that would park the loop returns at once.
+            shutdown: {
+                let f = CancelFlag::new();
+                f.cancel();
+                f
+            },
+            changed: tokio::sync::watch::channel(0).0,
+            events: tokio::sync::watch::channel(0).0,
+            event_tail: AtomicI64::new(0),
+            epoch: Instant::now(),
+            tick_ms: AtomicU64::new(0),
+            deadline_ms: AtomicU64::new(0),
+        })
+    }
+
+    fn orchestrator(db: &std::path::Path, co: &Arc<RecCo>, script: Arc<Script>) -> Orchestrator {
+        let topo = zc_sim::ryzen_7700x();
+        let (tx, rx) = mpsc::channel();
+        let shared = shared(&topo, db, tx);
+        let machine = Machine {
+            co: co.clone(),
+            kernel: Arc::new(Quiet),
+            runner: Box::new(ScriptRef(script)),
+            telemetry: Arc::new(Quiet),
+        };
+        Orchestrator::new(
+            shared,
+            Some(machine),
+            Some(co.clone()),
+            Store::open(db).unwrap(),
+            rx,
+            None,
+            false,
+        )
+    }
+
+    struct ScriptRef(Arc<Script>);
+
+    impl WorkloadRunner for ScriptRef {
+        fn run(
+            &self,
+            req: &TestRequest,
+            topo: &Topology,
+            t: &dyn TelemetrySource,
+            k: &dyn KernelEvents,
+            cancel: &CancelFlag,
+        ) -> TestReport {
+            self.0.run(req, topo, t, k, cancel)
+        }
+    }
+
+    fn at_rest(o: &Orchestrator, co: &RecCo) {
+        let now = lock(&co.now).clone();
+        for (core, v) in o.tuner().unwrap().resting_co() {
+            assert_eq!(
+                now.get(&core).copied().unwrap_or(0),
+                v,
+                "{core} not at rest"
+            );
+        }
+    }
+
+    /// I2 + revert: every CO write of a test happens with the write-ahead row durable, the
+    /// runner sees the request's offsets, and afterwards every core is back at rest — on
+    /// pass, fail, runner error and cancel alike. A same-boot restart reverts too.
+    #[test]
+    fn tests_write_ahead_and_always_revert() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("zencurve.db");
+        let co = Arc::new(RecCo {
+            db: db.clone(),
+            now: Mutex::new(BTreeMap::new()),
+            sets: Mutex::new(Vec::new()),
+        });
+        let script = Arc::new(Script {
+            co: co.clone(),
+            verdicts: Mutex::new(VecDeque::from([
+                Verdict::Pass,
+                Verdict::Pass,
+                Verdict::Fail {
+                    core: CoreId(0),
+                    class: FailClass::Computation,
+                    message: "rounding error".into(),
+                },
+                Verdict::Apparatus {
+                    message: "runner error".into(),
+                },
+            ])),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut o = orchestrator(&db, &co, script.clone());
+        let cfg = TunerConfig {
+            cores_to_test: Some(vec![CoreId(0), CoreId(1)]),
+            preflight: false,
+            ..TunerConfig::default()
+        };
+        o.start(Some(cfg)).unwrap();
+        for i in 0..5 {
+            if i == 4 {
+                // An owner pause/stop arriving as the test starts.
+                o.shared.request_cancel();
+            }
+            o.step();
+            assert_eq!(lock(&script.seen).len(), i + 1, "step {i} ran no test");
+            assert!(
+                o.store.pending().unwrap().is_none(),
+                "step {i} left its row"
+            );
+            at_rest(&o, &co);
+            lock(&o.shared.cancel).requested = false;
+        }
+        for (wanted, live) in lock(&script.seen).iter() {
+            for (core, v) in wanted {
+                assert_eq!(
+                    live.get(core),
+                    Some(v),
+                    "the runner ran without {core} at {v}"
+                );
+            }
+        }
+        assert!(
+            lock(&script.seen)
+                .iter()
+                .any(|(w, _)| w.values().any(|v| *v != 0)),
+            "no test applied a non-stock offset"
+        );
+        assert!(
+            lock(&co.sets).iter().all(|(_, _, pending)| *pending),
+            "a CO write happened without the write-ahead row"
+        );
+
+        // The daemon dies mid-test without a reboot: the restart reverts first.
+        let Command::Run(req) = o.session.as_mut().unwrap().tuner.next() else {
+            panic!("the session keeps testing");
+        };
+        let session = o.session.as_ref().unwrap().id;
+        o.store
+            .begin_test(session, &req, &BootId(BOOT.into()), UnixMillis::now())
+            .unwrap();
+        lock(&co.now).extend(req.co.iter().map(|(c, v)| (*c, *v)));
+        drop(o);
+        let mut o = orchestrator(&db, &co, script.clone());
+        o.startup().unwrap();
+        assert!(o.store.pending().unwrap().is_none());
+        at_rest(&o, &co);
+
+        // Again, but the session cannot be loaded by this build: no resting values are
+        // known, so the interrupted test's cores go to stock before the session stops.
+        let Command::Run(req) = o.session.as_mut().unwrap().tuner.next() else {
+            panic!("the session keeps testing");
+        };
+        o.store
+            .begin_test(session, &req, &BootId(BOOT.into()), UnixMillis::now())
+            .unwrap();
+        lock(&co.now).extend(req.co.iter().map(|(c, v)| (*c, *v - 3)));
+        drop(o);
+        rusqlite::Connection::open(&db)
+            .unwrap()
+            .execute(
+                "UPDATE sessions SET snapshot_json = json_set(snapshot_json, '$.version', 1)",
+                [],
+            )
+            .unwrap();
+        let mut o = orchestrator(&db, &co, script);
+        o.startup().unwrap();
+        assert!(o.store.pending().unwrap().is_none());
+        let now = lock(&co.now).clone();
+        for core in req.co.keys() {
+            assert_eq!(now.get(core), Some(&0), "{core} left at a test offset");
+        }
+        assert_eq!(
+            o.store.latest_session().unwrap().unwrap().status,
+            SessionStatus::Stopped
+        );
     }
 }

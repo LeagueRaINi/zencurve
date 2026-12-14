@@ -632,3 +632,34 @@ fn failure_on_any_core_outranks_primary_pass() {
     assert_eq!(cs(&t, c(3)).best_offset, Some(-42));
     assert_eq!(t.st.val.requeue, vec![c(3)]);
 }
+
+/// M5: the daemon dying without a reboot is re-run twice; the third time in a row pauses
+/// with the reason. A test that finishes in between breaks the chain.
+#[test]
+fn a_daemon_killed_three_times_in_a_row_pauses() {
+    let mut t = tuner(&topo_dual_ccd(), base());
+    let first = run(&mut t);
+    t.recover(&crash_evidence(&first, false, Vec::new()));
+    let again = run(&mut t);
+    t.record(&pass(again.id)); // a normal finish resets the streak
+    for round in 1..=3 {
+        let req = run(&mut t);
+        let out = t.recover(&crash_evidence(&req, false, Vec::new()));
+        assert!(!out.crash);
+        if round < 3 {
+            continue;
+        }
+        let Command::Paused { reason } = t.next() else {
+            panic!("third interruption must pause")
+        };
+        assert_eq!(
+            reason,
+            format!(
+                "the daemon was interrupted 3 times in a row during {} without a reboot: something kills it \
+                 deterministically; see the event log",
+                req.label
+            )
+        );
+    }
+    assert!(t.status().cores.iter().all(|c| c.crash_count == 0));
+}

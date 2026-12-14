@@ -164,6 +164,26 @@ fn spawn_telemetry(shared: Arc<Shared>, source: Arc<dyn zc_core::TelemetrySource
     }
 }
 
+/// Without an orchestrator (no store) a supervisor may still be armed from before: keep
+/// sending `DISARM` until it answers, so a failed daemon is never cold-cycled (B1).
+fn spawn_supervisor_keeper(shared: Arc<Shared>) {
+    let spawned = std::thread::Builder::new()
+        .name("supervisor".into())
+        .spawn(move || {
+            let mut sup = supervisor::SupervisorCtl::connect(shared.clone());
+            while !shared.shutdown.is_cancelled() {
+                sup.disarm();
+                if !sup.disarm_pending() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_secs(1));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::error!("cannot start the supervisor thread: {e}");
+    }
+}
+
 async fn terminated() {
     use tokio::signal::unix::{SignalKind, signal};
     match (
@@ -293,6 +313,11 @@ fn serve(opts: ServeOpts) -> ExitCode {
             sysinfo::bios()
         },
         kernel: sysinfo::kernel_release(),
+        machine_id: if simulate {
+            "simulated".into()
+        } else {
+            sysinfo::machine_id()
+        },
         watchdog: if simulate {
             sysinfo::WatchdogDevice::default()
         } else {
@@ -311,7 +336,8 @@ fn serve(opts: ServeOpts) -> ExitCode {
         changed: tokio::sync::watch::channel(0).0,
         events: tokio::sync::watch::channel(0).0,
         event_tail: AtomicI64::new(0),
-        tick_ms: AtomicU64::new(UnixMillis::now().0),
+        epoch: std::time::Instant::now(),
+        tick_ms: AtomicU64::new(0),
         deadline_ms: AtomicU64::new(0),
         data_dir,
     });
@@ -325,6 +351,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
             let orchestrator = Orchestrator::new(
                 shared.clone(),
                 machine,
+                platform.co,
                 store,
                 rx,
                 platform.isolation,
@@ -344,6 +371,9 @@ fn serve(opts: ServeOpts) -> ExitCode {
         None => {
             // Commands then fail to send and answer with the reason at once.
             drop(rx);
+            if !simulate {
+                spawn_supervisor_keeper(shared.clone());
+            }
             None
         }
     };
@@ -363,7 +393,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
             tracing::warn!("sd_notify READY=1: {e}");
         }
         tokio::select! {
-            r = axum::serve(listener, app) => r,
+            r = http::serve(listener, app) => r,
             () = terminated() => Ok(()),
         }
     });
