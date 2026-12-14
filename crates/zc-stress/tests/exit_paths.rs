@@ -531,6 +531,20 @@ fn every_single_core_exit_path_maps_to_one_verdict() {
             scenario("clean_self_exit", "sleep 1; exit 0"),
             within(Expect::Apparatus("exited on its own"), early),
         ),
+        // systemd stop shape: the payload gets SIGTERM (exit 0, clean summary) a moment
+        // before the owner's cancel, both inside one poll period: Cancelled, not a fault
+        (
+            Scenario {
+                cancel_after: Some(ms(1200)),
+                timings: Timings {
+                    poll: ms(2000),
+                    startup_window: ms(0),
+                    ..fast()
+                },
+                ..scenario("sigterm_then_cancel", "sleep 1; kill -TERM $$")
+            },
+            within(Expect::Cancelled, early),
+        ),
         // the startup window is judged by the last poll that saw the payload alive: an
         // exit at 0.8 s noticed at 1.2 s is still inside a 1 s window
         (

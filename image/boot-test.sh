@@ -62,22 +62,86 @@ journalctl -b -k -g 'watchdog' --no-pager -o cat; journalctl -b _PID=1 -g 'watch
 echo "## network"; ip -4 -br addr show scope global; networkctl list --no-legend
 journalctl -b -u systemd-networkd -g DHCP --no-pager -o cat
 echo "## avahi"; journalctl -b -u avahi-daemon -g 'Host name|startup complete' --no-pager -o cat
-echo "## zencurved"; systemctl show zencurved -p Type -p Restart -p WatchdogUSec -p NRestarts -p ControlGroup
-journalctl -b -u zencurved --no-pager -o short-monotonic | tail -n 8
+echo "## modules"
+for m in k10temp msr sp5100_tco; do
+    if [ -d "/sys/module/$m" ]; then echo "module $m loaded"; else echo "module $m not loaded"; fi
+done
+journalctl -b -u systemd-modules-load --no-pager -o cat
+echo "## zencurved"
+systemctl show zencurved -p Type -p Restart -p KillMode -p Delegate -p DelegateSubgroup -p WatchdogUSec
+# No curl in the image: plain HTTP/1.1 over bash's /dev/tcp.
+cat >/run/zc-http.sh <<'HTTP'
+exec 3<>/dev/tcp/127.0.0.1/80
+printf 'GET %s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$1" >&3
+cat <&3
+HTTP
+http() { timeout 10 bash /run/zc-http.sh "$1" | tr -d '\r'; }
+api_status() { echo "api-status $1: $(http /api/status | sed '1,/^$/d' | tr -d '\n')"; }
+main_pid() { systemctl show zencurved -p MainPID --value; }
+in_ctl() { echo "$1 cgroup $(sed -n 's/^0:://p' "/proc/$(main_pid)/cgroup")"; }
+for i in $(seq 120); do [ "$(systemctl is-active zencurved)" = active ] && break; sleep 1; done
+echo "zencurved $(systemctl is-active zencurved), NRestarts=$(systemctl show zencurved -p NRestarts --value) before the kill"
+api_status boot
+echo "ui: $(http / | grep -c zencurve) lines mention zencurve"
+echo "app.js: $(http /app.js | grep -i '^content-type:')"
+in_ctl daemon
+echo "unit cgroup procs: [$(cat /sys/fs/cgroup/zencurve.slice/zencurved.service/cgroup.procs)]"
+echo "## zencurved-probe"
+zencurved probe; echo "probe exit $?"
+echo "## journal-query"
+# zc-hw's exact previous-boot query (crates/zc-hw/src/kernel.rs, Journalctl::kernel_args):
+# it must return the previous boot's kernel records, not just succeed empty.
+prev=$(journalctl --list-boots --no-pager -q | awk '$1 == "-1" {print $2}')
+if [ -n "$prev" ]; then
+    out=$(journalctl -q --no-pager --merge -o json --output-fields=MESSAGE,_TRANSPORT,_BOOT_ID \
+        _TRANSPORT=kernel "_BOOT_ID=$prev")
+    echo "zc-hw query for previous boot $prev: $(printf '%s\n' "$out" | grep -c "\"_BOOT_ID\":\"$prev\"") kernel records"
+    printf '%s\n' "$out" | head -n 2 | cut -c1-300
+    printf '%s\n' "$out" | tail -n 1 | cut -c1-300
+else
+    echo "zc-hw query: no previous boot"
+fi
+echo "## zencurved-watchdog"
+# The daemon must outlive WatchdogSec=60 while idle (in QEMU: in its error state).
+start=$(systemctl show zencurved -p ExecMainStartTimestampMonotonic --value)
+pid=$(main_pid)
+while [ $(( $(cut -d' ' -f1 /proc/uptime | tr -d .)0000 - start )) -lt 80000000 ]; do sleep 2; done
+echo "after 80 s: pid $pid -> $(main_pid), $(systemctl is-active zencurved), watchdog timeouts: $(journalctl -b -u zencurved -o cat | grep -c 'Watchdog timeout')"
+echo "## zencurved-restart"
+before=$(systemctl show zencurved -p NRestarts --value)
+systemctl kill -s KILL zencurved
+t=0; while [ $t -lt 20 ]; do
+    sleep 1; t=$((t + 1))
+    [ "$(systemctl is-active zencurved)" = active ] && [ "$(main_pid)" != "$pid" ] && [ "$(main_pid)" != 0 ] && break
+done
+after=$(systemctl show zencurved -p NRestarts --value)
+echo "after SIGKILL: $(systemctl is-active zencurved) after ${t}s, NRestarts delta $((after - before))"
+in_ctl restarted
+api_status restart
+echo "## zencurved-stop"
+since=$(date +%s)
+t0=$(date +%s%N); systemctl stop zencurved; t1=$(date +%s%N)
+echo "stop took $(( (t1 - t0) / 1000000 )) ms: $(systemctl show zencurved -p Result -p ExecMainCode -p ExecMainStatus | tr '\n' ' ')"
+echo "SIGKILL lines since stop: $(journalctl -u zencurved --since "@$since" -o cat | grep -c SIGKILL)"
+systemctl start zencurved
+echo "started again: $(systemctl is-active zencurved)"
+api_status start
+journalctl -b -u zencurved --no-pager -o short-monotonic | tail -n 15
 echo "## getty"; for t in tty1 tty2; do echo "getty@$t $(systemctl is-active getty@$t)"; done
 systemctl show getty@tty2 -p ExecStart
 echo "## binaries"
 echo "zencurve binaries: $(ls /usr/bin /usr/sbin /usr/local/bin | grep -E '^(zencurve|zc-)' | tr '\n' ' ')"
 echo "## delegation"
-# The real zencurved.service (Slice=, Delegate=) with only ExecStart swapped for the
-# daemon's cgroup layout: move into <cgroup>/ctl, enable cpuset, run a stressapptest
-# payload in <cgroup>/test on CPUs 2-3 while ctl keeps 0-1.
+# The real zencurved.service (Slice=, Delegate=, DelegateSubgroup=ctl) with only ExecStart
+# swapped for the daemon's cgroup layout: started in <unit>/ctl, enable cpuset, run a
+# stressapptest payload in <unit>/test on CPUs 2-3 while ctl keeps 0-1.
 cat >/run/zc-delegate.sh <<'DELEGATE'
 set -eu
-cg=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
-echo "own cgroup $cg controllers: $(cat "$cg/cgroup.controllers")"
-mkdir -p "$cg/ctl" "$cg/test"
-echo $$ >"$cg/ctl/cgroup.procs"
+own=/sys/fs/cgroup$(sed -n 's/^0:://p' /proc/self/cgroup)
+cg=${own%/ctl}
+echo "own cgroup $own"
+echo "unit cgroup $cg controllers: $(cat "$cg/cgroup.controllers")"
+mkdir -p "$cg/test"
 echo +cpuset >"$cg/cgroup.subtree_control"
 echo 0-1 >"$cg/ctl/cpuset.cpus"
 echo 2-3 >"$cg/test/cpuset.cpus"
@@ -99,7 +163,7 @@ journalctl -b -u zencurved -o cat --no-pager | sed -n '/^own cgroup/,/^DELEGATIO
 echo "ZC-PROBE-$((6 * 7))-END"
 EOF
 
-# Waits for multi-user, lets zencurved restart a few times, runs the probe through the debug
+# Waits for multi-user and a little settling, runs the probe through the debug
 # shell on ttyS1, then powers the VM off from inside.
 drive() {
     python3 - "$@" <<'EOF'
@@ -121,13 +185,13 @@ while not booted():
 time.sleep(45)
 s = socket.socket(socket.AF_UNIX)
 s.connect(shell)
-s.settimeout(120)
+s.settimeout(300)
 s.sendall(b"\nstty -echo; PS2=''\n")
 time.sleep(2)
 # Store the probe first, then run it: the shell keeps consuming input while it reads the
 # here-document, so nothing piles up in the tty buffer while probe commands run.
 s.sendall(b"cat >/run/zc-probe.sh <<'ZCPROBE'\n" + open(probe, "rb").read() + b"ZCPROBE\n")
-s.sendall(b"sh /run/zc-probe.sh\n")
+s.sendall(b"bash /run/zc-probe.sh\n")
 buf = b""
 while b"ZC-PROBE-42-END" not in buf:
     chunk = s.recv(65536)
@@ -209,6 +273,10 @@ boot 2
 log "mprime in the image's root"
 mprime_check
 
+for n in 1 2; do
+    sed -n '/^## zencurved-probe$/,/^probe exit/p' "$evidence/probe-$n.txt" >"$evidence/zencurved-probe-$n.txt"
+done
+
 fails=0
 check() { # description, file, extended regex
     if grep -Eq -- "$3" "$evidence/$2"; then
@@ -216,6 +284,26 @@ check() { # description, file, extended regex
     else
         printf 'FAIL  %s\n' "$1"; fails=$((fails + 1))
     fi
+}
+check_py() { # description, python program (argv[1] = evidence dir): prints evidence, exit 0 = pass
+    local out
+    if out=$(python3 -c "$2" "$evidence" 2>&1); then
+        printf 'PASS  %-52s %s\n' "$1" "$(cut -c1-110 <<<"$out")"
+    else
+        printf 'FAIL  %s: %s\n' "$1" "$(cut -c1-200 <<<"$out")"; fails=$((fails + 1))
+    fi
+}
+# /api/status answered with JSON and, without Zen SMN in QEMU, fails closed (I7/I8).
+status_error() { # file, label
+    cat <<EOF
+import json, sys
+for line in open(sys.argv[1] + "/$1"):
+    if line.startswith("api-status $2: "):
+        d = json.loads(line.split(": ", 1)[1])["daemon"]
+        print(f'daemon.state={d.get("state")} reason={d.get("reason")}')
+        sys.exit(0 if d.get("state") == "error" and d.get("reason") else 1)
+sys.exit("no api-status $2 line")
+EOF
 }
 check "kernel booted (UKI from EFI/BOOT/BOOTX64.EFI)"     probe-1.txt '^[0-9]+\.[0-9]+.*-amd64$'
 check "kernel cmdline (DESIGN.md §6)"                      probe-1.txt 'amd_smn_debugfs_enable modprobe.blacklist=amdgpu,radeon,nouveau panic=10 softlockup_panic=1 loglevel=3 efi_pstore.pstore_disable=1'
@@ -235,9 +323,42 @@ check "hardware watchdog armed at 20s"                    probe-1.txt '[Ww]atchd
 check "reboot watchdog 2min"                              probe-1.txt '^RebootWatchdogUSec=2min'
 check "DHCP lease on the wired NIC"                       probe-1.txt 'DHCPv4 address 10\.0\.2\.15'
 check "avahi publishes zencurve.local"                    probe-1.txt 'Host name is zencurve\.local'
-check "zencurved started and restarted by systemd"        probe-1.txt '^NRestarts=[1-9]'
+check "zencurved active, no restarts before the kill"     probe-1.txt '^zencurved active, NRestarts=0 before the kill'
+check_py "boot 1: /api/status JSON, state error + reason" "$(status_error probe-1.txt boot)"
+check_py "boot 2: /api/status JSON, state error + reason" "$(status_error probe-2.txt boot)"
+check "GET / serves the UI"                               probe-1.txt '^ui: [1-9][0-9]* lines mention zencurve'
+check "/app.js is text/javascript"                        probe-1.txt '^app\.js: [Cc]ontent-[Tt]ype: text/javascript'
+check "zencurved probe exits 0 (boot 1)"                  probe-1.txt '^probe exit 0$'
+check "zencurved probe exits 0 (boot 2)"                  probe-2.txt '^probe exit 0$'
+check "probe: this boot's journal readable"               probe-2.txt '^journal \(this boot\): readable'
+check "probe: previous boot's journal readable"           probe-2.txt '^journal \(previous boot [0-9a-f-]+\): readable'
+check "zc-hw journal query returns boot 1's records"     probe-2.txt '^zc-hw query for previous boot [0-9a-f]{32}: [1-9][0-9]* kernel records'
+check_py "probe: previous boot is boot 1" '
+import re, sys
+d = sys.argv[1]
+b1 = re.search(r"^boot id: ([0-9a-f-]+)", open(d + "/probe-1.txt").read(), re.M).group(1)
+prev = re.search(r"^journal \(previous boot ([0-9a-f-]+)\)", open(d + "/probe-2.txt").read(), re.M).group(1)
+print(f"boot 1 {b1}, previous of boot 2 {prev}")
+sys.exit(b1.replace("-", "") != prev.replace("-", ""))'
+check "module k10temp loaded"                             probe-1.txt '^module k10temp loaded'
+check "module msr loaded"                                 probe-1.txt '^module msr loaded'
+check "unit: KillMode=mixed"                              probe-1.txt '^KillMode=mixed$'
+check "unit: Delegate=yes"                                probe-1.txt '^Delegate=yes$'
+check "unit: DelegateSubgroup=ctl"                        probe-1.txt '^DelegateSubgroup=ctl$'
+check "unit: WatchdogSec=60"                              probe-1.txt '^WatchdogUSec=1min$'
+check "daemon runs in .../zencurved.service/ctl"          probe-1.txt '^daemon cgroup /zencurve\.slice/zencurved\.service/ctl$'
+check "unit cgroup holds no process"                      probe-1.txt '^unit cgroup procs: \[\]$'
+check "watchdog: same pid, active 80 s after start"       probe-1.txt '^after 80 s: pid ([0-9]+) -> \1, active, watchdog timeouts: 0$'
+check "SIGKILL: active again within 20 s, NRestarts +1"   probe-1.txt '^after SIGKILL: active after ([0-9]|1[0-9]|20)s, NRestarts delta 1$'
+check "restarted daemon back in .../ctl"                  probe-1.txt '^restarted cgroup /zencurve\.slice/zencurved\.service/ctl$'
+check_py "restarted daemon answers /api/status"            "$(status_error probe-1.txt restart)"
+check "clean stop within 10 s, Result=success"            probe-1.txt '^stop took [0-9]{1,4} ms: .*Result=success'
+check "clean stop: exit status 0"                         probe-1.txt '^stop took [0-9]{1,4} ms: .*ExecMainStatus=0'
+check "clean stop: no SIGKILL"                            probe-1.txt '^SIGKILL lines since stop: 0$'
+check "started again after the stop"                      probe-1.txt '^started again: active$'
+check_py "started daemon answers /api/status"              "$(status_error probe-1.txt start)"
 check "one binary: zencurved, no separate helper"         probe-1.txt '^zencurve binaries: zencurved $'
-check "zencurved's delegated cgroup has cpuset"           probe-1.txt '^own cgroup /sys/fs/cgroup/zencurve\.slice/zencurved\.service controllers: .*cpuset'
+check "zencurved's delegated cgroup has cpuset"           probe-1.txt '^unit cgroup /sys/fs/cgroup/zencurve\.slice/zencurved\.service controllers: .*cpuset'
 check "ctl/test sub-cgroups with disjoint cpusets"        probe-1.txt '^ctl cpuset 0-1, test cpuset 2-3$'
 check "payload confined to the test cpuset"               probe-1.txt '^payload Cpus_allowed_list:\s+2-3$'
 check "stressapptest runs (Status: PASS)"                 probe-1.txt 'Status: PASS'

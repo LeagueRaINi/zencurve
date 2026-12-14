@@ -720,8 +720,9 @@ fn poll_exits_stalls_watchdog(
                 judge_instant_exit(ctx, batch, run, rc);
                 return true;
             }
-            let verdict = judge_self_exit(batch, run, rc);
-            settle(ctx, run, verdict);
+            if let Some(verdict) = judge_self_exit(batch, run, rc, false) {
+                settle(ctx, run, verdict);
+            }
             return true;
         }
         if now.duration_since(run.last_watchdog) >= timings.watchdog {
@@ -748,19 +749,27 @@ fn poll_exits_stalls_watchdog(
 
 /// A payload that ended on its own after the startup window, before the deadline: the
 /// tool's own failure verdict, but never a pass (mprime and stressapptest print a clean
-/// summary and exit 0 on any SIGTERM, so a clean exit proves nothing).
-fn judge_self_exit(batch: &Batch<'_>, run: &LaneRun<'_>, rc: ReturnCode) -> LaneVerdict {
+/// summary and exit 0 on any SIGTERM, so a clean exit proves nothing). A clean exit in a
+/// run that was being stopped (`interrupted`: systemd SIGTERMs the payload a moment before
+/// the daemon cancels) earns no verdict at all.
+fn judge_self_exit(
+    batch: &Batch<'_>,
+    run: &LaneRun<'_>,
+    rc: ReturnCode,
+    interrupted: bool,
+) -> Option<LaneVerdict> {
     let parsed = batch
         .backend
         .parse_output(&run.lane.work_dir, &run.stdout, &run.stderr, rc);
     match LaneVerdict::from_parsed(parsed) {
-        LaneVerdict::Pass => LaneVerdict::Apparatus(format!(
+        LaneVerdict::Pass if interrupted => None,
+        LaneVerdict::Pass => Some(LaneVerdict::Apparatus(format!(
             "stress process exited on its own (code {rc}) before the deadline"
-        )),
+        ))),
         verdict @ (LaneVerdict::Fail { .. }
         | LaneVerdict::Thermal { .. }
         | LaneVerdict::Startup(_)
-        | LaneVerdict::Apparatus(_)) => verdict,
+        | LaneVerdict::Apparatus(_)) => Some(verdict),
     }
 }
 
@@ -972,7 +981,7 @@ fn final_verdict(
         });
     }
     if !run.killed_by_runner {
-        return Some(judge_self_exit(batch, run, rc));
+        return judge_self_exit(batch, run, rc, interrupted);
     }
     let verdict = LaneVerdict::from_parsed(batch.backend.parse_output(
         &run.lane.work_dir,

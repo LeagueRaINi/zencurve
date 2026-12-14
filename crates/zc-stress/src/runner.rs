@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use zc_core::{
-    Backend, CancelFlag, CoreId, CoreInfo, CpuId, FftPreset, KernelEvents, StressMode, StressSpec,
+    Backend, CancelFlag, CoreId, CoreInfo, FftPreset, KernelEvents, StressMode, StressSpec,
     TelemetrySource, TestReport, TestRequest, Topology, UnixMillis, Verdict, Workload,
     WorkloadRunner,
 };
@@ -134,8 +134,14 @@ impl StressRunner {
         }
     }
 
-    /// Clock stretch is sampled during sustained single-core load, as upstream.
-    fn stretch_sampler(&self, cpu: CpuId) -> Option<StretchSampler> {
+    /// Clock stretch is sampled during sustained single-core load, as upstream, and never
+    /// under a frequency cap: MPERF counts at P0, so a capped core would read as stretching
+    /// by the cap itself (~32 % at a 55 % point).
+    fn stretch_sampler(&self, req: &TestRequest, core: &CoreInfo) -> Option<StretchSampler> {
+        if req.freq_cap_mhz.is_some() {
+            return None;
+        }
+        let cpu = *core.cpus.first()?;
         match StretchSampler::open(&self.msr_root, cpu, Instant::now()) {
             Ok(sampler) => Some(sampler),
             Err(e) => {
@@ -248,7 +254,7 @@ impl StressRunner {
                         cores.len()
                     ));
                 };
-                ctx.stretch = core.cpus.first().and_then(|cpu| self.stretch_sampler(*cpu));
+                ctx.stretch = self.stretch_sampler(req, core);
                 let backend = self.backend(spec, topo);
                 scheduler::single(
                     ctx,
@@ -448,5 +454,67 @@ impl WorkloadRunner for StressRunner {
             clock_stretch_pct: ctx.stretch.as_ref().and_then(StretchSampler::peak),
             unattributed_mce: ctx.unattributed,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+    use zc_core::{CpuId, ThermalLimits};
+
+    #[test]
+    fn a_frequency_capped_test_never_measures_stretch() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let msr_root = dir.path().join("msr");
+        std::fs::create_dir_all(msr_root.join("0")).expect("mkdir");
+        std::fs::write(msr_root.join("0/msr"), [0u8; 256]).expect("msr");
+        let mut cfg = RunnerConfig::new(
+            dir.path(),
+            ContainHelper::new("/x", Vec::new()),
+            Cgroups::new("/sys/fs/cgroup", "/sys/fs/cgroup/x"),
+        );
+        cfg.msr_root = msr_root;
+        let runner = StressRunner::new(cfg);
+        let core = CoreInfo {
+            id: CoreId(0),
+            cpus: vec![CpuId(0), CpuId(1)],
+            ccd: 0,
+            ccx: 0,
+            max_mhz: None,
+        };
+        let spec = StressSpec {
+            backend: Backend::Mprime,
+            mode: StressMode::Sse,
+            fft: FftPreset::Small,
+        };
+        let mut req = TestRequest {
+            id: 1,
+            label: "curve point".into(),
+            co: BTreeMap::new(),
+            stressed: vec![CoreId(0)],
+            workload: Workload::Single {
+                spec,
+                spectrum: false,
+            },
+            duration: Duration::from_secs(60),
+            thermal: ThermalLimits {
+                max_c: 95.0,
+                grace: Duration::from_secs(3),
+                hard_margin_c: 8.0,
+                require_sensor: true,
+            },
+            freq_cap_mhz: None,
+        };
+        assert!(
+            runner.stretch_sampler(&req, &core).is_some(),
+            "uncapped: sampled"
+        );
+        // MPERF counts at P0: a capped core would read as stretching by the cap itself.
+        req.freq_cap_mhz = Some(3000);
+        assert!(
+            runner.stretch_sampler(&req, &core).is_none(),
+            "capped: no stretch reported"
+        );
     }
 }
