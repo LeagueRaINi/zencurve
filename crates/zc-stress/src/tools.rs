@@ -6,10 +6,10 @@
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::io::{self, BufReader, BufWriter, Read, Write};
+use std::num::NonZeroUsize;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::Duration;
 
 use serde::Serialize;
@@ -394,27 +394,18 @@ fn remove_tree(path: &Path) -> io::Result<()> {
 fn extract(spec: &ToolSpec, archive: &Path, tree: &Path) -> Result<(), FetchError> {
     let file = BufReader::new(File::open(archive)?);
     match spec.archive {
-        ArchiveKind::TarGz => unpack(
-            tar::Archive::new(flate2::read::GzDecoder::new(file)),
-            spec,
-            tree,
-        ),
+        ArchiveKind::TarGz => unpack(flate2::read::GzDecoder::new(file), spec, tree),
+        // Streamed: only the dictionary (8 MiB for these archives, capped at 64 MiB) and a
+        // read buffer are held, never the decompressed tar.
         ArchiveKind::TarXz => {
-            let (reader, writer) = io::pipe()?;
-            thread::scope(|scope| {
-                let decoder = scope.spawn(move || {
-                    let (mut input, mut output) = (file, BufWriter::with_capacity(1 << 16, writer));
-                    lzma_rs::xz_decompress(&mut input, &mut output)
-                        .map_err(|e| FetchError::Archive(format!("xz: {e}")))?;
-                    output.flush().map_err(FetchError::Io)
-                });
-                // `unpack` owns the reader: on its error the pipe closes and the decoder ends.
-                let unpacked = unpack(tar::Archive::new(reader), spec, tree);
-                let decoded = decoder
-                    .join()
-                    .unwrap_or_else(|_| Err(FetchError::Archive("xz decoder panicked".into())));
-                unpacked.and(decoded)
-            })
+            let decoder = xz4rust::XzDecoder::in_heap_with_alloc_dict_size(8 << 20, 64 << 20);
+            let buffer = NonZeroUsize::new(64 << 10)
+                .ok_or_else(|| FetchError::Archive("zero read buffer".into()))?;
+            unpack(
+                xz4rust::XzReader::new_with_buffer_size_and_decoder(file, buffer, decoder),
+                spec,
+                tree,
+            )
         }
     }
 }
@@ -428,8 +419,18 @@ fn plain(path: &Path) -> bool {
 
 /// Extract regular files, directories and relative in-tree symlinks; anything else, or a
 /// path escaping the tree, refuses the whole archive.
-fn unpack<R: Read>(
-    mut archive: tar::Archive<R>,
+fn unpack<R: Read>(stream: R, spec: &ToolSpec, tree: &Path) -> Result<(), FetchError> {
+    let mut archive = tar::Archive::new(stream);
+    unpack_entries(&mut archive, spec, tree)?;
+    // Read past the tar end-of-archive blocks to the end of the stream, so the
+    // decompressor checks its trailer (gzip CRC32, xz CRC64 and index).
+    io::copy(&mut archive.into_inner(), &mut io::sink())
+        .map_err(|e| FetchError::Archive(format!("compressed stream: {e}")))?;
+    Ok(())
+}
+
+fn unpack_entries<R: Read>(
+    archive: &mut tar::Archive<R>,
     spec: &ToolSpec,
     tree: &Path,
 ) -> Result<(), FetchError> {
@@ -494,6 +495,7 @@ mod tests {
     use super::*;
     use std::net::TcpListener;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
 
     /// Serves `body` for every request; counts requests.
     fn serve(body: Vec<u8>) -> (String, Arc<AtomicUsize>) {

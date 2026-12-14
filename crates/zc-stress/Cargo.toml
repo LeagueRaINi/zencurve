@@ -23,10 +23,13 @@ rustls = { version = "0.23.49", default-features = false, features = ["ring", "s
 sha2 = "0.11.3"
 tar = "0.4.47"
 flate2 = "1.1.11"
-lzma-rs = "0.3.0"
+# streaming xz (lzma-rs buffers a whole xz block: y-cruncher's 167 MB tar in RAM)
+xz4rust = { version = "0.2.3", default-features = false, features = ["std", "crc64"] }
 
 [dev-dependencies]
 tempfile.workspace = true
+# xz encoder for the fetcher test
+lzma-rs = "0.3.0"
 
 [lints]
 workspace = true

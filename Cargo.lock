@@ -1408,6 +1408,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "xz4rust"
+version = "0.2.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "606930b71bad6379f366994e4e6252a3462fa28bfc3695c33b07bef8f967d6d6"
+
+[[package]]
 name = "zc-core"
 version = "0.1.0"
 dependencies = [
@@ -1476,6 +1482,7 @@ dependencies = [
  "thiserror",
  "tracing",
  "ureq",
+ "xz4rust",
  "zc-core",
 ]
 
