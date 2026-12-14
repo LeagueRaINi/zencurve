@@ -81,6 +81,44 @@ pub struct RecoverOutcome {
     pub crash: bool,
 }
 
+/// An owner action on one core of a live session (`POST /api/session/cores/{core}` body).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum CoreAction {
+    /// The core leaves the session: held at baseline, never the core under test.
+    Exclude,
+    /// An excluded core returns, not started.
+    Include,
+    /// The core's search starts again at `from` (between max_offset and its baseline).
+    Retest { from: CoOffset },
+}
+
+/// Result of [`Tuner::core_action`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActionOutcome {
+    pub narrative: Vec<Narrative>,
+    /// The outstanding test involves the core: cancel it (its report is then discarded by
+    /// `record()`) and call `next()` for the re-planned step.
+    pub cancel_outstanding: bool,
+}
+
+/// Why [`Tuner::core_action`] refused; the text is for humans.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ActionError {
+    /// HTTP 404.
+    #[error("{0} is not a core of this session")]
+    UnknownCore(CoreId),
+    /// HTTP 409: the session is complete or quarantined.
+    #[error("{0}")]
+    NotLive(String),
+    /// HTTP 409: the action's own precondition.
+    #[error("{0}")]
+    Conflict(String),
+    /// HTTP 400: `from` outside the allowed range.
+    #[error("{0}")]
+    OutOfRange(String),
+}
+
 /// Session phase for the console and UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

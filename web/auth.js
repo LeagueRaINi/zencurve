@@ -1,0 +1,164 @@
+// Device pairing and signed requests (docs/api.md, "Auth"). The device id and key live in
+// localStorage; nothing secret is ever sent: the pairing code arrives optically (QR or
+// typed) and every state-changing request carries an HMAC over method, target, a counter
+// and the body hash.
+import {
+  utf8, hex, unhex, normalizeCode, pairingId, pairMac, deviceKey, pairConfirm, requestSignature,
+  authorization, randomHex, sameHex,
+} from './crypto.js';
+import { store, isObj, obj, num, str } from './util.js';
+
+const DEVICE_KEY = 'zencurve.device';
+const listeners = new Set();
+
+function load() {
+  try {
+    const d = JSON.parse(store.get(DEVICE_KEY) || 'null');
+    if (isObj(d) && /^[0-9a-f]{16}$/.test(str(d.id)) && /^[0-9a-f]{64}$/.test(str(d.key))) {
+      return { id: d.id, key: d.key, name: str(d.name), counter: num(d.counter) ?? 0 };
+    }
+  } catch { /* corrupt entry: unpaired */ }
+  return null;
+}
+
+let dev = load();
+
+function save(next, why) {
+  dev = next;
+  store.set(DEVICE_KEY, next ? JSON.stringify(next) : null);
+  for (const fn of listeners) fn(dev, why);
+}
+
+/** { id, name } of this browser's pairing, or null. */
+export const device = () => dev;
+export const isPaired = () => dev !== null;
+/** fn(device|null, why) runs on pair, unpair and when the daemon revoked this device. */
+export const onAuthChange = (fn) => { listeners.add(fn); };
+export const forget = (why = 'unpaired') => save(null, why);
+export function setLocalName(name) {
+  if (dev) save({ ...dev, name }, 'renamed');
+}
+
+// Another tab paired or unpaired: follow it.
+window.addEventListener('storage', (e) => {
+  if (e.key !== DEVICE_KEY) return;
+  const next = load();
+  const changed = (next && next.id) !== (dev && dev.id);
+  dev = next;
+  if (changed) for (const fn of listeners) fn(dev, next ? 'paired' : 'unpaired');
+});
+
+/** A device name guessed from the user agent, for the pairing form (editable there). */
+export function suggestName() {
+  const ua = navigator.userAgent || '';
+  const model = /Android [\d.]+; ([^;)]+?)(?: Build\/[^;)]*)?[;)]/.exec(ua);
+  if (model && !/^(K|Mobile|Tablet|wv|Android)$/i.test(model[1].trim())) return model[1].trim().slice(0, 40);
+  const touchMac = /Macintosh/.test(ua) && navigator.maxTouchPoints > 1;
+  const base = /iPhone/.test(ua) ? 'iPhone'
+    : /iPad/.test(ua) || touchMac ? 'iPad'
+      : /Android/.test(ua) ? (/Mobile/.test(ua) ? 'Android phone' : 'Android tablet')
+        : /CrOS/.test(ua) ? 'Chromebook'
+          : /Windows/.test(ua) ? 'Windows PC'
+            : /Macintosh/.test(ua) ? 'Mac'
+              : /Linux/.test(ua) ? 'Linux PC' : 'Browser';
+  const browser = /Edg(e|A|iOS)?\//.test(ua) ? 'Edge'
+    : /OPR\//.test(ua) ? 'Opera'
+      : /SamsungBrowser\//.test(ua) ? 'Samsung Internet'
+        : /Firefox\/|FxiOS\//.test(ua) ? 'Firefox'
+          : /Chrome\/|CriOS\//.test(ua) ? 'Chrome'
+            : /Safari\//.test(ua) ? 'Safari' : '';
+  return browser ? `${base} · ${browser}` : base;
+}
+
+/** Trimmed, control characters removed, at most 40 characters (the server's rule). */
+export const cleanName = (name) => [...String(name ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim()].slice(0, 40).join('').trim();
+
+async function fetchJson(target, init) {
+  let r;
+  try {
+    r = await fetch(target, { cache: 'no-store', ...init });
+  } catch {
+    throw new Error('zencurved is unreachable');
+  }
+  let data = null;
+  try { data = await r.json(); } catch { data = null; }
+  return { ok: r.ok, status: r.status, data, code: str(obj(data).code), headers: r.headers };
+}
+
+function fail(code, message) {
+  return Object.assign(new Error(message), { code });
+}
+
+/**
+ * Pairs this browser with a console or add-device code. Verifies the daemon's `confirm`
+ * before anything is stored. Throws an Error with `.code` and a message for the user.
+ */
+export async function pair(codeInput, nameInput) {
+  const code = normalizeCode(codeInput);
+  if (!code) throw fail('bad_code', 'The code has 16 characters: letters A–Z and digits 2–7.');
+  const name = cleanName(nameInput);
+  if (!name) throw fail('bad_name', 'Give this device a name, so you can tell it apart later.');
+  const pid = pairingId(code), nonce = randomHex(16);
+  const r = await fetchJson('/api/pair', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pairing_id: pid, client_nonce: nonce, name, mac: pairMac(code, pid, nonce, name) }),
+  });
+  if (!r.ok) {
+    if (r.code === 'bad_pairing') throw fail(r.code, 'That code is not valid: mistyped, already used or expired. The tuner’s screen always shows the current one.');
+    if (r.code === 'device_limit') throw fail(r.code, 'The tuner already has its maximum of paired devices. Revoke one from a paired device first.');
+    if (r.code === 'rate_limited' || r.status === 429) {
+      const wait = Number(r.headers.get('Retry-After'));
+      throw fail('rate_limited', `Too many pairing attempts. Try again in ${Number.isFinite(wait) && wait > 0 ? `${Math.ceil(wait)} s` : 'a minute'}.`);
+    }
+    throw fail('rejected', `Pairing failed (${r.status}): ${str(obj(r.data).error) || 'no details from the daemon'}`);
+  }
+  const d = obj(r.data);
+  const id = str(d.device_id), serverNonce = str(d.server_nonce);
+  if (!/^[0-9a-f]{16}$/.test(id) || !/^[0-9a-f]{32}$/.test(serverNonce)) throw fail('bad_reply', 'The daemon sent an unusable pairing answer.');
+  const key = deviceKey(code, nonce, serverNonce);
+  if (!sameHex(pairConfirm(key, id), str(d.confirm))) {
+    throw fail('bad_confirm', 'The answer did not prove knowledge of the code, so nothing was stored. Is something between this device and the tuner?');
+  }
+  save({ id, key: hex(key), name, counter: 0 }, 'paired');
+  return dev;
+}
+
+let queue = Promise.resolve();
+
+async function send(method, target, body, forcedCounter) {
+  const d = load(); // re-read: another tab may have moved the counter
+  if (!d) return { ok: false, status: 401, code: 'unpaired', data: { error: 'this device is not paired' }, local: true };
+  // docs/api.md: max(last sent + 1, Date.now())
+  const counter = forcedCounter ?? Math.max(d.counter + 1, Date.now());
+  d.counter = counter;
+  dev = d;
+  store.set(DEVICE_KEY, JSON.stringify(d));
+  const key = unhex(d.key);
+  const payload = typeof body === 'function' ? body(counter, key) : body;
+  const text = payload === undefined ? '' : JSON.stringify(payload);
+  const headers = { Authorization: authorization(d.id, counter, requestSignature(key, method, target, counter, utf8(text))) };
+  if (payload !== undefined) headers['Content-Type'] = 'application/json';
+  return fetchJson(target, { method, headers, body: payload === undefined ? undefined : text });
+}
+
+/**
+ * A signed request. `target` is the absolute path plus query exactly as sent. `body` is a
+ * JSON value, undefined for none, or a function (counter, keyBytes) => value for bodies
+ * that depend on the counter (the wrapped add-device code). One retry on `stale_counter`;
+ * `unpaired` drops the key. Returns { ok, status, data, code }; throws when unreachable.
+ */
+export function signed(method, target, body) {
+  const run = async () => {
+    let r = await send(method, target, body);
+    const last = num(obj(r.data).last_counter);
+    if (r.status === 401 && r.code === 'stale_counter' && last != null && Number.isSafeInteger(last + 1)) {
+      r = await send(method, target, body, last + 1);
+    }
+    if (r.status === 401 && r.code === 'unpaired' && dev) forget('revoked');
+    return r;
+  };
+  const p = queue.then(run, run); // one at a time: counters reach the daemon in order
+  queue = p.catch(() => {});
+  return p;
+}

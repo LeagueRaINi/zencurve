@@ -3,19 +3,20 @@
 //! publishes here.
 
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
 use tokio::sync::{oneshot, watch};
-use zc_core::{BootId, CancelFlag, ColdCycle, Telemetry, Topology, UnixMillis};
+use zc_core::{BootId, CancelFlag, ColdCycle, CoreId, Telemetry, Topology, UnixMillis};
 use zc_store::{SessionId, SessionStatus, Store};
 use zc_stress::Tools;
-use zc_tuner::{TunerConfig, TunerStatus};
+use zc_tuner::{CoreAction, TunerConfig, TunerStatus};
 
 use crate::api::PhaseJson;
+use crate::auth::Auth;
 use crate::sysinfo::{Bios, WatchdogDevice};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -46,6 +47,7 @@ pub struct SessionView {
     /// `None`: the session's saved state cannot be loaded here (shown, never run).
     pub tuner: Option<TunerStatus>,
     pub phase: Option<PhaseJson>,
+    pub poweroff_when_done: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -61,14 +63,21 @@ pub struct View {
 pub struct SupervisorView {
     pub present: bool,
     pub armed: bool,
+    /// A device was attached and disappeared (until one is found again).
+    pub lost: bool,
     pub last: Option<ColdCycle>,
 }
 
-/// An API failure: HTTP status + human-readable message.
+/// An API failure: HTTP status + human-readable message (+ the machine-readable `code`
+/// and extras where docs/api.md names them).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ApiError {
     pub status: u16,
     pub message: String,
+    pub code: Option<&'static str>,
+    pub last_counter: Option<u64>,
+    /// `Retry-After` seconds (429).
+    pub retry_after: Option<u64>,
 }
 
 impl ApiError {
@@ -76,19 +85,75 @@ impl ApiError {
         Self {
             status,
             message: message.into(),
+            code: None,
+            last_counter: None,
+            retry_after: None,
         }
+    }
+
+    pub fn with_code(mut self, code: &'static str) -> Self {
+        self.code = Some(code);
+        self
+    }
+
+    pub fn with_last_counter(mut self, n: u64) -> Self {
+        self.last_counter = Some(n);
+        self
+    }
+
+    pub fn with_retry_after(mut self, s: u64) -> Self {
+        self.retry_after = Some(s);
+        self
     }
 }
 
 pub type Reply = Result<serde_json::Value, ApiError>;
 
-/// Owner commands, executed on the orchestrator thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PowerAction {
+    Reboot,
+    Poweroff,
+}
+
+impl PowerAction {
+    /// As in `systemctl <verb>` and the `simulated <verb>` log line.
+    pub fn verb(self) -> &'static str {
+        match self {
+            PowerAction::Reboot => "reboot",
+            PowerAction::Poweroff => "poweroff",
+        }
+    }
+
+    /// As in "<noun> requested from <device>".
+    pub fn noun(self) -> &'static str {
+        match self {
+            PowerAction::Reboot => "reboot",
+            PowerAction::Poweroff => "power-off",
+        }
+    }
+}
+
+/// Owner commands, executed on the orchestrator thread. `by`: the paired device's name.
 #[derive(Debug)]
 pub enum Owner {
     Start(Option<TunerConfig>),
     Pause,
     Resume,
     Stop,
+    Core {
+        core: CoreId,
+        action: CoreAction,
+        by: String,
+    },
+    Options {
+        poweroff_when_done: bool,
+        by: String,
+    },
+    /// Answered 202 before it runs; clears `Shared::power_busy` unless the machine goes down.
+    Power {
+        action: PowerAction,
+        by: String,
+    },
 }
 
 #[derive(Debug)]
@@ -112,8 +177,10 @@ pub struct Shared {
     pub co_range: Option<(i32, i32)>,
     pub smu_version: Option<String>,
     pub boot: Option<BootId>,
-    pub token: String,
+    pub auth: Auth,
     pub data_dir: PathBuf,
+    /// Per-boot state (`/run/zencurve`; `<data dir>/run` when simulated).
+    pub run_dir: PathBuf,
     pub tools: Option<Arc<Tools>>,
     pub has_temperature: bool,
     pub bios: Bios,
@@ -135,6 +202,8 @@ pub struct Shared {
     pub commands: Sender<OwnerMsg>,
     pub cancel: Mutex<CancelSlot>,
     pub shutdown: CancelFlag,
+    /// A power action is under way (`POST /api/power` answers 409).
+    pub power_busy: AtomicBool,
 
     /// Bumped on every published change (SSE `status`).
     pub changed: watch::Sender<u64>,

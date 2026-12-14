@@ -22,6 +22,8 @@ enum Act {
     },
     PauseResume,
     RoundTrip,
+    /// Owner core action (0 exclude, 1 include, 2 retest at `from`) while a test runs.
+    Owner(u16, u8, CoOffset),
 }
 
 fn act() -> impl Strategy<Value = Act> {
@@ -38,6 +40,7 @@ fn act() -> impl Strategy<Value = Act> {
         1 => (any::<bool>(), proptest::option::of(0u16..4)).prop_map(|(r, m)| Act::Crash { rebooted: r, mce_core: m }),
         1 => Just(Act::PauseResume),
         1 => Just(Act::RoundTrip),
+        1 => (0u16..4, 0u8..3, -22..=2).prop_map(|(c, k, f)| Act::Owner(c, k, f)),
     ]
 }
 
@@ -100,6 +103,20 @@ proptest! {
                         Act::RoundTrip => {
                             let json = serde_json::to_string(&t.snapshot()).unwrap();
                             t = Tuner::from_snapshot(serde_json::from_str(&json).unwrap(), &topo).unwrap();
+                            pass(req.id)
+                        }
+                        Act::Owner(core, kind, from) => {
+                            let action = match kind {
+                                0 => CoreAction::Exclude,
+                                1 => CoreAction::Include,
+                                _ => CoreAction::Retest { from },
+                            };
+                            if let Ok(out) = t.core_action(CoreId(core), &action, "phone") {
+                                let line = out.narrative.last().map(|n| n.message.clone()).unwrap_or_default();
+                                prop_assert!(line.contains("by phone"), "{}", line);
+                            }
+                            check_invariants(&t, "after owner action");
+                            // Whatever the cancelled test reports must not move any state.
                             pass(req.id)
                         }
                     };

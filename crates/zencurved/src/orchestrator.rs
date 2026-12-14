@@ -3,8 +3,10 @@
 //! them exits, so every test runs on this thread.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::json;
@@ -14,15 +16,18 @@ use zc_core::{
 };
 use zc_store::{MachineInfo, PendingTest, SessionId, SessionStatus, SessionSummary, Store};
 use zc_tuner::{
-    Command, ConfigError, Level, Narrative, SNAPSHOT_VERSION, SessionPhase, Tuner, TunerConfig,
+    ActionError, Command, ConfigError, CoreAction, Level, Narrative, SNAPSHOT_VERSION,
+    SessionPhase, Tuner, TunerConfig,
 };
 
 use crate::api::phase_json;
 use crate::isolation::Isolation;
 use crate::platform::{CoFault, Machine, WEDGED, apply, read_all};
-use crate::shared::{Activity, ApiError, Owner, OwnerMsg, Reply, SessionView, Shared, lock};
+use crate::shared::{
+    Activity, ApiError, Owner, OwnerMsg, PowerAction, Reply, SessionView, Shared, lock,
+};
 use crate::supervisor::SupervisorCtl;
-use crate::tools;
+use crate::{store_failures, tools};
 
 /// Past `duration` + this without the runner returning, the orchestrator counts as hung
 /// and the systemd watchdog is no longer petted (I6).
@@ -32,12 +37,17 @@ const OWNER_STOP: &str = "Stopped by the owner";
 /// Exit status after a store failure: systemd restarts the daemon into the recovery path
 /// (bounded by the tuner's interruption counter) instead of a sticky error.
 const STORE_FAILURE_EXIT: i32 = 70;
+/// "Power off when done": how long the owner has to cancel after completion.
+const POWEROFF_GRACE: Duration = Duration::from_secs(60);
 
 /// A persisted session as this build sees it.
 enum Load {
     Tuner(Box<Tuner>),
-    /// Why it cannot run here (another build's or another machine's session).
+    /// Why it cannot run here (another build's session, a state that does not fit).
     Unloadable(String),
+    /// Another machine's session: shown, never written to (it may be resumed on its own
+    /// machine), until the owner starts a new session here.
+    Foreign(String),
 }
 
 #[derive(Debug)]
@@ -50,6 +60,10 @@ struct Loaded {
     status_reason: Option<String>,
     /// BIOS version the session's offsets were found under.
     bios_version: String,
+    poweroff_when_done: bool,
+    /// Completion was already acted on (or the session was loaded complete): "power off
+    /// when done" fires once, on the transition to complete.
+    completion_seen: bool,
 }
 
 impl Loaded {
@@ -89,10 +103,15 @@ pub struct Orchestrator {
     session: Option<Loaded>,
     /// A session that cannot be loaded here, shown with its status and reason (I8).
     unloadable: Option<SessionView>,
+    /// `unloadable` is another machine's session (and why): stopped, its write-ahead row
+    /// dropped, only when a new session starts here (N3).
+    foreign: Option<(SessionId, String)>,
     /// The session was loaded paused or complete at startup and nothing changed it since:
     /// after a reboot the cores hold the BIOS values, which are its resting state, so
     /// they are not rewritten (a quarantined session is: "forced to stock").
     boot_parked: bool,
+    /// The 60 s "powering off" wait after completion runs (options may cancel it).
+    grace: bool,
 }
 
 impl std::fmt::Debug for Orchestrator {
@@ -103,19 +122,52 @@ impl std::fmt::Debug for Orchestrator {
     }
 }
 
-/// Store failures are not sticky: exit non-zero so `Restart=always` takes the recovery
-/// path (an interrupted test is recovered as such, bounded by the tuner's counter).
+/// What a store failure may still do on its way out (N1).
+struct Failsafe {
+    run_dir: PathBuf,
+    co: Option<Arc<dyn CoControl>>,
+    cores: Vec<CoreId>,
+}
+
+static FAILSAFE: Mutex<Option<Failsafe>> = Mutex::new(None);
+/// A store write succeeded since this daemon started (the failure count was cleared).
+static STORE_WROTE: AtomicBool = AtomicBool::new(false);
+
+/// Store failures restart the daemon into the recovery path (exit 70, `Restart=always`),
+/// boundedly: every core goes to stock first (nothing may stay at a test offset while
+/// the store cannot say which), and the exit is counted under `/run`. After
+/// `store_failures::STICKY_AFTER` such exits in one boot, `main` stays up in `error`.
 fn store_failed(e: impl std::fmt::Display) -> ! {
     tracing::error!("store failure, restarting the daemon: {e}");
+    if let Some(f) = lock(&FAILSAFE).as_ref() {
+        if let Some(co) = &f.co {
+            let stock: BTreeMap<CoreId, CoOffset> = f.cores.iter().map(|c| (*c, 0)).collect();
+            if let Err(fault) = apply(co.as_ref(), &stock) {
+                tracing::error!("store failure: cannot put the cores at stock: {fault}");
+            }
+        }
+        store_failures::record(&f.run_dir, &e.to_string());
+    }
     let _ = crate::notify::notify("STOPPING=1");
     std::process::exit(STORE_FAILURE_EXIT)
 }
 
-fn must<T>(r: zc_store::Result<T>) -> T {
+fn must_read<T>(r: zc_store::Result<T>) -> T {
     match r {
         Ok(v) => v,
         Err(e) => store_failed(e),
     }
+}
+
+/// A store write: the first one that succeeds ends a run of store-failure restarts.
+fn must<T>(r: zc_store::Result<T>) -> T {
+    let v = must_read(r);
+    if !STORE_WROTE.swap(true, Ordering::SeqCst)
+        && let Some(f) = lock(&FAILSAFE).as_ref()
+    {
+        store_failures::clear(&f.run_dir);
+    }
+    v
 }
 
 fn internal(e: impl std::fmt::Display) -> ApiError {
@@ -141,6 +193,13 @@ fn apparatus(req: &TestRequest, message: String) -> TestReport {
         clock_stretch_pct: None,
         unattributed_mce: false,
     }
+}
+
+fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
 }
 
 fn after(d: Duration) -> UnixMillis {
@@ -198,6 +257,11 @@ impl Orchestrator {
         isolation: Option<Isolation>,
         connect_supervisor: bool,
     ) -> Self {
+        *lock(&FAILSAFE) = Some(Failsafe {
+            run_dir: shared.run_dir.clone(),
+            co: co.clone(),
+            cores: shared.topo.cores.iter().map(|c| c.id).collect(),
+        });
         Self {
             topo: shared.topo.clone(),
             supervisor: SupervisorCtl::absent(shared.clone()),
@@ -210,7 +274,9 @@ impl Orchestrator {
             connect_supervisor,
             session: None,
             unloadable: None,
+            foreign: None,
             boot_parked: false,
+            grace: false,
         }
     }
 
@@ -289,6 +355,13 @@ impl Orchestrator {
                     self.revert_to_stock(p.request.co.keys().copied())?;
                 }
                 return self.stop_unloadable(p.session, &reason);
+            }
+            Load::Foreign(reason) => {
+                if !rebooted {
+                    self.revert_to_stock(p.request.co.keys().copied())?;
+                }
+                self.show_foreign(p.session, reason);
+                return Ok(());
             }
         };
         let mut narrative = vec![Narrative {
@@ -392,7 +465,9 @@ impl Orchestrator {
             .as_ref()
             .is_some_and(|co| apply(co.as_ref(), &tuner.resting_co()).is_ok());
         if !reverted {
+            // The row stays: the next start of this boot says so again (N5).
             self.shared.amend_fatal(&still_applied);
+            return Ok(());
         }
         let evidence = CrashEvidence {
             pending: p.request.clone(),
@@ -430,7 +505,7 @@ impl Orchestrator {
     /// it is known. Log its raw columns, drop it, penalize nobody; the tuner pauses the
     /// session with the reason (the next `settle` puts the cores at rest).
     fn recover_unreadable(&mut self, e: &zc_store::StoreError) -> Result<(), String> {
-        let Some(raw) = must(self.store.pending_raw()) else {
+        let Some(raw) = must_read(self.store.pending_raw()) else {
             return Ok(());
         };
         let detail = format!(
@@ -440,6 +515,18 @@ impl Orchestrator {
         tracing::error!("unreadable write-ahead row: {detail}");
         let mut tuner = match self.load_tuner(raw.session)? {
             Load::Tuner(t) => *t,
+            Load::Foreign(reason) => {
+                if self
+                    .shared
+                    .boot
+                    .as_ref()
+                    .is_some_and(|b| b.0 == raw.boot_id)
+                {
+                    self.revert_to_stock(self.topo.cores.iter().map(|c| c.id))?;
+                }
+                self.show_foreign(raw.session, reason);
+                return Ok(());
+            }
             Load::Unloadable(reason) => {
                 if self
                     .shared
@@ -475,7 +562,9 @@ impl Orchestrator {
     }
 
     fn summary(&self, id: SessionId) -> Option<SessionSummary> {
-        must(self.store.sessions()).into_iter().find(|s| s.id == id)
+        must_read(self.store.sessions())
+            .into_iter()
+            .find(|s| s.id == id)
     }
 
     /// The session's tuner, or why this build or this machine cannot run it.
@@ -488,7 +577,7 @@ impl Orchestrator {
             let here = &self.shared.machine_id;
             let other_id = !s.machine_id.is_empty() && !here.is_empty() && s.machine_id != *here;
             if s.cpu_model != self.topo.cpu_model || other_id {
-                return Ok(Load::Unloadable(format!(
+                return Ok(Load::Foreign(format!(
                     "Saved on another machine ({}/{}); start a new session",
                     s.cpu_model,
                     if s.machine_id.is_empty() {
@@ -514,7 +603,7 @@ impl Orchestrator {
     }
 
     fn unloadable_reason(&self, session: SessionId, e: &dyn std::fmt::Display) -> String {
-        match must(self.store.snapshot_version(session)) {
+        match must_read(self.store.snapshot_version(session)) {
             Some(v) if v != SNAPSHOT_VERSION => format!(
                 "Saved by {} zencurve version (snapshot v{v}, this build reads v{SNAPSHOT_VERSION}); start a new session",
                 if v < SNAPSHOT_VERSION {
@@ -543,6 +632,17 @@ impl Orchestrator {
         Ok(())
     }
 
+    /// Another machine's session: shown stopped with the reason, nothing written (N3).
+    fn show_foreign(&mut self, session: SessionId, reason: String) {
+        tracing::warn!("session {}: {reason}", session.0);
+        self.show_unloadable(session);
+        if let Some(v) = self.unloadable.as_mut() {
+            v.status = SessionStatus::Stopped;
+            v.status_reason = Some(reason.clone());
+        }
+        self.foreign = Some((session, reason));
+    }
+
     fn show_unloadable(&mut self, session: SessionId) {
         self.unloadable = self.summary(session).map(|s| SessionView {
             id: s.id,
@@ -551,12 +651,14 @@ impl Orchestrator {
             status_reason: s.status_reason,
             tuner: None,
             phase: None,
+            poweroff_when_done: s.poweroff_when_done,
         });
     }
 
     /// Makes `tuner` the loaded session `id`, with its persisted status.
     fn adopt(&mut self, id: SessionId, tuner: Tuner) {
         let summary = self.summary(id);
+        let completion_seen = tuner.status().phase == SessionPhase::Complete;
         self.session = Some(Loaded {
             id,
             created_at: summary
@@ -567,7 +669,9 @@ impl Orchestrator {
                 .as_ref()
                 .map_or(SessionStatus::Running, |s| s.status),
             status_reason: summary.as_ref().and_then(|s| s.status_reason.clone()),
+            poweroff_when_done: summary.as_ref().is_some_and(|s| s.poweroff_when_done),
             bios_version: summary.map(|s| s.bios_version).unwrap_or_default(),
+            completion_seen,
         });
     }
 
@@ -577,7 +681,7 @@ impl Orchestrator {
         if self.session.is_some() || self.unloadable.is_some() {
             return;
         }
-        let Some(latest) = must(self.store.latest_session()) else {
+        let Some(latest) = must_read(self.store.latest_session()) else {
             return;
         };
         let stopped = latest.status == SessionStatus::Stopped;
@@ -588,6 +692,8 @@ impl Orchestrator {
                         tuner.status().phase,
                         SessionPhase::Paused | SessionPhase::Complete
                     );
+                // A session found complete was completed before: no power-off now.
+                let completion_seen = tuner.status().phase == SessionPhase::Complete;
                 self.session = Some(Loaded {
                     id: latest.id,
                     created_at: latest.created_at,
@@ -595,6 +701,8 @@ impl Orchestrator {
                     status: latest.status,
                     status_reason: latest.status_reason,
                     bios_version: latest.bios_version,
+                    poweroff_when_done: latest.poweroff_when_done,
+                    completion_seen,
                 });
             }
             // Only a working machine proves the state unusable (an error state may have
@@ -608,6 +716,8 @@ impl Orchestrator {
                 tracing::warn!("session {} not loaded: {reason}", latest.id.0);
                 self.show_unloadable(latest.id);
             }
+            Ok(Load::Foreign(reason)) if !stopped => self.show_foreign(latest.id, reason),
+            Ok(Load::Foreign(_)) => self.show_unloadable(latest.id),
             Err(e) => tracing::error!("session {}: {e}", latest.id.0),
         }
     }
@@ -649,11 +759,37 @@ impl Orchestrator {
                     status_reason: s.status_reason.clone(),
                     phase: Some(phase_json(tuner.phase, s.tuner.config())),
                     tuner: Some(tuner),
+                    poweroff_when_done: s.poweroff_when_done,
                 })
             }
             None => self.unloadable.clone(),
         };
         self.shared.publish(activity, session, test_started_at);
+    }
+
+    /// The current activity again, with the session's changed fields.
+    fn republish(&self) {
+        let (activity, started) = {
+            let v = lock(&self.shared.view);
+            (v.activity.clone(), v.test_started_at)
+        };
+        self.publish(activity, started);
+    }
+
+    /// One narrative line outside the tuner (owner actions, power), in the loaded
+    /// session's log if there is one.
+    fn log(&mut self, level: Level, message: &str) {
+        match level {
+            Level::Info => tracing::info!("{message}"),
+            Level::Warn => tracing::warn!("{message}"),
+            Level::Error => tracing::error!("{message}"),
+        }
+        let session = self.session.as_ref().map(|s| s.id);
+        must(
+            self.store
+                .append_event(session, level, None, message, UnixMillis::now()),
+        );
+        self.shared.bump_events();
     }
 
     fn runnable(&self) -> bool {
@@ -724,7 +860,128 @@ impl Orchestrator {
         self.persist_aside();
         self.set_status(status, reason);
         self.publish(activity, None);
+        if status == SessionStatus::Completed && !self.when_done() {
+            return;
+        }
         self.idle();
+    }
+
+    /// "Power off when done", once per completion: 60 s showing "powering off" (owner
+    /// commands are handled; switching the option off cancels), then the power-off path.
+    /// Returns false when the session was replaced meanwhile (a new one starts at once).
+    fn when_done(&mut self) -> bool {
+        let Some(s) = self.session.as_mut() else {
+            return true;
+        };
+        if s.completion_seen {
+            return true;
+        }
+        s.completion_seen = true;
+        if !s.poweroff_when_done {
+            return true;
+        }
+        let id = s.id;
+        let still = |o: &Self| {
+            o.session
+                .as_ref()
+                .is_some_and(|s| s.id == id && s.poweroff_when_done && !s.stopped())
+        };
+        let until = Instant::now() + POWEROFF_GRACE;
+        self.grace = true;
+        self.publish(
+            Activity::Waiting {
+                reason: "powering off".into(),
+                until_at: after(POWEROFF_GRACE),
+            },
+            None,
+        );
+        let mut elapsed = false;
+        while still(self) && !self.shared.shutdown.is_cancelled() {
+            self.shared.tick();
+            let left = until.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                elapsed = true;
+                break;
+            }
+            match self.rx.recv_timeout(left.min(Duration::from_secs(1))) {
+                Ok(msg) => self.handle(msg),
+                Err(RecvTimeoutError::Timeout) => {}
+                Err(RecvTimeoutError::Disconnected) => self.shared.shutdown.cancel(),
+            }
+        }
+        self.grace = false;
+        if elapsed && still(self) {
+            if self
+                .shared
+                .power_busy
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+            {
+                self.power(PowerAction::Poweroff, None);
+            } else {
+                self.log(
+                    Level::Warn,
+                    "Power off when done: another power action is already under way",
+                );
+            }
+        }
+        let same = self.session.as_ref().is_some_and(|s| s.id == id);
+        if same {
+            self.publish(Activity::Complete, None);
+        }
+        same
+    }
+
+    /// `POST /api/power` (and "power off when done", `by` None), in the contract's order:
+    /// pause a running/waiting session (offsets back at rest), the store is durable
+    /// (every commit is, `synchronous=FULL`), a present supervisor confirms `DISARM`, then
+    /// systemd. `Shared::power_busy` is set by the caller and cleared here unless the
+    /// machine goes down.
+    fn power(&mut self, action: PowerAction, by: Option<&str>) {
+        let noun = action.noun();
+        let reason = match by {
+            Some(device) => format!("{noun} requested from {device}"),
+            None => format!("{noun}: the session completed with power off when done"),
+        };
+        self.log(Level::Info, &capitalized(&reason));
+        // 1. Paused, not stopped: it stays paused after the next boot (no auto-resume).
+        if let Some(s) = self.session.as_mut().filter(|s| s.active()) {
+            s.tuner.pause(&capitalized(&reason));
+            self.persist_aside();
+            self.set_status(SessionStatus::Paused, Some(&capitalized(&reason)));
+            if let Err(e) = self.rest() {
+                self.shared.set_fatal(e);
+            }
+            self.boot_parked = false;
+            self.publish(Activity::Paused(capitalized(&reason)), None);
+        }
+        // 3. An armed supervisor would power the PC back on (or cold-cycle a reboot).
+        if let Err(e) = self.supervisor.confirm_disarm() {
+            self.log(
+                Level::Error,
+                &format!(
+                    "No {noun}: the supervisor did not confirm DISARM ({e}); an armed supervisor would power the PC back on"
+                ),
+            );
+            self.shared.power_busy.store(false, Ordering::SeqCst);
+            return;
+        }
+        // 4.
+        if self.shared.simulate {
+            self.log(Level::Info, &format!("simulated {}", action.verb()));
+            self.shared.power_busy.store(false, Ordering::SeqCst);
+            return;
+        }
+        let done = std::process::Command::new("systemctl")
+            .args(["--no-block", action.verb()])
+            .status();
+        let failure = match done {
+            Ok(st) if st.success() => return,
+            Ok(st) => format!("systemctl {} exited with {st}", action.verb()),
+            Err(e) => format!("cannot run systemctl {}: {e}", action.verb()),
+        };
+        self.log(Level::Error, &format!("No {noun}: {failure}"));
+        self.shared.power_busy.store(false, Ordering::SeqCst);
     }
 
     fn set_status(&mut self, status: SessionStatus, reason: Option<&str>) {
@@ -824,6 +1081,7 @@ impl Orchestrator {
     fn idle(&mut self) {
         loop {
             self.shared.tick();
+            self.supervisor.poll();
             if self.supervisor.disarm_pending() {
                 self.supervisor.disarm();
             }
@@ -872,12 +1130,24 @@ impl Orchestrator {
     }
 
     fn handle(&mut self, msg: OwnerMsg) {
-        let cancels = matches!(msg.cmd, Owner::Pause | Owner::Stop);
+        let cancels = matches!(
+            msg.cmd,
+            Owner::Pause | Owner::Stop | Owner::Core { .. } | Owner::Power { .. }
+        );
         let reply = match msg.cmd {
             Owner::Start(cfg) => self.start(cfg),
             Owner::Pause => self.pause(),
             Owner::Resume => self.resume(),
             Owner::Stop => self.stop(),
+            Owner::Core { core, action, by } => self.core_action(core, &action, &by),
+            Owner::Options {
+                poweroff_when_done,
+                by,
+            } => self.set_options(poweroff_when_done, &by),
+            Owner::Power { action, by } => {
+                self.power(action, Some(&by));
+                Ok(json!({}))
+            }
         };
         // Only the command that asked for the cancel consumes it.
         if cancels {
@@ -889,9 +1159,78 @@ impl Orchestrator {
         }
     }
 
+    /// `POST /api/session/cores/{core}`. No test runs while a command is handled (this
+    /// thread runs them): a test on `core` was cancelled by the HTTP side before the
+    /// command was sent and recorded as cancelled, so `cancel_outstanding` cannot be set.
+    fn core_action(&mut self, core: CoreId, action: &CoreAction, by: &str) -> Reply {
+        let Some(s) = self.session.as_mut().filter(|s| !s.stopped()) else {
+            return Err(ApiError::new(409, "no session"));
+        };
+        let out = s.tuner.core_action(core, action, by).map_err(|e| {
+            let status = match &e {
+                ActionError::UnknownCore(_) => 404,
+                ActionError::NotLive(_) | ActionError::Conflict(_) => 409,
+                ActionError::OutOfRange(_) => 400,
+            };
+            ApiError::new(status, e.to_string())
+        })?;
+        let mut narrative = s.tuner.take_narrative();
+        narrative.extend(out.narrative);
+        must(
+            self.store
+                .save_snapshot(s.id, &s.tuner.snapshot(), &narrative, UnixMillis::now()),
+        );
+        self.shared.bump_events();
+        // A parked session's cores are put at rest again by `settle` (an excluded core
+        // returns to its baseline).
+        self.boot_parked = false;
+        self.republish();
+        Ok(json!({}))
+    }
+
+    /// `POST /api/session/options`.
+    fn set_options(&mut self, on: bool, by: &str) -> Reply {
+        let grace = self.grace;
+        let Some(s) = self.session.as_mut().filter(|s| {
+            !s.stopped()
+                && (grace
+                    || match s.phase() {
+                        SessionPhase::Preflight
+                        | SessionPhase::Searching
+                        | SessionPhase::Validating { .. }
+                        | SessionPhase::Hunting
+                        | SessionPhase::Paused => true,
+                        SessionPhase::Quarantined | SessionPhase::Complete => false,
+                    })
+        }) else {
+            return Err(ApiError::new(409, "no running, waiting or paused session"));
+        };
+        must(
+            self.store
+                .set_poweroff_when_done(s.id, on, UnixMillis::now()),
+        );
+        s.poweroff_when_done = on;
+        let message = match (on, grace) {
+            (true, _) => format!("Power off when done switched on by {by}"),
+            (false, false) => format!("Power off when done switched off by {by}"),
+            (false, true) => format!("Power-off cancelled by {by}"),
+        };
+        self.log(Level::Info, &message);
+        if grace && !on {
+            // Cancelled: shown complete before the answer.
+            self.publish(Activity::Complete, None);
+        } else {
+            self.republish();
+        }
+        Ok(json!({ "poweroff_when_done": on }))
+    }
+
     fn start(&mut self, cfg: Option<TunerConfig>) -> Reply {
         if let Some(reason) = self.shared.fatal() {
             return Err(ApiError::new(412, reason));
+        }
+        if self.shared.power_busy.load(Ordering::SeqCst) {
+            return Err(ApiError::new(409, "a power action is under way"));
         }
         let Some(machine) = &self.machine else {
             return Err(ApiError::new(412, "no machine to tune"));
@@ -934,6 +1273,17 @@ impl Orchestrator {
                     ApiError::new(400, format!("invalid config: {}", errors.join("; ")))
                 }
             })?;
+        // Another machine's session gives way only now (N3).
+        if let Some((foreign, reason)) = self.foreign.take() {
+            must(self.store.discard_pending_and_stop(
+                foreign,
+                &format!(
+                    "{reason}; a new session was started on {}",
+                    self.topo.cpu_model
+                ),
+                UnixMillis::now(),
+            ));
+        }
         let now = UnixMillis::now();
         let info = MachineInfo {
             cpu_model: self.topo.cpu_model.clone(),
@@ -957,6 +1307,8 @@ impl Orchestrator {
             status: SessionStatus::Running,
             status_reason: None,
             bios_version: info.bios_version,
+            poweroff_when_done: false,
+            completion_seen: false,
         });
         self.unloadable = None;
         self.boot_parked = false;
@@ -989,6 +1341,9 @@ impl Orchestrator {
         };
         if let Some(reason) = self.shared.fatal() {
             return Err(ApiError::new(412, reason));
+        }
+        if self.shared.power_busy.load(Ordering::SeqCst) {
+            return Err(ApiError::new(409, "a power action is under way"));
         }
         s.tuner.resume();
         // The owner accepts the current BIOS for this session's offsets.
@@ -1168,8 +1523,9 @@ mod tests {
             co_range: Some((-50, 30)),
             smu_version: None,
             boot: Some(BootId(BOOT.into())),
-            token: "t".into(),
+            auth: crate::auth::Auth::open(db.parent().unwrap()).unwrap(),
             data_dir: db.parent().unwrap().to_owned(),
+            run_dir: db.parent().unwrap().join("run"),
             tools: None,
             has_temperature: true,
             bios: crate::sysinfo::Bios::default(),
@@ -1191,6 +1547,7 @@ mod tests {
                 f.cancel();
                 f
             },
+            power_busy: std::sync::atomic::AtomicBool::new(false),
             changed: tokio::sync::watch::channel(0).0,
             events: tokio::sync::watch::channel(0).0,
             event_tail: AtomicI64::new(0),

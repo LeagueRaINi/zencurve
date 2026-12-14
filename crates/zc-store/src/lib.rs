@@ -85,6 +85,25 @@ const MIGRATIONS: &[(i64, &str)] = &[
         2,
         "ALTER TABLE sessions ADD COLUMN machine_id TEXT NOT NULL DEFAULT '';",
     ),
+    (
+        3,
+        // Events that belong to no session (pairing, power requests): `session` nullable.
+        // Ids are copied, so the AUTOINCREMENT sequence continues past them.
+        "CREATE TABLE events_v3 (
+            id      INTEGER PRIMARY KEY AUTOINCREMENT,
+            session INTEGER REFERENCES sessions(id),
+            at      INTEGER NOT NULL,
+            level   TEXT    NOT NULL,
+            core    INTEGER,
+            message TEXT    NOT NULL
+        );
+        INSERT INTO events_v3 (id, session, at, level, core, message)
+            SELECT id, session, at, level, core, message FROM events;
+        DROP TABLE events;
+        ALTER TABLE events_v3 RENAME TO events;
+        CREATE INDEX events_session ON events(session, id);
+        ALTER TABLE sessions ADD COLUMN poweroff_when_done INTEGER NOT NULL DEFAULT 0;",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -197,6 +216,8 @@ pub struct SessionSummary {
     /// Identity of the machine that created the session (DMI product_uuid, else board
     /// serial); empty when unknown (sessions from before schema 2).
     pub machine_id: String,
+    /// Owner option, changed while the session runs: power off once it completes.
+    pub poweroff_when_done: bool,
 }
 
 /// How a logged test ended.
@@ -238,7 +259,8 @@ pub struct SessionDetail {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EventRow {
     pub id: i64,
-    pub session: SessionId,
+    /// None: a daemon event outside any session (pairing, power requests).
+    pub session: Option<SessionId>,
     pub at: UnixMillis,
     pub level: Level,
     pub core: Option<CoreId>,
@@ -561,6 +583,51 @@ impl Store {
         Ok(())
     }
 
+    /// Set the owner's power-off-when-done option of a session (durable at return).
+    pub fn set_poweroff_when_done(
+        &mut self,
+        session: SessionId,
+        on: bool,
+        at: UnixMillis,
+    ) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE sessions SET poweroff_when_done = ?2, updated_at = ?3 WHERE id = ?1",
+            params![session.0, on, millis(at)],
+        )?;
+        if n == 0 {
+            return Err(StoreError::UnknownSession(session.0));
+        }
+        Ok(())
+    }
+
+    /// Append one event line, inside a session or (None) outside any; returns its id.
+    pub fn append_event(
+        &mut self,
+        session: Option<SessionId>,
+        level: Level,
+        core: Option<CoreId>,
+        message: &str,
+        at: UnixMillis,
+    ) -> Result<i64> {
+        let tx = self.conn.transaction()?;
+        if let Some(s) = session {
+            ensure_session(&tx, s)?;
+        }
+        tx.execute(
+            "INSERT INTO events (session, at, level, core, message) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                session.map(|s| s.0),
+                millis(at),
+                level.as_str(),
+                core.map(|c| i64::from(c.0)),
+                message
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.commit()?;
+        Ok(id)
+    }
+
     /// Narrative events with id > `after`, ascending, at most `limit`.
     pub fn events_page(&self, after: i64, limit: u32) -> Result<Vec<EventRow>> {
         let mut stmt = self.conn.prepare(
@@ -569,7 +636,7 @@ impl Store {
         let rows = stmt.query_map(params![after, i64::from(limit)], |r| {
             Ok((
                 r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
+                r.get::<_, Option<i64>>(1)?,
                 r.get::<_, i64>(2)?,
                 r.get::<_, String>(3)?,
                 r.get::<_, Option<i64>>(4)?,
@@ -581,7 +648,7 @@ impl Store {
             let (id, session, at, level, core, message) = row?;
             out.push(EventRow {
                 id,
-                session: SessionId(session),
+                session: session.map(SessionId),
                 at: from_millis(at),
                 level: parse_level(&level)?,
                 core: core.and_then(|c| u16::try_from(c).ok()).map(CoreId),
@@ -786,7 +853,7 @@ impl Store {
     }
 }
 
-const SUMMARY_SELECT: &str = "SELECT id, created_at, updated_at, status, status_reason, cpu_model, bios_version, kernel, machine_id FROM sessions";
+const SUMMARY_SELECT: &str = "SELECT id, created_at, updated_at, status, status_reason, cpu_model, bios_version, kernel, machine_id, poweroff_when_done FROM sessions";
 
 struct RawSummary {
     id: i64,
@@ -798,6 +865,7 @@ struct RawSummary {
     bios_version: String,
     kernel: String,
     machine_id: String,
+    poweroff_when_done: bool,
 }
 
 impl RawSummary {
@@ -812,6 +880,7 @@ impl RawSummary {
             bios_version: self.bios_version,
             kernel: self.kernel,
             machine_id: self.machine_id,
+            poweroff_when_done: self.poweroff_when_done,
         })
     }
 }
@@ -827,6 +896,7 @@ fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawSummary> {
         bios_version: r.get(6)?,
         kernel: r.get(7)?,
         machine_id: r.get(8)?,
+        poweroff_when_done: r.get(9)?,
     })
 }
 

@@ -7,6 +7,7 @@
 //! ```
 
 mod api;
+mod auth;
 mod console;
 mod http;
 mod isolation;
@@ -15,9 +16,9 @@ mod orchestrator;
 mod platform;
 mod probe;
 mod shared;
+mod store_failures;
 mod supervisor;
 mod sysinfo;
-mod token;
 mod tools;
 
 use std::ffi::OsString;
@@ -170,11 +171,12 @@ fn spawn_supervisor_keeper(shared: Arc<Shared>) {
     let spawned = std::thread::Builder::new()
         .name("supervisor".into())
         .spawn(move || {
+            // Also a device that appears later (B1): contacted and disarmed.
             let mut sup = supervisor::SupervisorCtl::connect(shared.clone());
             while !shared.shutdown.is_cancelled() {
-                sup.disarm();
-                if !sup.disarm_pending() {
-                    return;
+                sup.poll();
+                if sup.disarm_pending() {
+                    sup.disarm();
                 }
                 std::thread::sleep(Duration::from_secs(1));
             }
@@ -242,18 +244,34 @@ fn serve(opts: ServeOpts) -> ExitCode {
     } else {
         platform::hardware(&data_dir, isolation)
     };
-    let (store, http_store, store_fault) = match stores {
-        Ok((a, b)) => (Some(a), Some(b), None),
-        Err(e) => (None, None, Some(e)),
+    let run_dir = if simulate {
+        data_dir.join("run")
+    } else {
+        PathBuf::from("/run/zencurve")
     };
-    let token_path = data_dir.join("token");
-    let token = match token::load_or_create(&token_path).or_else(|e| {
-        tracing::error!("token {}: {e}; using a temporary one", token_path.display());
-        token::generate()
-    }) {
-        Ok(t) => t,
+    let (store, http_store, store_fault) = match (stores, store_failures::read(&run_dir)) {
+        // N1: the store failed every start of this run: stay up and say so (I8). Reads
+        // for the UI still go through the HTTP side's connection.
+        (Ok((_, b)), Some((n, reason))) if n >= store_failures::STICKY_AFTER => (
+            None,
+            Some(b),
+            Some(format!(
+                "The data store failed on {n} starts in a row ({reason}); zencurve stays stopped until the next boot"
+            )),
+        ),
+        (Ok((a, b)), _) => (Some(a), Some(b), None),
+        (Err(e), _) => (None, None, Some(e)),
+    };
+    // The bearer token of earlier builds is gone: devices pair instead.
+    match std::fs::remove_file(data_dir.join("token")) {
+        Ok(()) => tracing::info!("removed the old control token"),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("removing the old control token: {e}"),
+    }
+    let auth = match auth::Auth::open(&data_dir) {
+        Ok(a) => a,
         Err(e) => {
-            tracing::error!("token: {e}");
+            tracing::error!("paired devices in {}: {e}", data_dir.display());
             return ExitCode::FAILURE;
         }
     };
@@ -299,7 +317,8 @@ fn serve(opts: ServeOpts) -> ExitCode {
         co_range: platform.co_range,
         smu_version: platform.smu_version,
         boot,
-        token,
+        auth,
+        run_dir,
         tools: platform.tools.clone(),
         has_temperature: platform.has_temperature,
         bios: if simulate {
@@ -333,6 +352,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
         commands: tx,
         cancel: Mutex::new(shared::CancelSlot::default()),
         shutdown: zc_core::CancelFlag::new(),
+        power_busy: std::sync::atomic::AtomicBool::new(false),
         changed: tokio::sync::watch::channel(0).0,
         events: tokio::sync::watch::channel(0).0,
         event_tail: AtomicI64::new(0),
@@ -387,6 +407,9 @@ fn serve(opts: ServeOpts) -> ExitCode {
     notify::spawn_watchdog(shared.clone(), orchestrator.is_some());
 
     tracing::info!("serving on http://{listen}/");
+    if simulate {
+        console::announce(&shared);
+    }
     let app = http::router(shared.clone());
     let served = runtime.block_on(async {
         if let Err(e) = notify::notify("READY=1") {

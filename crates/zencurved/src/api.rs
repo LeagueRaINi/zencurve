@@ -74,6 +74,7 @@ pub struct SessionJson {
     pub phase: Option<PhaseJson>,
     pub reason: Option<String>,
     pub validation_dirty: bool,
+    pub poweroff_when_done: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -196,6 +197,7 @@ pub fn status(shared: &Shared) -> StatusJson {
         phase: s.phase,
         reason: s.tuner.as_ref().and_then(|t| t.reason.clone()),
         validation_dirty: s.tuner.as_ref().is_some_and(|t| t.validation_dirty),
+        poweroff_when_done: s.poweroff_when_done,
     });
     let tuner = view.session.as_ref().and_then(|s| s.tuner.as_ref());
     let test = match (&view.activity, tuner, view.test_started_at) {
@@ -285,6 +287,7 @@ pub fn results(session: &SessionView, margin: u32) -> Option<ResultsJson> {
     let text = cores
         .iter()
         .map(|c| match (c.recommended_bios, c.provisional) {
+            _ if c.phase == Phase::Excluded => format!("Core {}: (excluded)", c.core.0),
             (Some(v), false) => format!("Core {}: {v}", c.core.0),
             (Some(v), true) => format!("Core {}: {v} (provisional)", c.core.0),
             (None, _) => format!("Core {}: (not finished)", c.core.0),
@@ -391,7 +394,12 @@ pub struct SessionDetailJson {
     pub tests: Vec<TestRowJson>,
 }
 
-pub fn session_detail(shared: &Shared, d: SessionDetail) -> SessionDetailJson {
+/// `core`: only the tests that stressed it (the per-core offset history).
+pub fn session_detail(
+    shared: &Shared,
+    d: SessionDetail,
+    core: Option<CoreId>,
+) -> SessionDetailJson {
     let status = snapshot_status(shared, d.snapshot);
     SessionDetailJson {
         item: session_item(&d.summary, status.as_ref()),
@@ -399,7 +407,14 @@ pub fn session_detail(shared: &Shared, d: SessionDetail) -> SessionDetailJson {
             .as_ref()
             .map(|s| s.cores.iter().map(CoreJson::from).collect())
             .unwrap_or_default(),
-        tests: d.tests.iter().rev().take(200).map(test_row).collect(),
+        tests: d
+            .tests
+            .iter()
+            .rev()
+            .filter(|t| core.is_none_or(|c| t.request.stressed.contains(&c)))
+            .take(200)
+            .map(test_row)
+            .collect(),
     }
 }
 
@@ -501,6 +516,7 @@ mod tests {
                 validation_dirty: false,
             }),
             phase: Some(PhaseJson::Complete),
+            poweroff_when_done: false,
         };
         let r = |phase, provisional| results(&view(phase, provisional), 2).expect("loaded");
         let done = r(SessionPhase::Complete, false);

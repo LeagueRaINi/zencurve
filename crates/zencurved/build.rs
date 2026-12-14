@@ -1,7 +1,12 @@
-//! Embeds the static web UI (`web/`, without `web/dev/`) into the binary.
+//! Embeds the static web UI (`web/`, without `web/dev/`) into the binary: every file whose
+//! extension the server has a content type for (docs/api.md "Static files"), whatever its
+//! name.
 
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+
+/// Keep in step with `http::content_type`.
+const SERVED: &[&str] = &["html", "js", "css", "svg", "png", "woff2", "webmanifest"];
 
 fn collect(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -26,7 +31,11 @@ fn collect(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
             }
             println!("cargo:rerun-if-changed={}", path.display());
             collect(&path, &key, out);
-        } else {
+        } else if path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| SERVED.contains(&e))
+        {
             println!("cargo:rerun-if-changed={}", path.display());
             out.push((key, path));
         }

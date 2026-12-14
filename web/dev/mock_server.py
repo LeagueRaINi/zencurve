@@ -6,14 +6,20 @@ progresses over time: tool download (one checksum failure + retry), preflight at
 offsets, coarse/fine search with a thermal stop, a system crash (the API goes dark like a
 reboot), a failed confirm with back-off, hardening tiers including a frequency-capped
 "curve" tier, validation stages 1-7 with a failing stage and a crash hunt, completion.
-Python 3 standard library only. Control token: dev. See README.md.
+Pairing, request signatures, counters and device management are verified for real, with
+the same derivations as docs/api.md. Python 3 standard library only. See README.md.
 """
 from __future__ import annotations
 
 import argparse
+import collections
 import copy
+import hashlib
+import hmac
 import json
 import random
+import re
+import secrets
 import socket
 import sys
 import threading
@@ -23,16 +29,42 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
-TOKEN = "dev"
 WEB = Path(__file__).resolve().parent.parent
 TYPES = {
     ".html": "text/html; charset=utf-8",
     ".js": "text/javascript; charset=utf-8",
+    ".mjs": "text/javascript; charset=utf-8",
     ".css": "text/css; charset=utf-8",
     ".svg": "image/svg+xml",
+    ".png": "image/png",
+    ".woff2": "font/woff2",
+    ".webmanifest": "application/manifest+json",
     ".json": "application/json",
     ".txt": "text/plain; charset=utf-8",
 }
+CSP = "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
+MAX_DEVICES, MAX_PENDING_CODES, CODE_TTL_S = 16, 4, 300
+PAIR_ATTEMPTS_PER_MINUTE = 10
+MAX_BODY = 64 * 1024
+AUTH_RE = re.compile(r"ZC1 ([0-9a-f]{16}):([1-9][0-9]{0,15}):([0-9a-f]{64})")
+
+
+def new_code() -> str:
+    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(16))
+
+
+def normalize_code(text: str):
+    code = re.sub(r"[-\s]", "", text.upper())
+    return code if re.fullmatch(r"[A-Z2-7]{16}", code) else None
+
+
+def pairing_id(code: str) -> str:
+    return hashlib.sha256(b"zc-pair-id-v1\n" + code.encode()).hexdigest()[:16]
+
+
+def mac(key: bytes, text: str) -> bytes:
+    return hmac.new(key, text.encode(), hashlib.sha256).digest()
 
 
 def now_ms() -> int:
@@ -183,9 +215,13 @@ def validate(c):
 
 
 class ApiError(Exception):
-    def __init__(self, code, message, extra=None):
+    def __init__(self, code, message, extra=None, headers=None):
         super().__init__(message)
-        self.code, self.body = code, {"error": message, **(extra or {})}
+        self.code, self.body, self.headers = code, {"error": message, **(extra or {})}, headers or {}
+
+
+class Replan(Exception):
+    """A core action changed the plan: the tuner script rebuilds it."""
 
 
 class Sim:
@@ -207,8 +243,87 @@ class Sim:
         self.act = None
         self.ff = False
         self.preflight_fail = a.preflight_fail
+        self.devices = {}  # id -> {id, name, created_at, last_seen_at, key, counter}
+        self.codes = {}  # pairing_id -> {code, expires (time.time or None), console}
+        self.pair_attempts = collections.deque()
+        self.power_at = None  # (action, time.time) while a power action is under way
+        self.power_boot = False
+        self.new_console_code(a.pair_code)
         self._seed_history()
         self.boot(fresh=True)
+
+    # ----------------------------------------------------------------- pairing and devices
+    def new_console_code(self, code=None):
+        for pid in [p for p, c in self.codes.items() if c["console"]]:
+            del self.codes[pid]
+        code = code or new_code()
+        self.console_code = code
+        self.codes[pairing_id(code)] = {"code": code, "expires": None, "console": True}
+        shown = "-".join(code[i:i + 4] for i in range(0, 16, 4))
+        host = "127.0.0.1" if self.a.host in ("0.0.0.0", "") else self.a.host
+        print(f"console pairing code: {shown}   http://{host}:{self.a.port}/#pair={code}", flush=True)
+
+    def pair(self, body):
+        t = time.time()
+        while self.pair_attempts and self.pair_attempts[0] <= t - 60:
+            self.pair_attempts.popleft()
+        if len(self.pair_attempts) >= PAIR_ATTEMPTS_PER_MINUTE:
+            wait = max(1, int(self.pair_attempts[0] + 60 - t) + 1)
+            raise ApiError(429, "too many pairing attempts; wait a moment", {"code": "rate_limited"},
+                           {"Retry-After": str(wait)})
+        self.pair_attempts.append(t)
+        if not isinstance(body, dict):
+            raise ApiError(400, "body must be a JSON object")
+        pid, nonce, name, sent = (body.get(k) for k in ("pairing_id", "client_nonce", "name", "mac"))
+        if not (isinstance(pid, str) and isinstance(sent, str) and isinstance(nonce, str) and isinstance(name, str)):
+            raise ApiError(400, "pairing_id, client_nonce, name and mac are required strings")
+        if not re.fullmatch(r"[0-9a-f]{32}", nonce):
+            raise ApiError(400, "client_nonce must be 32 lowercase hex characters")
+        if name != name.strip() or not 1 <= len(name) <= 40 or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+            raise ApiError(400, "name must be 1-40 characters, trimmed, without control characters")
+        bad = ApiError(403, "pairing code not valid", {"code": "bad_pairing"})
+        entry = self.codes.get(pid)
+        if not entry or (entry["expires"] is not None and entry["expires"] <= t):
+            raise bad
+        secret = entry["code"].encode()
+        if not hmac.compare_digest(mac(secret, f"zc-pair-v1\n{pid}\n{nonce}\n{name}").hex(), sent):
+            raise bad
+        if len(self.devices) >= MAX_DEVICES:
+            raise ApiError(409, f"{MAX_DEVICES} devices are paired already; revoke one first", {"code": "device_limit"})
+        del self.codes[pid]
+        server_nonce = secrets.token_hex(16)
+        key = mac(secret, f"zc-device-key-v1\n{nonce}\n{server_nonce}")
+        device_id = secrets.token_hex(8)
+        self.devices[device_id] = {"id": device_id, "name": name, "created_at": now_ms(), "last_seen_at": None,
+                                   "key": key, "counter": 0}
+        self.log("info", None, f"Device paired: {name} ({'console code' if entry['console'] else 'add-device code'})")
+        if entry["console"]:
+            self.new_console_code()
+        return {"device_id": device_id, "server_nonce": server_nonce,
+                "confirm": mac(key, f"zc-pair-confirm-v1\n{device_id}").hex()}
+
+    def device_row(self, d, current):
+        return {"id": d["id"], "name": d["name"], "created_at": d["created_at"],
+                "last_seen_at": d["last_seen_at"], "current": d is current}
+
+    def register_code(self, dev, counter, body):
+        wrapped = body.get("wrapped") if isinstance(body, dict) else None
+        if not isinstance(wrapped, str) or not re.fullmatch(r"[0-9a-f]{32}", wrapped):
+            raise ApiError(400, "wrapped must be 32 lowercase hex characters")
+        pad = mac(dev["key"], f"zc-wrap-v1\n{counter}")[:16]
+        raw = bytes(a ^ b for a, b in zip(bytes.fromhex(wrapped), pad))
+        code = raw.decode("ascii", "replace")
+        if not re.fullmatch(r"[A-Z2-7]{16}", code):
+            raise ApiError(400, "the unwrapped bytes are not a pairing code")
+        t = time.time()
+        for pid in [p for p, c in self.codes.items() if c["expires"] is not None and c["expires"] <= t]:
+            del self.codes[pid]
+        if sum(not c["console"] for c in self.codes.values()) >= MAX_PENDING_CODES:
+            raise ApiError(409, f"{MAX_PENDING_CODES} add-device codes are pending already; wait for one to expire")
+        pid = pairing_id(code)
+        self.codes[pid] = {"code": code, "expires": t + CODE_TTL_S, "console": False}
+        self.log("info", None, f"Add-device code registered by {dev['name']}; valid 5 minutes")
+        return {"pairing_id": pid, "expires_at": int((t + CODE_TTL_S) * 1000)}
 
     # ----------------------------------------------------------------- plumbing
     def bump(self):
@@ -301,14 +416,19 @@ class Sim:
                     "duration_s": round(a["duration"], 1), "elapsed_s": round(min(t - a["started"], a["duration"]), 1)}
         if s and a and a["kind"] == "wait":
             wait = {"reason": a["reason"], "until_at": int(a["end"] * 1000)}
+        if s and a and a["kind"] == "complete" and a.get("poweroff_at"):
+            wait = {"reason": "powering off", "until_at": int(a["poweroff_at"] * 1000)}
         sup = {"present": False, "armed": False, "last": None}
         if self.a.supervisor:
             sup = {"present": True, "armed": bool(s and st in ("running", "waiting")),
                    "last": {"at": now_ms() - 3 * 3600000, "cause": "heartbeat lost for 60 s", "outcome": "cold power cycle, host said HELLO after 41 s"}}
         return {
+            "at": now_ms(),
             "daemon": {"state": st, "reason": reason, "since_at": self.since_at, "version": "0.1.0", "simulate": self.a.simulate_flag},
-            "session": None if not s else {"id": s["id"], "created_at": s["created_at"], "phase": s["phase"],
-                                           "reason": s["reason"], "validation_dirty": s["validation_dirty"]},
+            "session": None if not s else {"id": s["id"], "created_at": s["created_at"], "status": s["status"],
+                                           "status_reason": s["status_reason"], "phase": s["phase"],
+                                           "reason": s["reason"], "validation_dirty": s["validation_dirty"],
+                                           "poweroff_when_done": s["poweroff_when_done"]},
             "test": test,
             "wait": wait,
             "cores": [] if not s else [dict(r) for r in s["rows"]],
@@ -339,6 +459,25 @@ class Sim:
         if t < self.down_until:
             return
         a = self.act
+        if self.power_at and self.power_at[1] <= t:
+            action, self.power_at = self.power_at[0], None
+            if self.a.simulate_flag:
+                self.log("info", None, f"simulated {action}")
+            else:  # the machine goes away; the mock "boots" again after a while
+                self.log("info", None, f"{'Rebooting' if action == 'reboot' else 'Powering off'} now")
+                self.down_until = t + self.a.downtime * (1 if action == "reboot" else 2.5)
+                self.power_boot = True
+                self.bump()
+                return
+        if self.power_boot:
+            self.power_boot = False
+            self.boot()
+            self.verify_tools()
+        if a and a["kind"] == "complete" and a.get("poweroff_at") and a["poweroff_at"] <= t:
+            a["poweroff_at"] = None
+            self.log("warn", None, "Session complete and power off when finished is set: powering off")
+            self.power_at = ("poweroff", t + 0.5)
+            self.bump()
         if a and a["kind"] == "down":
             self.boot()
             self.verify_tools()
@@ -473,13 +612,14 @@ class Sim:
         for c in r["stressed"]:
             self.s["rows"][c]["tested_s"] = round(self.s["rows"][c]["tested_s"] + nominal)
         self.s["tests"].append({"id": a["id"], "label": r["label"], "verdict": verdict, "cores": r["stressed"],
-                                "co": r["co"], "started_at": a["started_at"], "ended_at": now_ms(), "message": message})
+                                "co": r["co"], "started_at": a["started_at"],
+                                "ended_at": None if verdict in ("crash", "interrupted") else now_ms(), "message": message})
         self.s["updated_at"] = now_ms()
 
     def _finish(self, outcome):
         a = self.act
         r = a["req"]
-        verdict = {"pass": "pass", "fail": "fail", "crash": "fail", "thermal": "thermal"}[outcome]
+        verdict = {"pass": "pass", "fail": "fail", "crash": "crash", "thermal": "thermal"}[outcome]
         self._record(a, verdict, r.get("msg") if outcome != "pass" else None)
         if outcome == "crash" and not self.ff:
             for row in self.s["rows"]:
@@ -499,9 +639,12 @@ class Sim:
         s["status"], s["status_reason"] = "completed", unvalidated
         s["reason"] = unvalidated
         for r in s["rows"]:
-            r.update(provisional=bool(unvalidated), in_test=False,
+            r.update(provisional=bool(unvalidated) and r["phase"] != "excluded", in_test=False,
                      current=r["best"] if r["best"] is not None else r["baseline"])
-        self.act = {"kind": "complete"}
+        self.act = {"kind": "complete", "poweroff_at": None}
+        if s["poweroff_when_done"] and not self.ff:
+            self.act["poweroff_at"] = time.time() + self.a.grace
+            self.log("warn", None, f"Power off when finished is set: powering off in {self.a.grace:g} s unless cancelled")
         if unvalidated:
             self.log("warn", None, f"Session {s['id']} finished, but the values are NOT validated: {unvalidated}")
         else:
@@ -544,10 +687,12 @@ class Sim:
             res = yield self.T(f"core {c} {phase} at {off} ({spec_label(spec)}{extra})",
                                {"kind": "single", "spec": spec, "spectrum": spectrum}, [c],
                                {c: off}, nominal, out, cap, msg)
+            self._replan_if(res, c)
             if res == "thermal":
                 row["thermal_aborts"] += 1
                 self.log("warn", c, f"Thermal stop on core {c} at {off}: {msg}; retrying the same offset after a cooldown")
-                yield ("wait", max(30.0, s["cfg"]["thermal_cooldown_seconds"] * 8), f"thermal cooldown after Tctl 96.4 °C on core {c}")
+                res = yield ("wait", max(30.0, s["cfg"]["thermal_cooldown_seconds"] * 8), f"thermal cooldown after Tctl 96.4 °C on core {c}")
+                self._replan_if(res, c)
                 continue
             if res == "crash":
                 row["crash_count"] += 1
@@ -557,11 +702,22 @@ class Sim:
                 self.log("info", c, f"Core {c} passed at {off}")
             return res
 
+    def _replan_if(self, res, c=None):
+        """After every yield: a core action may have taken the plan away (docs/api.md)."""
+        s = self.s
+        gone = c is not None and (s["rows"][c]["phase"] == "excluded" or c in s["retest"])
+        if res == "replan" or gone or (c is None and s["replan"]):
+            raise Replan()
+
     def tune_core(self, c):
         s = self.s
         cfg, row = s["cfg"], s["rows"][c]
         d, base = cfg["direction"], s["base_spec"]
         off, fail_at = cfg["start_offset"], None
+        if c in s["retest"]:  # the search starts again at the chosen offset
+            off = s["retest"].pop(c) - d * cfg["coarse_step"]
+            if (off - row["baseline"]) * d < 0:
+                off = row["baseline"]
         while True:
             nxt = off + d * cfg["coarse_step"]
             if (nxt - cfg["max_offset"]) * d > 0:
@@ -630,63 +786,71 @@ class Sim:
         stages = [1, 2, 3] + [n for n, k in ((4, "validate_transitions"), (5, "validate_spectrum"),
                                              (6, "validate_memory"), (7, "validate_soak")) if cfg[k]]
         vd = cfg["validate_duration_seconds"]
-        attempt = 0
         while True:
-            attempt += 1
+            s["val_attempts"] += 1
             clean = True
-            for stage in stages:
-                s["phase"] = {"kind": "validating", "stage": stage, "of": len(stages)}
-                live = {c: rows[c]["best"] for c in order}
+            for index, stage in enumerate(stages, 1):
+                s["phase"] = {"kind": "validating", "stage": stage, "of": len(stages), "index": index}
+                # an excluded core is still stressed in all-core stages, at its baseline
+                live = {c: rows[c]["best"] if rows[c]["best"] is not None else rows[c]["baseline"] for c in order}
+                active = [c for c in order if rows[c]["phase"] != "excluded"]
                 for c in order:
-                    rows[c]["current"] = rows[c]["best"]
+                    rows[c]["current"] = live[c]
                 self.log("info", None, f"Validation stage {stage} of {len(stages)} started")
                 if stage in (1, 5):
                     spectrum = stage == 5
-                    for c in order:
+                    for c in active:
                         nominal = cfg["spectrum_slot_seconds"] + 15 if spectrum else vd
-                        yield self.T(f"validation stage {stage} slot: core {c} at {live[c]}, all offsets live ({spec_label(base)}{', spectrum' if spectrum else ''})",
-                                     {"kind": "single", "spec": base, "spectrum": spectrum}, [c], live, nominal)
+                        res = yield self.T(f"validation stage {stage} slot: core {c} at {live[c]}, all offsets live ({spec_label(base)}{', spectrum' if spectrum else ''})",
+                                           {"kind": "single", "spec": base, "spectrum": spectrum}, [c], live, nominal)
+                        self._replan_if(res)
                 elif stage == 2:
-                    fail = attempt == 1
+                    fail = s["val_attempts"] == 1
                     res = yield self.T(f"validation stage 2: parallel stress on {len(order)} cores, all offsets live",
                                        {"kind": "parallel", "spec": base}, order, live, vd, "fail" if fail else "pass",
                                        msg="mprime worker 5: FATAL ERROR: Rounding was 0.5 (no MCE, not attributable)")
+                    self._replan_if(res)
                     if res != "pass":
                         clean = False
-                        yield from self.hunt(live)
+                        yield from self.hunt(live, active)
                         break
                 elif stage == 3:
                     halves = (order[0::2], order[1::2]) if len(order) > 1 else (order,)
                     for name, half in zip("AB", halves):
-                        yield self.T(f"Validation stage 3{name}: cores [{', '.join(map(str, half))}] loaded simultaneously, the other half idle at their offsets",
-                                     {"kind": "parallel", "spec": base}, half, live, vd)
+                        res = yield self.T(f"Validation stage 3{name}: cores [{', '.join(map(str, half))}] loaded simultaneously, the other half idle at their offsets",
+                                           {"kind": "parallel", "spec": base}, half, live, vd)
+                        self._replan_if(res)
                 elif stage == 4:
-                    yield self.T(f"validation stage 4: load/idle transitions on {len(order)} cores, all offsets live",
-                                 {"kind": "transitions", "spec": base}, order, live, vd)
+                    res = yield self.T(f"validation stage 4: load/idle transitions on {len(order)} cores, all offsets live",
+                                       {"kind": "transitions", "spec": base}, order, live, vd)
+                    self._replan_if(res)
                 elif stage == 6:
-                    yield self.T(f"validation stage 6: memory stress on {len(order)} cores, all offsets live",
-                                 {"kind": "memory", "mb_per_core": 1024}, order, live, vd)
+                    res = yield self.T(f"validation stage 6: memory stress on {len(order)} cores, all offsets live",
+                                       {"kind": "memory", "mb_per_core": 1024}, order, live, vd)
+                    self._replan_if(res)
                 elif stage == 7:
-                    yield self.T(f"validation stage 7: soak (kernel error watch) on {len(order)} cores, all offsets live",
-                                 {"kind": "soak"}, order, live, cfg["soak_duration_seconds"])
+                    res = yield self.T(f"validation stage 7: soak (kernel error watch) on {len(order)} cores, all offsets live",
+                                       {"kind": "soak"}, order, live, cfg["soak_duration_seconds"])
+                    self._replan_if(res)
                 self.log("info", None, f"Validation stage {stage} passed")
             if clean:
                 s["validation_dirty"] = False
                 self.log("info", None, "All validation stages passed in one clean pass")
                 return
 
-    def hunt(self, live):
+    def hunt(self, live, active):
         s = self.s
         cfg, rows, order = s["cfg"], s["rows"], s["order"]
         s["phase"] = {"kind": "hunting"}
-        culprit = order[min(3, self.n - 1)]
+        culprit = active[min(3, len(active) - 1)]
         self.log("warn", None, "Validation stage 2 failed without attribution; starting a crash hunt (one core at its offset, the others at stock)")
-        for c in order:
+        for c in active:
             out = "fail" if c == culprit else "pass"
             co = {k: (live[k] if k == c else 0) for k in order}
             res = yield self.T(f"crash hunt: core {c} at {live[c]}, others at stock ({spec_label(s['base_spec'])}, spectrum)",
                                {"kind": "single", "spec": s["base_spec"], "spectrum": True}, [c], co,
                                cfg["hunt_slot_seconds"] + 15, out, msg="mprime: FATAL ERROR: Rounding was 0.5")
+            self._replan_if(res)
             if res != "pass":
                 rows[c]["best"] -= cfg["direction"] * cfg["fine_step"]
                 rows[c]["current"] = rows[c]["best"]
@@ -708,6 +872,8 @@ class Sim:
                                "fail" if fail else "pass", msg="stressapptest: 3 miscompares at stock settings")
             if res == "pass":
                 break
+            if res == "replan":
+                continue
             self.preflight_fail = False
             self.log("error", None, "Preflight failed at stock offsets: stressapptest reported 3 memory miscompares")
             yield ("pause", "Preflight failed at stock offsets (stressapptest: 3 memory miscompares). "
@@ -716,14 +882,24 @@ class Sim:
         yield self.T(f"preflight: all-core CPU stress at stock offsets ({spec_label(s['base_spec'])})",
                      {"kind": "parallel", "spec": s["base_spec"]}, order, stock, 120)
         self.log("info", None, "Preflight passed: the system is stable at stock")
-        s["phase"] = {"kind": "searching"}
-        for c in order:
-            yield from self.tune_core(c)
-        if not cfg["auto_validate"]:
-            s["unvalidated"] = "auto_validate is off, so no validation stage ran"
-            return
-        s["validated_once"] = True
-        yield from self.validation()
+        rows = s["rows"]
+        while True:
+            s["replan"] = False
+            try:
+                s["phase"] = {"kind": "searching"}
+                while True:
+                    c = next((c for c in order if rows[c]["phase"] not in ("hardened", "excluded")), None)
+                    if c is None:
+                        break
+                    yield from self.tune_core(c)
+                if not cfg["auto_validate"]:
+                    s["unvalidated"] = "auto_validate is off, so no validation stage ran"
+                    return
+                s["validated_once"] = True
+                yield from self.validation()
+                return
+            except Replan:
+                self.log("info", None, "Plan rebuilt after a core action")
 
     def new_session(self, cfg):
         sid = self.next_session
@@ -738,6 +914,7 @@ class Sim:
         rec = {"id": sid, "created_at": now_ms(), "updated_at": now_ms(), "status": "running", "status_reason": None,
                "cpu_model": CPU_MODELS.get(self.n), "bios_version": "3854", "cores_done": 0, "cores_total": len(order),
                "cfg": cfg, "phase": {"kind": "preflight"}, "reason": None, "validation_dirty": False,
+               "poweroff_when_done": False, "retest": {}, "replan": False, "val_attempts": 0,
                "rows": rows, "tests": [], "order": order, "validated_once": False,
                "base_spec": {"backend": cfg["backend"], "mode": cfg["stress_mode"], "fft": cfg["fft_preset"]},
                "thermal_done": False, "crash_done": False, "confirm_fail_done": False,
@@ -766,37 +943,127 @@ class Sim:
                 raise ApiError(400, "invalid config", {"errors": errors})
         return {"session_id": self.new_session(copy.deepcopy(cfg))}
 
-    def pause(self):
+    def pause(self, who="the owner", reason=None):
         if not self.s or not self.act or self.act["kind"] not in ("test", "wait"):
             raise ApiError(409, "nothing is running")
-        item = self._cancel_running("paused by owner")
-        self._hold("pause", "Paused by the owner from the web UI", item)
+        item = self._cancel_running(f"paused from {who}")
+        self._hold("pause", reason or f"Paused from {who}", item)
         return {}
 
-    def resume(self):
+    def resume(self, who="the owner"):
         if not self.s or not self.act or self.act["kind"] not in ("pause", "quarantine"):
             raise ApiError(409, "the session is not paused or quarantined")
         s, item = self.s, self.act["resume"]
         s["phase"], s["reason"] = s["saved_phase"], None
         s["status"], s["status_reason"] = "running", None
-        self.log("info", None, "Session resumed by the owner; the interrupted test is re-planned")
-        if item:
+        self.log("info", None, f"Session resumed from {who}; the interrupted test is re-planned")
+        if item == "replan":
+            self._advance("replan")
+        elif item:
             self._start(item)
         else:
             self._advance(None)
         return {}
 
-    def stop(self):
+    def stop(self, who="the owner"):
         if not self.s or self.s["status"] not in ("running", "paused", "quarantined"):
             raise ApiError(409, "no active session")
         s = self.s
-        self._cancel_running("stopped by owner")
-        s["status"], s["status_reason"] = "stopped", "Stopped by the owner"
+        self._cancel_running(f"stopped from {who}")
+        s["status"], s["status_reason"] = "stopped", f"Stopped from {who}"
         s["cores_done"] = sum(r["phase"] == "hardened" for r in s["rows"])
         for r in s["rows"]:
-            r["in_test"] = False
-        self.log("warn", None, f"Session {s['id']} stopped by the owner; every core is back at stock (offset 0)")
+            r.update(in_test=False, current=r["baseline"])
+        self.log("warn", None, f"Session {s['id']} stopped from {who}; every core is back at stock (offset 0)")
         self.act = None  # like zencurved: the stopped session stays in status for display
+        self.bump()
+        return {}
+
+    def core_action(self, core, body, who):
+        s, st = self.s, self.state()
+        if not s or s["status"] == "stopped" or st not in ("running", "waiting", "paused"):
+            raise ApiError(409, "core actions need a running, waiting or paused session")
+        if not 0 <= core < self.n:
+            raise ApiError(404, f"core {core} does not exist")
+        action = body.get("action") if isinstance(body, dict) else None
+        row, cfg = s["rows"][core], s["cfg"]
+        if action == "exclude":
+            if row["phase"] == "excluded":
+                raise ApiError(409, f"core {core} is excluded already")
+            if sum(s["rows"][c]["phase"] != "excluded" for c in s["order"]) <= 1 and core in s["order"]:
+                raise ApiError(409, f"core {core} is the last core that is not excluded")
+            row.update(phase="excluded", current=row["baseline"], best=None, provisional=False, hardening_tier=None)
+            s["retest"].pop(core, None)
+            told = f"Core {core} excluded from {who}: back at its baseline, out of the session"
+        elif action == "include":
+            if row["phase"] != "excluded":
+                raise ApiError(409, f"core {core} is not excluded")
+            row.update(phase="not_started", provisional=True)
+            told = f"Core {core} included again from {who}"
+        elif action == "retest":
+            if row["phase"] == "excluded":
+                raise ApiError(409, f"core {core} is excluded; include it first")
+            frm = body.get("from")
+            lo, hi = sorted((cfg["max_offset"], row["baseline"]))
+            if not is_int(frm) or not lo <= frm <= hi:
+                raise ApiError(400, f"from must be an integer between {lo} and {hi}")
+            row.update(phase="not_started", current=row["baseline"], best=None, hardening_tier=None)
+            s["retest"][core] = frm
+            told = f"Core {core} retest from {frm} requested from {who}; its search starts again"
+        else:
+            raise ApiError(400, "action must be exclude, include or retest")
+        for r in s["rows"]:
+            if r["phase"] != "excluded":
+                r["provisional"] = True
+        if s["validated_once"]:
+            s["validation_dirty"] = True
+        self.log("warn", core, f"{told}. Results are provisional until a full clean validation pass")
+        a = self.act
+        validating = (s.get("saved_phase") if a and a["kind"] == "pause" else s["phase"]).get("kind") in ("validating", "hunting")
+        if a and a["kind"] == "test" and core in a["req"]["stressed"]:
+            self._record(a, "cancelled", f"core {core} {action} from {who}")
+            self._advance("replan")
+        elif a and a["kind"] == "pause":
+            item = a["resume"]
+            if validating or (item and item != "replan" and item[0] == "test" and core in item[1]["stressed"]):
+                a["resume"] = "replan"
+        elif validating:
+            s["replan"] = True
+        self.bump()
+        return {}
+
+    def options(self, body, who):
+        s, a = self.s, self.act
+        value = body.get("poweroff_when_done") if isinstance(body, dict) else None
+        if not isinstance(value, bool):
+            raise ApiError(400, "poweroff_when_done must be true or false")
+        grace = bool(a and a["kind"] == "complete" and a.get("poweroff_at"))
+        if not s or s["status"] == "stopped" or not (grace or self.state() in ("running", "waiting", "paused")):
+            raise ApiError(409, "session options need a running, waiting or paused session")
+        s["poweroff_when_done"] = value
+        if grace and not value:
+            a["poweroff_at"] = None
+            self.log("info", None, f"Power off cancelled from {who}; the machine stays on")
+        else:
+            self.log("info", None, f"Power off when finished turned {'on' if value else 'off'} from {who}")
+        self.bump()
+        return {"poweroff_when_done": value}
+
+    def power(self, body, who):
+        action = body.get("action") if isinstance(body, dict) else None
+        if action not in ("reboot", "poweroff"):
+            raise ApiError(400, "action must be reboot or poweroff")
+        if self.state() == "starting":
+            raise ApiError(409, "the daemon is still starting")
+        if self.power_at:
+            raise ApiError(409, f"a {self.power_at[0]} is under way already")
+        word = "reboot" if action == "reboot" else "power-off"
+        if self.s and self.act and self.act["kind"] in ("test", "wait"):
+            self.pause(who, f"{word} requested from {who}")
+        if self.act and self.act["kind"] == "complete":
+            self.act["poweroff_at"] = None
+        self.log("warn", None, f"{word} requested from {who}; store flushed")
+        self.power_at = (action, time.time() + 1.5)
         self.bump()
         return {}
 
@@ -847,6 +1114,16 @@ class Sim:
             self.preflight_fail = True
             self.new_session(copy.deepcopy(self.config))
             ff(lambda: self.act["kind"] == "pause")
+        elif to == "foreign":  # a session this machine cannot load: stopped, phase null, no cores
+            reset()
+            sid = self.next_session
+            self.next_session += 1
+            self.s = {"id": sid, "created_at": now_ms() - 86400000, "updated_at": now_ms() - 80000000, "status": "stopped",
+                      "status_reason": "Saved on another machine (Ryzen 9 7950X, board B650E-F): it cannot continue here",
+                      "cpu_model": "AMD Ryzen 9 7950X 16-Core Processor", "bios_version": "1654", "cores_done": None,
+                      "cores_total": None, "phase": None, "reason": None, "validation_dirty": False,
+                      "poweroff_when_done": False, "rows": [], "tests": [], "order": []}
+            self.sessions.append(self.s)
         else:
             preds = {
                 "preflight": lambda: True,
@@ -859,6 +1136,8 @@ class Sim:
                 "hunting": lambda: phase() == "hunting",
                 "complete": lambda: False,
                 "complete_unvalidated": lambda: False,
+                "grace": lambda: False,
+                "stopped": lambda: any(r["phase"] == "fine_search" for r in rows()),
                 "paused_owner": lambda: any(r["phase"] == "fine_search" for r in rows()),
                 "quarantined": lambda: any(r["phase"] == "coarse_search" and r["core"] > 1 for r in rows()),
             }
@@ -870,7 +1149,7 @@ class Sim:
                 self._finish("crash")
                 return {"jumped": to}
             if to not in preds:
-                raise ApiError(400, f"unknown jump target {to!r}; one of: boot, fetching_tools, idle, error, paused, crash, "
+                raise ApiError(400, f"unknown jump target {to!r}; one of: boot, fetching_tools, idle, error, paused, foreign, crash, "
                                     + ", ".join(preds))
             reset()
             cfg = copy.deepcopy(self.config)
@@ -880,6 +1159,12 @@ class Sim:
             ff(preds[to])
             if to == "paused_owner":
                 self.pause()
+            elif to == "stopped":
+                self.stop()
+            elif to == "grace":
+                self.s["poweroff_when_done"] = True
+                self.act["poweroff_at"] = time.time() + self.a.grace
+                self.log("warn", None, f"Power off when finished is set: powering off in {self.a.grace:g} s unless cancelled")
             elif to == "quarantined":
                 c = next(r["core"] for r in rows() if r["phase"] == "coarse_search")
                 item = self._cancel_running("quarantined")
@@ -912,18 +1197,41 @@ class Handler(BaseHTTPRequestHandler):
         if SIM.a.verbose:
             super().log_message(fmt, *args)
 
-    def send_json(self, code, obj):
+    def end_headers(self):
+        self.send_header("Content-Security-Policy", CSP)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        super().end_headers()
+
+    def send_json(self, code, obj, headers=None):
+        if self._raw is None:  # refused before the body was read: drain it so the reply arrives intact
+            self.rfile.read(min(int(self.headers.get("Content-Length") or 0), MAX_BODY))
         body = json.dumps(obj).encode()
         self.send_response(code)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        for k, v in (headers or {}).items():
+            self.send_header(k, v)
         self.end_headers()
         self.wfile.write(body)
 
+    def raw_body(self):
+        if self._raw is None:
+            try:
+                n = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                n = -1
+            if n < 0:
+                self._raw = b""
+                raise ApiError(400, "bad Content-Length")
+            if n > MAX_BODY:
+                raise ApiError(413, "body over 64 KiB")
+            self._raw = self.rfile.read(n) if n else b""
+        return self._raw
+
     def body(self):
-        n = int(self.headers.get("Content-Length") or 0)
-        raw = self.rfile.read(n) if n else b""
+        raw = self.raw_body()
         if not raw.strip():
             return {}
         try:
@@ -931,9 +1239,21 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             raise ApiError(400, "body is not valid JSON")
 
-    def authed(self):
-        if self.headers.get("Authorization", "") != f"Bearer {TOKEN}":
-            raise ApiError(401, "token required")
+    def signed(self, method):
+        """docs/api.md "Signed requests", in its order. Returns (device, counter)."""
+        m = AUTH_RE.fullmatch(self.headers.get("Authorization", ""))
+        dev = SIM.devices.get(m[1]) if m else None
+        counter = int(m[2]) if m else 0
+        if not dev or counter > 2**53 - 1:
+            raise ApiError(401, "this device is not paired", {"code": "unpaired"})
+        if counter <= dev["counter"]:
+            raise ApiError(401, "counter already used", {"code": "stale_counter", "last_counter": dev["counter"]})
+        raw = self.raw_body()
+        want = mac(dev["key"], f"zc1\n{method}\n{self.path}\n{counter}\n{hashlib.sha256(raw).hexdigest()}").hex()
+        if not hmac.compare_digest(want, m[3]):
+            raise ApiError(401, "signature does not match", {"code": "bad_signature"})
+        dev["counter"], dev["last_seen_at"] = counter, now_ms()
+        return dev, counter
 
     def do_GET(self):
         self.route("GET")
@@ -944,7 +1264,14 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         self.route("POST")
 
+    def do_PATCH(self):
+        self.route("PATCH")
+
+    def do_DELETE(self):
+        self.route("DELETE")
+
     def route(self, method):
+        self._raw = None if self.headers.get("Content-Length") else b""
         if SIM.is_down():
             self.close_connection = True  # a rebooting machine answers nothing
             return
@@ -956,14 +1283,17 @@ class Handler(BaseHTTPRequestHandler):
             if path.startswith("/api/") or path.startswith("/dev/"):
                 with SIM.cond:
                     result = self.api(method, path, q)
-                    if method == "GET" and path != "/api/config":
+                    if method == "GET" and path not in ("/api/config", "/api/devices") and not path.startswith("/dev/"):
                         result = SIM.garble(result)
-                return self.send_json(200, result)
+                code = 200
+                if isinstance(result, tuple):
+                    code, result = result
+                return self.send_json(code, result)
             if method != "GET":
                 raise ApiError(404, "not found")
             return self.static(path)
         except ApiError as e:
-            self.send_json(e.code, e.body)
+            self.send_json(e.code, e.body, e.headers)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             pass
 
@@ -988,10 +1318,19 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/config":
                 return {"config": SIM.config, "defaults": DEFAULT_CONFIG}
             if path == "/api/events":
+                if "tail" in q:
+                    ev = SIM.events[-min(qint("tail", 200, 1, 10**9), 1000):]
+                    return {"events": ev, "next_after": ev[-1]["id"] if ev else 0}
                 after = qint("after", 0, 0, 2**62)
                 limit = min(qint("limit", 200, 1, 10**9), 1000)
                 ev = SIM.events_after(after, limit)
                 return {"events": ev, "next_after": ev[-1]["id"] if ev else after}
+            if path == "/api/devices":
+                dev, _ = self.signed(method)
+                return {"devices": [SIM.device_row(d, dev) for d in SIM.devices.values()], "max": MAX_DEVICES}
+            if path == "/dev/console":
+                host = self.headers.get("Host") or f"127.0.0.1:{SIM.a.port}"
+                return {"code": SIM.console_code, "url": f"http://{host}/#pair={SIM.console_code}"}
             if path == "/api/results":
                 return self.results(qint("margin", 2, 0, 10))
             if path == "/api/sessions":
@@ -1002,14 +1341,37 @@ class Handler(BaseHTTPRequestHandler):
                 return {"sessions": [{k: s[k] for k in keys} for s in reversed(SIM.sessions)]}
             if path.startswith("/api/sessions/"):
                 sid = path.rsplit("/", 1)[1]
+                core = qint("core", None, 0, 4096)
                 for s in SIM.sessions:
                     if str(s["id"]) == sid:
                         keys = ("id", "created_at", "updated_at", "status", "status_reason", "cpu_model", "bios_version", "cores_done", "cores_total")
+                        tests = s["tests"] if core is None else [t for t in s["tests"] if core in t["cores"]]
                         return {**{k: s[k] for k in keys}, "cores": [dict(r) for r in s.get("rows", [])],
-                                "tests": list(reversed(s["tests"][-200:]))}
+                                "tests": list(reversed(tests[-200:]))}
                 raise ApiError(404, f"session {sid} not found")
+        if method == "POST" and path == "/api/pair":
+            return SIM.pair(self.body())
+        if path.startswith("/api/devices"):
+            dev, counter = self.signed(method)
+            if method == "POST" and path == "/api/devices/pairing":
+                return SIM.register_code(dev, counter, self.body())
+            target = SIM.devices.get(path.rsplit("/", 1)[1]) if path.count("/") == 3 else None
+            if not target or method not in ("PATCH", "DELETE"):
+                raise ApiError(404, "no such device")
+            if method == "DELETE":
+                del SIM.devices[target["id"]]
+                SIM.log("warn", None, f"Device {'unpaired' if target is dev else 'revoked'}: {target['name']}"
+                                      + ("" if target is dev else f" (from {dev['name']})"))
+                return {}
+            body = self.body()
+            name = body.get("name") if isinstance(body, dict) else None
+            if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40 or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
+                raise ApiError(400, "name must be 1-40 characters without control characters")
+            target["name"] = name.strip()
+            SIM.bump()
+            return SIM.device_row(target, dev)
         if method == "PUT" and path == "/api/config":
-            self.authed()
+            self.signed(method)
             try:
                 cfg, warnings = read_config(self.body())
             except ValueError as e:
@@ -1020,16 +1382,38 @@ class Handler(BaseHTTPRequestHandler):
             SIM.config = cfg
             SIM.log("info", None, "Tuner config updated; it applies to the next session")
             return {"config": cfg, "warnings": warnings}
+        if method == "POST" and path == "/api/power":
+            dev, _ = self.signed(method)
+            return 202, SIM.power(self.body(), dev["name"])
         if method == "POST" and path.startswith("/api/session/"):
-            self.authed()
+            dev, _ = self.signed(method)
             action = path.rsplit("/", 1)[1]
             body = self.body()
+            if path.startswith("/api/session/cores/"):
+                if not action.isdigit():
+                    raise ApiError(404, "unknown core")
+                return SIM.core_action(int(action), body, dev["name"])
             if action == "start":
                 return SIM.start(body)
+            if action == "options":
+                return SIM.options(body, dev["name"])
             if action in ("pause", "resume", "stop"):
-                return getattr(SIM, action)()
+                return getattr(SIM, action)(dev["name"])
         if path == "/dev/jump" and method in ("GET", "POST"):
             return SIM.jump(q.get("to", [""])[0])
+        if path == "/dev/devices" and method == "POST":  # fake devices for a populated list
+            t = now_ms()
+            for name, seen in (("Pixel 8", t - 42_000), ("Workshop laptop · Firefox", t - 26 * 3600_000), ("iPad", None)):
+                if len(SIM.devices) < MAX_DEVICES:
+                    did = secrets.token_hex(8)
+                    SIM.devices[did] = {"id": did, "name": name, "created_at": t - 9 * 86400_000, "last_seen_at": seen,
+                                        "key": secrets.token_bytes(32), "counter": 0}
+            return {"devices": len(SIM.devices)}
+        if path == "/dev/expire" and method == "POST":  # every add-device code expires now
+            for c in SIM.codes.values():
+                if not c["console"]:
+                    c["expires"] = 0
+            return {}
         raise ApiError(404, "not found")
 
     def results(self, margin):
@@ -1045,7 +1429,9 @@ class Handler(BaseHTTPRequestHandler):
             rec = None if v is None else (min(v + margin, 0) if v < 0 else max(v - margin, 0))
             rows.append({"core": r["core"], "phase": r["phase"], "validated": v, "provisional": r["provisional"],
                          "recommended_bios": rec})
-            lines.append(f"Core {r['core']}: {rec if rec is not None else '(not finished)'}")
+            shown = "(excluded)" if r["phase"] == "excluded" else "(not finished)" if rec is None else \
+                f"{rec}{' (provisional)' if r['provisional'] else ''}"
+            lines.append(f"Core {r['core']}: {shown}")
         head = [f"zencurve session {s['id']}: {s['cpu_model']}, BIOS {s['bios_version']}",
                 f"Curve Optimizer per core, margin {margin} toward 0" + ("" if complete else " (PROVISIONAL: validation not finished)")]
         return {"session_id": s["id"], "complete": complete, "margin": margin, "cores": rows,
@@ -1095,7 +1481,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", TYPES.get(f.suffix, "application/octet-stream"))
         self.send_header("Content-Length", str(len(data)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", "no-cache")
         self.end_headers()
         self.wfile.write(data)
 
@@ -1115,10 +1501,19 @@ def main():
     p.add_argument("--simulate-flag", action="store_true", help="report daemon.simulate = true")
     p.add_argument("--chaos", type=float, default=0.0, metavar="P",
                    help="replace each status/log field with null or a wrong type with probability P (robustness testing)")
+    p.add_argument("--pair-code", default=None, metavar="CODE",
+                   help="first console pairing code (default: random); replaced by a random one once used")
+    p.add_argument("--grace", type=float, default=60.0, help="seconds of the power-off-when-finished grace period")
     p.add_argument("--verbose", action="store_true", help="log every request")
     a = p.parse_args()
     if not 1 <= a.cores <= 256:
         p.error("--cores must be 1-256")
+    if a.port == 8080:
+        p.error("port 8080 is reserved; use another port")
+    if a.pair_code is not None:
+        a.pair_code = normalize_code(a.pair_code)
+        if not a.pair_code:
+            p.error("--pair-code must be 16 characters of A-Z and 2-7")
     SIM = Sim(a)
 
     def ticker():
@@ -1129,7 +1524,7 @@ def main():
 
     threading.Thread(target=ticker, daemon=True).start()
     srv = Server((a.host, a.port), Handler)
-    print(f"zencurve mock: http://{a.host}:{a.port}/  (token: {TOKEN}, {a.cores} cores, speed x{a.speed:g})", flush=True)
+    print(f"zencurve mock: http://{a.host}:{a.port}/  ({a.cores} cores, speed x{a.speed:g})", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:

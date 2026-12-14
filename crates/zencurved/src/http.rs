@@ -2,27 +2,33 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::convert::Infallible;
+use std::net::IpAddr;
 use std::sync::atomic::Ordering;
-use std::sync::{Arc, MutexGuard};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::{Path, Query, State};
-use axum::http::header::{AUTHORIZATION, CACHE_CONTROL, CONTENT_TYPE};
-use axum::http::{HeaderMap, StatusCode, Uri};
+use axum::extract::{Path, Query, Request, State};
+use axum::http::header::{
+    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    REFERRER_POLICY, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS,
+};
+use axum::http::{HeaderValue, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, patch, post};
 use futures_util::Stream;
+use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
+use zc_core::{CoreId, UnixMillis};
 use zc_store::{SessionId, Store};
-use zc_tuner::{ConfigError, Tuner, TunerConfig};
+use zc_tuner::{ConfigError, CoreAction, Level, Tuner, TunerConfig};
 
 use crate::api;
-use crate::shared::{Activity, ApiError, Owner, OwnerMsg, Shared, lock};
-use crate::token;
+use crate::auth::{self, PairRequest, Signed};
+use crate::shared::{Activity, ApiError, Owner, OwnerMsg, PowerAction, Shared, lock};
 
 mod assets {
     include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
@@ -34,8 +40,30 @@ type ApiResult = Result<Response, ApiError>;
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
         let status = StatusCode::from_u16(self.status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-        (status, Json(json!({ "error": self.message }))).into_response()
+        let mut body = json!({ "error": self.message });
+        if let Some(code) = self.code {
+            body["code"] = json!(code);
+        }
+        if let Some(n) = self.last_counter {
+            body["last_counter"] = json!(n);
+        }
+        let mut resp = (status, Json(body)).into_response();
+        if let Some(s) = self.retry_after {
+            resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(s));
+        }
+        resp
     }
+}
+
+const CSP: &str = "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+
+/// docs/api.md "Response headers": on every response.
+async fn security_headers(mut resp: Response) -> Response {
+    let h = resp.headers_mut();
+    h.insert(CONTENT_SECURITY_POLICY, HeaderValue::from_static(CSP));
+    h.insert(X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
+    h.insert(REFERRER_POLICY, HeaderValue::from_static("no-referrer"));
+    resp
 }
 
 /// How long a control request waits for the orchestrator (a cancelled test tears down
@@ -46,16 +74,100 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONNECTIONS: usize = 96;
 /// A client must send each request's headers within this, idle keep-alive included.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
+/// Connections from one address at once: one LAN host cannot take every slot.
+const MAX_PER_PEER: usize = 16;
+/// Open event streams. They never end by themselves, so they get their own, smaller cap
+/// (N2): control requests always find a connection slot.
+const MAX_STREAMS: usize = 32;
+/// Event streams from one address: below `MAX_PER_PEER`, so that host's own control
+/// requests still get through.
+const MAX_STREAMS_PER_PEER: usize = 8;
+/// What a refused stream is told to wait.
+const STREAM_RETRY_S: u64 = 5;
 
-/// Serves `app` on `listener`, at most `MAX_CONNECTIONS` at a time.
+/// The client's address (set per connection).
+#[derive(Debug, Clone, Copy)]
+struct Peer(IpAddr);
+
+#[derive(Debug, Default)]
+struct Slots {
+    connections: HashMap<IpAddr, usize>,
+    streams: usize,
+    peer_streams: HashMap<IpAddr, usize>,
+}
+
+static SLOTS: LazyLock<Mutex<Slots>> = LazyLock::new(Mutex::default);
+
+fn release(map: &mut HashMap<IpAddr, usize>, ip: IpAddr) {
+    if let Some(n) = map.get_mut(&ip) {
+        *n = n.saturating_sub(1);
+        if *n == 0 {
+            map.remove(&ip);
+        }
+    }
+}
+
+/// One of `MAX_PER_PEER` connections of an address, released on drop.
+#[derive(Debug)]
+struct ConnectionSlot(IpAddr);
+
+impl ConnectionSlot {
+    fn take(ip: IpAddr) -> Option<Self> {
+        let mut s = lock(&SLOTS);
+        let n = s.connections.entry(ip).or_insert(0);
+        if *n >= MAX_PER_PEER {
+            return None;
+        }
+        *n += 1;
+        Some(Self(ip))
+    }
+}
+
+impl Drop for ConnectionSlot {
+    fn drop(&mut self) {
+        release(&mut lock(&SLOTS).connections, self.0);
+    }
+}
+
+/// An open event stream, released on drop.
+#[derive(Debug)]
+struct StreamSlot(Option<IpAddr>);
+
+impl StreamSlot {
+    fn take(peer: Option<IpAddr>) -> Option<Self> {
+        let mut s = lock(&SLOTS);
+        let per_peer = peer.map_or(0, |ip| s.peer_streams.get(&ip).copied().unwrap_or(0));
+        if s.streams >= MAX_STREAMS || per_peer >= MAX_STREAMS_PER_PEER {
+            return None;
+        }
+        s.streams += 1;
+        if let Some(ip) = peer {
+            *s.peer_streams.entry(ip).or_insert(0) += 1;
+        }
+        Some(Self(peer))
+    }
+}
+
+impl Drop for StreamSlot {
+    fn drop(&mut self) {
+        let mut s = lock(&SLOTS);
+        s.streams = s.streams.saturating_sub(1);
+        if let Some(ip) = self.0 {
+            release(&mut s.peer_streams, ip);
+        }
+    }
+}
+
+/// Serves `app` on `listener`: at most `MAX_CONNECTIONS` at a time, `MAX_PER_PEER` per
+/// client address (more are closed at once).
 pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
         let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
             return Ok(());
         };
-        let stream = match listener.accept().await {
-            Ok((stream, _)) => stream,
+        let (stream, ip) = match listener.accept().await {
+            Ok((stream, addr)) => (stream, addr.ip()),
             Err(e) => {
                 // EMFILE and friends: back off instead of spinning.
                 tracing::warn!("accept: {e}");
@@ -63,8 +175,19 @@ pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::R
                 continue;
             }
         };
-        let service = hyper_util::service::TowerToHyperService::new(app.clone());
+        let Some(peer_slot) = ConnectionSlot::take(ip) else {
+            tracing::debug!("{ip}: {MAX_PER_PEER} connections already, closing");
+            continue;
+        };
+        let app = app.clone();
+        let service =
+            hyper::service::service_fn(move |mut req: hyper::Request<hyper::body::Incoming>| {
+                req.extensions_mut().insert(Peer(ip));
+                let mut app = app.clone();
+                async move { tower_service::Service::call(&mut app, req.map(Body::new)).await }
+            });
         tokio::spawn(async move {
+            let _peer_slot = peer_slot;
             let mut builder = hyper::server::conn::http1::Builder::new();
             builder
                 .timer(hyper_util::rt::TokioTimer::new())
@@ -92,7 +215,18 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/session/pause", post(pause))
         .route("/api/session/resume", post(resume))
         .route("/api/session/stop", post(stop))
+        .route("/api/session/cores/{core}", post(core_action))
+        .route("/api/session/options", post(options))
+        .route("/api/power", post(power))
+        .route("/api/pair", post(pair))
+        .route("/api/devices", get(devices))
+        .route("/api/devices/pairing", post(register_code))
+        .route(
+            "/api/devices/{id}",
+            patch(rename_device).delete(revoke_device),
+        )
         .fallback(static_file)
+        .layer(axum::middleware::map_response(security_headers))
         .with_state(shared)
 }
 
@@ -104,15 +238,41 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(500, e.to_string())
 }
 
-fn authorize(shared: &Shared, headers: &HeaderMap) -> Result<(), ApiError> {
-    let given = headers
+/// The one auth path of every signed endpoint (docs/api.md, Signed requests): unknown
+/// device and stale counter before the body is read, then the signature over the target
+/// exactly as received, then the counter on disk. Only then may the caller act.
+async fn signed(shared: &Shared, req: Request) -> Result<(Signed, Bytes), ApiError> {
+    let (parts, body) = req.into_parts();
+    let header = parts
+        .headers
         .get(AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(token::bearer);
-    match given {
-        Some(t) if token::matches(&shared.token, t) => Ok(()),
-        Some(_) | None => Err(ApiError::new(401, "token required")),
+        .and_then(|v| v.to_str().ok());
+    let claim = shared.auth.claim(header)?;
+    let body = read_body(body).await?;
+    let target = parts
+        .uri
+        .path_and_query()
+        .map_or_else(|| parts.uri.path(), |p| p.as_str());
+    let device = shared
+        .auth
+        .accept(claim, header, parts.method.as_str(), target, &body)?;
+    Ok((device, body))
+}
+
+/// A narrative line that belongs to no session (pairing, revocation).
+fn note(shared: &Shared, message: &str) {
+    tracing::info!("{message}");
+    let Some(store) = &shared.store else {
+        return;
+    };
+    match lock(store).append_event(None, Level::Info, None, message, UnixMillis::now()) {
+        Ok(_) => shared.bump_events(),
+        Err(e) => tracing::warn!("logging \"{message}\": {e}"),
     }
+}
+
+fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
+    serde_json::from_slice(body).map_err(|e| ApiError::new(400, format!("bad request body: {e}")))
 }
 
 async fn status(State(shared): AppState) -> ApiResult {
@@ -199,15 +359,27 @@ async fn sessions(State(shared): AppState) -> ApiResult {
     json_ok(json!({ "sessions": items }))
 }
 
-async fn session(State(shared): AppState, Path(id): Path<String>) -> ApiResult {
+async fn session(
+    State(shared): AppState,
+    Path(id): Path<String>,
+    Query(q): Query<HashMap<String, String>>,
+) -> ApiResult {
     let id: i64 = id
         .parse()
         .map_err(|_| ApiError::new(400, "session id must be a number"))?;
+    let core = match q.get("core") {
+        None => None,
+        Some(c) => Some(CoreId(
+            c.trim()
+                .parse()
+                .map_err(|_| ApiError::new(400, "core must be a number"))?,
+        )),
+    };
     let detail = store(&shared)?
         .session(SessionId(id))
         .map_err(internal)?
         .ok_or_else(|| ApiError::new(404, format!("no session {id}")))?;
-    json_ok(api::session_detail(&shared, detail))
+    json_ok(api::session_detail(&shared, detail, core))
 }
 
 async fn system(State(shared): AppState) -> ApiResult {
@@ -243,17 +415,15 @@ fn invalid_config(errors: Vec<String>) -> Response {
 /// Largest accepted request body (a TunerConfig is a few KiB).
 const MAX_BODY: usize = 64 << 10;
 
-/// The body, read only after `authorize` (no unauthenticated buffering), at most
-/// `MAX_BODY`.
+/// The body, at most `MAX_BODY`.
 async fn read_body(body: Body) -> Result<Bytes, ApiError> {
     axum::body::to_bytes(body, MAX_BODY)
         .await
         .map_err(|_| ApiError::new(413, format!("request body larger than {MAX_BODY} bytes")))
 }
 
-async fn put_config(State(shared): AppState, headers: HeaderMap, body: Body) -> ApiResult {
-    authorize(&shared, &headers)?;
-    let body = read_body(body).await?;
+async fn put_config(State(shared): AppState, req: Request) -> ApiResult {
+    let (_, body) = signed(&shared, req).await?;
     let text = std::str::from_utf8(&body).map_err(|_| ApiError::new(400, "body is not UTF-8"))?;
     if !matches!(serde_json::from_str::<Value>(text), Ok(Value::Object(_))) {
         return Ok(invalid_config(vec![
@@ -301,9 +471,8 @@ fn running(shared: &Shared) -> bool {
     lock(&shared.view).activity == Activity::Running
 }
 
-async fn start(State(shared): AppState, headers: HeaderMap, body: Body) -> ApiResult {
-    authorize(&shared, &headers)?;
-    let body = read_body(body).await?;
+async fn start(State(shared): AppState, req: Request) -> ApiResult {
+    let (_, body) = signed(&shared, req).await?;
     let body: Value = if body.iter().all(u8::is_ascii_whitespace) {
         json!({})
     } else {
@@ -331,15 +500,15 @@ async fn start(State(shared): AppState, headers: HeaderMap, body: Body) -> ApiRe
     command(&shared, Owner::Start(cfg)).await
 }
 
-async fn pause(State(shared): AppState, headers: HeaderMap) -> ApiResult {
-    authorize(&shared, &headers)?;
+async fn pause(State(shared): AppState, req: Request) -> ApiResult {
+    signed(&shared, req).await?;
     // Also catches a test starting right now; consumed when the orchestrator handles it.
     shared.request_cancel();
     command(&shared, Owner::Pause).await
 }
 
-async fn resume(State(shared): AppState, headers: HeaderMap) -> ApiResult {
-    authorize(&shared, &headers)?;
+async fn resume(State(shared): AppState, req: Request) -> ApiResult {
+    signed(&shared, req).await?;
     if running(&shared) {
         return Err(ApiError::new(
             409,
@@ -349,10 +518,172 @@ async fn resume(State(shared): AppState, headers: HeaderMap) -> ApiResult {
     command(&shared, Owner::Resume).await
 }
 
-async fn stop(State(shared): AppState, headers: HeaderMap) -> ApiResult {
-    authorize(&shared, &headers)?;
+async fn stop(State(shared): AppState, req: Request) -> ApiResult {
+    signed(&shared, req).await?;
     shared.request_cancel();
     command(&shared, Owner::Stop).await
+}
+
+async fn core_action(State(shared): AppState, Path(core): Path<String>, req: Request) -> ApiResult {
+    let (by, body) = signed(&shared, req).await?;
+    let core = core
+        .parse::<u16>()
+        .ok()
+        .map(CoreId)
+        .filter(|c| shared.topo.cores.iter().any(|t| t.id == *c))
+        .ok_or_else(|| ApiError::new(404, format!("no core {core}")))?;
+    let action: CoreAction = parse_json(&body)?;
+    // The test on this core runs on the orchestrator thread: cancel it so the command is
+    // read now (the action re-plans it, as pause and resume do).
+    let in_test = {
+        let view = lock(&shared.view);
+        view.activity == Activity::Running
+            && view
+                .session
+                .as_ref()
+                .and_then(|s| s.tuner.as_ref())
+                .and_then(|t| t.outstanding.as_ref())
+                .is_some_and(|r| r.stressed.contains(&core))
+    };
+    if in_test {
+        shared.request_cancel();
+    }
+    command(
+        &shared,
+        Owner::Core {
+            core,
+            action,
+            by: by.name,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+struct OptionsBody {
+    poweroff_when_done: bool,
+}
+
+async fn options(State(shared): AppState, req: Request) -> ApiResult {
+    let (by, body) = signed(&shared, req).await?;
+    let body: OptionsBody = parse_json(&body)?;
+    command(
+        &shared,
+        Owner::Options {
+            poweroff_when_done: body.poweroff_when_done,
+            by: by.name,
+        },
+    )
+    .await
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum PowerBody {
+    Reboot,
+    Poweroff,
+}
+
+#[derive(Deserialize)]
+struct PowerRequest {
+    action: PowerBody,
+}
+
+async fn power(State(shared): AppState, req: Request) -> ApiResult {
+    let (by, body) = signed(&shared, req).await?;
+    let action = match parse_json::<PowerRequest>(&body)?.action {
+        PowerBody::Reboot => PowerAction::Reboot,
+        PowerBody::Poweroff => PowerAction::Poweroff,
+    };
+    if shared.fatal().is_none() && lock(&shared.view).activity == Activity::Starting {
+        return Err(ApiError::new(409, "the daemon is still starting"));
+    }
+    if shared
+        .power_busy
+        .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+        .is_err()
+    {
+        return Err(ApiError::new(409, "a power action is already under way"));
+    }
+    // Step 1 pauses a running session: its test ends now.
+    shared.request_cancel();
+    if !shared.send(OwnerMsg {
+        cmd: Owner::Power {
+            action,
+            by: by.name,
+        },
+        reply: None,
+    }) {
+        shared.power_busy.store(false, Ordering::SeqCst);
+        return Err(ApiError::new(
+            412,
+            shared
+                .fatal()
+                .unwrap_or_else(|| "the orchestrator is gone".into()),
+        ));
+    }
+    Ok((StatusCode::ACCEPTED, Json(json!({}))).into_response())
+}
+
+async fn pair(State(shared): AppState, body: Body) -> ApiResult {
+    let body = read_body(body).await?;
+    let req: PairRequest = parse_json(&body)?;
+    let paired = shared.auth.pair(&req, Instant::now())?;
+    note(&shared, &format!("Device paired: {}", paired.name));
+    if shared.simulate {
+        // The console code was used and replaced.
+        crate::console::announce(&shared);
+    }
+    shared.bump();
+    json_ok(paired)
+}
+
+async fn devices(State(shared): AppState, req: Request) -> ApiResult {
+    let (by, _) = signed(&shared, req).await?;
+    json_ok(json!({
+        "devices": shared.auth.list(&by.device_id),
+        "max": auth::MAX_DEVICES,
+    }))
+}
+
+#[derive(Deserialize)]
+struct RenameBody {
+    name: String,
+}
+
+async fn rename_device(State(shared): AppState, Path(id): Path<String>, req: Request) -> ApiResult {
+    let (by, body) = signed(&shared, req).await?;
+    let body: RenameBody = parse_json(&body)?;
+    json_ok(shared.auth.rename(&id, &body.name, &by.device_id)?)
+}
+
+async fn revoke_device(State(shared): AppState, Path(id): Path<String>, req: Request) -> ApiResult {
+    let (by, _) = signed(&shared, req).await?;
+    let name = shared.auth.revoke(&id)?;
+    let message = if id == by.device_id {
+        format!("Device {name} unpaired itself")
+    } else {
+        format!("Device {name} removed by {}", by.name)
+    };
+    note(&shared, &message);
+    shared.bump();
+    json_ok(json!({}))
+}
+
+#[derive(Deserialize)]
+struct WrappedBody {
+    wrapped: String,
+}
+
+async fn register_code(State(shared): AppState, req: Request) -> ApiResult {
+    let (by, body) = signed(&shared, req).await?;
+    let body: WrappedBody = parse_json(&body)?;
+    let (pairing_id, expires_at) = shared.auth.register(&by, &body.wrapped, Instant::now())?;
+    note(
+        &shared,
+        &format!("{} opened pairing for another device (5 minutes)", by.name),
+    );
+    json_ok(json!({ "pairing_id": pairing_id, "expires_at": expires_at }))
 }
 
 /// The newest event id (new SSE clients start after it).
@@ -375,16 +706,31 @@ fn event_tail(shared: &Shared) -> i64 {
     after
 }
 
-async fn stream(
-    State(shared): AppState,
-    headers: HeaderMap,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
-    let last = headers
+async fn stream(State(shared): AppState, req: Request) -> Response {
+    let peer = req.extensions().get::<Peer>().map(|p| p.0);
+    let Some(slot) = StreamSlot::take(peer) else {
+        // Closed after the answer: a refused stream must not keep holding a connection.
+        let mut resp = ApiError::new(503, "too many open event streams")
+            .with_retry_after(STREAM_RETRY_S)
+            .into_response();
+        resp.headers_mut()
+            .insert(CONNECTION, HeaderValue::from_static("close"));
+        return resp;
+    };
+    let last = req
+        .headers()
         .get("last-event-id")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.trim().parse::<i64>().ok());
     let (tx, rx) = mpsc::channel::<Event>(64);
-    tokio::spawn(pump(shared, last, tx));
+    tokio::spawn(async move {
+        let _slot = slot;
+        pump(shared, last, tx).await;
+    });
+    sse(rx).into_response()
+}
+
+fn sse(rx: mpsc::Receiver<Event>) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
     let stream =
         futures_util::stream::unfold(
             rx,
@@ -453,20 +799,19 @@ async fn pump(shared: Arc<Shared>, last: Option<i64>, tx: mpsc::Sender<Event>) {
     }
 }
 
-fn content_type(path: &str) -> &'static str {
+/// docs/api.md "Static files". build.rs embeds only these extensions.
+fn content_type(path: &str) -> Option<&'static str> {
     let ext = path.rsplit_once('.').map_or("", |(_, e)| e);
-    match ext {
+    Some(match ext {
         "html" => "text/html; charset=utf-8",
-        "js" | "mjs" => "text/javascript; charset=utf-8",
+        "js" => "text/javascript; charset=utf-8",
         "css" => "text/css; charset=utf-8",
-        "json" => "application/json",
         "svg" => "image/svg+xml",
         "png" => "image/png",
-        "ico" => "image/x-icon",
         "woff2" => "font/woff2",
-        "txt" => "text/plain; charset=utf-8",
-        _ => "application/octet-stream",
-    }
+        "webmanifest" => "application/manifest+json",
+        _ => return None,
+    })
 }
 
 async fn static_file(uri: Uri) -> Response {
@@ -475,12 +820,14 @@ async fn static_file(uri: Uri) -> Response {
         return ApiError::new(404, "no such endpoint").into_response();
     }
     let key = if path.is_empty() { "index.html" } else { path };
-    match assets::ASSETS.iter().find(|(k, _)| *k == key) {
-        Some((k, bytes)) => (
-            [(CONTENT_TYPE, content_type(k)), (CACHE_CONTROL, "no-cache")],
-            *bytes,
-        )
-            .into_response(),
+    let found = assets::ASSETS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .and_then(|(k, bytes)| Some((content_type(k)?, *bytes)));
+    match found {
+        Some((ct, bytes)) => {
+            ([(CONTENT_TYPE, ct), (CACHE_CONTROL, "no-cache")], bytes).into_response()
+        }
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
     }
 }

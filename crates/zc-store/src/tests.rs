@@ -324,7 +324,7 @@ fn migrations_are_idempotent() {
     };
     for _ in 0..2 {
         let mut store = open(&dir);
-        assert_eq!(store.schema_versions().unwrap(), vec![1, 2]);
+        assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3]);
         assert_eq!(store.latest_session().unwrap().unwrap().id, sid);
         store
             .set_status(sid, SessionStatus::Paused, Some("owner"), UnixMillis(7))
@@ -406,9 +406,10 @@ fn a_session_from_another_build_is_stopped_without_touching_its_snapshot() {
 }
 
 /// A database from schema 1 upgrades in place: its sessions read back with an unknown
-/// (empty) machine id, new sessions record theirs.
+/// (empty) machine id and the power-off option off, its events keep their ids and session,
+/// new events (also session-less ones) continue after them.
 #[test]
-fn schema_1_sessions_upgrade_with_an_unknown_machine_id() {
+fn schema_1_databases_upgrade_in_place() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("zencurve.db");
     {
@@ -421,14 +422,50 @@ fn schema_1_sessions_upgrade_with_an_unknown_machine_id() {
         conn.execute_batch(
             "INSERT INTO schema_migrations VALUES (1, 0);
              INSERT INTO sessions (created_at, updated_at, status, config_json, cpu_model, bios_version, kernel, snapshot_json)
-             VALUES (1, 1, 'stopped', '{}', '7700X', '3854', '6.16', '{}');",
+             VALUES (1, 1, 'stopped', '{}', '7700X', '3854', '6.16', '{}');
+             INSERT INTO events (id, session, at, level, core, message) VALUES (41, 1, 1, 'info', 2, 'old line');",
         )
         .unwrap();
     }
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(store.latest_session().unwrap().unwrap().machine_id, "");
+    let old = store.latest_session().unwrap().unwrap();
+    assert_eq!(
+        (old.machine_id.as_str(), old.poweroff_when_done),
+        ("", false)
+    );
+    let id = store
+        .append_event(None, Level::Info, None, "device paired", UnixMillis(5))
+        .unwrap();
+    let events = store.events_page(0, 10).unwrap();
+    assert_eq!(
+        events.iter().map(|e| (e.id, e.session)).collect::<Vec<_>>(),
+        vec![(41, Some(old.id)), (id, None)]
+    );
+    assert!(id > 41);
     let t = tuner();
     let sid = session(&mut store, &t);
     let s = store.latest_session().unwrap().unwrap();
     assert_eq!((s.id, s.machine_id.as_str()), (sid, "uuid-a"));
+}
+
+/// The power-off option is per session, durable, and refused for an unknown session.
+#[test]
+fn poweroff_option_survives_reopening() {
+    let dir = tempfile::tempdir().unwrap();
+    let t = tuner();
+    let sid = {
+        let mut store = open(&dir);
+        let sid = session(&mut store, &t);
+        assert!(!store.latest_session().unwrap().unwrap().poweroff_when_done);
+        store
+            .set_poweroff_when_done(sid, true, UnixMillis(5))
+            .unwrap();
+        sid
+    };
+    let mut store = open(&dir);
+    assert!(store.latest_session().unwrap().unwrap().poweroff_when_done);
+    assert!(matches!(
+        store.set_poweroff_when_done(SessionId(sid.0 + 1), true, UnixMillis(6)),
+        Err(StoreError::UnknownSession(_))
+    ));
 }

@@ -13,8 +13,8 @@ use crate::machine::Rules;
 use crate::order::{self, Cursors};
 use crate::state::{CoreState, Phase};
 use crate::{
-    Command, ConfigError, CoreStatus, Level, Narrative, RecoverOutcome, SessionPhase,
-    SnapshotError, TunerStatus,
+    ActionError, ActionOutcome, Command, ConfigError, CoreAction, CoreStatus, Level, Narrative,
+    RecoverOutcome, SessionPhase, SnapshotError, TunerStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -26,7 +26,7 @@ use zc_core::{
 };
 
 /// Bump on any incompatible change of [`TunerSnapshot`]'s shape.
-pub const SNAPSHOT_VERSION: u32 = 4;
+pub const SNAPSHOT_VERSION: u32 = 5;
 
 /// Consecutive recoveries without a reboot (the daemon died, the box lived) that pause the
 /// session instead of re-running the step once more.
@@ -94,6 +94,9 @@ impl TestCtx {
 pub(crate) struct Outstanding {
     pub(crate) req: TestRequest,
     pub(crate) ctx: TestCtx,
+    /// An owner action changed the plan under this test: the daemon cancels it and its
+    /// result, whatever it is, proves nothing.
+    pub(crate) stale: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -257,6 +260,14 @@ impl TunerSnapshot {
                     return corrupt(format!("{}: offset {v} beyond max_offset", cs.core));
                 }
             }
+            if cs.phase == Phase::Excluded
+                && (cs.current_offset != cs.baseline_offset || cs.best_offset.is_some())
+            {
+                return corrupt(format!("{}: excluded but not held at baseline", cs.core));
+            }
+        }
+        if st.cores.values().all(|cs| cs.phase == Phase::Excluded) {
+            return corrupt("every core is excluded".into());
         }
         let known = |c: &CoreId| st.cores.contains_key(c);
         let ids = st
@@ -702,6 +713,137 @@ impl Tuner {
         self.info(None, "Resumed session");
     }
 
+    /// An owner action on one core of a live session (running, waiting or paused). Every
+    /// action owes a full clean validation pass (I9): validation progress is dropped and
+    /// validation or a hunt in flight is left, so validation restarts from stage 1 once
+    /// every core is done again. `device` names the sender in the one log line.
+    ///
+    /// When the outstanding test involves the core (its search test, or any all-core
+    /// validation/soak/hunt test), `cancel_outstanding` is true: the daemon cancels it; its
+    /// report is still recorded, but discarded, and `next()` plans from the new state.
+    pub fn core_action(
+        &mut self,
+        core: CoreId,
+        action: &CoreAction,
+        device: &str,
+    ) -> Result<ActionOutcome, ActionError> {
+        let Some(cs) = self.st.cores.get(&core) else {
+            return Err(ActionError::UnknownCore(core));
+        };
+        if self.st.completed.is_some() {
+            return Err(ActionError::NotLive("the session is complete".into()));
+        }
+        if self.st.quarantined.is_some() {
+            return Err(ActionError::NotLive(
+                "the session is quarantined; resume it first".into(),
+            ));
+        }
+        let excluded = cs.phase == Phase::Excluded;
+        let baseline = cs.baseline_offset;
+        let mut line = match *action {
+            CoreAction::Exclude => {
+                if excluded {
+                    return Err(ActionError::Conflict(format!("{core} is already excluded")));
+                }
+                let others = self
+                    .st
+                    .cores
+                    .values()
+                    .any(|o| o.core != core && o.phase != Phase::Excluded);
+                if !others {
+                    return Err(ActionError::Conflict(format!(
+                        "{core} is the last core that is not excluded"
+                    )));
+                }
+                self.restart_core(core, Phase::Excluded, baseline);
+                format!(
+                    "{core} excluded by {device}: held at its baseline {baseline}, never the core under test"
+                )
+            }
+            CoreAction::Include => {
+                if !excluded {
+                    return Err(ActionError::Conflict(format!("{core} is not excluded")));
+                }
+                self.restart_core(core, Phase::NotStarted, baseline);
+                format!("{core} included again by {device}: its search starts from the beginning")
+            }
+            CoreAction::Retest { from } => {
+                if excluded {
+                    return Err(ActionError::Conflict(format!(
+                        "{core} is excluded; include it first"
+                    )));
+                }
+                let max = self.st.cfg.max_offset;
+                let (lo, hi) = (max.min(baseline), max.max(baseline));
+                if !(lo..=hi).contains(&from) {
+                    return Err(ActionError::OutOfRange(format!(
+                        "from {from} is outside {lo}..={hi} (between max_offset {max} and {core}'s baseline \
+                         {baseline})"
+                    )));
+                }
+                // The first test runs at `from` itself.
+                self.restart_core(core, Phase::CoarseSearch, from);
+                format!("{core} re-test requested by {device}: its search starts again at {from}")
+            }
+        };
+
+        let cancel = match &mut self.st.outstanding {
+            Some(o) if !o.stale => {
+                let involved = match o.ctx {
+                    TestCtx::Search { core: c } => c == core,
+                    TestCtx::Validation { .. } | TestCtx::Soak | TestCtx::Hunt { .. } => true,
+                    // Every core at stock: the action changes nothing under it.
+                    TestCtx::Preflight { .. } => false,
+                };
+                o.stale = involved;
+                involved
+            }
+            Some(_) | None => false,
+        };
+        if cancel {
+            line.push_str("; the running test is cancelled and re-planned");
+        }
+        let had_validation = self.st.saved.stage > 0
+            || self.st.val.stage > 0
+            || matches!(self.st.flow, Flow::Validating | Flow::Hunting);
+        self.st.saved = SavedCursor {
+            dirty: true,
+            ..SavedCursor::default()
+        };
+        self.st.val.dirty = false;
+        self.st.validated = false;
+        self.st.memory_skipped = None;
+        self.st.provisional_reason = None;
+        if matches!(self.st.flow, Flow::Validating | Flow::Hunting) {
+            self.reenter();
+        }
+        line.push_str(if had_validation {
+            "; validation restarts from stage 1 once every core is done"
+        } else {
+            "; a full validation pass is owed"
+        });
+        self.info(Some(core), line);
+        Ok(ActionOutcome {
+            narrative: self.take_narrative(),
+            cancel_outstanding: cancel,
+        })
+    }
+
+    /// A core starts over in `phase` at `start`; crash and thermal counters and the kernel
+    /// evidence stay, the search budget starts fresh.
+    fn restart_core(&mut self, core: CoreId, phase: Phase, start: CoOffset) {
+        let Some(cs) = self.st.cores.get_mut(&core) else {
+            return;
+        };
+        let mut fresh = CoreState::new(core, cs.baseline_offset);
+        fresh.phase = phase;
+        fresh.current_offset = start;
+        fresh.crash_count = cs.crash_count;
+        fresh.thermal_aborts = cs.thermal_aborts;
+        fresh.evidence = std::mem::take(&mut cs.evidence);
+        *cs = fresh;
+    }
+
     /// Upstream `resume()` tail: in-memory flows restart from the persisted state; an
     /// interrupted hunt is abandoned (validation re-exposes the instability); validation
     /// continues from its persisted cursor once every core is terminal again. A preflight
@@ -793,6 +935,7 @@ impl Tuner {
                     self.st.outstanding = Some(Outstanding {
                         req: req.clone(),
                         ctx,
+                        stale: false,
                     });
                     return Command::Run(req);
                 }
@@ -936,7 +1079,7 @@ impl Tuner {
                 .st
                 .cores
                 .values()
-                .any(|cs| cs.crash_cooldown > 0 && !cs.phase.is_terminal());
+                .any(|cs| cs.crash_cooldown > 0 && !cs.phase.is_done());
             if !cooling {
                 return self.complete_session();
             }
@@ -976,7 +1119,8 @@ impl Tuner {
             | Phase::Settled
             | Phase::Confirmed
             | Phase::FailedConfirm
-            | Phase::Hardened => u64::from(cfg.search_duration_seconds),
+            | Phase::Hardened
+            | Phase::Excluded => u64::from(cfg.search_duration_seconds),
         };
         let (spec, spectrum, secs, cap, extra) = match self.tier_of(&cs) {
             None => (cfg.base_spec(), false, secs, None, String::new()),
@@ -1118,9 +1262,9 @@ impl Tuner {
         let tiers = !self.st.cfg.hardening_tiers.is_empty();
         let all_done = self.st.cores.values().all(|cs| {
             if tiers {
-                cs.phase == Phase::Hardened
+                matches!(cs.phase, Phase::Hardened | Phase::Excluded)
             } else {
-                cs.phase.is_terminal()
+                cs.phase.is_done()
             }
         });
         if !all_done {
@@ -1314,6 +1458,17 @@ impl Tuner {
         self.st.cont = Cont::ValidationNext;
     }
 
+    /// The cores an all-core stage stresses: the validated set plus every excluded core,
+    /// which rides along at its baseline (validation_co).
+    fn all_core_set(&self) -> Vec<CoreId> {
+        self.st
+            .cores
+            .values()
+            .filter(|cs| self.st.val.order.contains(&cs.core) || cs.phase == Phase::Excluded)
+            .map(|cs| cs.core)
+            .collect()
+    }
+
     fn mark_under_stress(&mut self, cores: &[CoreId]) {
         self.st.val.under_stress = cores.to_vec();
         for c in cores {
@@ -1467,7 +1622,7 @@ impl Tuner {
                 self.val_single(1, core, false, validate_secs, false)
             }
             2 => {
-                let cores = self.st.val.order.clone();
+                let cores = self.all_core_set();
                 self.info(
                     None,
                     format!("Validation stage 2: stressing all {n} cores simultaneously"),
@@ -1511,7 +1666,7 @@ impl Tuner {
                     self.save_validation_pos();
                     return Step::Continue;
                 }
-                let cores = self.st.val.order.clone();
+                let cores = self.all_core_set();
                 self.info(
                     None,
                     format!("Validation stage 4: rapid load/idle transitions on {n} cores"),
@@ -1553,7 +1708,7 @@ impl Tuner {
                     self.save_validation_pos();
                     return Step::Continue;
                 }
-                let cores = self.st.val.order.clone();
+                let cores = self.all_core_set();
                 self.info(
                     None,
                     format!(
@@ -1575,7 +1730,7 @@ impl Tuner {
                     self.save_validation_pos();
                     return Step::Continue;
                 }
-                let cores = self.st.val.order.clone();
+                let cores = self.all_core_set();
                 self.info(
                     None,
                     format!(
@@ -1774,7 +1929,14 @@ impl Tuner {
 
     /// `_start_hunt`: each core alone at its tuned value, every other core at stock.
     fn start_hunt(&mut self) {
-        let mut order: Vec<CoreId> = self.st.cores.keys().copied().collect();
+        // An excluded core is held at baseline by the owner: nothing to convict.
+        let mut order: Vec<CoreId> = self
+            .st
+            .cores
+            .values()
+            .filter(|cs| cs.phase != Phase::Excluded)
+            .map(|cs| cs.core)
+            .collect();
         // Stable: equal suspicion keeps ascending core order (upstream sort(reverse=True)).
         order.sort_by_key(|&c| std::cmp::Reverse(self.hunt_suspicion_key(c)));
         let list: Vec<String> = order.iter().map(|c| c.0.to_string()).collect();
@@ -1928,14 +2090,8 @@ impl Tuner {
             return;
         }
         self.with_core(core, |_, cs| cs.evidence.mce_rows += 1);
-        if resident == 0 {
-            self.error(
-                Some(core),
-                format!(
-                    "{core}: hardware error at STOCK settings (CO=0) — not a Curve Optimizer problem. Check \
-                     cooling, memory, or BIOS. ({detail})"
-                ),
-            );
+        if let Some(why) = self.not_blamable(core, resident, detail) {
+            self.error(Some(core), why);
             return;
         }
         let now = self
@@ -2231,7 +2387,7 @@ impl Tuner {
     }
 
     fn on_test_finished(&mut self, out: Outstanding, report: &TestReport) {
-        let Outstanding { req, ctx } = out;
+        let Outstanding { req, ctx, stale } = out;
         for c in &req.stressed {
             if let Some(cs) = self.st.cores.get_mut(c) {
                 cs.in_test = false;
@@ -2241,6 +2397,17 @@ impl Tuner {
             if let Some(cs) = self.st.cores.get_mut(&c) {
                 cs.in_test = false;
             }
+        }
+        if stale {
+            self.info(
+                None,
+                format!(
+                    "Test {} ended after an owner action changed the plan — its result is discarded; the next \
+                     step is planned from the new state",
+                    req.id
+                ),
+            );
+            return;
         }
         let soaking = ctx == TestCtx::Soak;
         let preflight = matches!(ctx, TestCtx::Preflight { .. });
@@ -2789,10 +2956,18 @@ impl Tuner {
         }
         let pending = &evidence.pending;
         let ctx = match self.st.outstanding.take() {
-            Some(o) if o.req == *pending => Some(o.ctx),
+            Some(o) if o.req == *pending && !o.stale => Some(o.ctx),
             other => {
-                let planned =
-                    other.map_or_else(|| "nothing".to_string(), |o| format!("test {}", o.req.id));
+                let planned = other.map_or_else(
+                    || "nothing".to_string(),
+                    |o| {
+                        if o.stale {
+                            format!("test {}, re-planned by an owner action", o.req.id)
+                        } else {
+                            format!("test {}", o.req.id)
+                        }
+                    },
+                );
                 self.warn(
                     None,
                     format!(
@@ -3020,6 +3195,31 @@ impl Tuner {
         self.st.val.under_stress.clear();
     }
 
+    fn is_excluded(&self, core: CoreId) -> bool {
+        self.st
+            .cores
+            .get(&core)
+            .is_some_and(|cs| cs.phase == Phase::Excluded)
+    }
+
+    /// Why hardware-error evidence naming `core` at `resident` blames no offset: the core
+    /// was at stock, or the owner holds it at baseline (excluded). None = blamable.
+    fn not_blamable(&self, core: CoreId, resident: CoOffset, detail: &str) -> Option<String> {
+        if self.is_excluded(core) {
+            Some(format!(
+                "{core}: hardware error while excluded by the owner (held at baseline {resident}) — not penalized. \
+                 ({detail})"
+            ))
+        } else if resident == 0 {
+            Some(format!(
+                "{core}: hardware error at STOCK settings (CO=0) — not a Curve Optimizer problem. Check cooling, \
+                 memory, or BIOS. ({detail})"
+            ))
+        } else {
+            None
+        }
+    }
+
     /// `_attribute_crash_after_reboot`: (penalized cores, pending hunt).
     fn attribute_crash(
         &mut self,
@@ -3040,15 +3240,9 @@ impl Tuner {
                 .first()
                 .map(|e| e.message.chars().take(120).collect::<String>())
                 .unwrap_or_default();
-            if resident == 0 {
+            if let Some(why) = self.not_blamable(core, resident, &format!("'{first}'")) {
                 self.with_core(core, |_, cs| cs.evidence.mce_rows += 1);
-                self.error(
-                    Some(core),
-                    format!(
-                        "{core}: hardware error at STOCK settings (CO=0) — not a Curve Optimizer problem. Check \
-                         cooling, memory, or BIOS. ('{first}')"
-                    ),
-                );
+                self.error(Some(core), why);
                 continue;
             }
             let now = self
@@ -3131,6 +3325,9 @@ impl Tuner {
     fn penalize_cores(&mut self, targets: &[CoreId], reason: &str) -> Vec<CoreId> {
         let mut out = Vec::new();
         for &core in targets {
+            if self.is_excluded(core) {
+                continue;
+            }
             let Some((was, now)) = self.with_core(core, |rules, cs| {
                 let was = cs.current_offset;
                 rules.apply_crash_penalty(cs, None, true);
@@ -3156,7 +3353,11 @@ impl Tuner {
     ) -> Vec<CoreId> {
         let mut out = Vec::new();
         for (&core, &value) in resident_co {
-            if value == 0 || already.contains(&core) || !self.st.cores.contains_key(&core) {
+            if value == 0
+                || already.contains(&core)
+                || !self.st.cores.contains_key(&core)
+                || self.is_excluded(core)
+            {
                 continue;
             }
             let survived = self.st.co_survived.get(&core).copied().unwrap_or(0);
@@ -3266,7 +3467,6 @@ impl Tuner {
                 Flow::Running | Flow::Idle => (SessionPhase::Searching, None),
             }
         };
-        let provisional = !st.validated;
         let cores = st
             .cores
             .values()
@@ -3276,7 +3476,8 @@ impl Tuner {
                 current: cs.current_offset,
                 best: cs.best_offset,
                 baseline: cs.baseline_offset,
-                provisional,
+                // An excluded core has no value to be provisional about.
+                provisional: !st.validated && cs.phase != Phase::Excluded,
                 in_test: cs.in_test,
                 crash_count: cs.crash_count,
                 thermal_aborts: cs.thermal_aborts,

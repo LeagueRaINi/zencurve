@@ -24,10 +24,14 @@ pub enum Phase {
     HardeningT1,
     HardeningT2,
     Hardened,
+    /// Taken out of the session by the owner: held at baseline, never the core under test,
+    /// stressed at baseline in all-core stages. Not part of upstream.
+    Excluded,
 }
 
 impl Phase {
-    pub const ALL: [Phase; 12] = [
+    /// The search state machine's phases: all but the owner's `Excluded`.
+    pub const SEARCH: [Phase; 12] = [
         Phase::NotStarted,
         Phase::CoarseSearch,
         Phase::FineSearch,
@@ -45,6 +49,11 @@ impl Phase {
     /// CONFIRMED / HARDENED: the search is done with this core.
     pub fn is_terminal(self) -> bool {
         matches!(self, Phase::Confirmed | Phase::Hardened)
+    }
+
+    /// Nothing more to search on this core: terminal, or excluded by the owner.
+    pub fn is_done(self) -> bool {
+        self.is_terminal() || self == Phase::Excluded
     }
 
     pub fn is_hardening(self) -> bool {
@@ -66,6 +75,7 @@ impl Phase {
             Phase::HardeningT1 => "hardening_t1",
             Phase::HardeningT2 => "hardening_t2",
             Phase::Hardened => "hardened",
+            Phase::Excluded => "excluded",
         }
     }
 }

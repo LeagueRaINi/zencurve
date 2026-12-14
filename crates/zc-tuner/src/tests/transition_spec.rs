@@ -86,7 +86,7 @@ fn crash_relation(phase: Phase) -> Phase {
         | P::HardeningT1
         | P::HardeningT2
         | P::Hardened => P::BackoffPreconfirm,
-        P::NotStarted | P::Settled | P::FailedConfirm | P::BackoffConfirming => phase,
+        P::NotStarted | P::Settled | P::FailedConfirm | P::BackoffConfirming | P::Excluded => phase,
     }
 }
 
@@ -122,7 +122,7 @@ struct Scenario {
 
 fn scenarios() -> Vec<Scenario> {
     let mut out = Vec::new();
-    for phase in Phase::ALL {
+    for phase in Phase::SEARCH {
         for passed in [true, false] {
             for baseline in BASELINES {
                 for current in CURRENTS {
@@ -249,7 +249,7 @@ fn every_crash_penalty_transition_is_declared() {
         check(&rules, &cs, &label);
         covered.insert(s.phase);
     }
-    assert_eq!(covered.len(), Phase::ALL.len());
+    assert_eq!(covered.len(), Phase::SEARCH.len());
 }
 
 /// Exact outcomes of the guard and arithmetic paths the sweep only bounds: contradictory

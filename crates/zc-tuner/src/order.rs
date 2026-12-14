@@ -16,9 +16,9 @@ pub struct Cursors {
     pub ccd_last_tested: BTreeMap<u8, CoreId>,
 }
 
-/// Available = not terminal and not cooling down.
+/// Available = not done (terminal or excluded) and not cooling down.
 pub fn is_available(cs: &CoreState) -> bool {
-    cs.crash_cooldown == 0 && !cs.phase.is_terminal()
+    cs.crash_cooldown == 0 && !cs.phase.is_done()
 }
 
 /// Picking a core decrements every OTHER core's cooldown by one.
@@ -84,7 +84,7 @@ pub fn phase_score(phase: Phase) -> u32 {
         Phase::CoarseSearch => 2,
         Phase::Settled => 3,
         Phase::NotStarted => 4,
-        Phase::Confirmed | Phase::Hardened => 5,
+        Phase::Confirmed | Phase::Hardened | Phase::Excluded => 5,
     }
 }
 

@@ -42,7 +42,8 @@ Response 200 `{ "device_id": <16 hex>, "server_nonce": <32 hex>, "confirm": <64 
 - `confirm` = `HMAC-SHA256(K, "zc-pair-confirm-v1\n" ‖ device_id)`. The client verifies
   it, stores `device_id` and `K`, and removes the fragment from the address bar.
 
-Errors: 403 `{"error":"pairing code not valid","code":"bad_pairing"}` for an unknown,
+Errors: 400 for a malformed `name` or `client_nonce`; 403
+`{"error":"pairing code not valid","code":"bad_pairing"}` for an unknown,
 used or expired code and for a wrong `mac` (same answer); 409 `device_limit` (16 devices);
 429 `rate_limited` with `Retry-After` (10 attempts per minute, all clients together).
 
@@ -96,7 +97,8 @@ Test vector (code `K7QF-2M5X-PD4T-HW3A`):
   The paired browser draws a fresh code with `crypto.getRandomValues`, sends
   `wrapped` = code bytes XOR the first 16 bytes of
   `HMAC-SHA256(K, "zc-wrap-v1\n" ‖ counter)` (`counter` = this request's), and shows the
-  code as QR and text to the new device. 400 if the unwrapped bytes are not a code.
+  code as QR and text to the new device. 400 if the unwrapped bytes are not a code; 409
+  `"code":"too_many_codes"` with 4 codes pending.
 
 ### Errors
 
@@ -104,6 +106,12 @@ Test vector (code `K7QF-2M5X-PD4T-HW3A`):
 here) with 400 (bad input), 401, 403, 404, 409 (state does not allow it), 412
 (precondition: tools missing, unsupported hardware), 413 (body over 64 KiB), 429, 500,
 503.
+
+### Connection limits
+
+At most 16 connections per client address (more are closed at accept), 96 in total; 32
+event streams in total and 8 per address. A refused stream gets 503 with `Retry-After: 5`.
+Requests that send no header within 10 s are dropped.
 
 ### Response headers
 
@@ -174,7 +182,7 @@ fine) and loads nothing from other origins.
     { "name": "y-cruncher", "version": "0.8.7.9547", "state": "downloading", "progress": 0.42, "error": null },
     { "name": "stressapptest", "version": "system", "state": "verified", "progress": null, "error": null }
   ],
-  "supervisor": { "present": false, "armed": false, "last": null },
+  "supervisor": { "present": false, "armed": false, "lost": false, "last": null },
   "watchdog": { "device": "sp5100-tco", "timeout_s": 20 }
 }
 ```
@@ -215,6 +223,8 @@ fine) and loads nothing from other origins.
 - `telemetry` fields may be null (sensor missing).
 - `tools[].state`: `missing` | `downloading` (`progress` 0..1) | `verified` | `failed`
   (`error`).
+- `supervisor.armed`: the daemon is heartbeating, or the device may still be armed (a
+  disarm is owed). `supervisor.lost`: a device was present and its port vanished.
 - `supervisor.last`: `{ "at": ms|null, "cause": "...", "outcome": "..." }` or null.
 
 ## GET /api/stream (Server-Sent Events)
@@ -326,7 +336,8 @@ between the session's `max_offset` and the core's `baseline`.
   at `baseline`. 409 if it is the last core that is not excluded.
 - `include`: an excluded core returns as `not_started`. 409 if it is not excluded.
 - `retest`: the core's search starts again at `from`; `best` is cleared, crash and thermal
-  counters stay. 409 if it is excluded.
+  counters stay, `tested_s` starts again at 0 (a fresh search time budget). 409 if it is
+  excluded.
 - If the core is part of the running test, that test is cancelled and re-planned, as on
   pause and resume. Every action makes the results provisional again (I9): a full clean
   validation pass is owed.
@@ -355,8 +366,10 @@ Body `{ "action": "reboot" | "poweroff" }` → 202 `{}`, then, in this order:
    the log says why (an armed supervisor would power the PC back on).
 4. `systemctl --no-block reboot|poweroff`.
 
-409 while `daemon.state` is `starting` or while a power action is already under way. With
-`--simulate` steps 1-3 run and step 4 only writes the log line `simulated <action>`.
+409 while `daemon.state` is `starting` or while a power action is already under way;
+`start` and `resume` answer 409 during a power action too. 412 with the reason when the
+daemon runs without its store (`error` state after a store failure). With `--simulate`
+steps 1-3 run and step 4 only writes the log line `simulated <action>`.
 
 ## Static files
 

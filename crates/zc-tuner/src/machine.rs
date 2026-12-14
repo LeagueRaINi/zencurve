@@ -350,7 +350,11 @@ impl<'a> Rules<'a> {
                     self.backoff_step(cs, best);
                 }
             }
-            Phase::Confirmed | Phase::Hardened | Phase::HardeningT1 | Phase::HardeningT2 => {}
+            Phase::Confirmed
+            | Phase::Hardened
+            | Phase::HardeningT1
+            | Phase::HardeningT2
+            | Phase::Excluded => {}
         }
         start_failure
     }
@@ -444,7 +448,8 @@ impl<'a> Rules<'a> {
             Phase::NotStarted
             | Phase::Settled
             | Phase::FailedConfirm
-            | Phase::BackoffConfirming => {}
+            | Phase::BackoffConfirming
+            | Phase::Excluded => {}
         }
     }
 

@@ -6,6 +6,7 @@
     clippy::type_complexity
 )]
 
+mod actions;
 mod attribution;
 mod features;
 mod flow;
