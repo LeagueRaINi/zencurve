@@ -111,7 +111,7 @@ DEFAULT_CONFIG = {
 }
 ENUMS = {
     "test_order": ["sequential", "round_robin", "weakest_first", "ccd_alternating", "ccd_round_robin"],
-    "backend": ["mprime", "y_cruncher", "stressapptest"],
+    "backend": ["mprime", "y_cruncher", "stressapptest", "zencurve"],
     "stress_mode": ["sse", "avx", "avx2", "avx512"],
     "fft_preset": ["smallest", "small", "large", "huge", "all", "moderate", "heavy", "heavy_short"],
     "profile": ["sustained", "spectrum", "curve"],
