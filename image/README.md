@@ -2,7 +2,8 @@
 
 A raw GPT disk image that boots straight into the zencurve tuner: Debian trixie with the
 trixie-backports kernel, a read-only root, and a data partition created on the stick at
-first boot. Design and invariants: [DESIGN.md §6](../DESIGN.md#6-image-mkosi).
+first boot. It runs from a USB stick, a USB SSD enclosure or an internal NVMe/SATA SSD.
+Design and invariants: [DESIGN.md §6](../DESIGN.md#6-image-mkosi).
 
 ## Building
 
@@ -21,9 +22,12 @@ wsl.exe -d co-builder -u root -e bash /mnt/c/Users/RaINi/zencurve/image/build.sh
 3. copies this directory to `/root/zc-image-build/src` (mkosi needs a Linux filesystem) with the
    binary staged at `mkosi.extra/usr/bin/zencurved`, and runs mkosi there;
 4. fails if the kernel is older than 6.15, lacks `CONFIG_DEBUG_FS`/`CONFIG_DEBUG_FS_ALLOW_ALL`/
-   `CONFIG_AMD_NODE`, or does not know `amd_smn_debugfs_enable`;
-5. writes `out/zencurve-<version>.img`, its `.sha256`, and the package manifest
-   `out/zencurve-<version>.manifest.json`.
+   `CONFIG_AMD_NODE`, or does not know `amd_smn_debugfs_enable`, or if the initrd lacks the
+   USB, NVMe or SATA drivers;
+5. pads the image to a whole MiB with the backup GPT at its end, and fails unless
+   `sgdisk -v` finds no problems and the ESP is FAT32 with 512-byte sectors;
+6. writes `out/zencurve-<version>.img`, `out/zencurve-<version>.img.xz`, a `.sha256` for each,
+   and the package manifest `out/zencurve-<version>.manifest.json`.
 
 Package downloads are cached in `/root/zc-image-build/cache`; a rebuild takes about a minute.
 
@@ -33,28 +37,75 @@ Package downloads are cached in `/root/zc-image-build/cache`; a rebuild takes ab
 wsl.exe -d co-builder -u root -e bash /mnt/c/Users/RaINi/zencurve/image/boot-test.sh
 ```
 
-Boots the image twice in QEMU + OVMF (Secure Boot off, software emulation, no KVM needed)
-from a virtual USB stick (4 GiB, then 5 GiB to exercise growing), inspects the running
-system through a debug shell on a second serial port, and prints PASS/FAIL per check
-(about 4 minutes). Besides boot, partitions, journal, watchdog and network, it runs the
-daemon's cgroup layout inside the real `zencurved.service` (cpuset-confined stressapptest
-payload) and, afterwards, the pinned mprime build in a chroot of the image's root. The serial
-console and the debug shell are enabled only through QEMU's SMBIOS
+Boots the image in QEMU + OVMF (Secure Boot off, software emulation, no KVM needed),
+inspects the running system through a debug shell on a second serial port, and prints
+PASS/FAIL per check (about 20 minutes). Scenarios:
+
+- a 4 GiB USB stick, booted twice (then grown to 5 GiB): boot, partitions, journal,
+  watchdog, network, the daemon (API, restart, stop, watchdog), its cgroup layout with a
+  cpuset-confined stressapptest payload, the `acpi_enforce_resources=lax` add-on round trip;
+  then the pinned mprime build in a chroot of the image's root; then a third boot with the
+  data partition wiped (the on-screen message);
+- an 8 GiB stick that carried another GPT (backup header at its end) and old FAT32/ext4
+  file systems, with the image written over its start as imaging tools do;
+- a stick of the minimum size, and one with no room for the data partition;
+- an internal NVMe disk instead of USB (booted twice, add-on round trip on its ESP);
+- the USB stick plus a second SATA disk with an ESP, an NTFS partition and a partition even
+  named `zencurve-data`: hashed before and after two boots.
+
+The serial console and the debug shell are enabled only through QEMU's SMBIOS
 (`io.systemd.stub.kernel-cmdline-extra`); the image is not modified. Serial logs, probe
-output and the mprime check land in `out/boot-test/`.
+output, partition table dumps (`gpt-*.txt`) and the mprime check land in `out/boot-test/`.
 
 ## Flashing
 
-Any stick of 2 GB or more; everything on it is erased.
+Any stick (or SSD) of **1 GB or more**: the image needs 722 MiB (466 MiB image + 256 MiB
+minimum data partition). Everything on the target disk is erased, whatever partition table
+it had before. Two files are published with a `.sha256` each: `zencurve-<version>.img`
+(raw) and `zencurve-<version>.img.xz` (same image, xz-compressed, about half the download).
 
-- **Rufus**: select the `.img`; Rufus writes it as a raw disk image (DD mode).
-- **balenaEtcher**: select the `.img` and the stick.
-- **Linux**: `dd if=zencurve-<version>.img of=/dev/sdX bs=4M conv=fsync status=progress`
-  (the whole disk, not a partition).
+| Tool | File | What to pick |
+|---|---|---|
+| Rufus (Windows) | `.img` or `.img.xz` | Boot selection: *Disk or ISO image*, SELECT the file. Rufus recognises a disk image and writes it raw (DD mode) by itself; partition scheme and file system are greyed out. START. |
+| balenaEtcher | `.img` or `.img.xz` | *Flash from file*, the stick, *Flash*. It verifies the write. |
+| Raspberry Pi Imager | `.img` or `.img.xz` | Device: *No filtering*; OS: *Use custom*, the file; Storage: the stick; answer *No* to OS customisation. |
+| Win32 Disk Imager | `.img` only | Image File: the `.img`; Device: the stick's drive letter; *Write*. It can only pick a stick that has a drive letter, so it cannot re-flash a stick that already carries zencurve: use another tool for that. |
+| USBImager | `.img` or `.img.xz` | The file, the stick, *Write* (tick *Verify*). |
+| GNOME Disks | `.img` or `.img.xz` | Select the stick (the drive, not a partition), ⋮ menu, *Restore Disk Image…*, the file, *Start Restoring*. |
+| `dd` | `.img` (`.img.xz` through `xzcat`) | `xzcat zencurve-<version>.img.xz \| sudo dd of=/dev/sdX bs=4M conv=fsync status=progress` to the whole disk (`/dev/sdX`, `/dev/nvme0n1`), not a partition. |
+
+Does not work:
+
+- **Ventoy, YUMI and other multi-boot loaders**: they boot an image from a file on their own
+  partition. zencurve needs the disk's own partition table: it finds its root by partition
+  UUID and creates its data partition on the disk it booted from.
+- **ISO-only tools and modes** (Windows Media Creation Tool, UNetbootin, "ISO mode"): the
+  file is a disk image, not an ISO. Copying the `.img` file onto a formatted stick does not
+  make it bootable either.
+- **Legacy/CSM boot**: the image has no BIOS boot code; it boots only through UEFI.
+
+After writing, Windows should show no new drive letter and no format prompt: it exposes
+only basic data partitions, and the image has none (ESP, Linux root, Linux data). If a
+"You need to format the disk" prompt appears anyway, click **Cancel**: formatting destroys
+the stick.
 
 The first boot adds the data partition in the free space behind the image, filling the
-stick. If a used stick is cloned onto a bigger one, the next boot grows the partition and
-its filesystem to the new size.
+disk, and moves the backup GPT to the disk's end. If a used stick is cloned onto a bigger
+one, the next boot grows the partition and its filesystem to the new size.
+
+### Internal or USB-attached SSD
+
+The image runs the same from an internal NVMe or SATA SSD or a USB SSD enclosure (the initrd
+carries the USB, NVMe and SATA drivers). Write it to the **whole** SSD (everything on it is
+erased): from Windows with the SSD in a USB enclosure, or from a Linux live system with
+`dd` or GNOME Disks. Never write it to the disk Windows is on.
+
+Other disks in the PC are left alone: zencurve finds its root by partition UUID and its
+data partition only on the disk it booted from (`/dev/zencurve-data`, udev rule
+`70-zencurve-data.rules`); partition auto-discovery (`systemd-gpt-auto-generator`) is off;
+`systemd-repart` and `kernel-option` act only on the boot disk; nothing else mounts,
+checks or writes a disk. The boot test hashes a second disk (ESP, NTFS, and a partition
+named `zencurve-data`) before and after two boots.
 
 ## BIOS requirements
 
@@ -63,9 +114,12 @@ its filesystem to the new size.
   entry needs to be created.
 - **Secure Boot off.** The kernel image is unsigned and nothing is enrolled. On ASUS boards:
   Boot → Secure Boot → OS Type = *Other OS*.
-- **Boot from USB**: the one-time boot menu (F8 on ASUS) or the USB stick first in the boot
-  order. With the stick first, the PC comes back into zencurve after every crash or watchdog
-  reset, which the unattended tuner relies on.
+- **Boot from the zencurve disk**: the one-time boot menu (F8 on ASUS) or that disk first in
+  the boot order. Pick its **UEFI** entry: for a stick or USB enclosure "UEFI: <device
+  name>", for an internal SSD the UEFI entry with that SSD's model name (e.g. "UEFI OS
+  (CT1000P1SSD8)"), never "Windows Boot Manager" and never an entry without "UEFI" (that is
+  legacy boot). With the zencurve disk first in the boot order, the PC comes back into
+  zencurve after every crash or watchdog reset, which the unattended tuner relies on.
 
 ## Partitions
 

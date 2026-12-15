@@ -3,13 +3,18 @@
 # TCG, no KVM needed). Run as root in the WSL builder after build.sh:
 #   wsl.exe -d co-builder -u root -e bash /mnt/c/Users/RaINi/zencurve/image/boot-test.sh [image]
 #
-# The image is copied to a 4 GiB disk (a stick bigger than the image) attached as USB mass
-# storage, booted twice, and inspected from inside on each boot. Test-only additions come
-# in through SMBIOS (io.systemd.stub.kernel-cmdline-extra, honoured by systemd-stub with
-# Secure Boot off): the serial console on ttyS0 and a debug shell on ttyS1, which the
-# probe below drives. The image itself is unchanged.
-# Afterwards the pinned mprime build runs in a chroot of the image's root partition.
-# Evidence (serial logs, probe output, mprime) goes to image/out/boot-test/.
+# Scenarios (ZC_SCENARIOS="main stale min nvme second" selects; default all):
+#   main    a 4 GiB USB stick booted twice (grown to 5 GiB in between), the full probe;
+#           then mprime in a chroot of the image's root; then a boot with the data
+#           partition wiped
+#   stale   an 8 GiB stick with an old GPT and file systems, the image written over it
+#   min     the minimum stick size, and a stick with no room for the data partition
+#   nvme    the image on an NVMe disk, booted twice
+#   second  the stick plus a second SATA disk that must stay byte-identical
+# Test-only additions come in through SMBIOS (io.systemd.stub.kernel-cmdline-extra,
+# honoured by systemd-stub with Secure Boot off): the serial console on ttyS0 and a debug
+# shell on ttyS1, which the probes drive. The image itself is unchanged.
+# Evidence (serial logs, probe output, partition tables, mprime) goes to image/out/boot-test/.
 set -euo pipefail
 
 image_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -206,7 +211,9 @@ fi
 echo "zencurved: $(systemctl is-active zencurved)"
 lsblk -n -o NAME,SIZE,PARTLABEL,FSTYPE,SERIAL,MOUNTPOINTS
 df -B1M --output=target,size /var/lib/zencurve | tail -n 1
-echo "## repart"; journalctl -b -u systemd-repart -o cat --no-pager | grep -v '^ *[│└▒░]' | tail -n 12
+echo "## repart"
+journalctl -b -u systemd-repart -o cat --no-pager |
+    grep -E 'wiped|Adding new partition|Growing|Writing new partition table|formatted as|Finished'
 others=""
 for src in $(findmnt -rn -o SOURCE | grep '^/dev/' | sed 's/\[.*//' | sort -u); do
     d=$(lsblk -n -o PKNAME "$src" 2>/dev/null || true)
@@ -274,7 +281,19 @@ while b"ZC-PROBE-42-END" not in buf:
         sys.exit("debug shell closed")
     buf += chunk
 open(out, "wb").write(ansi.sub(b"", buf).replace(b"\r", b""))
-s.sendall(b"systemctl poweroff\n")
+# Keep the connection until QEMU closes it at power-off; ask again if nothing happens
+# (input sent just before the client disconnects can get lost).
+s.settimeout(60)
+for _ in range(4):
+    try:
+        s.sendall(b"systemctl poweroff\n")
+        while s.recv(65536):
+            pass
+        break  # closed: the VM is gone
+    except socket.timeout:
+        continue
+    except (ConnectionResetError, BrokenPipeError):
+        break
 EOF
 }
 
@@ -348,6 +367,11 @@ EOF
     losetup -d "$dev"
 }
 
+# ZC_SCENARIOS selects scenarios (default: all); checks of skipped ones print SKIP.
+scenarios=" ${ZC_SCENARIOS:-main stale min nvme second} "
+want() { [[ $scenarios == *" $1 "* ]]; }
+
+if want main; then
 boot 1
 # The same stick contents on a bigger stick: repart must grow the data partition and
 # x-systemd.growfs the ext4 inside it.
@@ -360,6 +384,10 @@ dev=$(losetup --find --show --partscan "$work/disk.img")
 blkdiscard -f "${dev}p3"
 losetup -d "$dev"
 boot 3 "$work/probe-missing.sh"
+for n in 1 2; do
+    sed -n '/^## zencurved-probe$/,/^probe exit/p' "$evidence/probe-$n.txt" >"$evidence/zencurved-probe-$n.txt"
+done
+fi
 
 # What firmware sees before the first boot: the primary GPT header and entries are valid,
 # and so is the backup header its AlternateLBA points to (UEFI 2.x §5.3.2: firmware reads
@@ -406,6 +434,7 @@ gpt_audit image "$img"
 # FAT32 partition where the image goes and an old ext4 file system exactly where the data
 # partition will be created. Written the way imaging tools write (the image over the start,
 # the rest untouched).
+if want stale; then
 log "scenario: an 8 GiB stick with an old GPT and file systems"
 stale=$work/stale.img
 rm -f "$stale"
@@ -425,9 +454,11 @@ dd if="$img" of="$stale" bs=4M conv=notrunc,fsync status=none
 gpt_audit stale-before "$stale"
 boot stale "$work/probe-light.sh" 5 $(usb_stick "$stale")
 gpt_audit stale-after "$stale"
+fi
 
 # The smallest stick the layout runs on: the image plus the data partition's minimum
 # (256 MiB). And one with no room for the data partition at all.
+if want min; then
 log "scenario: minimum size ($((img_bytes / 1048576 + 256)) MiB) and too small ($((img_bytes / 1048576)) MiB)"
 cp "$img" "$work/min.img"
 truncate -s $((img_bytes + 256 * 1048576)) "$work/min.img"
@@ -435,18 +466,22 @@ boot min "$work/probe-light.sh" 5 $(usb_stick "$work/min.img")
 gpt_audit min-after "$work/min.img"
 cp "$img" "$work/small.img"
 boot small "$work/probe-missing.sh" 5 $(usb_stick "$work/small.img")
+fi
 
 # An internal NVMe SSD instead of a stick: root found through the initrd's nvme driver,
 # data partition created and grown, kernel-option writes this disk's ESP, reboot.
+if want nvme; then
 log "scenario: NVMe"
 cp "$img" "$work/nvme.img"
 truncate -s 4G "$work/nvme.img"
 nvme=(-drive "if=none,id=nvm,format=raw,file=$work/nvme.img" -device nvme,serial=ZCNVME,drive=nvm,bootindex=1)
 boot nvme1 "$work/probe-nvme.sh" 5 "${nvme[@]}"
 boot nvme2 "$work/probe-nvme.sh" 5 "${nvme[@]}"
+fi
 
 # A second disk in the PC (SATA): GPT with an ESP, an NTFS partition and a partition that
 # is even named zencurve-data. Two boots must leave it byte-identical, nothing mounted.
+if want second; then
 log "scenario: a second disk in the PC"
 other=$work/other.img
 rm -f "$other"
@@ -477,22 +512,23 @@ after=$(sha256sum <"$other" | cut -d' ' -f1)
     echo "after:  $after"
     if [[ $before == "$after" ]]; then echo "identical: yes"; else echo "identical: no"; fi
 } >"$evidence/other-disk.txt"
-
-for n in 1 2; do
-    sed -n '/^## zencurved-probe$/,/^probe exit/p' "$evidence/probe-$n.txt" >"$evidence/zencurved-probe-$n.txt"
-done
+fi
 
 fails=0
 check() { # description, file, extended regex
-    if grep -Eq -- "$3" "$evidence/$2"; then
+    if [[ ! -f $evidence/$2 ]]; then
+        printf 'SKIP  %s\n' "$1"
+    elif grep -Eq -- "$3" "$evidence/$2"; then
         printf 'PASS  %-52s %s\n' "$1" "$(grep -Em1 -- "$3" "$evidence/$2" | tr -s ' ' | cut -c1-110)"
     else
         printf 'FAIL  %s\n' "$1"; fails=$((fails + 1))
     fi
 }
-check_py() { # description, python program (argv[1] = evidence dir): prints evidence, exit 0 = pass
+check_py() { # description, evidence file it reads, python program (argv[1] = evidence dir)
     local out
-    if out=$(python3 -c "$2" "$evidence" 2>&1); then
+    if [[ ! -f $evidence/$2 ]]; then
+        printf 'SKIP  %s\n' "$1"
+    elif out=$(python3 -c "$3" "$evidence" 2>&1); then
         printf 'PASS  %-52s %s\n' "$1" "$(cut -c1-110 <<<"$out")"
     else
         printf 'FAIL  %s: %s\n' "$1" "$(cut -c1-200 <<<"$out")"; fails=$((fails + 1))
@@ -529,14 +565,14 @@ check "reboot watchdog 2min"                              probe-1.txt '^RebootWa
 check "DHCP lease on the wired NIC"                       probe-1.txt 'DHCPv4 address 10\.0\.2\.15'
 check "avahi publishes zencurve.local"                    probe-1.txt 'Host name is zencurve\.local'
 check "zencurved active, no restarts before the kill"     probe-1.txt '^zencurved active, NRestarts=0 before the kill'
-check_py "boot 1: /api/status JSON, state error + reason" "$(status_error probe-1.txt boot)"
-check_py "boot 2: /api/status JSON, state error + reason" "$(status_error probe-2.txt boot)"
+check_py "boot 1: /api/status JSON, state error + reason" probe-1.txt "$(status_error probe-1.txt boot)"
+check_py "boot 2: /api/status JSON, state error + reason" probe-2.txt "$(status_error probe-2.txt boot)"
 check "GET / serves the UI"                               probe-1.txt '^ui: [1-9][0-9]* lines mention zencurve'
 check "/app.js is text/javascript"                        probe-1.txt '^app\.js: [Cc]ontent-[Tt]ype: text/javascript'
 for m in nct6775 nct6775-core it87 nct6683 asus-ec-sensors; do
     check "module $m in /lib/modules"                     probe-1.txt "^module file $m: (/usr)?/lib/modules/[^ ]+/kernel/drivers/hwmon/$m\.ko"
 done
-check_py "/api/fans: available false with a reason" '
+check_py "/api/fans: available false with a reason" probe-1.txt '
 import json, sys
 for line in open(sys.argv[1] + "/probe-1.txt"):
     if line.startswith("api-fans: "):
@@ -551,7 +587,7 @@ check "zencurved probe exits 0 (boot 2)"                  probe-2.txt '^probe ex
 check "probe: this boot's journal readable"               probe-2.txt '^journal \(this boot\): readable'
 check "probe: previous boot's journal readable"           probe-2.txt '^journal \(previous boot [0-9a-f-]+\): readable'
 check "zc-hw journal query returns boot 1's records"     probe-2.txt '^zc-hw query for previous boot [0-9a-f]{32}: [1-9][0-9]* kernel records'
-check_py "probe: previous boot is boot 1" '
+check_py "probe: previous boot is boot 1" probe-2.txt '
 import re, sys
 d = sys.argv[1]
 b1 = re.search(r"^boot id: ([0-9a-f-]+)", open(d + "/probe-1.txt").read(), re.M).group(1)
@@ -571,12 +607,12 @@ check "running daemon: open files limit 65536"            probe-1.txt '^daemon l
 check "watchdog: same pid, active 80 s after start"       probe-1.txt '^after 80 s: pid ([0-9]+) -> \1, active, watchdog timeouts: 0$'
 check "SIGKILL: active again within 20 s, NRestarts +1"   probe-1.txt '^after SIGKILL: active after ([0-9]|1[0-9]|20)s, NRestarts delta 1$'
 check "restarted daemon back in .../ctl"                  probe-1.txt '^restarted cgroup /zencurve\.slice/zencurved\.service/ctl$'
-check_py "restarted daemon answers /api/status"            "$(status_error probe-1.txt restart)"
+check_py "restarted daemon answers /api/status"            probe-1.txt "$(status_error probe-1.txt restart)"
 check "clean stop within 10 s, Result=success"            probe-1.txt '^stop took [0-9]{1,4} ms: .*Result=success'
 check "clean stop: exit status 0"                         probe-1.txt '^stop took [0-9]{1,4} ms: .*ExecMainStatus=0'
 check "clean stop: no SIGKILL"                            probe-1.txt '^SIGKILL lines since stop: 0$'
 check "started again after the stop"                      probe-1.txt '^started again: active$'
-check_py "started daemon answers /api/status"              "$(status_error probe-1.txt start)"
+check_py "started daemon answers /api/status"              probe-1.txt "$(status_error probe-1.txt start)"
 check "one binary: zencurved, no separate helper"         probe-1.txt '^zencurve binaries: zencurved $'
 check "boot 3: wiped data partition is not mounted"       probe-3.txt '^mountpoint: not mounted$'
 check "boot 3: zencurved does not start"                  probe-3.txt '^zencurved: inactive$'
