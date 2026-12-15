@@ -30,9 +30,12 @@ chars of `SHA-256("zc-pair-id-v1\n" ‖ S)`.
 - **Add-device codes:** registered by a paired device (`POST /api/devices/pairing`), valid
   5 minutes, at most 4 pending. Revoking a device drops the codes it registered.
 - Every code is single use.
-- **Device keys** expire after 30 days without an accepted request.
+- **Device keys** expire after 30 days without an accepted request. `last_seen_at` never
+  moves backwards, and while the machine's clock reads earlier than a device's
+  `last_seen_at` (dead clock battery) nothing expires.
 - **Recovery at the machine:** tty1 lists the paired devices (name, last seen);
-  `zencurved forget-devices` in the tty2 root shell removes them all.
+  `zencurved forget-devices` in the tty2 root shell removes them all, at once, also from
+  the running daemon.
 
 ### POST /api/pair (open)
 
@@ -51,10 +54,9 @@ Response 200 `{ "device_id": <16 hex>, "server_nonce": <32 hex>, "confirm": <64 
 
 Errors: 400 for a malformed `name` or `client_nonce`; 403
 `{"error":"pairing code not valid","code":"bad_pairing"}` for an unknown,
-used or expired code and for a wrong `mac` (same answer); 409 `device_limit` (16 devices);
-429 `rate_limited` with `Retry-After` after 10 failed attempts in a minute from the same
-client address. Only failures count and only for that address: a request with a correct
-`mac` is never refused by the limit.
+used or expired code and for a wrong `mac` (same answer); 409 `device_limit` (16 devices,
+counted after expired ones were removed). There is no attempt limit: at 100 bits it would
+protect nothing, and it could be turned against the owner.
 
 ### Signed requests
 
@@ -84,8 +86,9 @@ The server, in this order:
    constant time: mismatch 401 `"code":"bad_signature"`;
 5. stores the counter durably (`devices.json` replaced atomically and fsynced) and only
    then acts. A failed check never moves the counter. If the counter cannot be stored,
-   the request fails with 500, except `pause` and `stop`, which proceed with the counter
-   held in memory (a full or dying stick must not block stopping).
+   the request fails with 500, except `pause` and `stop`, which act first with the counter
+   held in memory and store it afterwards (a full, dying or hanging stick must not block
+   stopping).
 
 Steps 1 to 3 happen before a body is read. A malformed or missing header is 401
 `"code":"unpaired"`.
@@ -140,16 +143,17 @@ list and on tty1.
 ### Errors
 
 `{"error": "<human readable>", "code": "<machine readable>"}` (`code` only where named
-here) with 400 (bad input), 401, 403, 404, 409 (state does not allow it), 412
-(precondition: tools missing, unsupported hardware), 413 (body over 64 KiB), 429, 500,
-503.
+here) with 400 (bad input), 401, 403, 404, 408 (body not complete in 10 s), 409 (state
+does not allow it), 412 (precondition: tools missing, unsupported hardware), 413 (body
+over 64 KiB), 415 (`/api/pair` without a JSON content type), 421 (`Host` not accepted),
+500, 503.
 
 ### Connection limits
 
 At most 16 connections per client address (more are closed at accept), 96 in total; 32
 event streams in total and 8 per address. A refused stream gets 503 with `Retry-After: 5`.
 Requests that send no header within 10 s are dropped; a body that is not complete within
-10 s gets 408.
+10 s gets 408; a connection whose client reads nothing of a response for 30 s is closed.
 
 ### Response headers
 
@@ -179,7 +183,9 @@ fine) and loads nothing from other origins.
     "phase": { "kind": "validating", "stage": 4, "of": 7 },
     "reason": null,
     "validation_dirty": false,
-    "poweroff_when_done": false
+    "poweroff_when_done": false,
+    "max_offset": -50,
+    "direction": "negative"
   },
   "test": {
     "id": 120,
@@ -244,6 +250,10 @@ fine) and loads nothing from other origins.
   `quarantined` | `complete`. For `validating`, `stage` is the upstream stage number
   (1-7) and `of` the number of enabled stages, so `stage` can exceed `of` when stages are
   disabled; `index` is the 1-based position among the enabled stages.
+- `session.max_offset`, `session.direction`: the running session's own search limit and
+  direction (its config; the saved config under `/api/config` is the next session's).
+- `test.label` is written for people: no internal identifiers, e.g. `core 2: fine search
+  at -22` or `validation stage 4: load/idle transitions, all cores`.
 - `test`: null unless a test runs. `workload.kind`: `single` (+ `spectrum` bool) |
   `parallel` | `transitions` | `memory` (+ `mb_per_core`) | `soak`; `spec` as shown
   (`backend`: `mprime` | `y_cruncher` | `stressapptest`; `mode`: `sse` | `avx` | `avx2` |
@@ -284,6 +294,7 @@ last `log` id and the server replays the newer lines.
 ```json
 {
   "session_id": 3,
+  "machine": 2,
   "complete": false,
   "margin": 2,
   "cores": [
@@ -462,8 +473,9 @@ Body `{ "poweroff_when_done": true|false }` → 200 `{ "poweroff_when_done": <bo
 unless a session is running, waiting, paused or in the power-off grace below. Stored with
 the session, survives crashes and reboots, shown as `session.poweroff_when_done`.
 
-When that session reaches `complete` with the option set, the daemon shows `wait:
-{ "reason": "powering off", "until_at": <now + 60 s> }` and then powers off as
+When that session reaches `complete` with the option set, the daemon shows `daemon.state`
+`complete` with `wait: { "reason": "powering off", "until_at": <now + 60 s> }` and then
+powers off as
 `POST /api/power` does. Setting the option to false during the 60 s cancels it. Nothing
 but `complete` triggers it: a paused, quarantined, stopped or failed session needs the
 user, so the machine stays on.
@@ -539,7 +551,8 @@ Fan and pump headers of the board's Super I/O chip, through the kernel's hwmon i
   tuner itself uses; other ids are `<chip>[-<instance>]-temp<n>` and stable across boots.
   No GPU: its driver is not loaded in this image.
 - `id`: `<chip>-pwm<n>`, stable across boots on one board. `label`: the driver's name for
-  the header, usually null. `name`: given by the owner, at most 24 characters.
+  the header, usually null. `name`: given by the owner, at most 24 characters, same
+  character rules as device names.
 - `rpm` null without a tachometer signal. `duty_pct`: what the header is driven at now
   (0-100, read back), null if unreadable. `target_pct`: what the setting asks for right
   now, before the ramp limit; null in `bios` mode.
@@ -563,11 +576,16 @@ Settings apply for as long as the daemon runs, session or not (I10).
 PUT (signed): `{ "headers": { "<id>": { "mode": "bios" | "fixed" | "curve", "fixed_pct":
 100, "curve": { ... }, "name": "Pump" } } }` → 200 with the GET body. Headers not named
 keep their setting; `name` null clears it; `hysteresis_c` and `ramp_pct_per_s` may be
-omitted. 400 `{ "error": "invalid fan settings", "errors": [..] }` for an unknown header
-or sensor id, a mode other than `bios` on a header that is not controllable, or values
-outside the ranges above; 412 when not `available`. Takes effect at once. Stored in
-`/var/lib/zencurve/fans.json` together with the machine id; on another machine every
-header starts as `bios`.
+omitted. Any field left out of a header's object keeps its value, so `{ "name": "Pump" }`
+or `{ "mode": "fixed" }` alone are valid (the stored `fixed_pct` and `curve` survive a
+mode change). 400 `{ "error": "invalid fan settings", "errors": [ { "header": "<id>",
+"field": "curve.points" | "curve.sources" | "curve.hysteresis_c" | "curve.ramp_pct_per_s"
+| "fixed_pct" | "mode" | "name" | null, "message": "..." } ] }` for an unknown header or
+sensor id, a mode other than `bios` on a header that is not controllable, or values
+outside the ranges above; 412 when not `available` or when the daemon runs without its
+store (no machine profile). Takes effect at once. Stored in this machine's profile
+(`/var/lib/zencurve/machines/<key>/fans.json`); on another machine every header starts
+as `bios`.
 
 `POST /api/fans/{id}/identify` (signed) → 202 `{}`: the header runs at 100 % for 8 s and
 returns to what it was doing. 400 unknown id or not controllable; 409 while that header
@@ -588,4 +606,6 @@ Everything else is the embedded web UI: `/` serves `index.html`; `.js` as
 `text/javascript` (ES modules), `.css` as `text/css`, `.svg` as `image/svg+xml`, `.png` as
 `image/png`, `.woff2` as `font/woff2`, `.webmanifest` as `application/manifest+json`.
 `/manifest.webmanifest` and the icons make a home-screen shortcut; there is no service
-worker (it needs HTTPS).
+worker (it needs HTTPS). `.txt` is served as `text/plain`: the embedded font's licence
+text ships next to it. A home-screen app on iOS has storage separate from Safari and is
+paired on its own.

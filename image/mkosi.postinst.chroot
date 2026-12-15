@@ -21,6 +21,11 @@ rm -f /etc/systemd/system/getty.target.wants/getty@tty1.service
 # Nothing at runtime needs the ESP; keep systemd-gpt-auto-generator from mounting the FAT
 # partition (a reset with it mounted leaves it dirty).
 systemctl mask boot.automount boot.mount efi.automount efi.mount
+# No partition auto-discovery at all: the root comes from root=PARTUUID, the data partition
+# from a udev rule bound to the root's disk. Nothing may mount or activate a partition of
+# another disk in the PC (its Windows or Linux disks).
+mkdir -p /etc/systemd/system-generators
+ln -sf /dev/null /etc/systemd/system-generators/systemd-gpt-auto-generator
 # dracut only satisfies linux-image's initramfs dependency (the UKI carries mkosi's initrd);
 # its package wants dracut-shutdown.service statically, so the preset cannot disable it.
 systemctl mask dracut-shutdown.service dracut-shutdown-onfailure.service

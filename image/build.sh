@@ -17,7 +17,7 @@ MKOSI_DIR=/opt/mkosi-v$MKOSI_VERSION
 IMAGE_GLIBC=2.41
 HOST_DEPS=(
     apt dpkg debian-archive-keyring git ca-certificates python3 python3-pefile binutils
-    systemd-repart systemd-ukify erofs-utils dosfstools mtools cpio zstd xz-utils kmod
+    systemd-repart systemd-ukify erofs-utils dosfstools mtools cpio zstd xz-utils kmod gdisk fdisk
 )
 
 image_dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
@@ -107,11 +107,83 @@ if b"amd_smn_debugfs_enable" not in kernel:
     sys.exit("kernel lacks the amd_smn_debugfs_enable parameter (amd_node SMN debugfs)")
 EOF
 
+log "checking the initrd for the root disk drivers"
+python3 - "$work/output/zencurve_$version.efi" <<'EOF'
+# The UKI's .initrd is concatenated (zstd-compressed) newc cpio archives; list the kernel
+# modules in it. The root must be reachable on USB, NVMe and SATA disks.
+import sys
+from compression import zstd
+import pefile
+pe = pefile.PE(sys.argv[1], fast_load=True)
+data = next(s.get_data() for s in pe.sections if s.Name.rstrip(b"\0") == b".initrd")
+names = set()
+while data:
+    if data.startswith(b"\x28\xb5\x2f\xfd"):
+        d = zstd.ZstdDecompressor()
+        chunk, data = d.decompress(data), d.unused_data
+    elif data.startswith(b"070701"):
+        chunk, data = data, b""
+    elif data[:1] == b"\0":
+        data = data.lstrip(b"\0")
+        continue
+    else:
+        sys.exit(f"unknown initrd member {data[:6].hex()}")
+    i = 0
+    while i + 110 <= len(chunk) and chunk[i:i + 6] == b"070701":
+        size, namesize = int(chunk[i + 54:i + 62], 16), int(chunk[i + 94:i + 102], 16)
+        name = chunk[i + 110:i + 110 + namesize - 1].decode()
+        names.add(name.rsplit("/", 1)[-1].split(".ko")[0].replace("_", "-"))
+        i = (i + 110 + namesize + 3) & ~3
+        i = (i + size + 3) & ~3
+need = ["nvme", "nvme-core", "vmd", "ahci", "libahci", "sd-mod", "usb-storage", "uas",
+        "xhci-pci", "xhci-hcd", "ehci-pci", "erofs"]
+missing = [m for m in need if m not in names]
+if missing:
+    sys.exit(f"initrd lacks {missing}")
+print("initrd has " + " ".join(need))
+EOF
+
 raw=$work/output/zencurve_$version.raw
+# For imaging tools and firmware: the length a whole number of MiB (Win32 Disk Imager needs
+# whole 512-byte sectors), the backup GPT at the very end of the file, a valid GPT, and a
+# FAT32 ESP with the disk's 512-byte sectors.
+log "finishing and checking the disk image"
+size=$(stat -c %s "$raw")
+mib=$(((size + 1048575) / 1048576 * 1048576))
+if ((mib != size)); then
+    truncate -s "$mib" "$raw"
+    # (sgdisk -e refuses here with a bogus overlap error; sfdisk moves the backup GPT and
+    # fixes the protective MBR's size.)
+    sfdisk --quiet --relocate gpt-bak-std "$raw"
+fi
+verify=$(sgdisk -v "$raw")
+grep -q '^No problems found' <<<"$verify" || die "GPT check failed: $verify"
+python3 - "$raw" <<'EOF'
+import struct, sys
+f = open(sys.argv[1], "rb")
+f.seek(512 + 72)
+entries_lba, = struct.unpack("<Q", f.read(8))
+f.seek(entries_lba * 512)
+entry = f.read(128)
+esp = "c12a7328-f81f-11d2-ba4b-00a0c93ec93b"
+import uuid
+if str(uuid.UUID(bytes_le=entry[:16])) != esp:
+    sys.exit("GPT entry 1 is not the EFI system partition")
+start, = struct.unpack("<Q", entry[32:40])
+f.seek(start * 512)
+bpb = f.read(512)
+if bpb[510:512] != b"\x55\xaa" or struct.unpack("<H", bpb[11:13])[0] != 512 or bpb[82:90] != b"FAT32   ":
+    sys.exit("ESP is not FAT32 with 512-byte sectors")
+EOF
+
 out=$image_dir/out/zencurve-$version.img
 mkdir -p "$image_dir/out"
 cp "$raw" "$out"
-(cd "$image_dir/out" && sha256sum "zencurve-$version.img" >"zencurve-$version.img.sha256")
+log "compressing to $out.xz"
+xz -T0 -6 -c "$raw" >"$out.xz.part"
+mv "$out.xz.part" "$out.xz"
+(cd "$image_dir/out" && sha256sum "zencurve-$version.img" >"zencurve-$version.img.sha256" &&
+    sha256sum "zencurve-$version.img.xz" >"zencurve-$version.img.xz.sha256")
 cp "$work/output/zencurve_$version.manifest" "$image_dir/out/zencurve-$version.manifest.json"
 
 kernel=$(python3 - "$work/output/zencurve_$version.manifest" <<'EOF'
@@ -121,5 +193,5 @@ print(", ".join(f'{p["name"]} {p["version"]}' for p in pkgs
                 if p["name"].startswith("linux-image-") and p["name"] != "linux-image-amd64"))
 EOF
 )
-log "image:  $out ($(du -m --apparent-size "$out" | cut -f1) MiB)"
+log "image:  $out ($(du -m --apparent-size "$out" | cut -f1) MiB; .xz $(du -m --apparent-size "$out.xz" | cut -f1) MiB)"
 log "kernel: $kernel"

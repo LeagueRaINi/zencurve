@@ -8,11 +8,9 @@
 //! and would hide the crashed boot's lines); see [`Journal`] for why not `--boot`.
 
 use std::collections::HashSet;
-use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::LazyLock;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use regex::Regex;
 use zc_core::{BootId, CpuId, HwError, KernelEvents, MceEvent, Topology, UnixMillis};
@@ -351,64 +349,7 @@ impl Journalctl {
     }
 
     fn run(&self, args: &[String]) -> Result<String, HwError> {
-        let mut child = Command::new(&self.binary)
-            .args(args)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| {
-                HwError::Io(std::io::Error::new(
-                    e.kind(),
-                    format!("{}: {e}", self.binary.display()),
-                ))
-            })?;
-        let drain = |pipe: Option<Box<dyn Read + Send>>| {
-            std::thread::spawn(move || {
-                let mut buf = Vec::new();
-                if let Some(mut p) = pipe {
-                    let _ = p.read_to_end(&mut buf);
-                }
-                buf
-            })
-        };
-        let out = drain(
-            child
-                .stdout
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        );
-        let err = drain(
-            child
-                .stderr
-                .take()
-                .map(|p| Box::new(p) as Box<dyn Read + Send>),
-        );
-        let deadline = Instant::now() + self.timeout;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(HwError::Other(format!(
-                    "journalctl timed out after {:?}",
-                    self.timeout
-                )));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let stdout = out.join().unwrap_or_default();
-        let stderr = err.join().unwrap_or_default();
-        if !status.success() {
-            let msg = String::from_utf8_lossy(&stderr);
-            return Err(HwError::Other(format!(
-                "journalctl failed ({status}): {}",
-                msg.trim()
-            )));
-        }
-        Ok(String::from_utf8_lossy(&stdout).into_owned())
+        crate::process::run(&self.binary, args, self.timeout)
     }
 }
 
@@ -1048,6 +989,7 @@ mod tests {
     mod process {
         use super::*;
         use std::os::unix::fs::PermissionsExt;
+        use std::time::Instant;
 
         fn script(dir: &Path, body: &str) -> Result<PathBuf, HwError> {
             let p = dir.join("journalctl");

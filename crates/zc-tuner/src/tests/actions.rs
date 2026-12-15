@@ -23,8 +23,10 @@ fn excluding_the_core_under_test_cancels_it_for_good() {
     let mut t = tuner(&topo_dual_ccd(), base());
     let first = run(&mut t);
     let core = first.stressed[0];
+    assert!(t.involves(core));
     let out = t.core_action(core, &CoreAction::Exclude, "phone").unwrap();
     assert!(out.cancel_outstanding);
+    assert!(!t.involves(core), "a cancelled test involves nobody");
     let line = out
         .narrative
         .last()
@@ -57,6 +59,7 @@ fn an_action_elsewhere_keeps_the_running_search() {
     let mut t = tuner(&topo_dual_ccd(), base());
     let req = run(&mut t);
     let other = CoreId(if req.stressed[0] == c0() { 1 } else { 0 });
+    assert!(!t.involves(other));
     let out = t.core_action(other, &CoreAction::Exclude, "phone").unwrap();
     assert!(!out.cancel_outstanding);
     t.record(&pass(req.id));

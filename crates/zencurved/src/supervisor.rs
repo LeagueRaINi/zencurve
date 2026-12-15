@@ -83,6 +83,7 @@ impl SupervisorCtl {
 
     fn discover_now(&mut self) {
         self.last_discovery = Some(Instant::now());
+        // Only Espressif ports are probed (zc_supervisor::Discovery).
         match Supervisor::connect() {
             Ok(Some(sup)) => {
                 tracing::info!(path = %sup.path().display(), "supervisor connected");
@@ -110,8 +111,8 @@ impl SupervisorCtl {
         }
         match &self.path {
             Some(path) if !path.exists() => {
-                let message = format!("the supervisor at {} is gone", path.display());
-                self.warn(&message);
+                // Once per disappearance, not subject to the shared rate limit.
+                tracing::warn!("the supervisor at {} is gone", path.display());
                 self.path = None;
                 self.idle = None;
                 // Nothing reaches it now; once it is back it counts as armed again.
@@ -222,6 +223,10 @@ impl SupervisorCtl {
     /// interval). Absent: nothing to confirm.
     pub fn confirm_disarm(&mut self) -> Result<(), String> {
         self.poll();
+        // N10: a device that just re-enumerated may still be armed: look once more.
+        if self.discover && self.path.is_none() && self.armed.is_none() {
+            self.discover_now();
+        }
         if self.path.is_none() && self.armed.is_none() {
             return Ok(());
         }

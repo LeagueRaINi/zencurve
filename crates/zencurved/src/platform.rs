@@ -70,8 +70,233 @@ pub fn empty_topology() -> Topology {
     }
 }
 
+/// The image's tool for the `acpi_enforce_resources=lax` add-on on the stick's ESP.
+const KERNEL_OPTION: &str = "/usr/lib/zencurve/kernel-option";
+const KERNEL_OPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The board's fan controller and sensors (I10). Hardware: drivers loaded (not when
+/// `load_driver` is false: another machine's kernel option is active, I11), whatever a
+/// previous process left set released, then discovery (nothing written).
+pub fn fans(
+    simulate: bool,
+    data_dir: &Path,
+    run_dir: &Path,
+    load_driver: bool,
+) -> Arc<dyn crate::fans::FanHw> {
+    if simulate {
+        return Arc::new(crate::fans::SimFans::new(data_dir, run_dir));
+    }
+    if load_driver {
+        for (module, r) in zc_hw::fans::load_drivers(std::time::Duration::from_secs(5)) {
+            match r {
+                Ok(()) => tracing::info!("hwmon driver {module} loaded"),
+                Err(e) => tracing::debug!("hwmon driver {module}: {e}"),
+            }
+        }
+    }
+    let root = Path::new("/");
+    let runtime = Path::new(zc_hw::fans::DEFAULT_RUNTIME_DIR);
+    let released: Vec<(String, Result<(), String>)> = zc_hw::Fans::release_all_saved(root, runtime)
+        .into_iter()
+        .map(|(id, r)| (id, r.map_err(|e| e.to_string())))
+        .collect();
+    let access = zc_hw::fans::firmware_access(root);
+    if let Some(detail) = &access.detail {
+        tracing::warn!("fan control needs firmware access: {detail}");
+    }
+    Arc::new(HwFans {
+        fans: zc_hw::Fans::discover(root, runtime),
+        sensors: zc_hw::fans::Sensors::discover(root),
+        access,
+        released: std::sync::Mutex::new(released),
+    })
+}
+
+/// `zencurved release-fans`: every header a daemon took over back to its BIOS mode, from
+/// the saved records alone. Returns the failures.
+pub fn release_saved_fans(simulate: Option<(&Path, &Path)>) -> Vec<(String, String)> {
+    let released = match simulate {
+        Some((data_dir, run_dir)) => {
+            crate::fans::FanHw::release_saved(&crate::fans::SimFans::new(data_dir, run_dir))
+        }
+        None => zc_hw::Fans::release_all_saved(
+            Path::new("/"),
+            Path::new(zc_hw::fans::DEFAULT_RUNTIME_DIR),
+        )
+        .into_iter()
+        .map(|(id, r)| (id, r.map_err(|e| e.to_string())))
+        .collect(),
+    };
+    released
+        .into_iter()
+        .filter_map(|(id, r)| r.err().map(|e| (id, e)))
+        .collect()
+}
+
+/// The fan kernel option on the stick: `Some(allow)` sets it, `None` reads it; whether it
+/// is on the stick afterwards. Blocking.
+pub fn kernel_option(simulate: bool, data_dir: &Path, allow: Option<bool>) -> Result<bool, String> {
+    if simulate {
+        return crate::fans::sim_kernel_option(data_dir, allow);
+    }
+    kernel_option_tool(match allow {
+        Some(true) => "allow",
+        Some(false) => "deny",
+        None => "status",
+    })
+}
+
+/// `kernel-option allow|deny|status`: exactly one stdout line, `allowed` or `denied`.
+fn kernel_option_tool(arg: &str) -> Result<bool, String> {
+    let mut child = std::process::Command::new(KERNEL_OPTION)
+        .arg(arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("{KERNEL_OPTION}: {e}"))?;
+    let until = std::time::Instant::now() + KERNEL_OPTION_TIMEOUT;
+    loop {
+        match child.try_wait() {
+            Ok(Some(_)) => break,
+            Ok(None) if std::time::Instant::now() < until => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Ok(None) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("{KERNEL_OPTION} {arg} did not finish within 30 s"));
+            }
+            Err(e) => return Err(format!("{KERNEL_OPTION}: {e}")),
+        }
+    }
+    let out = child
+        .wait_with_output()
+        .map_err(|e| format!("{KERNEL_OPTION}: {e}"))?;
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    match (out.status.success(), stdout.trim()) {
+        (true, "allowed") => Ok(true),
+        (true, "denied") => Ok(false),
+        (true, other) => Err(format!(
+            "{KERNEL_OPTION} {arg}: unexpected answer {other:?}"
+        )),
+        (false, _) => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
+    }
+}
+
+/// `zc_hw::fans` as the daemon's `FanHw`.
+#[derive(Debug)]
+struct HwFans {
+    fans: zc_hw::Fans,
+    sensors: zc_hw::fans::Sensors,
+    access: zc_hw::fans::FirmwareAccess,
+    /// What the startup release did (reported once by `release_saved`).
+    released: std::sync::Mutex<Vec<(String, Result<(), String>)>>,
+}
+
+impl crate::fans::FanHw for HwFans {
+    fn available(&self) -> Result<(), String> {
+        if self.fans.available() {
+            Ok(())
+        } else {
+            Err(self
+                .fans
+                .reason()
+                .unwrap_or_else(|| "no supported fan controller".into()))
+        }
+    }
+
+    fn sensors(&self) -> Vec<crate::fans::SensorInfo> {
+        self.sensors
+            .list()
+            .into_iter()
+            .map(|s| crate::fans::SensorInfo {
+                id: s.id,
+                label: s.label,
+            })
+            .collect()
+    }
+
+    fn read_temp(&self, id: &str) -> Option<f32> {
+        self.sensors.read(id)
+    }
+
+    fn access(&self) -> crate::fans::BootAccess {
+        crate::fans::BootAccess {
+            needed: self.access.needed,
+            active: self.access.active,
+        }
+    }
+
+    fn kernel_option(&self, allow: Option<bool>) -> Result<bool, String> {
+        kernel_option(false, Path::new("/"), allow)
+    }
+    fn headers(&self) -> Vec<crate::fans::HeaderInfo> {
+        self.fans
+            .headers()
+            .into_iter()
+            .map(|h| crate::fans::HeaderInfo {
+                control: if h.controllable {
+                    Ok(())
+                } else {
+                    Err(h.reason.unwrap_or_else(|| "not controllable".into()))
+                },
+                id: h.id,
+                chip: h.chip,
+                label: h.label,
+            })
+            .collect()
+    }
+
+    fn read(&self, id: &str) -> crate::fans::Reading {
+        match self.fans.read(id) {
+            Ok(r) => crate::fans::Reading {
+                rpm: r.rpm.value(),
+                duty_pct: r.duty_pct,
+            },
+            Err(_) => crate::fans::Reading::default(),
+        }
+    }
+
+    fn set_fixed(&self, id: &str, pct: u8) -> Result<(), String> {
+        self.fans.set_fixed(id, pct).map_err(|e| e.to_string())
+    }
+
+    fn release(&self, id: &str) -> Result<(), String> {
+        self.fans.release(id).map_err(|e| e.to_string())
+    }
+
+    fn release_saved(&self) -> Vec<(String, Result<(), String>)> {
+        std::mem::take(&mut *crate::shared::lock(&self.released))
+    }
+}
+
+/// A simulated test that takes `pace` of wall time (ends early when cancelled).
+struct Paced {
+    inner: SimRunner,
+    pace: std::time::Duration,
+}
+
+impl zc_core::WorkloadRunner for Paced {
+    fn run(
+        &self,
+        req: &zc_core::TestRequest,
+        topo: &Topology,
+        telemetry: &dyn TelemetrySource,
+        kernel: &dyn zc_core::KernelEvents,
+        cancel: &zc_core::CancelFlag,
+    ) -> zc_core::TestReport {
+        let until = std::time::Instant::now() + self.pace;
+        while !cancel.is_cancelled() && std::time::Instant::now() < until {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        self.inner.run(req, topo, telemetry, kernel, cancel)
+    }
+}
+
 /// `zencurved --simulate <dir>`: zc-sim as CO control, telemetry, kernel and runner.
-pub fn simulated(dir: &Path, seed: u64) -> Platform {
+/// `pace`: how long each simulated test takes.
+pub fn simulated(dir: &Path, seed: u64, pace: std::time::Duration) -> Platform {
     let opened = SimMachine::open(dir, SimConfig::seeded(seed));
     let (topo, machine, range) = match opened {
         Ok(sim) => {
@@ -82,7 +307,10 @@ pub fn simulated(dir: &Path, seed: u64) -> Platform {
                 co: Arc::clone(&sim) as Arc<dyn CoControl>,
                 kernel: sim.clone(),
                 telemetry: sim.clone(),
-                runner: Box::new(SimRunner::new(sim, dir.to_owned())),
+                runner: Box::new(Paced {
+                    inner: SimRunner::new(sim, dir.to_owned()),
+                    pace,
+                }),
             };
             (topo, Ok(machine), Some((*range.start(), *range.end())))
         }

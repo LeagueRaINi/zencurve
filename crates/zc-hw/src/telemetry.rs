@@ -72,6 +72,34 @@ fn inputs(dir: &Path, kind: &str) -> Vec<PathBuf> {
     out.into_iter().map(|(_, p)| p).collect()
 }
 
+/// The CPU temperature driver's hwmon directory (AMD drivers preferred over coretemp).
+pub(crate) fn cpu_hwmon_dir(root: &Path) -> Option<PathBuf> {
+    let mut preferred = None;
+    let mut fallback = None;
+    for dir in sorted_entries(&under(root, "/sys/class/hwmon")) {
+        let Some(name) = read_trim(&dir.join("name")) else {
+            continue;
+        };
+        if CPU_HWMON_PREFERRED.contains(&name.as_str()) {
+            preferred = Some(dir);
+        } else if CPU_HWMON_FALLBACK.contains(&name.as_str()) && fallback.is_none() {
+            fallback = Some(dir);
+        }
+    }
+    preferred.or(fallback)
+}
+
+/// Tctl of a CPU hwmon directory: the input labelled Tctl, else the first unlabelled one.
+/// The one temperature the thermal guard and the `cpu` fan-curve sensor both use.
+pub(crate) fn tctl_input(dir: &Path) -> Option<PathBuf> {
+    let temps = inputs(dir, "temp");
+    temps
+        .iter()
+        .find(|p| label_of(p).contains("tctl"))
+        .or_else(|| temps.iter().find(|p| label_of(p).is_empty()))
+        .cloned()
+}
+
 impl SysTelemetry {
     /// Resolves the sensors under `root` (`/` in production) for the cores of `topo`.
     pub fn new(root: &Path, topo: &Topology) -> Self {
@@ -100,16 +128,7 @@ impl SysTelemetry {
             }
         }
         let cpu_dir = cpu_dir.or(fallback);
-
-        // Tctl: the input labelled Tctl, else the first unlabelled one.
-        let tctl = cpu_dir.as_ref().and_then(|d| {
-            let temps = inputs(d, "temp");
-            temps
-                .iter()
-                .find(|p| label_of(p).contains("tctl"))
-                .or_else(|| temps.iter().find(|p| label_of(p).is_empty()))
-                .cloned()
-        });
+        let tctl = cpu_dir.as_deref().and_then(tctl_input);
         // Vcore from the CPU driver (SVI2 on zenpower/k10temp up to Zen 3).
         let cpu_vcore = cpu_dir.as_ref().and_then(|d| {
             inputs(d, "in").into_iter().find(|p| {

@@ -81,6 +81,28 @@ pub struct RecoverOutcome {
     pub crash: bool,
 }
 
+/// A session's results as history keeps them: readable for any session, also one whose
+/// snapshot this build can no longer load (`TunerSnapshot::results`,
+/// `ResultSummary::from_snapshot_json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResultSummary {
+    /// The session reached `Complete` (possibly with provisional values).
+    pub completed: bool,
+    /// Why completed values are still provisional.
+    pub reason: Option<String>,
+    pub cores: Vec<CoreResult>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoreResult {
+    pub core: CoreId,
+    pub phase: Phase,
+    /// Best proven offset (None if none yet, or excluded).
+    pub best: Option<CoOffset>,
+    /// True until the session passed every validation stage (I9); false when excluded.
+    pub provisional: bool,
+}
+
 /// An owner action on one core of a live session (`POST /api/session/cores/{core}` body).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case")]

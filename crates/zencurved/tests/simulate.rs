@@ -37,6 +37,8 @@ struct Daemon {
     crashes: Arc<AtomicU32>,
     store_exits: Arc<AtomicU32>,
     other_exit: Arc<AtomicBool>,
+    /// Set by `restart`, cleared once the old process is gone.
+    restart: Arc<AtomicBool>,
     /// The pairing code the latest daemon printed (`--simulate` has no console).
     code: Arc<Mutex<Option<String>>>,
     thread: Option<JoinHandle<()>>,
@@ -50,9 +52,9 @@ fn free_port() -> u16 {
         .port()
 }
 
-fn spawn(dir: &Path, port: u16) -> Child {
-    Command::new(env!("CARGO_BIN_EXE_zencurved"))
-        .arg("--simulate")
+fn spawn(dir: &Path, port: u16, extra: &[String], env: &[(String, String)]) -> Child {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_zencurved"));
+    cmd.arg("--simulate")
         .arg(dir)
         .args([
             "--listen",
@@ -60,9 +62,11 @@ fn spawn(dir: &Path, port: u16) -> Child {
             "--seed",
             &SEED.to_string(),
         ])
+        .args(extra)
         .env("RUST_LOG", "warn")
         .env_remove("NOTIFY_SOCKET")
         .env_remove("WATCHDOG_USEC")
+        .envs(env.iter().map(|(k, v)| (k, v)))
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .spawn()
@@ -88,30 +92,52 @@ fn read_codes(child: &mut Child, code: &Arc<Mutex<Option<String>>>) {
 
 impl Daemon {
     fn start(dir: &Path) -> Daemon {
+        Self::start_with(dir, &[])
+    }
+
+    fn start_with(dir: &Path, extra: &[&str]) -> Daemon {
+        Self::start_env(dir, extra, &[])
+    }
+
+    /// With environment variables (the systemd watchdog).
+    fn start_env(dir: &Path, extra: &[&str], env: &[(&str, &str)]) -> Daemon {
+        let extra: Vec<String> = extra.iter().map(|s| (*s).to_owned()).collect();
+        let env: Vec<(String, String)> = env
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect();
         let port = free_port();
         let stop = Arc::new(AtomicBool::new(false));
         let crashes = Arc::new(AtomicU32::new(0));
         let store_exits = Arc::new(AtomicU32::new(0));
         let other_exit = Arc::new(AtomicBool::new(false));
+        let restart = Arc::new(AtomicBool::new(false));
         let code = Arc::new(Mutex::new(None));
         let thread = {
-            let (dir, stop, crashes, store_exits, other_exit, code) = (
+            let (dir, stop, crashes, store_exits, other_exit, restart, code) = (
                 dir.to_owned(),
                 stop.clone(),
                 crashes.clone(),
                 store_exits.clone(),
                 other_exit.clone(),
+                restart.clone(),
                 code.clone(),
             );
             std::thread::spawn(move || {
                 'restart: loop {
-                    let mut child = spawn(&dir, port);
+                    let mut child = spawn(&dir, port, &extra, &env);
                     read_codes(&mut child, &code);
                     loop {
                         if stop.load(Ordering::SeqCst) {
                             let _ = child.kill();
                             let _ = child.wait();
                             return;
+                        }
+                        if restart.load(Ordering::SeqCst) {
+                            let _ = child.kill();
+                            let _ = child.wait();
+                            restart.store(false, Ordering::SeqCst);
+                            continue 'restart;
                         }
                         if let Some(status) = child.try_wait().unwrap() {
                             if status.code() == Some(SIM_CRASH_EXIT_CODE) {
@@ -137,6 +163,7 @@ impl Daemon {
             crashes,
             store_exits,
             other_exit,
+            restart,
             code,
             thread: Some(thread),
         }
@@ -157,7 +184,7 @@ impl Daemon {
             .map(|t| format!("Authorization: {t}\r\n"))
             .unwrap_or_default();
         let req = format!(
-            "{method} {path} HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}\r\n{body}",
+            "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{auth}\r\n{body}",
             body.len()
         );
         s.write_all(req.as_bytes()).ok()?;
@@ -242,11 +269,42 @@ impl Daemon {
             json!(hex(&hmac(&key, &[b"zc-pair-confirm-v1\n", id.as_bytes()]))),
             "the server derived another key"
         );
+        let (_, status) = self.call("GET", "/api/status", None, "");
         Ok(Phone {
             id,
             key,
             counter: Mutex::new(UnixMillis::now().0),
+            clock: Mutex::new(Clock::of(&status["clock"])),
         })
+    }
+
+    /// Kills the running daemon (SIGKILL) and starts it again, like a systemd restart.
+    fn restart(&self) {
+        self.restart.store(true, Ordering::SeqCst);
+        while self.restart.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+}
+
+/// The daemon's clock as the UI tracks it: the last value seen plus local time since.
+struct Clock {
+    epoch: String,
+    ms: u64,
+    seen: Instant,
+}
+
+impl Clock {
+    fn of(v: &Value) -> Clock {
+        Clock {
+            epoch: v["epoch"].as_str().unwrap().to_owned(),
+            ms: v["ms"].as_u64().unwrap(),
+            seen: Instant::now(),
+        }
+    }
+
+    fn now(&self) -> u64 {
+        self.ms + u64::try_from(self.seen.elapsed().as_millis()).unwrap()
     }
 }
 
@@ -266,20 +324,35 @@ fn hmac(key: &[u8], parts: &[&[u8]]) -> [u8; 32] {
     m.finalize().into_bytes().into()
 }
 
-/// A paired browser: its device id, key and request counter.
+/// A paired browser: its device id, key, request counter and the daemon's clock.
 struct Phone {
     id: String,
     key: [u8; 32],
     counter: Mutex<u64>,
+    clock: Mutex<Clock>,
 }
 
 impl Phone {
-    /// A signed request (`Authorization: ZC1 ...`).
+    /// A signed request; on `stale_time` (another daemon start) retried once with the
+    /// clock the answer carries, as the UI does.
     fn call(&self, d: &Daemon, method: &str, target: &str, body: &str) -> (u16, Value) {
+        let r = self.call_once(d, method, target, body);
+        if r.0 == 401 && r.1["code"] == json!("stale_time") {
+            *self.clock.lock().unwrap() = Clock::of(&r.1["clock"]);
+            return self.call_once(d, method, target, body);
+        }
+        r
+    }
+
+    fn header(&self, method: &str, target: &str, body: &str) -> String {
         let counter = {
             let mut c = self.counter.lock().unwrap();
             *c = (*c + 1).max(UnixMillis::now().0);
             *c
+        };
+        let (epoch, t) = {
+            let c = self.clock.lock().unwrap();
+            (c.epoch.clone(), c.now().max(1))
         };
         let sig = hex(&hmac(
             &self.key,
@@ -291,10 +364,18 @@ impl Phone {
                 b"\n",
                 counter.to_string().as_bytes(),
                 b"\n",
+                epoch.as_bytes(),
+                b"\n",
+                t.to_string().as_bytes(),
+                b"\n",
                 sha256_hex(body.as_bytes()).as_bytes(),
             ],
         ));
-        let auth = format!("ZC1 {}:{counter}:{sig}", self.id);
+        format!("ZC1 {}:{counter}:{epoch}:{t}:{sig}", self.id)
+    }
+
+    fn call_once(&self, d: &Daemon, method: &str, target: &str, body: &str) -> (u16, Value) {
+        let auth = self.header(method, target, body);
         d.call(method, target, Some(&auth), body)
     }
 }
@@ -312,6 +393,37 @@ fn tmp() -> (tempfile::TempDir, PathBuf) {
     let t = tempfile::tempdir().unwrap();
     let dir = t.path().join("state");
     (t, dir)
+}
+
+/// The simulated daemon's machine profile with its default `--sim-*` flags (the identity
+/// `main::sim_identity` builds: board A, no CPU serial, every core rated 166).
+fn sim_machine(store: &mut zc_store::Store, topo: &zc_core::Topology) -> zc_store::MachineId {
+    use zc_core::identity::{
+        BoardIdKind, BoardIdentity, CpuIdKind, CpuIdentity, MachineIdentity, Secret,
+    };
+    let identity = MachineIdentity {
+        board: BoardIdentity {
+            vendor: "zc-sim".into(),
+            name: "Simulated board A".into(),
+            id_kind: BoardIdKind::Uuid,
+            id: Some(Secret::new("sim-board-A")),
+        },
+        cpu: CpuIdentity {
+            model_name: topo.cpu_model.clone(),
+            family: 0x19,
+            model: 0x61,
+            stepping: 2,
+            id_kind: CpuIdKind::Fingerprint,
+            id: Some(Secret::new(format!(
+                "cppc:{}",
+                vec!["166"; topo.cores.len()].join(",")
+            ))),
+        },
+    };
+    match store.identify(&identity, UnixMillis::now()).unwrap() {
+        zc_store::MachineMatch::Known(id) | zc_store::MachineMatch::Created(id) => id,
+        zc_store::MachineMatch::Undecided(_) => panic!("the simulated CPU's ratings changed"),
+    }
 }
 
 /// A session of the simulated machine whose first test began (write-ahead row) and never
@@ -333,10 +445,10 @@ fn interrupted_session(
         cpu_model: sim.topology().cpu_model.clone(),
         bios_version: "simulated".into(),
         kernel: String::new(),
-        machine_id: "simulated".into(),
     };
+    let id = sim_machine(&mut store, sim.topology());
     let session = store
-        .create_session(&cfg, &tuner.snapshot(), &machine, UnixMillis::now())
+        .create_session(&cfg, &tuner.snapshot(), id, &machine, UnixMillis::now())
         .unwrap();
     let TunerCommand::Run(req) = tuner.next() else {
         panic!("a new session starts with a test");
@@ -361,7 +473,12 @@ fn started(d: &Daemon) -> Value {
 }
 
 /// Every control endpoint, with what an attacker on the LAN can send.
-const CONTROL: [(&str, &str); 12] = [
+const CONTROL: [(&str, &str); 17] = [
+    ("PATCH", "/api/machines/1"),
+    ("POST", "/api/machine"),
+    ("PUT", "/api/fans"),
+    ("POST", "/api/fans/sim-pwm1/identify"),
+    ("POST", "/api/fans/access"),
     ("POST", "/api/session/start"),
     ("POST", "/api/session/pause"),
     ("POST", "/api/session/resume"),
@@ -396,12 +513,12 @@ fn control_needs_a_paired_device() {
         assert!(Instant::now() < deadline, "the used code was not replaced");
         std::thread::sleep(Duration::from_millis(20));
     }
-    let forged = format!(
-        "ZC1 {}:{}:{}",
-        phone.id,
-        UnixMillis::now().0 + 60_000,
-        "ab".repeat(32)
-    );
+    // A signature of the right shape with today's clock, but not made with the key.
+    let forged = phone
+        .header("POST", "/api/session/start", "{}")
+        .rsplit_once(':')
+        .map(|(head, _)| format!("{head}:{}", "ab".repeat(32)))
+        .unwrap();
     for (method, path) in CONTROL {
         for auth in [
             None,
@@ -415,6 +532,13 @@ fn control_needs_a_paired_device() {
     }
     let (status, body) = phone.call(&d, "POST", "/api/session/pause", "{}");
     assert_eq!(status, 409, "{body}");
+    // DNS rebinding: a website's name in `Host` is refused, open reads included.
+    let mut s = TcpStream::connect(("127.0.0.1", d.port)).unwrap();
+    s.write_all(b"GET /api/status HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 421"), "{resp}");
     let (status, body) = phone.call(&d, "GET", "/api/devices", "");
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["devices"][0]["name"], json!("Pixel 8"));
@@ -526,8 +650,8 @@ fn a_paired_phone_drives_a_session_to_power_off() {
             .collect();
         if messages.contains(&"simulated poweroff") {
             for want in [
-                "Power-off cancelled by Pixel 8",
-                "Power-off requested from Pixel 8",
+                "Power-off cancelled by a paired device",
+                "Power-off requested from a paired device",
             ] {
                 let (_, all) = d.call("GET", "/api/events?tail=1000", None, "");
                 assert!(all.to_string().contains(want), "no \"{want}\" in {all}");
@@ -625,7 +749,7 @@ fn a_simulated_session_survives_its_crashes_and_completes_validated() {
     d.call("GET", "/api/events?after=900000000", None, "");
     if let Ok(mut s) = TcpStream::connect(("127.0.0.1", d.port)) {
         let _ = s.write_all(
-            b"GET /api/stream HTTP/1.1\r\nHost: localhost\r\nLast-Event-ID: 900000000\r\n\r\n",
+            b"GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1\r\nLast-Event-ID: 900000000\r\n\r\n",
         );
         let _ = s.set_read_timeout(Some(Duration::from_millis(300)));
         let mut buf = [0u8; 4096];
@@ -644,7 +768,7 @@ fn a_simulated_session_survives_its_crashes_and_completes_validated() {
     drop(d);
     let store = zc_store::Store::open(dir.join("zencurve.db")).unwrap();
     assert_eq!(
-        store.pending().unwrap(),
+        store.pending(store.machines().unwrap()[0].id).unwrap(),
         None,
         "a write-ahead row was left behind"
     );
@@ -718,7 +842,10 @@ fn an_unreadable_interrupted_test_pauses_the_session() {
     assert_eq!(s["cores"][0]["crash_count"], json!(0));
     drop(d);
     let store = zc_store::Store::open(&db).unwrap();
-    assert_eq!(store.pending().unwrap(), None);
+    assert_eq!(
+        store.pending(store.machines().unwrap()[0].id).unwrap(),
+        None
+    );
 }
 
 /// A session saved by an older zencurve (older snapshot version), interrupted mid-test:
@@ -766,59 +893,302 @@ fn a_session_from_an_older_version_is_stopped_not_fatal() {
     }
 }
 
-/// A session saved on another machine is never resumed here, even mid-test, and never
-/// written to: back on its own machine it carries on.
+/// F1: a fan control thread stuck in a chip read stops the systemd watchdog's pets (the
+/// daemon gets killed and `ExecStopPost` gives the fans back), while `/api/status` and
+/// `/api/fans` keep answering.
 #[test]
-fn a_session_from_another_machine_is_not_resumed() {
+fn a_hung_fan_thread_stops_the_watchdog_but_not_status() {
     let (_t, dir) = tmp();
-    let (sim, _, _) = interrupted_session(&dir, &[0]);
-    let db = dir.join("zencurve.db");
-    let set_model = |model: &str| {
-        rusqlite::Connection::open(&db)
-            .unwrap()
-            .execute("UPDATE sessions SET cpu_model = ?1", [model])
-            .unwrap();
-    };
-    let row = || {
-        let c = rusqlite::Connection::open(&db).unwrap();
-        let status: String = c
-            .query_row("SELECT status FROM sessions", [], |r| r.get(0))
-            .unwrap();
-        let pending: i64 = c
-            .query_row("SELECT count(*) FROM pending_test", [], |r| r.get(0))
-            .unwrap();
-        (status, pending)
-    };
-    set_model("AMD Ryzen 9 9950X");
-    let d = Daemon::start(&dir);
-    let s = started(&d);
-    assert_eq!(s["daemon"]["state"], json!("idle"), "{s}");
-    assert_eq!(s["session"]["status"], json!("stopped"), "{s}");
-    assert!(
-        s["session"]["status_reason"]
-            .as_str()
-            .unwrap()
-            .contains("another machine"),
-        "{s}"
+    std::fs::create_dir_all(&dir).unwrap();
+    let sock_path = dir.join("notify.sock");
+    let sock = std::os::unix::net::UnixDatagram::bind(&sock_path).unwrap();
+    sock.set_read_timeout(Some(Duration::from_millis(200)))
+        .unwrap();
+    let d = Daemon::start_env(
+        &dir,
+        &[],
+        &[
+            ("NOTIFY_SOCKET", sock_path.to_str().unwrap()),
+            ("WATCHDOG_USEC", "1000000"),
+        ],
     );
-    drop(d);
-    assert_eq!(
-        row(),
-        ("running".to_owned(), 1),
-        "the other machine's session was written to"
-    );
+    started(&d);
+    let pets = |window: Duration| {
+        let until = Instant::now() + window;
+        let mut n = 0;
+        let mut buf = [0u8; 256];
+        while Instant::now() < until {
+            if let Ok(len) = sock.recv(&mut buf)
+                && buf[..len].starts_with(b"WATCHDOG=1")
+            {
+                n += 1;
+            }
+        }
+        n
+    };
+    assert!(pets(Duration::from_secs(2)) > 0, "no pets while healthy");
+    std::fs::write(dir.join("sim-fans-hang"), "").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    while pets(Duration::from_secs(2)) > 0 {
+        assert!(
+            Instant::now() < deadline,
+            "still petting with a hung fan thread"
+        );
+    }
+    assert_eq!(d.call("GET", "/api/status", None, "").0, 200);
+    assert_eq!(d.call("GET", "/api/fans", None, "").0, 200);
+    std::fs::remove_file(dir.join("sim-fans-hang")).unwrap();
+}
 
-    set_model(&sim.topology().cpu_model);
+/// F2: a pump that stopped pauses a session started while it is flagged, and after a
+/// restart a pump known to spin before is flagged again although it never spun since.
+#[test]
+fn a_dead_pump_pauses_any_session_also_after_a_restart() {
+    let (_t, dir) = tmp();
+    let pump = |d: &Daemon| {
+        let (_, f) = d.call("GET", "/api/fans", None, "");
+        f["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["id"] == json!("sim-pwm2"))
+            .unwrap()
+            .clone()
+    };
+    let paused_by_stall = |d: &Daemon| {
+        eventually("the session was not paused by the stall", 20, || {
+            let (_, s) = d.call("GET", "/api/status", None, "");
+            let reason = s["session"]["status_reason"].as_str().unwrap_or("");
+            (
+                s["session"]["status"] == json!("paused") && reason.contains("stopped"),
+                s,
+            )
+        });
+    };
+    let d = Daemon::start_with(&dir, &["--pace-ms", "60000"]);
+    let phone = d.pair("Pixel 8");
+    let fixed = r#"{"headers":{"sim-pwm2":{"mode":"fixed","fixed_pct":100}}}"#;
+    assert_eq!(phone.call(&d, "PUT", "/api/fans", fixed).0, 200);
+    eventually("the pump never spun", 10, || {
+        let p = pump(&d);
+        (p["rpm"].as_u64().is_some_and(|r| r > 0), p)
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    std::fs::write(dir.join("sim-fans-stalled"), "sim-pwm2\n").unwrap();
+    eventually("the stall is not flagged", 20, || {
+        let p = pump(&d);
+        (p["stalled"] == json!(true), p)
+    });
+    let cfg = r#"{"cores_to_test":[0],"preflight":false}"#;
+    assert_eq!(phone.call(&d, "PUT", "/api/config", cfg).0, 200);
+    let (status, body) = phone.call(&d, "POST", "/api/session/start", "{}");
+    assert_eq!(status, 200, "{body}");
+    paused_by_stall(&d);
+    drop(d);
+
+    // Restarted with the pump still dead: it never spins under this process.
+    let d = Daemon::start_with(&dir, &["--pace-ms", "60000"]);
+    eventually(
+        "a pump known to spin is not flagged after a restart",
+        20,
+        || {
+            let p = pump(&d);
+            (p["stalled"] == json!(true), p)
+        },
+    );
+    assert_eq!(phone.call(&d, "POST", "/api/session/stop", "{}").0, 200);
+    let (status, body) = phone.call(&d, "POST", "/api/session/start", "{}");
+    assert_eq!(status, 200, "{body}");
+    paused_by_stall(&d);
+}
+
+/// The recovery at the machine works on the running daemon: after `forget-devices` the
+/// device is unpaired at once and stays so, whatever it keeps sending.
+#[test]
+fn forget_devices_takes_effect_on_the_running_daemon() {
+    let (_t, dir) = tmp();
     let d = Daemon::start(&dir);
-    let s = started(&d);
+    let phone = d.pair("Pixel 8");
+    assert_eq!(phone.call(&d, "GET", "/api/devices", "").0, 200);
+    let out = Command::new(env!("CARGO_BIN_EXE_zencurved"))
+        .arg("forget-devices")
+        .arg("--simulate")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    for _ in 0..3 {
+        let (status, body) = phone.call(&d, "GET", "/api/devices", "");
+        assert_eq!((status, &body["code"]), (401, &json!("unpaired")), "{body}");
+    }
+    eventually("the removal is not logged", 5, || {
+        let (_, e) = d.call("GET", "/api/events?tail=20", None, "");
+        (e.to_string().contains("forget-devices"), e)
+    });
+    let devices: Value =
+        serde_json::from_slice(&std::fs::read(dir.join("devices.json")).unwrap()).unwrap();
+    assert_eq!(devices["devices"], json!([]));
+}
+
+/// I11 end to end: another board starts clean (fans on bios, default config, its own
+/// kernel option) and lists the first machine's session as history; back on the first
+/// board its settings and its running session return; changed ratings without a CPU
+/// serial pause the session until the owner answers (`same` resumes, `new` starts a new
+/// profile); a different CPU serial is a new profile without a question.
+#[test]
+fn each_machine_keeps_its_own_profile() {
+    let (_t, dir) = tmp();
+    // Every simulated test takes a minute: a started session stays running.
+    let on = |board: &str, extra: &[&str]| {
+        let mut args = vec!["--pace-ms", "60000", "--sim-board", board];
+        args.extend_from_slice(extra);
+        let d = Daemon::start_with(&dir, &args);
+        let s = started(&d);
+        (d, s)
+    };
+    let get = |d: &Daemon, path: &str| d.call("GET", path, None, "");
+    let machine = |d: &Daemon| get(d, "/api/system").1["machine"].clone();
+    let pump = |d: &Daemon| {
+        let (_, f) = get(d, "/api/fans");
+        let p = f["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["id"] == json!("sim-pwm2"))
+            .unwrap()
+            .clone();
+        (p["mode"].clone(), f)
+    };
+    let stick_option = || dir.join("sim-kernel-option").exists();
+
+    let (d, _) = on("A", &[]);
+    let phone = d.pair("Pixel 8");
+    let a = machine(&d);
+    assert_eq!(a["undecided"], json!(false), "{a}");
+    let pump_fixed = r#"{"headers":{"sim-pwm2":{"mode":"fixed","fixed_pct":100}}}"#;
+    let (status, body) = phone.call(&d, "PUT", "/api/fans", pump_fixed);
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = phone.call(&d, "POST", "/api/fans/access", r#"{"allow":true}"#);
+    assert_eq!(status, 200, "{body}");
+    let cfg = r#"{"cores_to_test":[0],"preflight":false}"#;
+    let (status, body) = phone.call(&d, "PUT", "/api/config", cfg);
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = phone.call(&d, "POST", "/api/session/start", "{}");
+    assert_eq!(status, 200, "{body}");
+    let session = started(&d)["session"]["id"].clone();
+    drop(d);
+
+    // Another board: nothing of A applies.
+    let (d, s) = on("B", &[]);
+    let b = machine(&d);
+    assert_ne!(b["id"], a["id"], "{b}");
+    assert!(s["session"].is_null(), "A's session is loaded on B: {s}");
+    let (mode, f) = pump(&d);
+    assert_eq!(mode, json!("bios"), "{f}");
+    assert_eq!(
+        f["available"],
+        json!(false),
+        "A's kernel option is active: {f}"
+    );
+    assert_eq!(f["access"]["allowed"], json!(false), "{f}");
+    assert!(!stick_option(), "A's kernel option stayed on the stick");
+    let (_, c) = get(&d, "/api/config");
+    assert_eq!(c["config"], c["defaults"], "{c}");
+    assert_eq!(get(&d, "/api/results").0, 404);
+    let (status, r) = get(&d, &format!("/api/results?session={session}"));
+    assert_eq!(status, 200, "{r}");
+    assert_eq!(r["session_id"], session, "{r}");
+    let (_, l) = get(&d, "/api/sessions");
+    assert_eq!(l["sessions"][0]["machine"], a["id"], "{l}");
+    let (_, l) = get(&d, &format!("/api/sessions?machine={}", b["id"]));
+    assert_eq!(l["sessions"], json!([]), "{l}");
+    let (_, m) = get(&d, "/api/machines");
+    let rows = m["machines"].as_array().unwrap();
+    assert_eq!(rows.len(), 2, "{m}");
+    let row_a = rows.iter().find(|r| r["id"] == a["id"]).unwrap();
+    assert_eq!(row_a["current"], json!(false), "{m}");
+    assert_eq!(row_a["sessions"], json!(1), "{m}");
+    assert!(row_a.get("key").is_none(), "{m}");
+    let row_b = rows.iter().find(|r| r["id"] == b["id"]).unwrap();
+    assert_eq!(row_b["current"], json!(true), "{m}");
+    let (status, body) = phone.call(
+        &d,
+        "PATCH",
+        &format!("/api/machines/{}", a["id"]),
+        r#"{"name":"Desk PC"}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(body["name"], json!("Desk PC"), "{body}");
+    drop(d);
+
+    // Back on A: its settings and its session, still running.
+    let (d, s) = on("A", &[]);
+    assert_eq!(machine(&d)["id"], a["id"]);
+    assert_eq!(s["session"]["id"], session, "{s}");
     assert_eq!(s["session"]["status"], json!("running"), "{s}");
-    assert!(
-        matches!(
-            s["daemon"]["state"].as_str(),
-            Some("running" | "waiting" | "idle")
+    assert_eq!(pump(&d).0, json!("fixed"));
+    assert_eq!(
+        get(&d, "/api/config").1["config"]["preflight"],
+        json!(false)
+    );
+    assert!(stick_option(), "A's kernel option was not put back");
+    drop(d);
+
+    // Same board and model, other ratings, no serial: the owner decides.
+    let (d, s) = on("A", &["--sim-ratings", "170"]);
+    let m = machine(&d);
+    assert_eq!(m, json!({ "id": a["id"], "undecided": true }));
+    assert_eq!(s["session"]["status"], json!("paused"), "{s}");
+    assert_eq!(
+        s["session"]["status_reason"],
+        json!(
+            "the CPU's per-core ratings differ from when this session was saved: the CPU was replaced or a BIOS update changed them"
         ),
         "{s}"
     );
+    assert_eq!(pump(&d).0, json!("fixed"), "the same board keeps its fans");
+    assert_eq!(phone.call(&d, "POST", "/api/session/resume", "{}").0, 409);
+    assert_eq!(phone.call(&d, "POST", "/api/session/start", "{}").0, 409);
+    let (status, body) = phone.call(&d, "POST", "/api/machine", r#"{"cpu":"same"}"#);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(machine(&d), json!({ "id": a["id"], "undecided": false }));
+    let (status, body) = phone.call(&d, "POST", "/api/session/resume", "{}");
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = phone.call(&d, "POST", "/api/machine", r#"{"cpu":"same"}"#);
+    assert_eq!(status, 409, "nothing is undecided: {body}");
+    drop(d);
+
+    // Ratings changed again, and this time it is a new CPU: a clean profile.
+    let (d, _) = on("A", &["--sim-ratings", "180"]);
+    assert_eq!(machine(&d)["undecided"], json!(true));
+    let (status, body) = phone.call(&d, "POST", "/api/machine", r#"{"cpu":"new"}"#);
+    assert_eq!(status, 200, "{body}");
+    let n = machine(&d);
+    assert_ne!(n["id"], a["id"], "{n}");
+    assert_eq!(n["undecided"], json!(false), "{n}");
+    let s = get(&d, "/api/status").1;
+    assert!(
+        s["session"].is_null(),
+        "the old CPU's session is loaded: {s}"
+    );
+    assert_eq!(pump(&d).0, json!("bios"));
+    assert_eq!(
+        get(&d, "/api/machines").1["machines"]
+            .as_array()
+            .unwrap()
+            .len(),
+        3
+    );
+    drop(d);
+
+    // CPU serials: another serial on the same board is another CPU, no question asked.
+    let (d, _) = on("C", &["--sim-cpu-serial", "1111"]);
+    let first = machine(&d);
+    drop(d);
+    let (d, _) = on("C", &["--sim-cpu-serial", "2222"]);
+    let second = machine(&d);
+    assert_ne!(second["id"], first["id"]);
+    assert_eq!(second["undecided"], json!(false));
 }
 
 /// N1: a store that fails on every start must not be a silent restart loop (I8): the third
@@ -856,6 +1226,204 @@ fn a_store_that_keeps_failing_ends_in_error_not_a_restart_loop() {
     );
 }
 
+/// Polls `f` until it holds (`what` names it in the failure).
+fn eventually(what: &str, secs: u64, mut f: impl FnMut() -> (bool, Value)) -> Value {
+    let deadline = Instant::now() + Duration::from_secs(secs);
+    loop {
+        let (ok, v) = f();
+        if ok {
+            return v;
+        }
+        assert!(Instant::now() < deadline, "{what}: {v}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// I10 end to end: a set pump follows its setting with or without a session (fixed, then a
+/// curve); a stall only flags it without a session and pauses a running one; after a
+/// SIGKILL, `release-fans` gives the headers back from the saved records alone.
+#[test]
+fn fans_follow_their_settings_and_a_stall_pauses_only_a_running_session() {
+    let (_t, dir) = tmp();
+    // Every simulated test takes a minute: a started session stays running.
+    let d = Daemon::start_with(&dir, &["--pace-ms", "60000"]);
+    let phone = d.pair("Pixel 8");
+    let pump = |f: &Value| {
+        f["headers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|h| h["id"] == json!("sim-pwm2"))
+            .unwrap()
+            .clone()
+    };
+    let (_, f) = d.call("GET", "/api/fans", None, "");
+    assert_eq!(pump(&f)["mode"], json!("bios"), "{f}");
+    assert!(
+        f["sensors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|s| s["id"] == json!("cpu")),
+        "{f}"
+    );
+
+    let (status, f) = phone.call(
+        &d,
+        "PUT",
+        "/api/fans",
+        r#"{"headers":{"sim-pwm2":{"mode":"fixed","fixed_pct":100,"name":"Pump"}}}"#,
+    );
+    assert_eq!(status, 200, "{f}");
+    eventually("a fixed pump is not driven without a session", 10, || {
+        let (_, s) = d.call("GET", "/api/status", None, "");
+        let driven = s["telemetry"]["fans"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["id"] == json!("sim-pwm2") && h["duty_pct"] == json!(100));
+        (driven, s)
+    });
+
+    // A curve: CPU 55 C between (40, 30 %) and (60, 100 %) asks for 82.5, rounded 83 %.
+    let curve = r#"{"headers":{"sim-pwm2":{"mode":"curve","curve":{"sources":["cpu"],"points":[[40,30],[60,100]]}}}}"#;
+    let (status, f) = phone.call(&d, "PUT", "/api/fans", curve);
+    assert_eq!(status, 200, "{f}");
+    eventually("the curve does not drive the pump", 15, || {
+        let (_, f) = d.call("GET", "/api/fans", None, "");
+        let p = pump(&f);
+        (
+            p["target_pct"] == json!(83) && p["duty_pct"] == json!(83),
+            f,
+        )
+    });
+    let bad = r#"{"headers":{"sim-pwm2":{"mode":"curve","curve":{"sources":["gpu"],"points":[[60,50]]}}}}"#;
+    let (status, body) = phone.call(&d, "PUT", "/api/fans", bad);
+    assert_eq!(status, 400, "{body}");
+    assert!(body["errors"].as_array().unwrap().len() >= 2, "{body}");
+
+    // No session: a stall is flagged and logged, nothing pauses.
+    std::fs::write(dir.join("sim-fans-stalled"), "sim-pwm2\n").unwrap();
+    eventually("a stall without a session is not flagged", 25, || {
+        let (_, f) = d.call("GET", "/api/fans", None, "");
+        (pump(&f)["stalled"] == json!(true), f)
+    });
+    let (_, s) = d.call("GET", "/api/status", None, "");
+    assert_eq!(s["session"], Value::Null, "{s}");
+
+    // A running session: the stall pauses it with the reason.
+    std::fs::remove_file(dir.join("sim-fans-stalled")).unwrap();
+    let (status, f) = phone.call(
+        &d,
+        "PUT",
+        "/api/fans",
+        r#"{"headers":{"sim-pwm2":{"mode":"fixed","fixed_pct":100}}}"#,
+    );
+    assert_eq!(status, 200, "{f}");
+    assert_eq!(
+        pump(&f)["stalled"],
+        json!(false),
+        "a PUT clears the stall: {f}"
+    );
+    let cfg = json!({ "config": { "cores_to_test": [0, 1], "preflight": false } });
+    let (status, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
+    assert_eq!(status, 200, "{body}");
+    eventually("the session does not run", 10, || {
+        let (_, s) = d.call("GET", "/api/status", None, "");
+        (s["daemon"]["state"] == json!("running"), s)
+    });
+    std::thread::sleep(Duration::from_secs(2));
+    std::fs::write(dir.join("sim-fans-stalled"), "sim-pwm2\n").unwrap();
+    let s = eventually("a stalled pump did not pause the session", 25, || {
+        let (_, s) = d.call("GET", "/api/status", None, "");
+        (s["daemon"]["state"] == json!("paused"), s)
+    });
+    assert_eq!(
+        s["daemon"]["reason"],
+        json!("Pump stopped (0 RPM for 10 s at 100 %)"),
+        "{s}"
+    );
+
+    // SIGKILL: the pump stays where it was until `release-fans` (ExecStopPost) runs.
+    drop(d);
+    let regs = || -> Value {
+        serde_json::from_slice(&std::fs::read(dir.join("sim-fans.json")).unwrap()).unwrap()
+    };
+    assert_eq!(regs()["sim-pwm2"]["manual"], json!(true), "{}", regs());
+    let out = Command::new(env!("CARGO_BIN_EXE_zencurved"))
+        .arg("release-fans")
+        .arg("--simulate")
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{out:?}");
+    assert_eq!(
+        regs()["sim-pwm2"],
+        json!({ "manual": false, "duty": 60 }),
+        "back to the BIOS mode"
+    );
+}
+
+/// N7: "power off when done" survives a daemon restart inside its countdown (same boot)
+/// and fires exactly once.
+#[test]
+fn power_off_when_done_survives_a_restart_and_fires_once() {
+    let (_t, dir) = tmp();
+    let d = Daemon::start_with(&dir, &["--pace-ms", "200", "--poweroff-grace-ms", "4000"]);
+    let phone = d.pair("Pixel 8");
+    let cfg = json!({ "config": { "cores_to_test": [0], "preflight": false } });
+    let (status, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = phone.call(
+        &d,
+        "POST",
+        "/api/session/options",
+        r#"{"poweroff_when_done":true}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    eventually("no power-off countdown", 120, || {
+        let (_, s) = d.call("GET", "/api/status", None, "");
+        (s["wait"]["reason"] == json!("powering off"), s)
+    });
+    d.restart();
+    let count = || {
+        let (_, all) = d.call("GET", "/api/events?tail=1000", None, "");
+        all["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["message"] == json!("simulated poweroff"))
+            .count()
+    };
+    eventually("the countdown did not go on after the restart", 15, || {
+        (count() == 1, json!(count()))
+    });
+    std::thread::sleep(Duration::from_secs(5));
+    assert_eq!(count(), 1, "powered off more than once");
+}
+
+/// M3/N9: a body that never arrives gets 408 and frees its connection.
+#[test]
+fn a_stalled_body_gets_408() {
+    let (_t, dir) = tmp();
+    let d = Daemon::start(&dir);
+    started(&d);
+    let mut s = TcpStream::connect(("127.0.0.1", d.port)).unwrap();
+    s.write_all(
+        b"POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: 10\r\n\r\n{",
+    )
+    .unwrap();
+    s.set_read_timeout(Some(Duration::from_secs(20))).unwrap();
+    let t = Instant::now();
+    let mut resp = String::new();
+    s.read_to_string(&mut resp).unwrap();
+    assert!(resp.starts_with("HTTP/1.1 408"), "{resp}");
+    assert!(
+        t.elapsed() < Duration::from_secs(15),
+        "the connection was not closed"
+    );
+}
+
 /// N2: event streams held open by one LAN host cannot lock the owner out.
 #[test]
 fn idle_event_streams_do_not_lock_out_control() {
@@ -864,7 +1432,7 @@ fn idle_event_streams_do_not_lock_out_control() {
     started(&d);
     let open = || {
         let mut s = TcpStream::connect(("127.0.0.1", d.port)).unwrap();
-        s.write_all(b"GET /api/stream HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        s.write_all(b"GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
             .unwrap();
         s
     };
@@ -890,7 +1458,7 @@ fn idle_event_streams_do_not_lock_out_control() {
     );
     held.extend((0..88).filter_map(|_| {
         TcpStream::connect(("127.0.0.1", d.port)).ok().map(|mut s| {
-            let _ = s.write_all(b"GET /api/stream HTTP/1.1\r\nHost: localhost\r\n\r\n");
+            let _ = s.write_all(b"GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n");
             s
         })
     }));

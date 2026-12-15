@@ -15,7 +15,12 @@ use zc_core::{
     BootId, CoOffset, CoreId, CpuId, CrashEvidence, MceEvent, TestReport, TestRequest, UnixMillis,
     Verdict,
 };
-use zc_tuner::{Level, Narrative, RecoverOutcome, SnapshotError, TunerConfig, TunerSnapshot};
+use zc_tuner::{
+    Level, Narrative, RecoverOutcome, ResultSummary, SnapshotError, TunerConfig, TunerSnapshot,
+};
+
+mod machines;
+pub use machines::{BoardSummary, CpuAnswer, CpuSummary, MachineId, MachineMatch, MachineSummary};
 
 /// Ordered schema migrations; `schema_migrations` records the applied versions.
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -104,6 +109,53 @@ const MIGRATIONS: &[(i64, &str)] = &[
         CREATE INDEX events_session ON events(session, id);
         ALTER TABLE sessions ADD COLUMN poweroff_when_done INTEGER NOT NULL DEFAULT 0;",
     ),
+    (
+        4,
+        // Machine profiles (I11). Sessions from before carry only `machine_id` (a DMI string,
+        // possibly empty) and `cpu_model`: one legacy profile per distinct pair, with no
+        // identity yet (`identity_json` NULL). A boot whose board id and CPU model equal a
+        // legacy pair claims it (`Store::identify`); an empty id is never claimed.
+        // `pending_test` becomes one row per machine. `results_json` is backfilled at open.
+        "CREATE TABLE machines (
+            id             INTEGER PRIMARY KEY AUTOINCREMENT,
+            key            TEXT    NOT NULL UNIQUE,
+            name           TEXT,
+            board_vendor   TEXT    NOT NULL,
+            board_name     TEXT    NOT NULL,
+            board_strength TEXT    NOT NULL,
+            cpu_model      TEXT    NOT NULL,
+            cpu_id_kind    TEXT    NOT NULL,
+            identity_json  TEXT,
+            legacy_id      TEXT,
+            first_seen_at  INTEGER NOT NULL,
+            last_seen_at   INTEGER NOT NULL
+        );
+        INSERT INTO machines (key, board_vendor, board_name, board_strength, cpu_model, cpu_id_kind,
+                              legacy_id, first_seen_at, last_seen_at)
+            SELECT lower(hex(randomblob(8))), '', '',
+                   CASE WHEN machine_id = '' THEN 'weak' ELSE 'strong' END,
+                   cpu_model, 'none', machine_id, MIN(created_at), MAX(updated_at)
+            FROM sessions GROUP BY machine_id, cpu_model ORDER BY MIN(id);
+        ALTER TABLE sessions ADD COLUMN machine INTEGER REFERENCES machines(id);
+        UPDATE sessions SET machine = (
+            SELECT m.id FROM machines m
+            WHERE m.legacy_id = sessions.machine_id AND m.cpu_model = sessions.cpu_model);
+        CREATE INDEX sessions_machine ON sessions(machine, id);
+        ALTER TABLE sessions ADD COLUMN results_json TEXT;
+        CREATE TABLE pending_v4 (
+            machine      INTEGER PRIMARY KEY REFERENCES machines(id),
+            session      INTEGER NOT NULL REFERENCES sessions(id),
+            test_id      INTEGER NOT NULL,
+            request_json TEXT    NOT NULL,
+            boot_id      TEXT    NOT NULL,
+            started_at   INTEGER NOT NULL
+        );
+        INSERT INTO pending_v4 (machine, session, test_id, request_json, boot_id, started_at)
+            SELECT s.machine, p.session, p.test_id, p.request_json, p.boot_id, p.started_at
+            FROM pending_test p JOIN sessions s ON s.id = p.session;
+        DROP TABLE pending_test;
+        ALTER TABLE pending_v4 RENAME TO pending_test;",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -127,6 +179,10 @@ pub enum StoreError {
     },
     #[error("unknown session {0}")]
     UnknownSession(i64),
+    #[error("unknown machine {0}")]
+    UnknownMachine(i64),
+    #[error("machine {0} has no undecided CPU")]
+    NotUndecided(i64),
     #[error("refusing an invalid tuner snapshot: {0}")]
     Snapshot(#[from] SnapshotError),
     #[error("corrupt row: {0}")]
@@ -192,14 +248,13 @@ pub struct RawPending {
     pub started_at: UnixMillis,
 }
 
-/// The machine a session is created on; the daemon refuses to resume a session elsewhere.
+/// What a session records about the boot that created it (the machine itself is the
+/// session's machine profile).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachineInfo {
     pub cpu_model: String,
     pub bios_version: String,
     pub kernel: String,
-    /// DMI product_uuid, else board serial; empty = unknown.
-    pub machine_id: String,
 }
 
 /// One session row, without its config/snapshot blobs.
@@ -213,11 +268,18 @@ pub struct SessionSummary {
     pub cpu_model: String,
     pub bios_version: String,
     pub kernel: String,
-    /// Identity of the machine that created the session (DMI product_uuid, else board
-    /// serial); empty when unknown (sessions from before schema 2).
-    pub machine_id: String,
+    /// The machine profile the session belongs to (I11).
+    pub machine: MachineId,
     /// Owner option, changed while the session runs: power off once it completes.
     pub poweroff_when_done: bool,
+}
+
+/// A session's results by id, whatever machine or build wrote it (history).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionResults {
+    pub summary: SessionSummary,
+    /// None only when the stored state is unreadable even as history.
+    pub results: Option<ResultSummary>,
 }
 
 /// How a logged test ended.
@@ -252,7 +314,10 @@ pub struct TestLogRow {
 pub struct SessionDetail {
     pub summary: SessionSummary,
     pub config: TunerConfig,
-    pub snapshot: TunerSnapshot,
+    /// None when this build cannot load the stored snapshot (another snapshot version):
+    /// the session is history, readable through `results`.
+    pub snapshot: Option<TunerSnapshot>,
+    pub results: Option<ResultSummary>,
     pub tests: Vec<TestLogRow>,
 }
 
@@ -334,6 +399,7 @@ impl Store {
         conn.pragma_update(None, "synchronous", "FULL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         migrate(&mut conn)?;
+        backfill_results(&mut conn)?;
         Ok(Store { conn })
     }
 
@@ -350,30 +416,37 @@ impl Store {
         &mut self,
         config: &TunerConfig,
         snapshot: &TunerSnapshot,
-        machine: &MachineInfo,
+        machine: MachineId,
+        info: &MachineInfo,
         at: UnixMillis,
     ) -> Result<SessionId> {
         snapshot.validate()?;
         let config_json = serde_json::to_string(config)?;
         let snapshot_json = serde_json::to_string(snapshot)?;
-        self.conn.execute(
-            "INSERT INTO sessions (created_at, updated_at, status, config_json, cpu_model, bios_version, kernel, machine_id, snapshot_json)
-             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        let results_json = serde_json::to_string(&snapshot.results())?;
+        let tx = self.conn.transaction()?;
+        machines::ensure_machine(&tx, machine)?;
+        tx.execute(
+            "INSERT INTO sessions (created_at, updated_at, status, config_json, cpu_model, bios_version, kernel, machine, snapshot_json, results_json)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 millis(at),
                 SessionStatus::Running.as_str(),
                 config_json,
-                machine.cpu_model,
-                machine.bios_version,
-                machine.kernel,
-                machine.machine_id,
-                snapshot_json
+                info.cpu_model,
+                info.bios_version,
+                info.kernel,
+                machine.0,
+                snapshot_json,
+                results_json
             ],
         )?;
-        Ok(SessionId(self.conn.last_insert_rowid()))
+        let id = SessionId(tx.last_insert_rowid());
+        tx.commit()?;
+        Ok(id)
     }
 
-    /// Write-ahead (I2): durable before return. At most one test is pending.
+    /// Write-ahead (I2): durable before return. At most one test is pending per machine.
     pub fn begin_test(
         &mut self,
         session: SessionId,
@@ -382,17 +455,18 @@ impl Store {
         at: UnixMillis,
     ) -> Result<()> {
         let tx = self.conn.transaction()?;
-        if let Some(p) = pending_in(&tx)? {
+        let machine = machine_of(&tx, session)?;
+        if let Some(p) = raw_pending_in(&tx, machine)? {
             return Err(StoreError::PendingExists {
                 session: p.session.0,
-                test: p.request.id,
+                test: id_u64(p.test_id),
             });
         }
-        ensure_session(&tx, session)?;
         tx.execute(
-            "INSERT INTO pending_test (slot, session, test_id, request_json, boot_id, started_at)
-             VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+            "INSERT INTO pending_test (machine, session, test_id, request_json, boot_id, started_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
             params![
+                machine.0,
                 session.0,
                 id_i64(req.id),
                 serde_json::to_string(req)?,
@@ -404,15 +478,16 @@ impl Store {
         Ok(())
     }
 
-    /// The test that began but never finished, if any.
-    pub fn pending(&self) -> Result<Option<PendingTest>> {
-        pending_in(&self.conn)
+    /// The test of `machine` that began but never finished, if any. Another machine's
+    /// pending test is never returned (I11): it waits for that machine.
+    pub fn pending(&self, machine: MachineId) -> Result<Option<PendingTest>> {
+        pending_in(&self.conn, machine)
     }
 
     /// The pending row's raw columns, readable even when `pending()` fails on a corrupt row
     /// (feed `request_json` to `Tuner::recover_unreadable` as the detail).
-    pub fn pending_raw(&self) -> Result<Option<RawPending>> {
-        raw_pending_in(&self.conn)
+    pub fn pending_raw(&self, machine: MachineId) -> Result<Option<RawPending>> {
+        raw_pending_in(&self.conn, machine)
     }
 
     /// Recovery from an unreadable pending row, in ONE transaction: delete the row, store the
@@ -427,8 +502,7 @@ impl Store {
     ) -> Result<Option<RawPending>> {
         snapshot.validate()?;
         let tx = self.conn.transaction()?;
-        let raw = raw_pending_in(&tx)?;
-        tx.execute("DELETE FROM pending_test WHERE slot = 1", [])?;
+        let raw = take_raw_pending_of(&tx, session)?;
         insert_events(&tx, session, narrative, at)?;
         update_snapshot(&tx, session, snapshot, at)?;
         tx.commit()?;
@@ -658,16 +732,64 @@ impl Store {
         Ok(out)
     }
 
-    /// All sessions, newest first.
-    pub fn sessions(&self) -> Result<Vec<SessionSummary>> {
-        let mut stmt = self
-            .conn
-            .prepare(&format!("{SUMMARY_SELECT} ORDER BY id DESC"))?;
-        let rows = stmt.query_map([], summary_row)?;
+    /// Sessions newest first: every machine's, or only `machine`'s.
+    pub fn sessions(&self, machine: Option<MachineId>) -> Result<Vec<SessionSummary>> {
+        let mut stmt = self.conn.prepare(&format!(
+            "{SUMMARY_SELECT} WHERE ?1 IS NULL OR machine = ?1 ORDER BY id DESC"
+        ))?;
+        let rows = stmt.query_map([machine.map(|m| m.0)], summary_row)?;
         rows.map(|r| r.map_err(StoreError::from).and_then(|r| r.into_summary()))
             .collect()
     }
 
+    /// The session `machine` continues: its newest session, if that one is still active
+    /// (running, paused or quarantined). Never another machine's session (I11).
+    pub fn resumable_session(&self, machine: MachineId) -> Result<Option<SessionSummary>> {
+        let newest = self
+            .conn
+            .query_row(
+                &format!("{SUMMARY_SELECT} WHERE machine = ?1 ORDER BY id DESC LIMIT 1"),
+                [machine.0],
+                summary_row,
+            )
+            .optional()?
+            .map(RawSummary::into_summary)
+            .transpose()?;
+        Ok(newest.filter(|s| {
+            matches!(
+                s.status,
+                SessionStatus::Running | SessionStatus::Paused | SessionStatus::Quarantined
+            )
+        }))
+    }
+
+    /// Results of any session by id, also another machine's or one whose snapshot this build
+    /// cannot load (read-only history). Kept as a version-independent summary written with
+    /// every snapshot (`results_json`); rows from before schema 4 were backfilled at open.
+    pub fn session_results(&self, session: SessionId) -> Result<Option<SessionResults>> {
+        let Some(raw) = self
+            .conn
+            .query_row(
+                &format!("{SUMMARY_SELECT} WHERE id = ?1"),
+                [session.0],
+                summary_row,
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        let json: Option<String> = self.conn.query_row(
+            "SELECT results_json FROM sessions WHERE id = ?1",
+            [session.0],
+            |r| r.get(0),
+        )?;
+        Ok(Some(SessionResults {
+            summary: raw.into_summary()?,
+            results: json.map(|j| serde_json::from_str(&j)).transpose()?,
+        }))
+    }
+
+    /// The newest session of any machine (what the console shows, I8).
     pub fn latest_session(&self) -> Result<Option<SessionSummary>> {
         self.conn
             .query_row(
@@ -707,8 +829,7 @@ impl Store {
     ) -> Result<Option<RawPending>> {
         let tx = self.conn.transaction()?;
         ensure_session(&tx, session)?;
-        let raw = raw_pending_in(&tx)?;
-        tx.execute("DELETE FROM pending_test WHERE slot = 1", [])?;
+        let raw = take_raw_pending_of(&tx, session)?;
         tx.execute(
             "UPDATE sessions SET status = ?2, status_reason = ?3, updated_at = ?4 WHERE id = ?1",
             params![
@@ -755,13 +876,17 @@ impl Store {
         else {
             return Ok(None);
         };
-        let (config_json, snapshot_json): (String, String) = self.conn.query_row(
-            "SELECT config_json, snapshot_json FROM sessions WHERE id = ?1",
-            [session.0],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
+        let (config_json, snapshot_json, results_json): (String, String, Option<String>) =
+            self.conn.query_row(
+                "SELECT config_json, snapshot_json, results_json FROM sessions WHERE id = ?1",
+                [session.0],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
         let (config, _dropped) = TunerConfig::from_json(&config_json);
-        let snapshot: TunerSnapshot = serde_json::from_str(&snapshot_json)?;
+        let snapshot = serde_json::from_str::<TunerSnapshot>(&snapshot_json)
+            .ok()
+            .filter(|s| s.validate().is_ok());
+        let results = results_json.map(|j| serde_json::from_str(&j)).transpose()?;
         let mut stmt = self.conn.prepare(
             "SELECT id, request_json, report_json, crash_json, verdict, cores, offsets, boot_id, started_at, ended_at
              FROM test_log WHERE session = ?1 ORDER BY id",
@@ -811,6 +936,7 @@ impl Store {
             summary: raw.into_summary()?,
             config,
             snapshot,
+            results,
             tests,
         }))
     }
@@ -853,7 +979,7 @@ impl Store {
     }
 }
 
-const SUMMARY_SELECT: &str = "SELECT id, created_at, updated_at, status, status_reason, cpu_model, bios_version, kernel, machine_id, poweroff_when_done FROM sessions";
+const SUMMARY_SELECT: &str = "SELECT id, created_at, updated_at, status, status_reason, cpu_model, bios_version, kernel, machine, poweroff_when_done FROM sessions";
 
 struct RawSummary {
     id: i64,
@@ -864,7 +990,7 @@ struct RawSummary {
     cpu_model: String,
     bios_version: String,
     kernel: String,
-    machine_id: String,
+    machine: Option<i64>,
     poweroff_when_done: bool,
 }
 
@@ -879,7 +1005,9 @@ impl RawSummary {
             cpu_model: self.cpu_model,
             bios_version: self.bios_version,
             kernel: self.kernel,
-            machine_id: self.machine_id,
+            machine: MachineId(self.machine.ok_or_else(|| {
+                StoreError::Corrupt(format!("session {} has no machine", self.id))
+            })?),
             poweroff_when_done: self.poweroff_when_done,
         })
     }
@@ -895,7 +1023,7 @@ fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawSummary> {
         cpu_model: r.get(5)?,
         bios_version: r.get(6)?,
         kernel: r.get(7)?,
-        machine_id: r.get(8)?,
+        machine: r.get(8)?,
         poweroff_when_done: r.get(9)?,
     })
 }
@@ -923,46 +1051,103 @@ fn migrate(conn: &mut Connection) -> Result<()> {
     Ok(())
 }
 
-fn raw_pending_in(conn: &Connection) -> Result<Option<RawPending>> {
+/// Fill `results_json` for sessions written before schema 4 (or by a build that did not
+/// write it), from the stored snapshot read version-tolerantly. Rows it cannot read stay
+/// NULL. Nothing else is touched.
+fn backfill_results(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction()?;
+    let rows: Vec<(i64, String)> = {
+        let mut stmt =
+            tx.prepare("SELECT id, snapshot_json FROM sessions WHERE results_json IS NULL")?;
+        let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect::<std::result::Result<_, _>>()?
+    };
+    for (id, snapshot) in rows {
+        if let Some(results) = ResultSummary::from_snapshot_json(&snapshot) {
+            tx.execute(
+                "UPDATE sessions SET results_json = ?2 WHERE id = ?1",
+                params![id, serde_json::to_string(&results)?],
+            )?;
+        }
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+fn machine_of(conn: &Connection, session: SessionId) -> Result<MachineId> {
+    let machine: Option<Option<i64>> = conn
+        .query_row(
+            "SELECT machine FROM sessions WHERE id = ?1",
+            [session.0],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match machine {
+        None => Err(StoreError::UnknownSession(session.0)),
+        Some(None) => Err(StoreError::Corrupt(format!(
+            "session {} has no machine",
+            session.0
+        ))),
+        Some(Some(m)) => Ok(MachineId(m)),
+    }
+}
+
+const RAW_PENDING_SELECT: &str =
+    "SELECT session, test_id, request_json, boot_id, started_at FROM pending_test";
+
+fn raw_pending_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawPending> {
+    Ok(RawPending {
+        session: SessionId(r.get(0)?),
+        test_id: r.get(1)?,
+        request_json: r.get(2)?,
+        boot_id: r.get(3)?,
+        started_at: from_millis(r.get(4)?),
+    })
+}
+
+fn raw_pending_in(conn: &Connection, machine: MachineId) -> Result<Option<RawPending>> {
     Ok(conn
         .query_row(
-            "SELECT session, test_id, request_json, boot_id, started_at FROM pending_test WHERE slot = 1",
-            [],
-            |r| {
-                Ok(RawPending {
-                    session: SessionId(r.get(0)?),
-                    test_id: r.get(1)?,
-                    request_json: r.get(2)?,
-                    boot_id: r.get(3)?,
-                    started_at: from_millis(r.get(4)?),
-                })
-            },
+            &format!("{RAW_PENDING_SELECT} WHERE machine = ?1"),
+            [machine.0],
+            raw_pending_row,
         )
         .optional()?)
 }
 
-fn pending_in(conn: &Connection) -> Result<Option<PendingTest>> {
-    let row: Option<(i64, String, String, i64)> = conn
+/// Delete `session`'s pending row (if it has one) and return its raw columns.
+fn take_raw_pending_of(tx: &Transaction<'_>, session: SessionId) -> Result<Option<RawPending>> {
+    let raw = tx
         .query_row(
-            "SELECT session, request_json, boot_id, started_at FROM pending_test WHERE slot = 1",
-            [],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            &format!("{RAW_PENDING_SELECT} WHERE session = ?1"),
+            [session.0],
+            raw_pending_row,
         )
         .optional()?;
-    let Some((session, request, boot, started)) = row else {
-        return Ok(None);
-    };
-    Ok(Some(PendingTest {
-        session: SessionId(session),
-        request: serde_json::from_str(&request)?,
-        boot: BootId(boot),
-        started_at: from_millis(started),
-    }))
+    tx.execute("DELETE FROM pending_test WHERE session = ?1", [session.0])?;
+    Ok(raw)
 }
 
-/// Read and delete the pending row, which must be `test` of `session`.
+fn parse_pending(raw: RawPending) -> Result<PendingTest> {
+    Ok(PendingTest {
+        session: raw.session,
+        request: serde_json::from_str(&raw.request_json)?,
+        boot: BootId(raw.boot_id),
+        started_at: raw.started_at,
+    })
+}
+
+fn pending_in(conn: &Connection, machine: MachineId) -> Result<Option<PendingTest>> {
+    raw_pending_in(conn, machine)?
+        .map(parse_pending)
+        .transpose()
+}
+
+/// Read and delete the pending row of `session`'s machine, which must be `test` of
+/// `session`.
 fn take_pending(tx: &Transaction<'_>, session: SessionId, test: u64) -> Result<PendingTest> {
-    let pending = pending_in(tx)?.ok_or(StoreError::NoPending)?;
+    let machine = machine_of(tx, session)?;
+    let pending = pending_in(tx, machine)?.ok_or(StoreError::NoPending)?;
     if pending.session != session || pending.request.id != test {
         return Err(StoreError::PendingMismatch {
             pending_session: pending.session.0,
@@ -971,7 +1156,7 @@ fn take_pending(tx: &Transaction<'_>, session: SessionId, test: u64) -> Result<P
             got: test,
         });
     }
-    tx.execute("DELETE FROM pending_test WHERE slot = 1", [])?;
+    tx.execute("DELETE FROM pending_test WHERE machine = ?1", [machine.0])?;
     Ok(pending)
 }
 
@@ -995,8 +1180,13 @@ fn update_snapshot(
     at: UnixMillis,
 ) -> Result<()> {
     let n = tx.execute(
-        "UPDATE sessions SET snapshot_json = ?2, updated_at = ?3 WHERE id = ?1",
-        params![session.0, serde_json::to_string(snapshot)?, millis(at)],
+        "UPDATE sessions SET snapshot_json = ?2, results_json = ?3, updated_at = ?4 WHERE id = ?1",
+        params![
+            session.0,
+            serde_json::to_string(snapshot)?,
+            serde_json::to_string(&snapshot.results())?,
+            millis(at)
+        ],
     )?;
     if n == 0 {
         return Err(StoreError::UnknownSession(session.0));

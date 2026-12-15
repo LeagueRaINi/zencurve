@@ -1,0 +1,6 @@
+# /dev/zencurve-data: the partition named zencurve-data on the disk that holds the root file
+# system, and only that one. A PC that boots zencurve has its own disks inside, and one of
+# them may carry a partition with the same name (an earlier zencurve install, a cloned
+# stick): /dev/disk/by-partlabel/ would pick either, so /etc/fstab uses this link instead.
+# Runs after 60-persistent-storage.rules, which sets ID_PART_ENTRY_NAME.
+ACTION!="remove", SUBSYSTEM=="block", ENV{DEVTYPE}=="partition", ENV{ID_PART_ENTRY_NAME}=="zencurve-data", PROGRAM="/bin/sh /usr/lib/zencurve/on-root-disk %k", SYMLINK+="zencurve-data"

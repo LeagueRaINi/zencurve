@@ -94,7 +94,8 @@ UI or a Linux system to look at it.
   request is signed with it (HMAC over method, target, counter and body). Neither the code
   nor the key crosses the network. This protects against other LAN hosts and passive
   sniffing, not against an attacker who rewrites the page in transit. Keys expire after 30
-  days without use and can all be dropped at the machine (DESIGN.md §5, `docs/api.md`).
+  days without use; `zencurved forget-devices` on tty2 removes all paired devices
+  (DESIGN.md §5, `docs/api.md`).
 - **Kernel command line**: `root=PARTUUID=… systemd.machine_id=firmware amd_smn_debugfs_enable
   modprobe.blacklist=amdgpu,radeon,nouveau panic=10 softlockup_panic=1 loglevel=3
   efi_pstore.pstore_disable=1`; sysctl `kernel.panic_on_oops=1`. The machine ID comes from the

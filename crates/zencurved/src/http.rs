@@ -11,10 +11,10 @@ use axum::Router;
 use axum::body::{Body, Bytes};
 use axum::extract::{Path, Query, Request, State};
 use axum::http::header::{
-    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE,
+    AUTHORIZATION, CACHE_CONTROL, CONNECTION, CONTENT_SECURITY_POLICY, CONTENT_TYPE, HOST, ORIGIN,
     REFERRER_POLICY, RETRY_AFTER, X_CONTENT_TYPE_OPTIONS,
 };
-use axum::http::{HeaderValue, StatusCode, Uri};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
 use axum::routing::{get, patch, post};
@@ -22,13 +22,13 @@ use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
-use zc_core::{CoreId, UnixMillis};
-use zc_store::{SessionId, Store};
+use zc_core::CoreId;
+use zc_store::{MachineId, SessionId, Store};
 use zc_tuner::{ConfigError, CoreAction, Level, Tuner, TunerConfig};
 
 use crate::api;
 use crate::auth::{self, PairRequest, Signed};
-use crate::shared::{Activity, ApiError, Owner, OwnerMsg, PowerAction, Shared, lock};
+use crate::shared::{Activity, ApiError, BY, Owner, OwnerMsg, PowerAction, Shared, lock};
 
 mod assets {
     include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
@@ -44,12 +44,24 @@ impl IntoResponse for ApiError {
         if let Some(code) = self.code {
             body["code"] = json!(code);
         }
-        if let Some(n) = self.last_counter {
+        if let Some(n) = self.last_counter() {
             body["last_counter"] = json!(n);
         }
+        if let Some(c) = self.clock() {
+            body["clock"] = json!(c);
+        }
+        if let Some(errors) = self.errors() {
+            body["errors"] = json!(errors);
+        }
+        let retry_after = self.retry_after();
         let mut resp = (status, Json(body)).into_response();
-        if let Some(s) = self.retry_after {
+        if let Some(s) = retry_after {
             resp.headers_mut().insert(RETRY_AFTER, HeaderValue::from(s));
+        }
+        // An unread (stalled or oversized) body leaves the connection out of step: close it.
+        if matches!(self.status, 408 | 413) {
+            resp.headers_mut()
+                .insert(CONNECTION, HeaderValue::from_static("close"));
         }
         resp
     }
@@ -210,6 +222,9 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{id}", get(session))
         .route("/api/system", get(system))
+        .route("/api/machines", get(machines))
+        .route("/api/machines/{id}", patch(rename_machine))
+        .route("/api/machine", post(answer_machine))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/session/start", post(start))
         .route("/api/session/pause", post(pause))
@@ -225,9 +240,64 @@ pub fn router(shared: Arc<Shared>) -> Router {
             "/api/devices/{id}",
             patch(rename_device).delete(revoke_device),
         )
+        .route("/api/fans", get(get_fans).put(put_fans))
+        .route("/api/fans/{id}/identify", post(identify_fan))
+        .route("/api/fans/access", post(fan_access))
         .fallback(static_file)
+        .layer(axum::middleware::from_fn_with_state(
+            shared.clone(),
+            host_check,
+        ))
         .layer(axum::middleware::map_response(security_headers))
         .with_state(shared)
+}
+
+/// `Host` is an IP literal, the machine's hostname or `<hostname>.local` (a website reached
+/// through DNS rebinding names its own host).
+fn allowed_host(host: &str, hostname: Option<&str>) -> bool {
+    let name = match host.strip_prefix('[') {
+        Some(v6) => {
+            return v6
+                .split(']')
+                .next()
+                .is_some_and(|a| a.parse::<IpAddr>().is_ok());
+        }
+        None => match host.rsplit_once(':') {
+            Some((name, port)) if !port.is_empty() && port.bytes().all(|b| b.is_ascii_digit()) => {
+                name
+            }
+            Some(_) | None => host,
+        },
+    };
+    name.parse::<IpAddr>().is_ok()
+        || hostname.is_some_and(|h| {
+            !h.is_empty()
+                && (name.eq_ignore_ascii_case(h)
+                    || name
+                        .strip_suffix(".local")
+                        .or_else(|| name.strip_suffix(".LOCAL"))
+                        .is_some_and(|n| n.eq_ignore_ascii_case(h)))
+        })
+}
+
+async fn host_check(
+    State(shared): AppState,
+    req: Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let host = req
+        .headers()
+        .get(HOST)
+        .and_then(|h| h.to_str().ok())
+        .or_else(|| req.uri().authority().map(|a| a.as_str()));
+    if host.is_some_and(|h| allowed_host(h, shared.hostname.as_deref())) {
+        return next.run(req).await;
+    }
+    ApiError::new(
+        421,
+        "use the address shown on the machine's screen (http://<IP address>/)",
+    )
+    .into_response()
 }
 
 fn json_ok(v: impl serde::Serialize) -> ApiResult {
@@ -238,37 +308,44 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
     ApiError::new(500, e.to_string())
 }
 
-/// The one auth path of every signed endpoint (docs/api.md, Signed requests): unknown
-/// device and stale counter before the body is read, then the signature over the target
-/// exactly as received, then the counter on disk. Only then may the caller act.
-async fn signed(shared: &Shared, req: Request) -> Result<(Signed, Bytes), ApiError> {
+/// The one auth path of every signed endpoint (docs/api.md, Signed requests).
+async fn signed(shared: &Arc<Shared>, req: Request) -> Result<(Signed, Bytes), ApiError> {
+    signed_with(shared, req, true).await
+}
+
+/// Unknown device, stale counter and stale clock before the body is read; then the
+/// signature over the target exactly as received; then the counter on disk (off the
+/// async workers). Only then may the caller act. `durable` false (pause, stop): a counter
+/// that cannot be stored is held in memory instead of failing the request.
+async fn signed_with(
+    shared: &Arc<Shared>,
+    req: Request,
+    durable: bool,
+) -> Result<(Signed, Bytes), ApiError> {
     let (parts, body) = req.into_parts();
     let header = parts
         .headers
         .get(AUTHORIZATION)
         .and_then(|v| v.to_str().ok());
-    let claim = shared.auth.claim(header)?;
+    let claim = shared.auth.claim(header, shared.auth.now_ms())?;
     let body = read_body(body).await?;
     let target = parts
         .uri
         .path_and_query()
-        .map_or_else(|| parts.uri.path(), |p| p.as_str());
-    let device = shared
-        .auth
-        .accept(claim, header, parts.method.as_str(), target, &body)?;
+        .map_or_else(|| parts.uri.path(), |p| p.as_str())
+        .to_owned();
+    let method = parts.method.as_str().to_owned();
+    let (s, b) = (Arc::clone(shared), body.clone());
+    let device =
+        tokio::task::spawn_blocking(move || s.auth.accept(claim, &method, &target, &b, durable))
+            .await
+            .map_err(internal)??;
     Ok((device, body))
 }
 
-/// A narrative line that belongs to no session (pairing, revocation).
+/// A narrative line that belongs to no session.
 fn note(shared: &Shared, message: &str) {
-    tracing::info!("{message}");
-    let Some(store) = &shared.store else {
-        return;
-    };
-    match lock(store).append_event(None, Level::Info, None, message, UnixMillis::now()) {
-        Ok(_) => shared.bump_events(),
-        Err(e) => tracing::warn!("logging \"{message}\": {e}"),
-    }
+    shared.log_event(Level::Info, message);
 }
 
 fn parse_json<T: serde::de::DeserializeOwned>(body: &[u8]) -> Result<T, ApiError> {
@@ -298,6 +375,19 @@ async fn results(State(shared): AppState, Query(q): Query<HashMap<String, String
     if margin > 10 {
         return Err(ApiError::new(400, "margin must be 0-10"));
     }
+    if q.contains_key("session") {
+        // Any stored session, of any machine (history).
+        let id: i64 = parse_query(&q, "session", 0)?;
+        let stored = store(&shared)?
+            .session_results(SessionId(id))
+            .map_err(internal)?
+            .ok_or_else(|| ApiError::new(404, format!("no session {id}")))?;
+        let results = stored.results.ok_or_else(|| {
+            ApiError::new(404, format!("session {id}: its saved state cannot be read"))
+        })?;
+        return json_ok(api::stored_results(id, results, margin));
+    }
+    // This machine's latest: the loaded session.
     let view = lock(&shared.view).clone();
     let results = view
         .session
@@ -342,9 +432,14 @@ async fn events(State(shared): AppState, Query(q): Query<HashMap<String, String>
     json_ok(json!({ "events": page, "next_after": next_after }))
 }
 
-async fn sessions(State(shared): AppState) -> ApiResult {
+async fn sessions(State(shared): AppState, Query(q): Query<HashMap<String, String>>) -> ApiResult {
+    let machine = if q.contains_key("machine") {
+        Some(MachineId(parse_query(&q, "machine", 0)?))
+    } else {
+        None
+    };
     let store = store(&shared)?;
-    let list = store.sessions().map_err(internal)?;
+    let list = store.sessions(machine).map_err(internal)?;
     let items: Vec<api::SessionListItem> = list
         .iter()
         .map(|s| {
@@ -386,6 +481,69 @@ async fn system(State(shared): AppState) -> ApiResult {
     json_ok(api::system(&shared))
 }
 
+async fn machines(State(shared): AppState) -> ApiResult {
+    let current = shared.profile().map(|p| p.id);
+    let list = store(&shared)?.machines().map_err(internal)?;
+    let rows: Vec<Value> = list.iter().map(|m| api::machine_json(m, current)).collect();
+    json_ok(json!({ "machines": rows }))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachineName {
+    name: Option<String>,
+}
+
+async fn rename_machine(
+    State(shared): AppState,
+    Path(id): Path<String>,
+    req: Request,
+) -> ApiResult {
+    let (_, body) = signed(&shared, req).await?;
+    let id = MachineId(
+        id.parse()
+            .map_err(|_| ApiError::new(400, "machine id must be a number"))?,
+    );
+    let body: MachineName = parse_json(&body)?;
+    let name = body
+        .name
+        .as_deref()
+        .map(|n| auth::valid_name(n, 40))
+        .transpose()?;
+    let current = shared.profile().map(|p| p.id);
+    let mut store = store(&shared)?;
+    store.rename_machine(id, name.as_deref()).map_err(|e| {
+        if matches!(e, zc_store::StoreError::UnknownMachine(_)) {
+            ApiError::new(404, format!("no machine {}", id.0))
+        } else {
+            internal(e)
+        }
+    })?;
+    let row = store
+        .machine(id)
+        .map_err(internal)?
+        .ok_or_else(|| ApiError::new(404, format!("no machine {}", id.0)))?;
+    drop(store);
+    shared.bump();
+    json_ok(api::machine_json(&row, current))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MachineAnswer {
+    cpu: zc_store::CpuAnswer,
+}
+
+async fn answer_machine(State(shared): AppState, req: Request) -> ApiResult {
+    let (_, body) = signed(&shared, req).await?;
+    let body: MachineAnswer = parse_json(&body)?;
+    // Answered here too: a running test holds the orchestrator for its duration.
+    if !shared.profile().is_some_and(|p| p.undecided) {
+        return Err(ApiError::new(409, "nothing is undecided"));
+    }
+    command(&shared, Owner::Machine(body.cpu)).await
+}
+
 async fn get_config(State(shared): AppState) -> ApiResult {
     let config = lock(&shared.next_config).clone();
     json_ok(json!({ "config": config, "defaults": TunerConfig::default() }))
@@ -414,12 +572,22 @@ fn invalid_config(errors: Vec<String>) -> Response {
 
 /// Largest accepted request body (a TunerConfig is a few KiB).
 const MAX_BODY: usize = 64 << 10;
+/// A body must be complete within this (a stalled one must not pin a connection).
+const BODY_TIMEOUT: Duration = Duration::from_secs(10);
 
-/// The body, at most `MAX_BODY`.
+/// The body, at most `MAX_BODY`, within `BODY_TIMEOUT`.
 async fn read_body(body: Body) -> Result<Bytes, ApiError> {
-    axum::body::to_bytes(body, MAX_BODY)
-        .await
-        .map_err(|_| ApiError::new(413, format!("request body larger than {MAX_BODY} bytes")))
+    match tokio::time::timeout(BODY_TIMEOUT, axum::body::to_bytes(body, MAX_BODY)).await {
+        Ok(Ok(b)) => Ok(b),
+        Ok(Err(_)) => Err(ApiError::new(
+            413,
+            format!("request body larger than {MAX_BODY} bytes"),
+        )),
+        Err(_) => Err(ApiError::new(
+            408,
+            "the request body did not arrive within 10 s",
+        )),
+    }
 }
 
 async fn put_config(State(shared): AppState, req: Request) -> ApiResult {
@@ -435,7 +603,13 @@ async fn put_config(State(shared): AppState, req: Request) -> ApiResult {
     if !errors.is_empty() {
         return Ok(invalid_config(errors));
     }
-    crate::save_config(&shared.data_dir, &cfg).map_err(internal)?;
+    let dir = shared.profile().map(|p| p.dir).ok_or_else(|| {
+        ApiError::new(
+            412,
+            "no machine profile (the data store cannot be used): the config cannot be kept",
+        )
+    })?;
+    crate::save_config(&dir, &cfg).map_err(internal)?;
     *lock(&shared.next_config) = cfg.clone();
     let warnings: Vec<String> = dropped
         .iter()
@@ -501,10 +675,23 @@ async fn start(State(shared): AppState, req: Request) -> ApiResult {
 }
 
 async fn pause(State(shared): AppState, req: Request) -> ApiResult {
-    signed(&shared, req).await?;
+    signed_with(&shared, req, false).await?;
     // Also catches a test starting right now; consumed when the orchestrator handles it.
     shared.request_cancel();
-    command(&shared, Owner::Pause).await
+    let reply = command(&shared, Owner::Pause).await;
+    persist_after(&shared);
+    reply
+}
+
+/// Pause and stop acted with the counter in memory: now it goes to disk, best effort,
+/// off the async workers (a hanging stick must not hold them up).
+fn persist_after(shared: &Arc<Shared>) {
+    let s = Arc::clone(shared);
+    tokio::task::spawn_blocking(move || {
+        if let Err(e) = s.auth.persist() {
+            tracing::error!("the request counter could not be stored: {}", e.message);
+        }
+    });
 }
 
 async fn resume(State(shared): AppState, req: Request) -> ApiResult {
@@ -519,13 +706,15 @@ async fn resume(State(shared): AppState, req: Request) -> ApiResult {
 }
 
 async fn stop(State(shared): AppState, req: Request) -> ApiResult {
-    signed(&shared, req).await?;
+    signed_with(&shared, req, false).await?;
     shared.request_cancel();
-    command(&shared, Owner::Stop).await
+    let reply = command(&shared, Owner::Stop).await;
+    persist_after(&shared);
+    reply
 }
 
 async fn core_action(State(shared): AppState, Path(core): Path<String>, req: Request) -> ApiResult {
-    let (by, body) = signed(&shared, req).await?;
+    let (_, body) = signed(&shared, req).await?;
     let core = core
         .parse::<u16>()
         .ok()
@@ -533,30 +722,14 @@ async fn core_action(State(shared): AppState, Path(core): Path<String>, req: Req
         .filter(|c| shared.topo.cores.iter().any(|t| t.id == *c))
         .ok_or_else(|| ApiError::new(404, format!("no core {core}")))?;
     let action: CoreAction = parse_json(&body)?;
-    // The test on this core runs on the orchestrator thread: cancel it so the command is
-    // read now (the action re-plans it, as pause and resume do).
-    let in_test = {
-        let view = lock(&shared.view);
-        view.activity == Activity::Running
-            && view
-                .session
-                .as_ref()
-                .and_then(|s| s.tuner.as_ref())
-                .and_then(|t| t.outstanding.as_ref())
-                .is_some_and(|r| r.stressed.contains(&core))
-    };
-    if in_test {
+    // N8: the test runs on the orchestrator thread. If the tuner says it involves this
+    // core, cancel it so the command is read now (the action re-plans it). Registering
+    // the core first lets the orchestrator cancel a test that starts right now itself.
+    lock(&shared.core_requests).push(core);
+    if lock(&shared.view).involved.contains(&core) {
         shared.request_cancel();
     }
-    command(
-        &shared,
-        Owner::Core {
-            core,
-            action,
-            by: by.name,
-        },
-    )
-    .await
+    command(&shared, Owner::Core { core, action }).await
 }
 
 #[derive(Deserialize)]
@@ -565,13 +738,12 @@ struct OptionsBody {
 }
 
 async fn options(State(shared): AppState, req: Request) -> ApiResult {
-    let (by, body) = signed(&shared, req).await?;
+    let (_, body) = signed(&shared, req).await?;
     let body: OptionsBody = parse_json(&body)?;
     command(
         &shared,
         Owner::Options {
             poweroff_when_done: body.poweroff_when_done,
-            by: by.name,
         },
     )
     .await
@@ -590,7 +762,7 @@ struct PowerRequest {
 }
 
 async fn power(State(shared): AppState, req: Request) -> ApiResult {
-    let (by, body) = signed(&shared, req).await?;
+    let (_, body) = signed(&shared, req).await?;
     let action = match parse_json::<PowerRequest>(&body)?.action {
         PowerBody::Reboot => PowerAction::Reboot,
         PowerBody::Poweroff => PowerAction::Poweroff,
@@ -607,11 +779,9 @@ async fn power(State(shared): AppState, req: Request) -> ApiResult {
     }
     // Step 1 pauses a running session: its test ends now.
     shared.request_cancel();
+    // The orchestrator, or without a store the keeper thread, runs it.
     if !shared.send(OwnerMsg {
-        cmd: Owner::Power {
-            action,
-            by: by.name,
-        },
+        cmd: Owner::Power { action },
         reply: None,
     }) {
         shared.power_busy.store(false, Ordering::SeqCst);
@@ -625,11 +795,42 @@ async fn power(State(shared): AppState, req: Request) -> ApiResult {
     Ok((StatusCode::ACCEPTED, Json(json!({}))).into_response())
 }
 
-async fn pair(State(shared): AppState, body: Body) -> ApiResult {
-    let body = read_body(body).await?;
+/// `Origin`, when sent, must name this host (no other website may pair).
+fn same_origin(headers: &HeaderMap) -> bool {
+    let Some(origin) = headers.get(ORIGIN) else {
+        return true;
+    };
+    let host = headers.get(HOST).and_then(|h| h.to_str().ok());
+    let named = origin.to_str().ok().and_then(|o| {
+        o.strip_prefix("http://")
+            .or_else(|| o.strip_prefix("https://"))
+    });
+    matches!((named, host), (Some(o), Some(h)) if o.eq_ignore_ascii_case(h))
+}
+
+async fn pair(State(shared): AppState, req: Request) -> ApiResult {
+    let json = req
+        .headers()
+        .get(CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("application/json"));
+    if !json {
+        return Err(ApiError::new(415, "Content-Type must be application/json"));
+    }
+    if !same_origin(req.headers()) {
+        return Err(ApiError::new(
+            403,
+            "pairing from another website is not allowed",
+        ));
+    }
+    let body = read_body(req.into_body()).await?;
     let req: PairRequest = parse_json(&body)?;
-    let paired = shared.auth.pair(&req, Instant::now())?;
-    note(&shared, &format!("Device paired: {}", paired.name));
+    let s = Arc::clone(&shared);
+    let paired = tokio::task::spawn_blocking(move || s.auth.pair(&req, Instant::now()))
+        .await
+        .map_err(internal)??;
+    note(&shared, "A new device was paired");
     if shared.simulate {
         // The console code was used and replaced.
         crate::console::announce(&shared);
@@ -654,20 +855,68 @@ struct RenameBody {
 async fn rename_device(State(shared): AppState, Path(id): Path<String>, req: Request) -> ApiResult {
     let (by, body) = signed(&shared, req).await?;
     let body: RenameBody = parse_json(&body)?;
-    json_ok(shared.auth.rename(&id, &body.name, &by.device_id)?)
+    let s = Arc::clone(&shared);
+    let row = tokio::task::spawn_blocking(move || s.auth.rename(&id, &body.name, &by.device_id))
+        .await
+        .map_err(internal)??;
+    json_ok(row)
 }
 
 async fn revoke_device(State(shared): AppState, Path(id): Path<String>, req: Request) -> ApiResult {
-    let (by, _) = signed(&shared, req).await?;
-    let name = shared.auth.revoke(&id)?;
-    let message = if id == by.device_id {
-        format!("Device {name} unpaired itself")
-    } else {
-        format!("Device {name} removed by {}", by.name)
-    };
-    note(&shared, &message);
+    signed(&shared, req).await?;
+    let s = Arc::clone(&shared);
+    tokio::task::spawn_blocking(move || s.auth.revoke(&id))
+        .await
+        .map_err(internal)??;
+    note(&shared, "A paired device was removed");
     shared.bump();
     json_ok(json!({}))
+}
+
+async fn get_fans(State(shared): AppState) -> ApiResult {
+    json_ok(shared.fans.view())
+}
+
+async fn put_fans(State(shared): AppState, req: Request) -> ApiResult {
+    let (_, body) = signed(&shared, req).await?;
+    let put: crate::fans::Put = parse_json(&body)?;
+    for line in shared.fans.put(&put)? {
+        note(&shared, &format!("{line} (from {BY})"));
+    }
+    shared.bump();
+    json_ok(shared.fans.view())
+}
+
+async fn identify_fan(State(shared): AppState, Path(id): Path<String>, req: Request) -> ApiResult {
+    signed(&shared, req).await?;
+    let name = shared.fans.identify(&id)?;
+    note(
+        &shared,
+        &format!("Fan {name}: identify, 100 % for 8 s (from {BY})"),
+    );
+    Ok((StatusCode::ACCEPTED, Json(json!({}))).into_response())
+}
+
+#[derive(Deserialize)]
+struct AccessBody {
+    allow: bool,
+}
+
+async fn fan_access(State(shared): AppState, req: Request) -> ApiResult {
+    let (_, body) = signed(&shared, req).await?;
+    let body: AccessBody = parse_json(&body)?;
+    let s = Arc::clone(&shared);
+    let access = tokio::task::spawn_blocking(move || s.fans.set_access(body.allow))
+        .await
+        .map_err(internal)??;
+    note(
+        &shared,
+        &format!(
+            "Fan control firmware access {} for the next boots (from {BY})",
+            if access.allowed { "allowed" } else { "denied" }
+        ),
+    );
+    json_ok(access)
 }
 
 #[derive(Deserialize)]
@@ -679,10 +928,6 @@ async fn register_code(State(shared): AppState, req: Request) -> ApiResult {
     let (by, body) = signed(&shared, req).await?;
     let body: WrappedBody = parse_json(&body)?;
     let (pairing_id, expires_at) = shared.auth.register(&by, &body.wrapped, Instant::now())?;
-    note(
-        &shared,
-        &format!("{} opened pairing for another device (5 minutes)", by.name),
-    );
     json_ok(json!({ "pairing_id": pairing_id, "expires_at": expires_at }))
 }
 

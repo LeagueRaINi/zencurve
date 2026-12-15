@@ -138,10 +138,20 @@ pub struct StatusJson {
     pub test: Option<TestJson>,
     pub wait: Option<WaitJson>,
     pub cores: Vec<CoreJson>,
-    pub telemetry: Telemetry,
+    pub telemetry: TelemetryJson,
     pub tools: Vec<ToolRow>,
     pub supervisor: SupervisorView,
     pub watchdog: WatchdogDevice,
+    /// The clock signed requests name (`epoch`, `ms`).
+    pub clock: crate::auth::Clock,
+}
+
+/// The sensors plus `fans` (every header that spins or is set to fixed).
+#[derive(Debug, Default, Serialize)]
+pub struct TelemetryJson {
+    #[serde(flatten)]
+    pub sensors: Telemetry,
+    pub fans: Vec<crate::fans::FanTelemetry>,
 }
 
 /// `daemon.state` and `daemon.reason`.
@@ -235,10 +245,14 @@ pub fn status(shared: &Shared) -> StatusJson {
         test,
         wait,
         cores,
-        telemetry: lock(&shared.telemetry).clone(),
+        telemetry: TelemetryJson {
+            sensors: lock(&shared.telemetry).clone(),
+            fans: shared.fans.telemetry(),
+        },
         tools: tool_rows,
         supervisor: lock(&shared.supervisor).clone(),
         watchdog: shared.watchdog.clone(),
+        clock: shared.auth.clock(),
     }
 }
 
@@ -270,12 +284,40 @@ pub struct ResultsJson {
     pub text: String,
 }
 
-/// `None` when the session's state cannot be loaded here (no values to show).
+/// The loaded session's results; `None` when its state cannot be loaded here.
 pub fn results(session: &SessionView, margin: u32) -> Option<ResultsJson> {
     let tuner = session.tuner.as_ref()?;
-    let cores: Vec<ResultCore> = tuner
+    let cores = tuner
         .cores
         .iter()
+        .map(|c| zc_tuner::CoreResult {
+            core: c.core,
+            phase: c.phase,
+            best: c.best,
+            provisional: c.provisional,
+        })
+        .collect();
+    Some(results_json(
+        session.id.0,
+        tuner.phase == SessionPhase::Complete,
+        cores,
+        margin,
+    ))
+}
+
+/// Any stored session's results (`?session=`, history of any machine).
+pub fn stored_results(id: i64, r: zc_tuner::ResultSummary, margin: u32) -> ResultsJson {
+    results_json(id, r.completed, r.cores, margin)
+}
+
+fn results_json(
+    session_id: i64,
+    completed: bool,
+    cores: Vec<zc_tuner::CoreResult>,
+    margin: u32,
+) -> ResultsJson {
+    let cores: Vec<ResultCore> = cores
+        .into_iter()
         .map(|c| ResultCore {
             core: c.core,
             phase: c.phase,
@@ -294,20 +336,21 @@ pub fn results(session: &SessionView, margin: u32) -> Option<ResultsJson> {
         })
         .collect::<Vec<_>>()
         .join("\n");
-    Some(ResultsJson {
-        session_id: session.id.0,
+    ResultsJson {
+        session_id,
         // A completed session whose validation did not (fully) run stays provisional: its
         // values are not final (I9).
-        complete: tuner.phase == SessionPhase::Complete && cores.iter().all(|c| !c.provisional),
+        complete: completed && cores.iter().all(|c| !c.provisional),
         margin,
         cores,
         text,
-    })
+    }
 }
 
 #[derive(Debug, Serialize)]
 pub struct SessionListItem {
     pub id: i64,
+    pub machine: i64,
     pub created_at: UnixMillis,
     pub updated_at: UnixMillis,
     pub status: &'static str,
@@ -328,6 +371,7 @@ pub fn snapshot_status(shared: &Shared, snap: zc_tuner::TunerSnapshot) -> Option
 pub fn session_item(s: &SessionSummary, status: Option<&TunerStatus>) -> SessionListItem {
     SessionListItem {
         id: s.id.0,
+        machine: s.machine.0,
         created_at: s.created_at,
         updated_at: s.updated_at,
         status: s.status.as_str(),
@@ -400,7 +444,7 @@ pub fn session_detail(
     d: SessionDetail,
     core: Option<CoreId>,
 ) -> SessionDetailJson {
-    let status = snapshot_status(shared, d.snapshot);
+    let status = d.snapshot.and_then(|snap| snapshot_status(shared, snap));
     SessionDetailJson {
         item: session_item(&d.summary, status.as_ref()),
         cores: status
@@ -458,7 +502,26 @@ pub fn system(shared: &Shared) -> serde_json::Value {
             "hostname": sysinfo::hostname(),
             "addresses": sysinfo::addresses(),
         },
+        "machine": shared.profile().map(|p| serde_json::json!({
+            "id": p.id.0,
+            "undecided": p.undecided,
+        })),
     })
+}
+
+/// `GET /api/machines` row: the store's summary without its directory key, plus whether
+/// it is this boot's.
+pub fn machine_json(
+    m: &zc_store::MachineSummary,
+    current: Option<zc_store::MachineId>,
+) -> serde_json::Value {
+    use serde_json::Value;
+    let mut v = serde_json::to_value(m).unwrap_or(Value::Null);
+    if let Value::Object(o) = &mut v {
+        o.remove("key");
+        o.insert("current".into(), Value::Bool(current == Some(m.id)));
+    }
+    v
 }
 
 #[cfg(test)]

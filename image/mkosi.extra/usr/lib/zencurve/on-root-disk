@@ -1,0 +1,6 @@
+# on-root-disk <kernel name of a partition>: exit 0 if the partition is on the disk that
+# holds the root file system (used by 70-zencurve-data.rules).
+root=$(findmnt -n -o MAJ:MIN /) || exit 1
+root_disk=$(dirname "$(readlink -f "/sys/dev/block/$root")")
+part=$(readlink -f "/sys/class/block/$1") || exit 1
+[ "$(dirname "$part")" = "$root_disk" ]

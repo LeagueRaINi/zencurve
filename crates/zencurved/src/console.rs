@@ -6,6 +6,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use qrcode::{Color, EcLevel, QrCode};
+use zc_core::UnixMillis;
 
 use crate::api::{self, PhaseJson, StatusJson};
 use crate::auth;
@@ -105,18 +106,34 @@ fn fit(s: &str, width: usize) -> String {
 
 /// What the screen shows besides the status.
 pub struct Pairing {
-    /// `http://<address>/#pair=<code>` (the QR).
-    pub url: String,
+    /// `http://<address>/#pair=<code>` (the QR); `None` without a network address.
+    pub url: Option<String>,
     /// Where to type the code instead.
     pub base: String,
     pub code: String,
-    pub devices: usize,
+    /// (name, last seen) of every paired device.
+    pub devices: Vec<(String, Option<UnixMillis>)>,
+    /// `devices.json` could not be read.
+    pub problem: Option<String>,
+}
+
+fn ago(at: Option<UnixMillis>, now: UnixMillis) -> String {
+    let Some(at) = at else {
+        return "never".into();
+    };
+    let min = now.0.saturating_sub(at.0) / 60_000;
+    match min {
+        0 => "now".into(),
+        1..=59 => format!("{min} min"),
+        60..=2879 => format!("{} h", min / 60),
+        _ => format!("{} d", min / 1440),
+    }
 }
 
 /// The whole screen: at most 25 lines of at most 80 columns. QR on the left, pairing and
-/// state on the right, the cores below.
-pub fn render(s: &StatusJson, p: &Pairing, other_urls: &[String]) -> String {
-    let qr = qr(&p.url);
+/// state on the right; below, the paired devices and the cores.
+pub fn render(s: &StatusJson, p: &Pairing) -> String {
+    let qr = p.url.as_deref().map(qr).unwrap_or_default();
     let qr_w = qr.first().map_or(0, |l| l.chars().count());
     let right_w = COLS.saturating_sub(qr_w + 2);
     let mut right: Vec<String> = vec![
@@ -125,7 +142,6 @@ pub fn render(s: &StatusJson, p: &Pairing, other_urls: &[String]) -> String {
         "Pair a phone: scan the code, or open".into(),
         format!("{} and type", p.base),
         format!("  {}", p.code),
-        format!("Paired devices: {} of {}", p.devices, auth::MAX_DEVICES),
         String::new(),
         format!("State:   {}", s.daemon.state),
     ];
@@ -164,9 +180,11 @@ pub fn render(s: &StatusJson, p: &Pairing, other_urls: &[String]) -> String {
     right.push(format!(
         "Tctl {}  Package {}",
         s.telemetry
+            .sensors
             .tctl_c
             .map_or_else(|| "-".to_owned(), |v| format!("{v:.1} C")),
         s.telemetry
+            .sensors
             .package_w
             .map_or_else(|| "-".to_owned(), |v| format!("{v:.0} W"))
     ));
@@ -181,14 +199,31 @@ pub fn render(s: &StatusJson, p: &Pairing, other_urls: &[String]) -> String {
         })
         .collect();
 
-    // Below: other addresses, then the cores, six to a line.
-    if !other_urls.is_empty() {
-        lines.push(
-            fit(&format!("Also: {}", other_urls.join("  ")), COLS)
-                .trim_end()
-                .to_owned(),
-        );
-    }
+    // Below: who is paired (names as printable ASCII), then the cores, six to a line.
+    let paired = match &p.problem {
+        Some(problem) => format!("Paired devices: none ({problem})"),
+        None if p.devices.is_empty() => "Paired devices: none".to_owned(),
+        None => {
+            let now = UnixMillis::now();
+            let list: Vec<String> = p
+                .devices
+                .iter()
+                .map(|(name, seen)| {
+                    let name: String = auth::ascii_name(name).chars().take(16).collect();
+                    format!("{name} ({})", ago(*seen, now))
+                })
+                .collect();
+            format!(
+                "Paired devices ({} of {}, last seen): {}",
+                p.devices.len(),
+                auth::MAX_DEVICES,
+                list.join(", ")
+            )
+        }
+    };
+    let reserve = if s.cores.is_empty() { 0 } else { 2 };
+    let room = ROWS.saturating_sub(lines.len() + reserve).clamp(1, 2);
+    lines.extend(wrap(&paired, COLS, room));
     if !s.cores.is_empty() && lines.len() + 2 <= ROWS {
         lines.push("Cores (current/best; * under test, x excluded):".into());
         let cells: Vec<String> = s
@@ -233,31 +268,81 @@ fn port_suffix(shared: &Shared) -> String {
     }
 }
 
-/// The pairing URL (first IPv4 address) and the other ways to reach the UI.
-pub fn pairing(shared: &Shared) -> (Pairing, Vec<String>) {
+/// The pairing URL (first IPv4 address).
+pub fn pairing(shared: &Shared) -> Pairing {
     let port = port_suffix(shared);
-    let mut urls: Vec<String> = sysinfo::addresses()
+    // Only an address: a name (mDNS) can be answered by any host on the LAN.
+    let base = sysinfo::addresses()
         .into_iter()
-        .map(|a| format!("http://{a}{port}/"))
-        .collect();
-    urls.push(format!("http://zencurve.local{port}/"));
-    let base = urls.remove(0);
+        .next()
+        .map(|a| format!("http://{a}{port}/"));
     let code = shared.auth.console_code();
-    (
-        Pairing {
-            url: format!("{base}#pair={}", auth::code_str(&code)),
-            base,
-            code: auth::display(&code),
-            devices: shared.auth.device_count(),
-        },
-        urls,
-    )
+    let devices = shared.auth.devices();
+    let problem = shared.auth.problem().or_else(|| {
+        shared
+            .auth
+            .forgot_at()
+            .filter(|_| devices.is_empty())
+            .map(|_| "all removed by forget-devices".to_owned())
+    });
+    Pairing {
+        url: base
+            .as_ref()
+            .map(|b| format!("{b}#pair={}", auth::code_str(&code))),
+        base: base.unwrap_or_else(|| "(no network address yet)".into()),
+        code: auth::display(&code),
+        devices,
+        problem,
+    }
 }
 
-/// `--simulate`: the pairing URL and code on stdout (there is no tty1 screen).
+/// The last code `announce` printed.
+static ANNOUNCED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+
+/// `--simulate`: the pairing URL and code on stdout (there is no tty1 screen), each code
+/// once.
 pub fn announce(shared: &Shared) {
-    let (p, _) = pairing(shared);
-    println!("pairing code {}  {}", p.code, p.url);
+    let p = pairing(shared);
+    {
+        let mut last = crate::shared::lock(&ANNOUNCED);
+        if *last == p.code {
+            return;
+        }
+        last.clone_from(&p.code);
+    }
+    let url = p.url.unwrap_or_else(|| {
+        format!(
+            "http://127.0.0.1{}/#pair={}",
+            port_suffix(shared),
+            p.code.replace('-', "")
+        )
+    });
+    println!("pairing code {}  {url}", p.code);
+}
+
+/// Once a second: a `forget-devices` run at the machine takes effect on this running
+/// daemon and is logged; `--simulate` prints the console code whenever it rotates.
+pub fn spawn_auth_watch(shared: Arc<Shared>) {
+    let spawned = std::thread::Builder::new()
+        .name("auth-watch".into())
+        .spawn(move || {
+            while !shared.shutdown.is_cancelled() {
+                if shared.auth.take_forget_notice() {
+                    shared.log_event(
+                        zc_tuner::Level::Warn,
+                        "Every paired device was removed (forget-devices at the machine)",
+                    );
+                    shared.bump();
+                }
+                if shared.simulate {
+                    announce(&shared);
+                }
+                std::thread::sleep(std::time::Duration::from_secs(1));
+            }
+        });
+    if let Err(e) = spawned {
+        tracing::error!("cannot start the auth watch thread: {e}");
+    }
 }
 
 pub fn spawn(shared: Arc<Shared>) {
@@ -266,8 +351,7 @@ pub fn spawn(shared: Arc<Shared>) {
         .spawn(move || {
             let mut warned = false;
             while !shared.shutdown.is_cancelled() {
-                let (p, others) = pairing(&shared);
-                let screen = render(&api::status(&shared), &p, &others);
+                let screen = render(&api::status(&shared), &pairing(&shared));
                 let written = std::fs::OpenOptions::new()
                     .write(true)
                     .open(TTY)
@@ -289,13 +373,14 @@ pub fn spawn(shared: Arc<Shared>) {
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
-    use zc_core::{CoreId, Telemetry, UnixMillis};
+    use zc_core::CoreId;
 
     use super::*;
     use crate::api::{CoreJson, DaemonJson, SessionJson, WaitJson};
 
     /// The tty is 80x25: a longer screen scrolls the QR code off the top, a wider line
-    /// wraps into it. Worst case: the longest address, 16 cores, long reasons.
+    /// wraps into it. Worst case: the longest IPv4 address (port 80), 16 cores, 16
+    /// devices with long and non-ASCII names, long reasons.
     #[test]
     fn the_screen_fits_80_by_25_with_the_whole_qr_code() {
         let long = "Paused: the machine crashed three times during validation stage 4 and the culprit could not be attributed to one core";
@@ -343,33 +428,51 @@ mod tests {
                 until_at: UnixMillis(0),
             }),
             cores,
-            telemetry: Telemetry::default(),
+            telemetry: crate::api::TelemetryJson::default(),
             tools: Vec::new(),
             supervisor: crate::shared::SupervisorView::default(),
             watchdog: crate::sysinfo::WatchdogDevice::default(),
+            clock: crate::auth::Clock {
+                epoch: "9f3a1c20".into(),
+                ms: 0,
+            },
         };
         let p = Pairing {
-            url: "http://255.255.255.255:65535/#pair=ABCDEFGHIJKLMNOP".into(),
-            base: "http://255.255.255.255:65535/".into(),
-            code: "ABCD-EFGH-IJKL-MNOP".into(),
-            devices: 16,
+            url: Some("http://255.255.255.255/#pair=ABCDEFGHIJKLMNOPQRST".into()),
+            base: "http://255.255.255.255/".into(),
+            code: "ABCD-EFGH-IJKL-MNOP-QRST".into(),
+            devices: (0..16)
+                .map(|i| {
+                    (
+                        format!("Pixel 8 Pro Ü \u{1F600} phone {i:02}"),
+                        Some(UnixMillis(0)),
+                    )
+                })
+                .collect(),
+            problem: None,
         };
-        let others = vec![
-            "http://192.168.100.200:65535/".to_owned(),
-            "http://zencurve.local:65535/".to_owned(),
-        ];
-        let screen = render(&s, &p, &others);
+        let screen = render(&s, &p);
         let lines: Vec<&str> = screen.lines().collect();
         assert!(lines.len() <= ROWS, "{} lines:\n{screen}", lines.len());
         for l in &lines {
             assert!(l.chars().count() <= COLS, "too wide: {l}");
+            assert!(
+                l.chars().all(|c| c.is_ascii_graphic()
+                    || c == ' '
+                    || ('\u{2580}'..='\u{2588}').contains(&c)),
+                "not drawable on tty1: {l}"
+            );
         }
-        let qr = qr(&p.url);
+        let qr = qr(p.url.as_deref().unwrap());
         assert!(!qr.is_empty(), "the pairing URL does not fit a QR code");
         for (i, row) in qr.iter().enumerate() {
             assert!(lines[i].starts_with(row.as_str()), "QR row {i} is cut");
         }
-        assert!(screen.contains("ABCD-EFGH-IJKL-MNOP"));
+        assert!(screen.contains("ABCD-EFGH-IJKL-MNOP-QRST"));
+        assert!(
+            screen.contains("Pixel 8 Pro ? ?"),
+            "devices listed:\n{screen}"
+        );
         assert!(
             screen.contains("15  -45/-44"),
             "the last core is shown:\n{screen}"

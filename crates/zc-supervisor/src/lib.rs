@@ -8,7 +8,7 @@ mod discovery;
 mod heartbeat;
 mod port;
 
-pub use discovery::{Candidate, Discovery, ESPRESSIF_VID_PID};
+pub use discovery::{Discovery, ESPRESSIF_VID};
 pub use heartbeat::{Heartbeat, HeartbeatConfig, HeartbeatHandle, HeartbeatStatus};
 pub use zc_supervisor_proto::{Cause, ErrorCode, LastAction, Outcome, Power, Stamp};
 
@@ -101,10 +101,10 @@ impl Supervisor {
                 path: discovery.dev_dir.clone(),
                 source,
             })?;
-        for candidate in candidates {
-            match Self::open_with_timeout(&candidate.path, discovery.probe_timeout) {
+        for path in candidates {
+            match Self::open_with_timeout(&path, discovery.probe_timeout) {
                 Ok(sup) => return Ok(Some(sup)),
-                Err(e) => debug!(path = %candidate.path.display(), error = %e, "not a supervisor"),
+                Err(e) => debug!(path = %path.display(), error = %e, "not a supervisor"),
             }
         }
         Ok(None)

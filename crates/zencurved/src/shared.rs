@@ -17,9 +17,13 @@ use zc_tuner::{CoreAction, TunerConfig, TunerStatus};
 
 use crate::api::PhaseJson;
 use crate::auth::Auth;
+use crate::fans::Fans;
 use crate::sysinfo::{Bios, WatchdogDevice};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
+/// Who an owner action is logged as coming from: the event log is readable by anyone on
+/// the LAN, so it never names a device.
+pub const BY: &str = "a paired device";
 
 /// What the orchestrator is doing.
 #[derive(Debug, Clone, PartialEq)]
@@ -57,6 +61,8 @@ pub struct View {
     pub session: Option<SessionView>,
     /// When the outstanding test started (while `Running`).
     pub test_started_at: Option<UnixMillis>,
+    /// Cores the running test involves by the tuner's own rule (N8).
+    pub involved: Vec<CoreId>,
 }
 
 #[derive(Debug, Clone, Default, Serialize)]
@@ -75,9 +81,19 @@ pub struct ApiError {
     pub status: u16,
     pub message: String,
     pub code: Option<&'static str>,
+    /// The rarer fields, boxed: an error travels in every `Result` of the API.
+    pub more: Option<Box<ErrorDetail>>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ErrorDetail {
     pub last_counter: Option<u64>,
     /// `Retry-After` seconds (429).
     pub retry_after: Option<u64>,
+    /// The daemon's clock (`stale_time`).
+    pub clock: Option<crate::auth::Clock>,
+    /// Every validation error (`errors`).
+    pub errors: Option<Vec<String>>,
 }
 
 impl ApiError {
@@ -86,9 +102,22 @@ impl ApiError {
             status,
             message: message.into(),
             code: None,
-            last_counter: None,
-            retry_after: None,
+            more: None,
         }
+    }
+
+    fn detail(&mut self) -> &mut ErrorDetail {
+        self.more.get_or_insert_with(Box::default)
+    }
+
+    pub fn with_errors(mut self, errors: Vec<String>) -> Self {
+        self.detail().errors = Some(errors);
+        self
+    }
+
+    pub fn with_clock(mut self, clock: crate::auth::Clock) -> Self {
+        self.detail().clock = Some(clock);
+        self
     }
 
     pub fn with_code(mut self, code: &'static str) -> Self {
@@ -97,13 +126,29 @@ impl ApiError {
     }
 
     pub fn with_last_counter(mut self, n: u64) -> Self {
-        self.last_counter = Some(n);
+        self.detail().last_counter = Some(n);
         self
     }
 
     pub fn with_retry_after(mut self, s: u64) -> Self {
-        self.retry_after = Some(s);
+        self.detail().retry_after = Some(s);
         self
+    }
+
+    pub fn last_counter(&self) -> Option<u64> {
+        self.more.as_ref().and_then(|m| m.last_counter)
+    }
+
+    pub fn retry_after(&self) -> Option<u64> {
+        self.more.as_ref().and_then(|m| m.retry_after)
+    }
+
+    pub fn clock(&self) -> Option<&crate::auth::Clock> {
+        self.more.as_ref().and_then(|m| m.clock.as_ref())
+    }
+
+    pub fn errors(&self) -> Option<&[String]> {
+        self.more.as_ref().and_then(|m| m.errors.as_deref())
     }
 }
 
@@ -133,7 +178,17 @@ impl PowerAction {
     }
 }
 
-/// Owner commands, executed on the orchestrator thread. `by`: the paired device's name.
+/// This boot's machine profile (I11).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Profile {
+    pub id: zc_store::MachineId,
+    /// Its settings directory: `<data dir>/machines/<key>/`.
+    pub dir: PathBuf,
+    /// Board and model match but the CPU cannot be proven the same: the owner decides.
+    pub undecided: bool,
+}
+
+/// Owner commands, executed on the orchestrator thread (without a store: the keeper).
 #[derive(Debug)]
 pub enum Owner {
     Start(Option<TunerConfig>),
@@ -143,17 +198,20 @@ pub enum Owner {
     Core {
         core: CoreId,
         action: CoreAction,
-        by: String,
     },
     Options {
         poweroff_when_done: bool,
-        by: String,
     },
     /// Answered 202 before it runs; clears `Shared::power_busy` unless the machine goes down.
     Power {
         action: PowerAction,
-        by: String,
     },
+    /// A fixed fan header stopped (I10): pause with `reason`.
+    FanStall {
+        reason: String,
+    },
+    /// `POST /api/machine`: the owner's answer when the CPU cannot be proven the same.
+    Machine(zc_store::CpuAnswer),
 }
 
 #[derive(Debug)]
@@ -178,6 +236,9 @@ pub struct Shared {
     pub smu_version: Option<String>,
     pub boot: Option<BootId>,
     pub auth: Auth,
+    pub fans: Arc<Fans>,
+    /// `Host` names this machine may be reached by (besides IP literals).
+    pub hostname: Option<String>,
     pub data_dir: PathBuf,
     /// Per-boot state (`/run/zencurve`; `<data dir>/run` when simulated).
     pub run_dir: PathBuf,
@@ -185,8 +246,10 @@ pub struct Shared {
     pub has_temperature: bool,
     pub bios: Bios,
     pub kernel: Option<String>,
-    /// This machine's identity (DMI product UUID, else board serial; empty if unknown).
-    pub machine_id: String,
+    /// What this boot's board and CPU are (I11); its identifiers go to the store only.
+    pub identity: zc_core::identity::MachineIdentity,
+    /// The machine profile this boot uses; `None` without a store.
+    pub profile: Mutex<Option<Profile>>,
     pub watchdog: WatchdogDevice,
     /// Port the HTTP server listens on (console URLs).
     pub port: u16,
@@ -201,7 +264,12 @@ pub struct Shared {
     pub store: Option<Mutex<Store>>,
     pub commands: Sender<OwnerMsg>,
     pub cancel: Mutex<CancelSlot>,
+    /// Cores with a core action on its way to the orchestrator (N8): a test that starts
+    /// meanwhile and involves one is cancelled by the orchestrator itself.
+    pub core_requests: Mutex<Vec<CoreId>>,
     pub shutdown: CancelFlag,
+    /// "Power off when done" countdown (60 s; shorter only with `--simulate`).
+    pub poweroff_grace: Duration,
     /// A power action is under way (`POST /api/power` answers 409).
     pub power_busy: AtomicBool,
 
@@ -217,6 +285,8 @@ pub struct Shared {
     pub epoch: Instant,
     /// Orchestrator liveness for the watchdog (ms since `epoch`).
     pub tick_ms: AtomicU64,
+    /// The fan control thread's last sign of life (`mono_ms`; 0: not yet).
+    pub fans_tick_ms: AtomicU64,
     /// While a test runs: when it must have returned by (ms since `epoch`), else 0.
     pub deadline_ms: AtomicU64,
 }
@@ -226,12 +296,34 @@ pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 impl Shared {
+    pub fn profile(&self) -> Option<Profile> {
+        lock(&self.profile).clone()
+    }
+
     pub fn initial_view() -> View {
         View {
             activity: Activity::Starting,
             since_at: UnixMillis::now(),
             session: None,
             test_started_at: None,
+            involved: Vec::new(),
+        }
+    }
+
+    /// A narrative line outside the orchestrator (no session), through the HTTP side's
+    /// store connection.
+    pub fn log_event(&self, level: zc_tuner::Level, message: &str) {
+        match level {
+            zc_tuner::Level::Info => tracing::info!("{message}"),
+            zc_tuner::Level::Warn => tracing::warn!("{message}"),
+            zc_tuner::Level::Error => tracing::error!("{message}"),
+        }
+        let Some(store) = &self.store else {
+            return;
+        };
+        match lock(store).append_event(None, level, None, message, UnixMillis::now()) {
+            Ok(_) => self.bump_events(),
+            Err(e) => tracing::warn!("logging \"{message}\": {e}"),
         }
     }
 
@@ -249,6 +341,7 @@ impl Shared {
         activity: Activity,
         session: Option<SessionView>,
         test_started_at: Option<UnixMillis>,
+        involved: Vec<CoreId>,
     ) {
         {
             let mut v = lock(&self.view);
@@ -258,6 +351,7 @@ impl Shared {
             v.activity = activity;
             v.session = session;
             v.test_started_at = test_started_at;
+            v.involved = involved;
         }
         self.bump();
     }
@@ -296,6 +390,21 @@ impl Shared {
 
     pub fn tick(&self) {
         self.tick_ms.store(self.mono_ms(), Ordering::SeqCst);
+    }
+
+    /// The fan control thread is not stuck.
+    pub fn fans_alive(&self) {
+        self.fans_tick_ms
+            .store(self.mono_ms().max(1), Ordering::SeqCst);
+    }
+
+    /// The fan control thread showed life within `within` (I10: a frozen thread may leave
+    /// a pump at whatever it was set to; systemd must restart the daemon then).
+    pub fn fans_fresh(&self, within: Duration) -> bool {
+        let tick = self.fans_tick_ms.load(Ordering::SeqCst);
+        tick != 0
+            && self.mono_ms().saturating_sub(tick)
+                <= u64::try_from(within.as_millis()).unwrap_or(u64::MAX)
     }
 
     /// While a test runs: it must have returned within `within`.

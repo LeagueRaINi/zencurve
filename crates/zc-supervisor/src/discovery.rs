@@ -1,12 +1,13 @@
-//! Finding the supervisor's tty: Espressif USB-Serial-JTAG ports first, then every other
-//! `ttyACM*` (each candidate must still answer `HELLO`).
+//! Finding the supervisor's tty: only ports of an Espressif USB device (each must still
+//! answer `HELLO`). Nothing else is ever opened: other `ttyACM` devices (a MicroPython
+//! board, a modem) may act on what they receive.
 
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-/// Espressif's USB-Serial-JTAG controller (ESP32-S3/C3/C6 native USB).
-pub const ESPRESSIF_VID_PID: (u16, u16) = (0x303a, 0x1001);
+/// Espressif's USB vendor id (any product: USB-Serial-JTAG, TinyUSB CDC).
+pub const ESPRESSIF_VID: u16 = 0x303a;
 
 /// Where to look. [`Discovery::system`] is the real system; tests point it at a tree.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -16,18 +17,10 @@ pub struct Discovery {
     /// Directory holding `ttyACM*`.
     pub dev_dir: PathBuf,
     /// `/sys/class/tty`: `<name>/device` is the USB interface, its parent the USB device
-    /// with `idVendor`/`idProduct`.
+    /// with `idVendor`.
     pub sys_class_tty: PathBuf,
     /// How long a candidate may take to answer `HELLO`.
     pub probe_timeout: Duration,
-}
-
-/// A tty worth probing.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Candidate {
-    pub path: PathBuf,
-    /// The USB device is 303a:1001.
-    pub espressif: bool,
 }
 
 impl Discovery {
@@ -40,9 +33,10 @@ impl Discovery {
         }
     }
 
-    /// Ttys to probe, best first: Espressif ports named in `by-id`, Espressif `ttyACM*`,
-    /// then the remaining `ttyACM*`. Missing directories are empty, not errors.
-    pub fn candidates(&self) -> io::Result<Vec<Candidate>> {
+    /// Ttys to probe, best first: Espressif ports named in `by-id`, then Espressif
+    /// `ttyACM*`. A port without readable USB metadata is not probed. Missing directories
+    /// are empty, not errors.
+    pub fn candidates(&self) -> io::Result<Vec<PathBuf>> {
         let mut by_id = Vec::new();
         for link in sorted_entries(&self.by_id_dir, |_| true)? {
             let target = match std::fs::read_link(&link) {
@@ -54,52 +48,28 @@ impl Discovery {
         }
         let acm = sorted_entries(&self.dev_dir, |name| name.starts_with("ttyACM"))?;
 
-        let mut espressif = Vec::new();
-        let mut others = Vec::new();
+        let mut espressif: Vec<PathBuf> = Vec::new();
         for path in by_id.into_iter().chain(acm) {
-            if espressif
-                .iter()
-                .chain(&others)
-                .any(|c: &Candidate| c.path == path)
-            {
+            if espressif.contains(&path) {
                 continue;
             }
             let is_esp = path
                 .file_name()
-                .and_then(|n| usb_ids(&self.sys_class_tty.join(n)))
-                .is_some_and(|ids| ids == ESPRESSIF_VID_PID);
-            let candidate = Candidate {
-                path,
-                espressif: is_esp,
-            };
+                .and_then(|n| usb_vendor(&self.sys_class_tty.join(n)))
+                .is_some_and(|vid| vid == ESPRESSIF_VID);
             if is_esp {
-                espressif.push(candidate)
-            } else {
-                others.push(candidate)
+                espressif.push(path);
             }
         }
-        // by-id names are not filtered by VID:PID above; keep only ttyACM among the others
-        // (a by-id link to a USB-serial adapter or modem is not ours to poke).
-        others.retain(|c| {
-            c.path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with("ttyACM"))
-        });
-        espressif.extend(others);
         Ok(espressif)
     }
 }
 
-/// `(idVendor, idProduct)` of the USB device behind `/sys/class/tty/<name>`.
-fn usb_ids(tty: &Path) -> Option<(u16, u16)> {
+/// `idVendor` of the USB device behind `/sys/class/tty/<name>`.
+fn usb_vendor(tty: &Path) -> Option<u16> {
     let interface = std::fs::canonicalize(tty.join("device")).ok()?;
-    let usb_device = interface.parent()?;
-    let read = |file: &str| {
-        let text = std::fs::read_to_string(usb_device.join(file)).ok()?;
-        u16::from_str_radix(text.trim(), 16).ok()
-    };
-    Some((read("idVendor")?, read("idProduct")?))
+    let text = std::fs::read_to_string(interface.parent()?.join("idVendor")).ok()?;
+    u16::from_str_radix(text.trim(), 16).ok()
 }
 
 fn sorted_entries(dir: &Path, keep: impl Fn(&str) -> bool) -> io::Result<Vec<PathBuf>> {

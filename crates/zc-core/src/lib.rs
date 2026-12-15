@@ -3,6 +3,8 @@
 //! Ownership: this crate is the contract between the slices (DESIGN.md §4). Additive
 //! changes only, and only through the integration owner.
 
+pub mod identity;
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fmt;

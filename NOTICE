@@ -7,5 +7,12 @@ The tuner (crates/zc-tuner), stress backends (crates/zc-stress) and SMU command 
 (https://github.com/Daaboulex/linux-corecycler), GPL-3.0-or-later, which credits
 CoreCycler by sp00n, ryzen_smu by leogx9r and amkillam, and ZenStates-Core by irusanov.
 
-zencurved links the Rust crates qrcode (https://github.com/kennytm/qrcode-rust) and
-hmac and sha2 of RustCrypto (https://github.com/RustCrypto), each MIT OR Apache-2.0.
+zencurved links the Rust crates qrcode (https://github.com/kennytm/qrcode-rust),
+hmac and sha2 of RustCrypto (https://github.com/RustCrypto) and getrandom
+(https://github.com/rust-random/getrandom), each MIT OR Apache-2.0, and
+unicode-general-category (https://github.com/yeslogic/unicode-general-category),
+Apache-2.0.
+
+The web UI embeds Geist Mono (web/fonts/GeistMono.woff2, the Latin subset of the variable
+font), Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font),
+under the SIL Open Font License 1.1 (web/fonts/GeistMono-OFL.txt).

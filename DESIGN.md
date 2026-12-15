@@ -197,7 +197,8 @@ Settings that must work without the database live in files next to it:
 
 Reads are open on the LAN. Control needs a paired device: the console shows a pairing code
 as QR and text, the browser derives a per-device key from it, and every control request
-carries an HMAC over method, target, counter and body (`docs/api.md`, Auth). The code and
+carries an HMAC over method, target, counter, the daemon's clock and body (`docs/api.md`,
+Auth), so a request is good once and only for two minutes. The code and
 the key never cross the network. Plain HTTP stays: no certificate is trusted for a LAN
 address, so this protects against other LAN hosts and passive sniffing, not against an
 attacker who rewrites the page in transit. The device key lives in the browser's storage

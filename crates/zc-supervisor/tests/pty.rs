@@ -411,9 +411,9 @@ fn discovery_finds_the_supervisor_with_and_without_udev_metadata() {
 
     std::fs::create_dir_all(root.join("dev")).expect("mkdir");
     std::fs::create_dir_all(root.join("by-id")).expect("mkdir");
-    // ttyACM0: a MicroPython board (seen on the target machine) that never answers HELLO.
-    let (_silent_master, silent) = pty();
-    std::os::unix::fs::symlink(&silent, root.join("dev/ttyACM0")).expect("symlink");
+    // ttyACM0: a MicroPython board (seen on the target machine) that parses what it gets.
+    let (pico, pico_tty) = pty();
+    std::os::unix::fs::symlink(&pico_tty, root.join("dev/ttyACM0")).expect("symlink");
     fake_usb(root, "ttyACM0", "7-1", "2e8a", "0005");
     // ttyACM1: the supervisor, with udev's relative by-id link.
     let sim = Sim::spawn();
@@ -426,35 +426,34 @@ fn discovery_finds_the_supervisor_with_and_without_udev_metadata() {
     fake_usb(root, "ttyACM1", "7-2", "303a", "1001");
     std::fs::write(root.join("dev/ttyS0"), b"").expect("not an ACM tty: never probed");
 
-    let order: Vec<_> = disc
-        .candidates()
-        .expect("candidates")
-        .into_iter()
-        .map(|c| (c.path, c.espressif))
-        .collect();
     assert_eq!(
-        order,
-        [
-            (root.join("dev/ttyACM1"), true),
-            (root.join("dev/ttyACM0"), false)
-        ]
+        disc.candidates().expect("candidates"),
+        [root.join("dev/ttyACM1")]
     );
-    let started = Instant::now();
     let sup = Supervisor::connect_with(&disc)
         .expect("discovery")
         .expect("found");
     assert_eq!(sup.path(), root.join("dev/ttyACM1"));
-    assert!(
-        started.elapsed() < disc.probe_timeout,
-        "the Espressif port is probed first"
-    );
     drop(sup);
 
-    // No udev metadata: every ttyACM is probed in name order; the silent one times out.
+    // No udev metadata: nothing is known to be Espressif, so nothing is probed.
     std::fs::remove_dir_all(root.join("by-id")).expect("rm by-id");
     std::fs::remove_dir_all(root.join("sys")).expect("rm sys");
-    let sup = Supervisor::connect_with(&disc)
-        .expect("discovery")
-        .expect("found by probing");
-    assert_eq!(sup.path(), root.join("dev/ttyACM1"));
+    assert!(
+        Supervisor::connect_with(&disc)
+            .expect("discovery")
+            .is_none()
+    );
+    let mut fds = [PollFd::new(&pico, PollFlags::IN)];
+    let _ = rustix::event::poll(
+        &mut fds,
+        Some(&Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }),
+    );
+    assert!(
+        !fds[0].revents().contains(PollFlags::IN),
+        "the non-Espressif ttyACM was written to"
+    );
 }

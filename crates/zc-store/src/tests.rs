@@ -1,9 +1,68 @@
-#![allow(clippy::unwrap_used, clippy::wildcard_enum_match_arm)]
+#![allow(
+    clippy::unwrap_used,
+    clippy::wildcard_enum_match_arm,
+    clippy::type_complexity
+)]
 
 use super::*;
 use std::time::Duration;
+use zc_core::identity::{
+    BoardIdKind, BoardIdentity, CpuIdKind, CpuIdentity, MachineIdentity, Secret,
+};
 use zc_core::{CoreInfo, FailClass, Generation, Topology};
 use zc_tuner::{Command, Tuner};
+
+mod machines;
+
+/// The first machine of a fresh database (`identity("uuid-a", ..)` in `session`).
+const A: MachineId = MachineId(1);
+
+const CPU: &str = "AMD Ryzen 7 7700X 8-Core Processor";
+
+/// A board with a strong id and a CPU identified by `cpu_id` (`ppin:…` or `cppc:…`).
+fn identity(board_id: &str, cpu_id: &str) -> MachineIdentity {
+    MachineIdentity {
+        board: BoardIdentity {
+            vendor: "ASUSTeK COMPUTER INC.".into(),
+            name: "PRIME B650M-K".into(),
+            id_kind: BoardIdKind::Uuid,
+            id: Some(Secret::new(board_id)),
+        },
+        cpu: CpuIdentity {
+            model_name: CPU.into(),
+            family: 0x19,
+            model: 0x61,
+            stepping: 2,
+            id_kind: if cpu_id.starts_with("cppc:") {
+                CpuIdKind::Fingerprint
+            } else {
+                CpuIdKind::Ppin
+            },
+            id: Some(Secret::new(cpu_id)),
+        },
+    }
+}
+
+fn info() -> MachineInfo {
+    MachineInfo {
+        cpu_model: CPU.into(),
+        bios_version: "3854".into(),
+        kernel: "6.16".into(),
+    }
+}
+
+fn machine(store: &mut Store, id: &MachineIdentity) -> MachineId {
+    match store.identify(id, UnixMillis(500)).unwrap() {
+        MachineMatch::Known(m) | MachineMatch::Created(m) => m,
+        MachineMatch::Undecided(m) => panic!("undecided {m:?}"),
+    }
+}
+
+fn session_on(store: &mut Store, t: &Tuner, m: MachineId) -> SessionId {
+    store
+        .create_session(t.config(), &t.snapshot(), m, &info(), UnixMillis(1_000))
+        .unwrap()
+}
 
 fn topo() -> Topology {
     Topology {
@@ -44,19 +103,8 @@ fn open(dir: &tempfile::TempDir) -> Store {
 }
 
 fn session(store: &mut Store, t: &Tuner) -> SessionId {
-    store
-        .create_session(
-            t.config(),
-            &t.snapshot(),
-            &MachineInfo {
-                cpu_model: "7700X".into(),
-                bios_version: "3854".into(),
-                kernel: "6.16".into(),
-                machine_id: "uuid-a".into(),
-            },
-            UnixMillis(1_000),
-        )
-        .unwrap()
+    let m = machine(store, &identity("uuid-a", "ppin:0xa"));
+    session_on(store, t, m)
 }
 
 fn count(store: &Store, table: &str) -> i64 {
@@ -96,7 +144,7 @@ fn pending_survives_reopen_and_is_exclusive() {
         sid
     };
     let store = open(&dir);
-    let p = store.pending().unwrap().unwrap();
+    let p = store.pending(A).unwrap().unwrap();
     assert_eq!(
         p,
         PendingTest {
@@ -159,13 +207,13 @@ fn finish_test_is_atomic() {
     for table in ["test_log", "events", "mce_events"] {
         assert_eq!(count(&store, table), 0, "{table}");
     }
-    assert!(store.pending().unwrap().is_some());
+    assert!(store.pending(A).unwrap().is_some());
     assert_eq!(store.session_snapshot(sid).unwrap().unwrap(), before);
 
     store
         .finish_test(sid, &report, &t.snapshot(), &story, UnixMillis(3_000))
         .unwrap();
-    assert!(store.pending().unwrap().is_none());
+    assert!(store.pending(A).unwrap().is_none());
     assert_eq!(store.session_snapshot(sid).unwrap().unwrap(), t.snapshot());
     let detail = store.session(sid).unwrap().unwrap();
     assert_eq!(detail.tests.len(), 1);
@@ -218,11 +266,11 @@ fn recovery_clears_pending_and_records_forensics() {
         .finish_recovery(sid, &evidence, &t.snapshot(), &outcome, UnixMillis(9_000))
         .unwrap();
     let story = outcome.narrative;
-    assert!(store.pending().unwrap().is_none());
+    assert!(store.pending(A).unwrap().is_none());
     let detail = store.session(sid).unwrap().unwrap();
     assert_eq!(detail.tests[0].verdict, "crash");
     assert!(matches!(detail.tests[0].outcome, TestOutcome::Crash { .. }));
-    assert_eq!(detail.snapshot, t.snapshot());
+    assert_eq!(detail.snapshot, Some(t.snapshot()));
     assert_eq!(
         store.mce_rows(sid).unwrap()[0].attribution,
         format!("crash forensics for test {}", req.id)
@@ -284,13 +332,10 @@ fn a_corrupt_pending_row_can_be_discarded() {
         .unwrap();
     store
         .conn
-        .execute(
-            "UPDATE pending_test SET request_json = '{torn' WHERE slot = 1",
-            [],
-        )
+        .execute("UPDATE pending_test SET request_json = '{torn'", [])
         .unwrap();
-    assert!(store.pending().is_err());
-    let raw = store.pending_raw().unwrap().unwrap();
+    assert!(store.pending(A).is_err());
+    let raw = store.pending_raw(A).unwrap().unwrap();
     assert_eq!(
         (raw.session, raw.request_json.as_str(), raw.boot_id.as_str()),
         (sid, "{torn", "boot-a")
@@ -301,7 +346,7 @@ fn a_corrupt_pending_row_can_be_discarded() {
         .discard_pending_and_park(sid, &t.snapshot(), &outcome.narrative, UnixMillis(3_000))
         .unwrap();
     assert_eq!(removed, Some(raw));
-    assert!(store.pending().unwrap().is_none());
+    assert!(store.pending(A).unwrap().is_none());
     assert_eq!(store.session_snapshot(sid).unwrap().unwrap(), t.snapshot());
     assert_eq!(
         store.events_page(0, 1000).unwrap().len(),
@@ -324,7 +369,7 @@ fn migrations_are_idempotent() {
     };
     for _ in 0..2 {
         let mut store = open(&dir);
-        assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3]);
+        assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4]);
         assert_eq!(store.latest_session().unwrap().unwrap().id, sid);
         store
             .set_status(sid, SessionStatus::Paused, Some("owner"), UnixMillis(7))
@@ -383,7 +428,7 @@ fn a_session_from_another_build_is_stopped_without_touching_its_snapshot() {
         removed.map(|r| r.test_id),
         Some(i64::try_from(req.id).unwrap())
     );
-    assert!(store.pending().unwrap().is_none());
+    assert!(store.pending(A).unwrap().is_none());
     let s = store.latest_session().unwrap().unwrap();
     assert_eq!(
         (s.status, s.status_reason.as_deref()),
@@ -403,49 +448,6 @@ fn a_session_from_another_build_is_stopped_without_touching_its_snapshot() {
         )
         .unwrap();
     assert_eq!(now, old);
-}
-
-/// A database from schema 1 upgrades in place: its sessions read back with an unknown
-/// (empty) machine id and the power-off option off, its events keep their ids and session,
-/// new events (also session-less ones) continue after them.
-#[test]
-fn schema_1_databases_upgrade_in_place() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = dir.path().join("zencurve.db");
-    {
-        let conn = Connection::open(&path).unwrap();
-        conn.execute_batch(
-            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
-        )
-        .unwrap();
-        conn.execute_batch(MIGRATIONS[0].1).unwrap();
-        conn.execute_batch(
-            "INSERT INTO schema_migrations VALUES (1, 0);
-             INSERT INTO sessions (created_at, updated_at, status, config_json, cpu_model, bios_version, kernel, snapshot_json)
-             VALUES (1, 1, 'stopped', '{}', '7700X', '3854', '6.16', '{}');
-             INSERT INTO events (id, session, at, level, core, message) VALUES (41, 1, 1, 'info', 2, 'old line');",
-        )
-        .unwrap();
-    }
-    let mut store = Store::open(&path).unwrap();
-    let old = store.latest_session().unwrap().unwrap();
-    assert_eq!(
-        (old.machine_id.as_str(), old.poweroff_when_done),
-        ("", false)
-    );
-    let id = store
-        .append_event(None, Level::Info, None, "device paired", UnixMillis(5))
-        .unwrap();
-    let events = store.events_page(0, 10).unwrap();
-    assert_eq!(
-        events.iter().map(|e| (e.id, e.session)).collect::<Vec<_>>(),
-        vec![(41, Some(old.id)), (id, None)]
-    );
-    assert!(id > 41);
-    let t = tuner();
-    let sid = session(&mut store, &t);
-    let s = store.latest_session().unwrap().unwrap();
-    assert_eq!((s.id, s.machine_id.as_str()), (sid, "uuid-a"));
 }
 
 /// The power-off option is per session, durable, and refused for an unknown session.

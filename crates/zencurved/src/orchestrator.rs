@@ -9,12 +9,15 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zc_core::{
     CancelFlag, CoControl, CoOffset, CoreId, CrashEvidence, TestReport, TestRequest, Topology,
     UnixMillis, Verdict,
 };
-use zc_store::{MachineInfo, PendingTest, SessionId, SessionStatus, SessionSummary, Store};
+use zc_store::{
+    CpuAnswer, MachineId, MachineInfo, PendingTest, SessionId, SessionStatus, SessionSummary, Store,
+};
 use zc_tuner::{
     ActionError, Command, ConfigError, CoreAction, Level, Narrative, SNAPSHOT_VERSION,
     SessionPhase, Tuner, TunerConfig,
@@ -24,7 +27,7 @@ use crate::api::phase_json;
 use crate::isolation::Isolation;
 use crate::platform::{CoFault, Machine, WEDGED, apply, read_all};
 use crate::shared::{
-    Activity, ApiError, Owner, OwnerMsg, PowerAction, Reply, SessionView, Shared, lock,
+    Activity, ApiError, BY, Owner, OwnerMsg, PowerAction, Profile, Reply, SessionView, Shared, lock,
 };
 use crate::supervisor::SupervisorCtl;
 use crate::{store_failures, tools};
@@ -37,17 +40,85 @@ const OWNER_STOP: &str = "Stopped by the owner";
 /// Exit status after a store failure: systemd restarts the daemon into the recovery path
 /// (bounded by the tuner's interruption counter) instead of a sticky error.
 const STORE_FAILURE_EXIT: i32 = 70;
-/// "Power off when done": how long the owner has to cancel after completion.
-const POWEROFF_GRACE: Duration = Duration::from_secs(60);
+/// N6: an interrupted test's offsets may still be applied in this boot (the revert failed):
+/// every start of this boot says so again and puts the cores at rest when it can.
+const OFFSETS_MARKER: &str = "offsets-maybe-applied";
+/// N7: "power off when done" was counting down in this boot.
+const POWEROFF_MARKER: &str = "poweroff-pending";
+/// I11 case 5, as the contract words it.
+const UNDECIDED: &str = "the CPU's per-core ratings differ from when this session was saved: the CPU was replaced or a BIOS update changed them";
+
+#[derive(Debug, Serialize, Deserialize)]
+struct PoweroffPending {
+    boot: String,
+    session: i64,
+    until: UnixMillis,
+}
+
+fn write_marker(run_dir: &std::path::Path, name: &str, text: &str) {
+    let written =
+        std::fs::create_dir_all(run_dir).and_then(|()| std::fs::write(run_dir.join(name), text));
+    if let Err(e) = written {
+        tracing::error!("writing {}: {e}", run_dir.join(name).display());
+    }
+}
+
+fn clear_marker(run_dir: &std::path::Path, name: &str) {
+    match std::fs::remove_file(run_dir.join(name)) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => tracing::warn!("removing {}: {e}", run_dir.join(name).display()),
+    }
+}
+
+/// Steps 3 and 4 of a power action (also without an orchestrator): every fan header back
+/// to the BIOS, a present supervisor confirms `DISARM` (else nothing more happens), then
+/// systemd (`--simulate`: a log line). Clears `Shared::power_busy` unless the machine goes
+/// down.
+pub(crate) fn finish_power(
+    shared: &Shared,
+    supervisor: &mut SupervisorCtl,
+    action: PowerAction,
+    log: &mut dyn FnMut(Level, &str),
+) {
+    let noun = action.noun();
+    shared.fans.release_all();
+    if let Err(e) = supervisor.confirm_disarm() {
+        log(
+            Level::Error,
+            &format!(
+                "No {noun}: the supervisor did not confirm DISARM ({e}); an armed supervisor would power the PC back on"
+            ),
+        );
+        shared.fans.resume();
+        shared.power_busy.store(false, Ordering::SeqCst);
+        return;
+    }
+    if shared.simulate {
+        log(Level::Info, &format!("simulated {}", action.verb()));
+        // The simulated machine stays on: its fans go on following their settings.
+        shared.fans.resume();
+        shared.power_busy.store(false, Ordering::SeqCst);
+        return;
+    }
+    let done = std::process::Command::new("systemctl")
+        .args(["--no-block", action.verb()])
+        .status();
+    let failure = match done {
+        Ok(st) if st.success() => return,
+        Ok(st) => format!("systemctl {} exited with {st}", action.verb()),
+        Err(e) => format!("cannot run systemctl {}: {e}", action.verb()),
+    };
+    log(Level::Error, &format!("No {noun}: {failure}"));
+    shared.fans.resume();
+    shared.power_busy.store(false, Ordering::SeqCst);
+}
 
 /// A persisted session as this build sees it.
 enum Load {
     Tuner(Box<Tuner>),
     /// Why it cannot run here (another build's session, a state that does not fit).
     Unloadable(String),
-    /// Another machine's session: shown, never written to (it may be resumed on its own
-    /// machine), until the owner starts a new session here.
-    Foreign(String),
 }
 
 #[derive(Debug)]
@@ -103,15 +174,16 @@ pub struct Orchestrator {
     session: Option<Loaded>,
     /// A session that cannot be loaded here, shown with its status and reason (I8).
     unloadable: Option<SessionView>,
-    /// `unloadable` is another machine's session (and why): stopped, its write-ahead row
-    /// dropped, only when a new session starts here (N3).
-    foreign: Option<(SessionId, String)>,
+    /// This boot's machine profile (I11): sessions and the write-ahead row are its own.
+    machine_id: MachineId,
     /// The session was loaded paused or complete at startup and nothing changed it since:
     /// after a reboot the cores hold the BIOS values, which are its resting state, so
     /// they are not rewritten (a quarantined session is: "forced to stock").
     boot_parked: bool,
     /// The 60 s "powering off" wait after completion runs (options may cancel it).
     grace: bool,
+    /// N7: a grace interrupted by a restart in this boot, to finish by this time.
+    grace_until: Option<UnixMillis>,
 }
 
 impl std::fmt::Debug for Orchestrator {
@@ -137,14 +209,22 @@ static STORE_WROTE: AtomicBool = AtomicBool::new(false);
 /// boundedly: every core goes to stock first (nothing may stay at a test offset while
 /// the store cannot say which), and the exit is counted under `/run`. After
 /// `store_failures::STICKY_AFTER` such exits in one boot, `main` stays up in `error`.
-fn store_failed(e: impl std::fmt::Display) -> ! {
+pub(crate) fn store_failed(e: impl std::fmt::Display) -> ! {
     tracing::error!("store failure, restarting the daemon: {e}");
     if let Some(f) = lock(&FAILSAFE).as_ref() {
-        if let Some(co) = &f.co {
-            let stock: BTreeMap<CoreId, CoOffset> = f.cores.iter().map(|c| (*c, 0)).collect();
-            if let Err(fault) = apply(co.as_ref(), &stock) {
-                tracing::error!("store failure: cannot put the cores at stock: {fault}");
-            }
+        let stock: BTreeMap<CoreId, CoOffset> = f.cores.iter().map(|c| (*c, 0)).collect();
+        let reverted = match &f.co {
+            Some(co) => apply(co.as_ref(), &stock).map_err(|fault| fault.to_string()),
+            None => Err("the Curve Optimizer is not usable".into()),
+        };
+        if let Err(why) = reverted {
+            tracing::error!("store failure: cannot put the cores at stock: {why}");
+            // The store is what failed: the warning must survive in a file (N6).
+            write_marker(
+                &f.run_dir,
+                OFFSETS_MARKER,
+                "the data store failed and the cores could not be put at stock: test offsets may still be applied, reboot to clear them",
+            );
         }
         store_failures::record(&f.run_dir, &e.to_string());
     }
@@ -193,6 +273,18 @@ fn apparatus(req: &TestRequest, message: String) -> TestReport {
         clock_stretch_pct: None,
         unattributed_mce: false,
     }
+}
+
+fn undecided_conflict() -> ApiError {
+    ApiError::new(
+        409,
+        "this CPU cannot be proven to be the same one: answer POST /api/machine first",
+    )
+}
+
+/// The running test of `session` involves `core` (the tuner's rule, N8).
+fn s_involves(session: Option<&Loaded>, core: CoreId) -> bool {
+    session.is_some_and(|s| s.tuner.involves(core))
 }
 
 fn capitalized(s: &str) -> String {
@@ -248,6 +340,7 @@ fn execute(
 }
 
 impl Orchestrator {
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         shared: Arc<Shared>,
         machine: Option<Machine>,
@@ -256,6 +349,7 @@ impl Orchestrator {
         rx: Receiver<OwnerMsg>,
         isolation: Option<Isolation>,
         connect_supervisor: bool,
+        machine_id: MachineId,
     ) -> Self {
         *lock(&FAILSAFE) = Some(Failsafe {
             run_dir: shared.run_dir.clone(),
@@ -274,9 +368,10 @@ impl Orchestrator {
             connect_supervisor,
             session: None,
             unloadable: None,
-            foreign: None,
+            machine_id,
             boot_parked: false,
             grace: false,
+            grace_until: None,
         }
     }
 
@@ -307,7 +402,7 @@ impl Orchestrator {
     /// Crash recovery first (I2), before anything else touches the SMU; then the latest
     /// session.
     fn startup(&mut self) -> Result<(), String> {
-        match self.store.pending() {
+        match self.store.pending(self.machine_id) {
             Ok(Some(p)) if self.machine.is_some() => self.recover(p)?,
             Ok(Some(p)) => self.record_interruption(p)?,
             Ok(None) => {}
@@ -324,7 +419,59 @@ impl Orchestrator {
         // one is forced to stock by `settle`, paused/complete ones keep the BIOS values.
         self.load_latest();
         self.check_bios();
+        self.hold_for_undecided();
+        self.offsets_marker();
+        self.poweroff_marker();
         Ok(())
+    }
+
+    /// N6: offsets an earlier start of this boot could not revert are reverted now if the
+    /// Curve Optimizer works (then the marker goes); else every start says so again.
+    fn offsets_marker(&mut self) {
+        let path = self.shared.run_dir.join(OFFSETS_MARKER);
+        let Ok(text) = std::fs::read_to_string(&path) else {
+            return;
+        };
+        // A parked session is put at rest by `settle`, not left as found.
+        self.boot_parked = false;
+        let reverted = match (&self.co, &self.session) {
+            (Some(_), Some(_)) => self.rest().is_ok(),
+            (Some(_), None) => self
+                .revert_to_stock(self.topo.cores.iter().map(|c| c.id))
+                .is_ok(),
+            (None, _) => false,
+        };
+        if reverted && self.machine.is_some() {
+            tracing::info!("the offsets left by an interrupted test were reverted");
+            clear_marker(&self.shared.run_dir, OFFSETS_MARKER);
+        } else {
+            self.shared.amend_fatal(text.trim());
+        }
+    }
+
+    /// N7: a "power off when done" countdown a restart interrupted in this boot goes on.
+    fn poweroff_marker(&mut self) {
+        let path = self.shared.run_dir.join(POWEROFF_MARKER);
+        let Ok(bytes) = std::fs::read(&path) else {
+            return;
+        };
+        let pending = serde_json::from_slice::<PoweroffPending>(&bytes).ok();
+        let resumes = pending.as_ref().is_some_and(|p| {
+            self.shared.boot.as_ref().is_some_and(|b| b.0 == p.boot)
+                && self.session.as_ref().is_some_and(|s| {
+                    s.id.0 == p.session
+                        && s.poweroff_when_done
+                        && !s.stopped()
+                        && s.phase() == SessionPhase::Complete
+                })
+        });
+        match pending {
+            Some(p) if resumes => {
+                tracing::info!("power off when done: the countdown goes on after a restart");
+                self.grace_until = Some(p.until);
+            }
+            Some(_) | None => clear_marker(&self.shared.run_dir, POWEROFF_MARKER),
+        }
     }
 
     /// The interrupted test's cores to stock, when its session cannot be loaded (so no
@@ -355,13 +502,6 @@ impl Orchestrator {
                     self.revert_to_stock(p.request.co.keys().copied())?;
                 }
                 return self.stop_unloadable(p.session, &reason);
-            }
-            Load::Foreign(reason) => {
-                if !rebooted {
-                    self.revert_to_stock(p.request.co.keys().copied())?;
-                }
-                self.show_foreign(p.session, reason);
-                return Ok(());
             }
         };
         let mut narrative = vec![Narrative {
@@ -465,9 +605,10 @@ impl Orchestrator {
             .as_ref()
             .is_some_and(|co| apply(co.as_ref(), &tuner.resting_co()).is_ok());
         if !reverted {
-            // The row stays: the next start of this boot says so again (N5).
+            // N6: recorded as an interruption all the same (a reboot must not turn it into
+            // a crash charge); the warning lives on in a marker for every start of this boot.
+            write_marker(&self.shared.run_dir, OFFSETS_MARKER, &still_applied);
             self.shared.amend_fatal(&still_applied);
-            return Ok(());
         }
         let evidence = CrashEvidence {
             pending: p.request.clone(),
@@ -505,7 +646,7 @@ impl Orchestrator {
     /// it is known. Log its raw columns, drop it, penalize nobody; the tuner pauses the
     /// session with the reason (the next `settle` puts the cores at rest).
     fn recover_unreadable(&mut self, e: &zc_store::StoreError) -> Result<(), String> {
-        let Some(raw) = must_read(self.store.pending_raw()) else {
+        let Some(raw) = must_read(self.store.pending_raw(self.machine_id)) else {
             return Ok(());
         };
         let detail = format!(
@@ -515,18 +656,6 @@ impl Orchestrator {
         tracing::error!("unreadable write-ahead row: {detail}");
         let mut tuner = match self.load_tuner(raw.session)? {
             Load::Tuner(t) => *t,
-            Load::Foreign(reason) => {
-                if self
-                    .shared
-                    .boot
-                    .as_ref()
-                    .is_some_and(|b| b.0 == raw.boot_id)
-                {
-                    self.revert_to_stock(self.topo.cores.iter().map(|c| c.id))?;
-                }
-                self.show_foreign(raw.session, reason);
-                return Ok(());
-            }
             Load::Unloadable(reason) => {
                 if self
                     .shared
@@ -562,32 +691,14 @@ impl Orchestrator {
     }
 
     fn summary(&self, id: SessionId) -> Option<SessionSummary> {
-        must_read(self.store.sessions())
+        must_read(self.store.sessions(Some(self.machine_id)))
             .into_iter()
             .find(|s| s.id == id)
     }
 
-    /// The session's tuner, or why this build or this machine cannot run it.
+    /// The session's tuner (this machine's: the store scopes sessions and pending rows by
+    /// machine profile, I11), or why this build cannot run it.
     fn load_tuner(&self, session: SessionId) -> Result<Load, String> {
-        // M4: another machine's session is never resumed here (only a working machine
-        // knows what "here" is).
-        if self.machine.is_some()
-            && let Some(s) = self.summary(session)
-        {
-            let here = &self.shared.machine_id;
-            let other_id = !s.machine_id.is_empty() && !here.is_empty() && s.machine_id != *here;
-            if s.cpu_model != self.topo.cpu_model || other_id {
-                return Ok(Load::Foreign(format!(
-                    "Saved on another machine ({}/{}); start a new session",
-                    s.cpu_model,
-                    if s.machine_id.is_empty() {
-                        "unknown id"
-                    } else {
-                        &s.machine_id
-                    }
-                )));
-            }
-        }
         let snap = match self.store.session_snapshot(session) {
             Ok(Some(s)) => s,
             Ok(None) => return Err(format!("unknown session {}", session.0)),
@@ -632,17 +743,6 @@ impl Orchestrator {
         Ok(())
     }
 
-    /// Another machine's session: shown stopped with the reason, nothing written (N3).
-    fn show_foreign(&mut self, session: SessionId, reason: String) {
-        tracing::warn!("session {}: {reason}", session.0);
-        self.show_unloadable(session);
-        if let Some(v) = self.unloadable.as_mut() {
-            v.status = SessionStatus::Stopped;
-            v.status_reason = Some(reason.clone());
-        }
-        self.foreign = Some((session, reason));
-    }
-
     fn show_unloadable(&mut self, session: SessionId) {
         self.unloadable = self.summary(session).map(|s| SessionView {
             id: s.id,
@@ -675,13 +775,17 @@ impl Orchestrator {
         });
     }
 
-    /// The latest session, to resume (the tuner itself remembers paused / quarantined /
-    /// complete) or, when stopped, to show.
+    /// This machine's latest session, to resume (the tuner itself remembers paused /
+    /// quarantined / complete) or, when stopped, to show. Other machines' sessions are
+    /// history (I11).
     fn load_latest(&mut self) {
         if self.session.is_some() || self.unloadable.is_some() {
             return;
         }
-        let Some(latest) = must_read(self.store.latest_session()) else {
+        let Some(latest) = must_read(self.store.sessions(Some(self.machine_id)))
+            .into_iter()
+            .next()
+        else {
             return;
         };
         let stopped = latest.status == SessionStatus::Stopped;
@@ -716,10 +820,90 @@ impl Orchestrator {
                 tracing::warn!("session {} not loaded: {reason}", latest.id.0);
                 self.show_unloadable(latest.id);
             }
-            Ok(Load::Foreign(reason)) if !stopped => self.show_foreign(latest.id, reason),
-            Ok(Load::Foreign(_)) => self.show_unloadable(latest.id),
             Err(e) => tracing::error!("session {}: {e}", latest.id.0),
         }
+    }
+
+    /// I11 case 5: the CPU cannot be proven the same. The session waits for the owner's
+    /// answer, paused, and nothing of its offsets is written until then.
+    fn hold_for_undecided(&mut self) {
+        if !self.undecided() {
+            return;
+        }
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        // Parked as found: `settle` must not put the cores at this session's resting
+        // offsets.
+        self.boot_parked = true;
+        if s.stopped() || s.phase() == SessionPhase::Complete {
+            return;
+        }
+        s.tuner.pause(UNDECIDED);
+        self.persist_aside();
+        self.set_status(SessionStatus::Paused, Some(UNDECIDED));
+        self.log(
+            Level::Warn,
+            "This CPU cannot be proven to be the one this machine's sessions were tuned on: answer whether it is the same CPU",
+        );
+    }
+
+    fn undecided(&self) -> bool {
+        self.shared.profile().is_some_and(|p| p.undecided)
+    }
+
+    /// `POST /api/machine`. `same`: the profile records the new ratings and its session
+    /// may resume. `new`: a new profile; the old one's sessions become history and this
+    /// machine starts clean (fans on `bios`, default config).
+    fn answer_machine(&mut self, answer: CpuAnswer) -> Reply {
+        let Some(profile) = self.shared.profile().filter(|p| p.undecided) else {
+            return Err(ApiError::new(409, "nothing is undecided"));
+        };
+        let id = match self.store.answer_undecided(
+            profile.id,
+            &self.shared.identity,
+            answer,
+            UnixMillis::now(),
+        ) {
+            Ok(id) => id,
+            Err(zc_store::StoreError::NotUndecided(_)) => {
+                return Err(ApiError::new(409, "nothing is undecided"));
+            }
+            Err(e) => store_failed(e),
+        };
+        let summary = must_read(self.store.machine(id))
+            .ok_or_else(|| ApiError::new(500, format!("machine {} vanished", id.0)))?;
+        let dir = self.shared.data_dir.join("machines").join(&summary.key);
+        *lock(&self.shared.profile) = Some(Profile {
+            id,
+            dir: dir.clone(),
+            undecided: false,
+        });
+        self.machine_id = id;
+        match answer {
+            CpuAnswer::Same => {
+                self.log(
+                    Level::Info,
+                    &format!("The owner confirmed the same CPU ({BY})"),
+                );
+            }
+            CpuAnswer::New => {
+                // The old profile's session is history now: nothing of it stays loaded.
+                self.session = None;
+                self.unloadable = None;
+                self.boot_parked = false;
+                self.shared.fans.use_machine(Some(&dir));
+                *lock(&self.shared.next_config) = crate::load_config(&dir);
+                self.log(
+                    Level::Info,
+                    &format!("A new CPU: this machine starts a new profile ({BY})"),
+                );
+                self.load_latest();
+                self.publish(Activity::Idle, None);
+            }
+        }
+        self.shared.bump();
+        Ok(json!({ "machine": { "id": id.0, "undecided": false } }))
     }
 
     /// M4: offsets found under another BIOS may no longer hold: pause until the owner says
@@ -749,6 +933,17 @@ impl Orchestrator {
     }
 
     fn publish(&self, activity: Activity, test_started_at: Option<UnixMillis>) {
+        // N8: which cores the running test involves, by the tuner's own rule.
+        let involved = match (&activity, &self.session) {
+            (Activity::Running, Some(s)) => self
+                .topo
+                .cores
+                .iter()
+                .map(|c| c.id)
+                .filter(|c| s.tuner.involves(*c))
+                .collect(),
+            (_, Some(_) | None) => Vec::new(),
+        };
         let session = match &self.session {
             Some(s) => {
                 let tuner = s.tuner.status();
@@ -764,7 +959,8 @@ impl Orchestrator {
             }
             None => self.unloadable.clone(),
         };
-        self.shared.publish(activity, session, test_started_at);
+        self.shared
+            .publish(activity, session, test_started_at, involved);
     }
 
     /// The current activity again, with the session's changed fields.
@@ -859,7 +1055,14 @@ impl Orchestrator {
         }
         self.persist_aside();
         self.set_status(status, reason);
-        self.publish(activity, None);
+        // A power-off countdown is shown as such from the start, not as `complete` first.
+        let grace = status == SessionStatus::Completed
+            && self.session.as_ref().is_some_and(|s| {
+                s.poweroff_when_done && (!s.completion_seen || self.grace_until.is_some())
+            });
+        if !grace {
+            self.publish(activity, None);
+        }
         if status == SessionStatus::Completed && !self.when_done() {
             return;
         }
@@ -870,10 +1073,11 @@ impl Orchestrator {
     /// commands are handled; switching the option off cancels), then the power-off path.
     /// Returns false when the session was replaced meanwhile (a new one starts at once).
     fn when_done(&mut self) -> bool {
+        let resumed = self.grace_until.take();
         let Some(s) = self.session.as_mut() else {
             return true;
         };
-        if s.completion_seen {
+        if s.completion_seen && resumed.is_none() {
             return true;
         }
         s.completion_seen = true;
@@ -886,12 +1090,25 @@ impl Orchestrator {
                 .as_ref()
                 .is_some_and(|s| s.id == id && s.poweroff_when_done && !s.stopped())
         };
-        let until = Instant::now() + POWEROFF_GRACE;
+        let until_at = resumed.unwrap_or_else(|| after(self.shared.poweroff_grace));
+        let left = Duration::from_millis(until_at.0.saturating_sub(UnixMillis::now().0));
+        let until = Instant::now() + left;
+        // N7: a restart inside the countdown goes on with it (this boot only).
+        if let Some(boot) = &self.shared.boot {
+            let marker = PoweroffPending {
+                boot: boot.0.clone(),
+                session: id.0,
+                until: until_at,
+            };
+            if let Ok(text) = serde_json::to_string(&marker) {
+                write_marker(&self.shared.run_dir, POWEROFF_MARKER, &text);
+            }
+        }
         self.grace = true;
         self.publish(
             Activity::Waiting {
                 reason: "powering off".into(),
-                until_at: after(POWEROFF_GRACE),
+                until_at,
             },
             None,
         );
@@ -910,14 +1127,17 @@ impl Orchestrator {
             }
         }
         self.grace = false;
-        if elapsed && still(self) {
+        let go = elapsed && still(self);
+        // Acted on or cancelled: either way it is not pending any more.
+        clear_marker(&self.shared.run_dir, POWEROFF_MARKER);
+        if go {
             if self
                 .shared
                 .power_busy
                 .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
                 .is_ok()
             {
-                self.power(PowerAction::Poweroff, None);
+                self.power(PowerAction::Poweroff, false);
             } else {
                 self.log(
                     Level::Warn,
@@ -932,16 +1152,16 @@ impl Orchestrator {
         same
     }
 
-    /// `POST /api/power` (and "power off when done", `by` None), in the contract's order:
+    /// `POST /api/power` (`requested`) and "power off when done", in the contract's order:
     /// pause a running/waiting session (offsets back at rest), the store is durable
-    /// (every commit is, `synchronous=FULL`), a present supervisor confirms `DISARM`, then
-    /// systemd. `Shared::power_busy` is set by the caller and cleared here unless the
-    /// machine goes down.
-    fn power(&mut self, action: PowerAction, by: Option<&str>) {
+    /// (every commit is, `synchronous=FULL`), then `finish_power`. `Shared::power_busy` is
+    /// set by the caller and cleared unless the machine goes down.
+    fn power(&mut self, action: PowerAction, requested: bool) {
         let noun = action.noun();
-        let reason = match by {
-            Some(device) => format!("{noun} requested from {device}"),
-            None => format!("{noun}: the session completed with power off when done"),
+        let reason = if requested {
+            format!("{noun} requested from {BY}")
+        } else {
+            format!("{noun}: the session completed with power off when done")
         };
         self.log(Level::Info, &capitalized(&reason));
         // 1. Paused, not stopped: it stays paused after the next boot (no auto-resume).
@@ -955,33 +1175,14 @@ impl Orchestrator {
             self.boot_parked = false;
             self.publish(Activity::Paused(capitalized(&reason)), None);
         }
-        // 3. An armed supervisor would power the PC back on (or cold-cycle a reboot).
-        if let Err(e) = self.supervisor.confirm_disarm() {
-            self.log(
-                Level::Error,
-                &format!(
-                    "No {noun}: the supervisor did not confirm DISARM ({e}); an armed supervisor would power the PC back on"
-                ),
-            );
-            self.shared.power_busy.store(false, Ordering::SeqCst);
-            return;
-        }
-        // 4.
-        if self.shared.simulate {
-            self.log(Level::Info, &format!("simulated {}", action.verb()));
-            self.shared.power_busy.store(false, Ordering::SeqCst);
-            return;
-        }
-        let done = std::process::Command::new("systemctl")
-            .args(["--no-block", action.verb()])
-            .status();
-        let failure = match done {
-            Ok(st) if st.success() => return,
-            Ok(st) => format!("systemctl {} exited with {st}", action.verb()),
-            Err(e) => format!("cannot run systemctl {}: {e}", action.verb()),
+        let session = self.session.as_ref().map(|s| s.id);
+        let (store, shared) = (&mut self.store, &self.shared);
+        let mut log = |level: Level, message: &str| {
+            tracing::info!("{message}");
+            must(store.append_event(session, level, None, message, UnixMillis::now()));
+            shared.bump_events();
         };
-        self.log(Level::Error, &format!("No {noun}: {failure}"));
-        self.shared.power_busy.store(false, Ordering::SeqCst);
+        finish_power(&self.shared, &mut self.supervisor, action, &mut log);
     }
 
     fn set_status(&mut self, status: SessionStatus, reason: Option<&str>) {
@@ -1033,6 +1234,13 @@ impl Orchestrator {
             slot.flag = Some(cancel.clone());
         }
         self.publish(Activity::Running, Some(UnixMillis::now()));
+        // N8: a core action sent just before this test started, for a core it involves.
+        if lock(&self.shared.core_requests)
+            .iter()
+            .any(|c| s_involves(self.session.as_ref(), *c))
+        {
+            cancel.cancel();
+        }
         let report = execute(
             machine,
             &self.topo,
@@ -1132,22 +1340,35 @@ impl Orchestrator {
     fn handle(&mut self, msg: OwnerMsg) {
         let cancels = matches!(
             msg.cmd,
-            Owner::Pause | Owner::Stop | Owner::Core { .. } | Owner::Power { .. }
+            Owner::Pause
+                | Owner::Stop
+                | Owner::Core { .. }
+                | Owner::Power { .. }
+                | Owner::FanStall { .. }
         );
         let reply = match msg.cmd {
             Owner::Start(cfg) => self.start(cfg),
             Owner::Pause => self.pause(),
             Owner::Resume => self.resume(),
             Owner::Stop => self.stop(),
-            Owner::Core { core, action, by } => self.core_action(core, &action, &by),
-            Owner::Options {
-                poweroff_when_done,
-                by,
-            } => self.set_options(poweroff_when_done, &by),
-            Owner::Power { action, by } => {
-                self.power(action, Some(&by));
+            Owner::Core { core, action } => {
+                let mut pending = lock(&self.shared.core_requests);
+                if let Some(i) = pending.iter().position(|c| *c == core) {
+                    pending.remove(i);
+                }
+                drop(pending);
+                self.core_action(core, &action)
+            }
+            Owner::Options { poweroff_when_done } => self.set_options(poweroff_when_done),
+            Owner::Power { action } => {
+                self.power(action, true);
                 Ok(json!({}))
             }
+            Owner::FanStall { reason } => {
+                self.fan_stall(&reason);
+                Ok(json!({}))
+            }
+            Owner::Machine(answer) => self.answer_machine(answer),
         };
         // Only the command that asked for the cancel consumes it.
         if cancels {
@@ -1159,14 +1380,31 @@ impl Orchestrator {
         }
     }
 
+    /// I10: a fixed header stopped. The session pauses with the reason (I8); the pause
+    /// gives every header back to the BIOS.
+    fn fan_stall(&mut self, reason: &str) {
+        self.log(Level::Error, &format!("Fan stall: {reason}"));
+        let Some(s) = self.session.as_mut().filter(|s| s.active()) else {
+            return;
+        };
+        s.tuner.pause(reason);
+        self.persist_aside();
+        self.set_status(SessionStatus::Paused, Some(reason));
+        if let Err(e) = self.rest() {
+            self.shared.set_fatal(e);
+        }
+        self.boot_parked = false;
+        self.publish(Activity::Paused(reason.to_owned()), None);
+    }
+
     /// `POST /api/session/cores/{core}`. No test runs while a command is handled (this
     /// thread runs them): a test on `core` was cancelled by the HTTP side before the
     /// command was sent and recorded as cancelled, so `cancel_outstanding` cannot be set.
-    fn core_action(&mut self, core: CoreId, action: &CoreAction, by: &str) -> Reply {
+    fn core_action(&mut self, core: CoreId, action: &CoreAction) -> Reply {
         let Some(s) = self.session.as_mut().filter(|s| !s.stopped()) else {
             return Err(ApiError::new(409, "no session"));
         };
-        let out = s.tuner.core_action(core, action, by).map_err(|e| {
+        let out = s.tuner.core_action(core, action, BY).map_err(|e| {
             let status = match &e {
                 ActionError::UnknownCore(_) => 404,
                 ActionError::NotLive(_) | ActionError::Conflict(_) => 409,
@@ -1189,7 +1427,7 @@ impl Orchestrator {
     }
 
     /// `POST /api/session/options`.
-    fn set_options(&mut self, on: bool, by: &str) -> Reply {
+    fn set_options(&mut self, on: bool) -> Reply {
         let grace = self.grace;
         let Some(s) = self.session.as_mut().filter(|s| {
             !s.stopped()
@@ -1211,9 +1449,9 @@ impl Orchestrator {
         );
         s.poweroff_when_done = on;
         let message = match (on, grace) {
-            (true, _) => format!("Power off when done switched on by {by}"),
-            (false, false) => format!("Power off when done switched off by {by}"),
-            (false, true) => format!("Power-off cancelled by {by}"),
+            (true, _) => format!("Power off when done switched on by {BY}"),
+            (false, false) => format!("Power off when done switched off by {BY}"),
+            (false, true) => format!("Power-off cancelled by {BY}"),
         };
         self.log(Level::Info, &message);
         if grace && !on {
@@ -1231,6 +1469,9 @@ impl Orchestrator {
         }
         if self.shared.power_busy.load(Ordering::SeqCst) {
             return Err(ApiError::new(409, "a power action is under way"));
+        }
+        if self.undecided() {
+            return Err(undecided_conflict());
         }
         let Some(machine) = &self.machine else {
             return Err(ApiError::new(412, "no machine to tune"));
@@ -1273,27 +1514,15 @@ impl Orchestrator {
                     ApiError::new(400, format!("invalid config: {}", errors.join("; ")))
                 }
             })?;
-        // Another machine's session gives way only now (N3).
-        if let Some((foreign, reason)) = self.foreign.take() {
-            must(self.store.discard_pending_and_stop(
-                foreign,
-                &format!(
-                    "{reason}; a new session was started on {}",
-                    self.topo.cpu_model
-                ),
-                UnixMillis::now(),
-            ));
-        }
         let now = UnixMillis::now();
         let info = MachineInfo {
             cpu_model: self.topo.cpu_model.clone(),
             bios_version: self.shared.bios.version.clone().unwrap_or_default(),
             kernel: self.shared.kernel.clone().unwrap_or_default(),
-            machine_id: self.shared.machine_id.clone(),
         };
         let id = self
             .store
-            .create_session(&cfg, &tuner.snapshot(), &info, now)
+            .create_session(&cfg, &tuner.snapshot(), self.machine_id, &info, now)
             .map_err(internal)?;
         let narrative = tuner.take_narrative();
         self.store
@@ -1345,7 +1574,11 @@ impl Orchestrator {
         if self.shared.power_busy.load(Ordering::SeqCst) {
             return Err(ApiError::new(409, "a power action is under way"));
         }
+        if self.shared.profile().is_some_and(|p| p.undecided) {
+            return Err(undecided_conflict());
+        }
         s.tuner.resume();
+        self.shared.fans.clear_stalls();
         // The owner accepts the current BIOS for this session's offsets.
         if let Some(bios) = self
             .shared
@@ -1453,7 +1686,9 @@ mod tests {
             Ok(lock(&self.now).get(&core).copied().unwrap_or(0))
         }
         fn set(&self, core: CoreId, offset: CoOffset) -> Result<(), HwError> {
-            let pending = Store::open(&self.db).unwrap().pending().unwrap().is_some();
+            let mut store = Store::open(&self.db).unwrap();
+            let machine = test_machine(&mut store);
+            let pending = store.pending(machine).unwrap().is_some();
             lock(&self.sets).push((core, offset, pending));
             lock(&self.now).insert(core, offset);
             Ok(())
@@ -1516,7 +1751,12 @@ mod tests {
         }
     }
 
-    fn shared(topo: &Topology, db: &std::path::Path, tx: Sender<OwnerMsg>) -> Arc<Shared> {
+    fn shared(
+        topo: &Topology,
+        db: &std::path::Path,
+        tx: Sender<OwnerMsg>,
+        fans: Arc<crate::fans::Fans>,
+    ) -> Arc<Shared> {
         Arc::new(Shared {
             simulate: true,
             topo: topo.clone(),
@@ -1524,13 +1764,16 @@ mod tests {
             smu_version: None,
             boot: Some(BootId(BOOT.into())),
             auth: crate::auth::Auth::open(db.parent().unwrap()).unwrap(),
+            fans,
+            hostname: None,
             data_dir: db.parent().unwrap().to_owned(),
             run_dir: db.parent().unwrap().join("run"),
             tools: None,
             has_temperature: true,
             bios: crate::sysinfo::Bios::default(),
             kernel: None,
-            machine_id: String::new(),
+            identity: crate::sim_identity(topo, "A", None, 166),
+            profile: Mutex::new(None),
             watchdog: crate::sysinfo::WatchdogDevice::default(),
             port: 0,
             fatal: Mutex::new(None),
@@ -1541,6 +1784,8 @@ mod tests {
             store: None,
             commands: tx,
             cancel: Mutex::new(crate::shared::CancelSlot::default()),
+            core_requests: Mutex::new(Vec::new()),
+            poweroff_grace: Duration::from_secs(60),
             // Anything that would park the loop returns at once.
             shutdown: {
                 let f = CancelFlag::new();
@@ -1553,28 +1798,68 @@ mod tests {
             event_tail: AtomicI64::new(0),
             epoch: Instant::now(),
             tick_ms: AtomicU64::new(0),
+            fans_tick_ms: AtomicU64::new(0),
             deadline_ms: AtomicU64::new(0),
         })
     }
 
+    /// The machine after a reboot: another boot id.
+    struct Rebooted;
+
+    impl KernelEvents for Rebooted {
+        fn mce_since(&self, _: UnixMillis) -> Result<Vec<MceEvent>, HwError> {
+            Ok(Vec::new())
+        }
+        fn previous_boot(&self, _: &BootId) -> Result<(Vec<MceEvent>, Vec<String>), HwError> {
+            Ok((Vec::new(), Vec::new()))
+        }
+        fn current_boot(&self) -> BootId {
+            BootId("boot-2".into())
+        }
+    }
+
+    /// The simulated machine's profile (created on first use).
+    fn test_machine(store: &mut Store) -> MachineId {
+        let identity = crate::sim_identity(&zc_sim::ryzen_7700x(), "A", None, 166);
+        match store.identify(&identity, UnixMillis::now()).unwrap() {
+            zc_store::MachineMatch::Known(id)
+            | zc_store::MachineMatch::Created(id)
+            | zc_store::MachineMatch::Undecided(id) => id,
+        }
+    }
+
     fn orchestrator(db: &std::path::Path, co: &Arc<RecCo>, script: Arc<Script>) -> Orchestrator {
+        orchestrator_on(db, co, script, Arc::new(Quiet))
+    }
+
+    fn orchestrator_on(
+        db: &std::path::Path,
+        co: &Arc<RecCo>,
+        script: Arc<Script>,
+        kernel: Arc<dyn KernelEvents>,
+    ) -> Orchestrator {
+        let hw: Arc<dyn crate::fans::FanHw> = Arc::new(RecFans::default());
+        let fans = Arc::new(crate::fans::Fans::new(hw, db.parent(), None));
         let topo = zc_sim::ryzen_7700x();
         let (tx, rx) = mpsc::channel();
-        let shared = shared(&topo, db, tx);
+        let shared = shared(&topo, db, tx, fans);
         let machine = Machine {
             co: co.clone(),
-            kernel: Arc::new(Quiet),
+            kernel,
             runner: Box::new(ScriptRef(script)),
             telemetry: Arc::new(Quiet),
         };
+        let mut store = Store::open(db).unwrap();
+        let id = test_machine(&mut store);
         Orchestrator::new(
             shared,
             Some(machine),
             Some(co.clone()),
-            Store::open(db).unwrap(),
+            store,
             rx,
             None,
             false,
+            id,
         )
     }
 
@@ -1591,6 +1876,240 @@ mod tests {
         ) -> TestReport {
             self.0.run(req, topo, t, k, cancel)
         }
+    }
+
+    /// A fan chip recording every write. Like the real one, `release` writes only a header
+    /// that was taken over.
+    #[derive(Default)]
+    struct RecFans {
+        /// Headers driven at a fixed duty now (taken over).
+        fixed: Mutex<BTreeMap<String, u8>>,
+        /// Every write: (header, Some(duty) | None = released).
+        writes: Mutex<Vec<(String, Option<u8>)>>,
+    }
+
+    impl crate::fans::FanHw for RecFans {
+        fn available(&self) -> Result<(), String> {
+            Ok(())
+        }
+        fn headers(&self) -> Vec<crate::fans::HeaderInfo> {
+            ["fixed-pwm1", "bios-pwm2"]
+                .map(|id| crate::fans::HeaderInfo {
+                    id: id.into(),
+                    chip: "rec".into(),
+                    label: None,
+                    control: Ok(()),
+                })
+                .into()
+        }
+        fn read(&self, _: &str) -> crate::fans::Reading {
+            crate::fans::Reading {
+                rpm: Some(1000),
+                duty_pct: Some(50),
+            }
+        }
+        fn set_fixed(&self, id: &str, pct: u8) -> Result<(), String> {
+            lock(&self.writes).push((id.into(), Some(pct)));
+            lock(&self.fixed).insert(id.into(), pct);
+            Ok(())
+        }
+        fn release(&self, id: &str) -> Result<(), String> {
+            if lock(&self.fixed).remove(id).is_some() {
+                lock(&self.writes).push((id.into(), None));
+            }
+            Ok(())
+        }
+        fn release_saved(&self) -> Vec<(String, Result<(), String>)> {
+            let ids: Vec<String> = lock(&self.fixed).keys().cloned().collect();
+            ids.into_iter()
+                .map(|id| {
+                    let r = crate::fans::FanHw::release(self, &id);
+                    (id, r)
+                })
+                .collect()
+        }
+        fn sensors(&self) -> Vec<crate::fans::SensorInfo> {
+            Vec::new()
+        }
+        fn read_temp(&self, _: &str) -> Option<f32> {
+            None
+        }
+        fn access(&self) -> crate::fans::BootAccess {
+            crate::fans::BootAccess::default()
+        }
+        fn kernel_option(&self, _: Option<bool>) -> Result<bool, String> {
+            Ok(false)
+        }
+    }
+
+    /// I10: a set header follows its setting whether or not a session runs; a power
+    /// action, a clean exit and a restart give it back to the BIOS; switching it to
+    /// `bios` gives it back at once; a `bios` header is never written at all.
+    #[test]
+    fn fans_follow_their_setting_and_are_given_back_on_every_exit() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("zencurve.db");
+        std::fs::write(
+            dir.path().join("fans.json"),
+            r#"{"headers":{"fixed-pwm1":{"mode":"fixed","fixed_pct":70,"name":null}}}"#,
+        )
+        .unwrap();
+        let hw = Arc::new(RecFans::default());
+        let fans = || {
+            let hw: Arc<dyn crate::fans::FanHw> = hw.clone();
+            Arc::new(crate::fans::Fans::new(hw, Some(dir.path()), None))
+        };
+        let fixed = || lock(&hw.fixed).get("fixed-pwm1").copied();
+        let topo = zc_sim::ryzen_7700x();
+        let (tx, _rx) = mpsc::channel();
+        let shared = shared(&topo, &db, tx, fans());
+        let tick = || {
+            shared.fans.tick(Instant::now());
+        };
+
+        tick();
+        assert_eq!(fixed(), Some(70), "driven without any session");
+
+        // A power action gives everything back before DISARM and systemd; the simulated
+        // machine stays on, so control resumes.
+        shared.power_busy.store(true, Ordering::SeqCst);
+        let mut sup = SupervisorCtl::absent(shared.clone());
+        let mut lines = Vec::new();
+        finish_power(&shared, &mut sup, PowerAction::Reboot, &mut |_, m| {
+            lines.push(m.to_owned());
+        });
+        assert_eq!(fixed(), None, "power action");
+        assert_eq!(lines, ["simulated reboot"]);
+        tick();
+        assert_eq!(
+            fixed(),
+            Some(70),
+            "control resumes on a machine that stayed on"
+        );
+
+        // Switched to bios: back at once, never written again.
+        let put = |mode: &str| {
+            let put: crate::fans::Put = serde_json::from_str(&format!(
+                r#"{{"headers":{{"fixed-pwm1":{{"mode":"{mode}","fixed_pct":70}}}}}}"#
+            ))
+            .unwrap();
+            shared.fans.put(&put).unwrap();
+        };
+        put("bios");
+        assert_eq!(fixed(), None, "switched to bios");
+        tick();
+        assert_eq!(fixed(), None);
+        put("fixed");
+        tick();
+        assert_eq!(fixed(), Some(70));
+
+        // Clean exit: back, and nothing written afterwards.
+        shared.fans.release_all();
+        assert_eq!(fixed(), None, "clean exit");
+        tick();
+        assert_eq!(fixed(), None, "written after the exit");
+
+        // A daemon killed while driving it: the next one gives it back first.
+        shared.fans.resume();
+        tick();
+        assert_eq!(fixed(), Some(70));
+        let _restarted = fans();
+        assert_eq!(fixed(), None, "restart");
+
+        assert!(
+            lock(&hw.writes).iter().all(|(id, _)| id == "fixed-pwm1"),
+            "a bios header was written: {:?}",
+            lock(&hw.writes)
+        );
+    }
+
+    /// A CO control whose writes fail (a wedged mailbox).
+    struct BrokenCo;
+
+    impl CoControl for BrokenCo {
+        fn range(&self) -> std::ops::RangeInclusive<CoOffset> {
+            -50..=30
+        }
+        fn get(&self, _: CoreId) -> Result<CoOffset, HwError> {
+            Err(HwError::Unsupported("wedged".into()))
+        }
+        fn set(&self, _: CoreId, _: CoOffset) -> Result<(), HwError> {
+            Err(HwError::Unsupported("wedged".into()))
+        }
+    }
+
+    /// N6: a test interrupted in this boot whose offsets cannot be reverted (no machine,
+    /// the CO control fails) is still recorded as an interruption, so the reboot the
+    /// warning asks for charges nobody a crash; the warning lives on in a marker that
+    /// every start of this boot repeats.
+    #[test]
+    fn an_unrevertable_interruption_is_no_crash_after_the_reboot() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("zencurve.db");
+        let co = Arc::new(RecCo {
+            db: db.clone(),
+            now: Mutex::new(BTreeMap::new()),
+            sets: Mutex::new(Vec::new()),
+        });
+        let script = Arc::new(Script {
+            co: co.clone(),
+            verdicts: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut o = orchestrator(&db, &co, script.clone());
+        let cfg = TunerConfig {
+            cores_to_test: Some(vec![CoreId(0)]),
+            preflight: false,
+            ..TunerConfig::default()
+        };
+        o.start(Some(cfg)).unwrap();
+        let session = o.session.as_ref().unwrap().id;
+        let Command::Run(req) = o.session.as_mut().unwrap().tuner.next() else {
+            panic!("a new session starts with a test");
+        };
+        o.store
+            .begin_test(session, &req, &BootId(BOOT.into()), UnixMillis::now())
+            .unwrap();
+        let shared_of = |o: &Orchestrator| o.shared.clone();
+        let shared = shared_of(&o);
+        let machine_id = o.machine_id;
+        drop(o);
+
+        // Restart in the same boot with the mailbox wedged: no machine, CO failing.
+        let (_tx, rx) = mpsc::channel();
+        let broken: Arc<dyn CoControl> = Arc::new(BrokenCo);
+        let mut o = Orchestrator::new(
+            shared.clone(),
+            None,
+            Some(broken),
+            Store::open(&db).unwrap(),
+            rx,
+            None,
+            false,
+            machine_id,
+        );
+        o.startup().unwrap();
+        assert!(
+            o.store.pending(machine_id).unwrap().is_none(),
+            "the interruption is recorded"
+        );
+        let marker = shared.run_dir.join(OFFSETS_MARKER);
+        assert!(marker.exists(), "the warning outlives this start");
+        assert!(shared.fatal().unwrap().contains("may still be applied"));
+        drop(o);
+
+        // The reboot: nothing pending, nobody charged a crash.
+        let mut o = orchestrator_on(&db, &co, script, Arc::new(Rebooted));
+        o.startup().unwrap();
+        let crashes: u32 = o
+            .tuner()
+            .unwrap()
+            .status()
+            .cores
+            .iter()
+            .map(|c| c.crash_count)
+            .sum();
+        assert_eq!(crashes, 0, "a crash was charged for an interruption");
     }
 
     fn at_rest(o: &Orchestrator, co: &RecCo) {
@@ -1647,7 +2166,7 @@ mod tests {
             o.step();
             assert_eq!(lock(&script.seen).len(), i + 1, "step {i} ran no test");
             assert!(
-                o.store.pending().unwrap().is_none(),
+                o.store.pending(o.machine_id).unwrap().is_none(),
                 "step {i} left its row"
             );
             at_rest(&o, &co);
@@ -1685,7 +2204,7 @@ mod tests {
         drop(o);
         let mut o = orchestrator(&db, &co, script.clone());
         o.startup().unwrap();
-        assert!(o.store.pending().unwrap().is_none());
+        assert!(o.store.pending(o.machine_id).unwrap().is_none());
         at_rest(&o, &co);
 
         // Again, but the session cannot be loaded by this build: no resting values are
@@ -1707,13 +2226,13 @@ mod tests {
             .unwrap();
         let mut o = orchestrator(&db, &co, script);
         o.startup().unwrap();
-        assert!(o.store.pending().unwrap().is_none());
+        assert!(o.store.pending(o.machine_id).unwrap().is_none());
         let now = lock(&co.now).clone();
         for core in req.co.keys() {
             assert_eq!(now.get(core), Some(&0), "{core} left at a test offset");
         }
         assert_eq!(
-            o.store.latest_session().unwrap().unwrap().status,
+            o.store.sessions(Some(o.machine_id)).unwrap()[0].status,
             SessionStatus::Stopped
         );
     }

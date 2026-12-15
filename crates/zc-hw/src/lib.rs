@@ -5,13 +5,17 @@
 //! results speak [`zc_core::CoreId`].
 
 pub mod cpu;
+pub mod fans;
 mod fsutil;
+pub mod identity;
 pub mod kernel;
+mod process;
 pub mod smn;
 pub mod telemetry;
 pub mod topology;
 
 pub use cpu::Codename;
+pub use fans::Fans;
 pub use fsutil::parse_cpu_list;
 pub use kernel::{JournalKernelEvents, read_boot_id};
 pub use smn::{DebugfsSmn, MemSmn, SmnAccess};

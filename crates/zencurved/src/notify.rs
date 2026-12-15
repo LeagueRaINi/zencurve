@@ -34,6 +34,9 @@ pub fn notify(msg: &str) -> std::io::Result<()> {
     }
 }
 
+/// The fan control thread ticks every second; this long without one is a hung thread.
+const FANS_STALL: Duration = Duration::from_secs(15);
+
 /// The petting interval: half of `WATCHDOG_USEC`, when the watchdog is meant for this
 /// process (`WATCHDOG_PID` absent or equal to `own_pid`).
 pub fn watchdog_interval(usec: Option<&str>, pid: Option<&str>, own_pid: u32) -> Option<Duration> {
@@ -50,6 +53,8 @@ pub fn watchdog_interval(usec: Option<&str>, pid: Option<&str>, own_pid: u32) ->
 /// its progress tick within a full watchdog period, or a test it started is still inside
 /// its deadline. Otherwise it stops petting and systemd restarts the daemon. Without an
 /// orchestrator (state `error`, serving only) the process being up is all there is.
+///
+/// The fan control thread must have ticked within `FANS_STALL` in every mode.
 pub fn spawn_watchdog(shared: Arc<Shared>, orchestrated: bool) {
     let interval = watchdog_interval(
         std::env::var("WATCHDOG_USEC").ok().as_deref(),
@@ -64,12 +69,12 @@ pub fn spawn_watchdog(shared: Arc<Shared>, orchestrated: bool) {
         .name("watchdog".into())
         .spawn(move || {
             loop {
-                if !orchestrated || shared.orchestrator_alive(stall) {
-                    if let Err(e) = notify("WATCHDOG=1") {
-                        tracing::warn!("sd_notify WATCHDOG=1: {e}");
-                    }
-                } else {
+                if !shared.fans_fresh(FANS_STALL) {
+                    tracing::error!("fan control stalled: no longer petting the watchdog");
+                } else if orchestrated && !shared.orchestrator_alive(stall) {
                     tracing::error!("orchestrator stalled: no longer petting the watchdog");
+                } else if let Err(e) = notify("WATCHDOG=1") {
+                    tracing::warn!("sd_notify WATCHDOG=1: {e}");
                 }
                 std::thread::sleep(interval);
             }

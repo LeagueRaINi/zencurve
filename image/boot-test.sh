@@ -26,7 +26,7 @@ die() { printf 'boot-test.sh: %s\n' "$*" >&2; exit 1; }
 [[ $(id -u) == 0 ]] || die "must run as root"
 [[ -f $img ]] || die "no image at $img (run build.sh first)"
 missing=()
-for p in qemu-system-x86 ovmf python3 curl; do
+for p in qemu-system-x86 ovmf python3 curl gdisk fdisk dosfstools e2fsprogs ntfs-3g; do
     dpkg-query -W -f '${Status}' "$p" 2>/dev/null | grep -q 'ok installed' || missing+=("$p")
 done
 if ((${#missing[@]})); then
@@ -169,18 +169,57 @@ printf '[Service]\nType=exec\nWatchdogSec=0\nExecStart=\nExecStart=/bin/sh /run/
 systemctl daemon-reload; systemctl restart zencurved
 for i in $(seq 90); do journalctl -b -u zencurved -o cat | grep -q DELEGATION-DONE && break; sleep 1; done
 journalctl -b -u zencurved -o cat --no-pager | sed -n '/^own cgroup/,/^DELEGATION-DONE/p'
+EOF
+
+# The kernel-option round trip (appended to the probes of the boot pairs that test it):
+# with no add-on, allow it; booted with it, deny it again.
+cat >"$work/kopt.sh" <<'EOF'
 echo "## kernel-option"
-# Boot 1 has no add-on: allow it. Boot 2 must then boot with it: deny it again (boot 3
-# checks it is gone).
 if grep -qw 'acpi_enforce_resources=lax' /proc/cmdline; then lax=yes action=deny; else lax=no action=allow; fi
 echo "cmdline lax: $lax"
 echo "kernel-option status before: $(/usr/lib/zencurve/kernel-option status 2>&1)"
 out=$(/usr/lib/zencurve/kernel-option "$action" 2>&1) && rc=0 || rc=$?
 echo "kernel-option $action: $out (exit $rc)"
 echo "kernel-option status after: $(/usr/lib/zencurve/kernel-option status 2>&1)"
-echo "esp mounted after: $(findmnt -n -S "$(lsblk -l -n -p -o NAME,PARTTYPE | awk 'tolower($2) == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" { print $1; exit }')" >/dev/null && echo yes || echo no)"
-echo "ZC-PROBE-$((6 * 7))-END"
+root_disk=$(lsblk -n -o PKNAME "$(findmnt -n -o SOURCE /)")
+esp=$(lsblk -l -n -p -o NAME,PARTTYPE "/dev/$root_disk" | awk 'tolower($2) == "c12a7328-f81f-11d2-ba4b-00a0c93ec93b" { print $1; exit }')
+echo "esp: $esp, mounted after: $(findmnt -n -S "$esp" >/dev/null && echo yes || echo no)"
 EOF
+
+# Short probe for the layout scenarios: root, data partition, other disks.
+cat >"$work/light.sh" <<'EOF'
+export SYSTEMD_PAGER= SYSTEMD_COLORS=0
+for i in $(seq 150); do
+    [ "$(systemctl is-active zencurved)" = active ] && findmnt -n /var/lib/zencurve >/dev/null && break
+    sleep 1
+done
+root_disk=$(lsblk -n -o PKNAME "$(findmnt -n -o SOURCE /)")
+echo "root: $(findmnt -n -o SOURCE,FSTYPE /) on disk $root_disk"
+echo "data: $(findmnt -n -o SOURCE,FSTYPE /var/lib/zencurve || echo 'not mounted')"
+data_dev=$(readlink -f /dev/zencurve-data || true)
+echo "data link: $data_dev on disk $(lsblk -n -o PKNAME "$data_dev" 2>/dev/null)"
+if [ -n "$data_dev" ] && [ "$(lsblk -n -o PKNAME "$data_dev" 2>/dev/null)" = "$root_disk" ]; then
+    echo "data on root disk: yes"
+else
+    echo "data on root disk: no"
+fi
+echo "zencurved: $(systemctl is-active zencurved)"
+lsblk -n -o NAME,SIZE,PARTLABEL,FSTYPE,SERIAL,MOUNTPOINTS
+df -B1M --output=target,size /var/lib/zencurve | tail -n 1
+echo "## repart"; journalctl -b -u systemd-repart -o cat --no-pager | grep -v '^ *[│└▒░]' | tail -n 12
+others=""
+for src in $(findmnt -rn -o SOURCE | grep '^/dev/' | sed 's/\[.*//' | sort -u); do
+    d=$(lsblk -n -o PKNAME "$src" 2>/dev/null || true)
+    [ -n "$d" ] && [ "$d" != "$root_disk" ] && others="$others $src"
+done
+echo "mounted from other disks: [${others# }]"
+echo "failed units: [$(systemctl --failed --no-legend --plain | tr '\n' ' ')]"
+EOF
+
+echo 'echo "ZC-PROBE-$((6 * 7))-END"' >"$work/end.sh"
+cat "$work/kopt.sh" "$work/end.sh" >>"$work/probe.sh"
+cat "$work/light.sh" "$work/end.sh" >"$work/probe-light.sh"
+cat "$work/light.sh" "$work/kopt.sh" "$work/end.sh" >"$work/probe-nvme.sh"
 
 # Boot 3: the data partition exists but holds no filesystem (wiped), so fsck and the mount
 # fail. zencurved cannot start; zencurve-data-check.service must say so on tty1 (I8).
@@ -204,7 +243,7 @@ EOF
 drive() {
     python3 - "$@" <<'EOF'
 import os, re, socket, sys, time
-serial, shell, probe, out, timeout, qemu = sys.argv[1:7]
+serial, shell, probe, out, timeout, qemu, settle = sys.argv[1:8]
 deadline = time.monotonic() + int(timeout)
 ansi = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 def booted():
@@ -218,7 +257,7 @@ while not booted():
     if time.monotonic() > deadline:
         sys.exit("multi-user.target not reached in time")
     time.sleep(2)
-time.sleep(45)
+time.sleep(int(settle))
 s = socket.socket(socket.AF_UNIX)
 s.connect(shell)
 s.settimeout(300)
@@ -239,17 +278,25 @@ s.sendall(b"systemctl poweroff\n")
 EOF
 }
 
-boot() { # number [probe script]
-    local n=$1 probe=${2:-$work/probe.sh}
+# The default stick: disk.img as USB mass storage behind an xHCI controller.
+usb_stick() {
+    echo -device qemu-xhci,id=xhci \
+        -drive "if=none,id=stick,format=raw,file=$1" \
+        -device usb-storage,bus=xhci.0,drive=stick,bootindex=1
+}
+
+boot() { # name [probe script [settle seconds [qemu disk arguments...]]]
+    local n=$1 probe=${2:-$work/probe.sh} settle=${3:-45}
+    shift $(($# < 3 ? $# : 3))
+    local disks=("$@")
+    ((${#disks[@]})) || read -ra disks <<<"$(usb_stick "$work/disk.img")"
     log "boot $n"
     qemu-system-x86_64 \
         -machine q35 -accel tcg -cpu max -smp 4 -m 2048 \
         -uuid 7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00 \
         -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
         -drive if=pflash,format=raw,file="$work/vars.fd" \
-        -device qemu-xhci,id=xhci \
-        -drive if=none,id=stick,format=raw,file="$work/disk.img" \
-        -device usb-storage,bus=xhci.0,drive=stick,bootindex=1 \
+        "${disks[@]}" \
         -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
         -device i6300esb \
         -smbios "type=11,value=io.systemd.stub.kernel-cmdline-extra=console=ttyS0 systemd.debug_shell=ttyS1" \
@@ -258,7 +305,7 @@ boot() { # number [probe script]
         -serial unix:"$work/shell-$n.sock",server=on,wait=off &
     local qemu=$!
     if ! drive "$work/serial-$n.log" "$work/shell-$n.sock" "$probe" "$work/probe-$n.txt" \
-        "$boot_timeout" "$qemu"; then
+        "$boot_timeout" "$qemu" "$settle"; then
         kill "$qemu" 2>/dev/null || true
         sed 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$work/serial-$n.log" >"$evidence/serial-$n.log" || true
         die "boot $n failed, serial log in $evidence/serial-$n.log"
@@ -313,6 +360,123 @@ dev=$(losetup --find --show --partscan "$work/disk.img")
 blkdiscard -f "${dev}p3"
 losetup -d "$dev"
 boot 3 "$work/probe-missing.sh"
+
+# What firmware sees before the first boot: the primary GPT header and entries are valid,
+# and so is the backup header its AlternateLBA points to (UEFI 2.x §5.3.2: firmware reads
+# the backup from there, not from the last LBA of the disk).
+gpt_check() { # disk file -> one line
+    python3 - "$1" <<'EOF'
+import struct, sys, zlib
+f = open(sys.argv[1], "rb")
+def header(lba):
+    f.seek(lba * 512)
+    h = f.read(512)
+    if h[:8] != b"EFI PART":
+        return None
+    size, = struct.unpack("<I", h[12:16])
+    crc, = struct.unpack("<I", h[16:20])
+    if zlib.crc32(h[:16] + b"\0\0\0\0" + h[20:size]) != crc:
+        return None
+    my, alt, = struct.unpack("<QQ", h[24:40])
+    entries, count, esize, ecrc = struct.unpack("<QIII", h[72:92])
+    f.seek(entries * 512)
+    if zlib.crc32(f.read(count * esize)) != ecrc:
+        return None
+    return my, alt, h[56:72], ecrc
+p = header(1)
+if not p:
+    sys.exit("primary GPT invalid")
+b = header(p[1])
+if not b or b[1] != 1 or b[2] != p[2] or b[3] != p[3]:
+    sys.exit(f"backup GPT at LBA {p[1]} invalid or not matching")
+print(f"primary GPT valid, backup at LBA {p[1]} valid")
+EOF
+}
+gpt_audit() { # name, disk file: the tools' view, for the evidence
+    {
+        echo "## gpt_check"; gpt_check "$2" || true
+        echo "## sgdisk -v"; sgdisk -v "$2" || true
+        echo "## sfdisk --json"; sfdisk --json "$2" || true
+    } >"$evidence/gpt-$1.txt" 2>&1
+}
+img_bytes=$(stat -c %s "$img")
+gpt_audit image "$img"
+
+# A stick that carried another GPT (backup header at its end) and file systems: an old
+# FAT32 partition where the image goes and an old ext4 file system exactly where the data
+# partition will be created. Written the way imaging tools write (the image over the start,
+# the rest untouched).
+log "scenario: an 8 GiB stick with an old GPT and file systems"
+stale=$work/stale.img
+rm -f "$stale"
+truncate -s 8G "$stale"
+data_lba=$(sfdisk --json "$img" | python3 -c '
+import json, sys
+p = json.load(sys.stdin)["partitiontable"]["partitions"]
+end = max(x["start"] + x["size"] for x in p)
+print((end + 7) // 8 * 8)')
+sgdisk -o -n "1:2048:$((data_lba - 1))" -t 1:0700 -c 1:old-fat \
+    -n "2:$data_lba:0" -t 2:8300 -c 2:old-ext4 "$stale" >/dev/null
+dev=$(losetup --find --show --partscan "$stale")
+mkfs.vfat -F 32 -n OLDFAT "${dev}p1" >/dev/null
+mkfs.ext4 -q -F -L old-ext4 "${dev}p2"
+losetup -d "$dev"
+dd if="$img" of="$stale" bs=4M conv=notrunc,fsync status=none
+gpt_audit stale-before "$stale"
+boot stale "$work/probe-light.sh" 5 $(usb_stick "$stale")
+gpt_audit stale-after "$stale"
+
+# The smallest stick the layout runs on: the image plus the data partition's minimum
+# (256 MiB). And one with no room for the data partition at all.
+log "scenario: minimum size ($((img_bytes / 1048576 + 256)) MiB) and too small ($((img_bytes / 1048576)) MiB)"
+cp "$img" "$work/min.img"
+truncate -s $((img_bytes + 256 * 1048576)) "$work/min.img"
+boot min "$work/probe-light.sh" 5 $(usb_stick "$work/min.img")
+gpt_audit min-after "$work/min.img"
+cp "$img" "$work/small.img"
+boot small "$work/probe-missing.sh" 5 $(usb_stick "$work/small.img")
+
+# An internal NVMe SSD instead of a stick: root found through the initrd's nvme driver,
+# data partition created and grown, kernel-option writes this disk's ESP, reboot.
+log "scenario: NVMe"
+cp "$img" "$work/nvme.img"
+truncate -s 4G "$work/nvme.img"
+nvme=(-drive "if=none,id=nvm,format=raw,file=$work/nvme.img" -device nvme,serial=ZCNVME,drive=nvm,bootindex=1)
+boot nvme1 "$work/probe-nvme.sh" 5 "${nvme[@]}"
+boot nvme2 "$work/probe-nvme.sh" 5 "${nvme[@]}"
+
+# A second disk in the PC (SATA): GPT with an ESP, an NTFS partition and a partition that
+# is even named zencurve-data. Two boots must leave it byte-identical, nothing mounted.
+log "scenario: a second disk in the PC"
+other=$work/other.img
+rm -f "$other"
+truncate -s 2G "$other"
+sgdisk -o -n 1:1MiB:+100MiB -t 1:EF00 -c 1:"EFI system partition" \
+    -n 2:0:+1GiB -t 2:0700 -c 2:"Basic data partition" \
+    -n 3:0:0 -t 3:8300 -c 3:zencurve-data "$other" >/dev/null
+dev=$(losetup --find --show --partscan "$other")
+mkfs.vfat -F 32 -n SYSTEM "${dev}p1" >/dev/null
+mkntfs -Q -F -L Windows "${dev}p2" >/dev/null 2>&1
+mkfs.ext4 -q -F -L zencurve-data "${dev}p3"
+mkdir -p "$work/othermnt"
+mount "${dev}p1" "$work/othermnt"
+mkdir -p "$work/othermnt/EFI/Microsoft/Boot"
+echo "not a boot manager" >"$work/othermnt/EFI/Microsoft/Boot/bootmgfw.efi"
+umount "$work/othermnt"
+losetup -d "$dev"
+before=$(sha256sum <"$other" | cut -d' ' -f1)
+cp "$img" "$work/stick2.img"
+truncate -s 4G "$work/stick2.img"
+second=($(usb_stick "$work/stick2.img") -device ahci,id=ahci
+    -drive "if=none,id=other,format=raw,file=$other" -device ide-hd,bus=ahci.0,drive=other,serial=OTHERDISK)
+boot second1 "$work/probe-light.sh" 5 "${second[@]}"
+boot second2 "$work/probe-light.sh" 5 "${second[@]}"
+after=$(sha256sum <"$other" | cut -d' ' -f1)
+{
+    echo "before: $before"
+    echo "after:  $after"
+    if [[ $before == "$after" ]]; then echo "identical: yes"; else echo "identical: no"; fi
+} >"$evidence/other-disk.txt"
 
 for n in 1 2; do
     sed -n '/^## zencurved-probe$/,/^probe exit/p' "$evidence/probe-$n.txt" >"$evidence/zencurved-probe-$n.txt"
@@ -422,11 +586,37 @@ check "boot 1: no acpi_enforce_resources by default"      probe-1.txt '^cmdline 
 check "boot 1: kernel-option status denied"               probe-1.txt '^kernel-option status before: denied$'
 check "boot 1: kernel-option allow succeeds"              probe-1.txt '^kernel-option allow: allowed \(exit 0\)$'
 check "boot 1: status allowed afterwards"                 probe-1.txt '^kernel-option status after: allowed$'
-check "boot 1: EFI partition not left mounted"            probe-1.txt '^esp mounted after: no$'
+check "boot 1: EFI partition not left mounted"            probe-1.txt '^esp: /dev/[a-z0-9]+1, mounted after: no$'
 check "boot 2: unsigned add-on applied by systemd-stub"   probe-2.txt '^cmdline lax: yes$'
 check "boot 2: kernel-option deny succeeds"               probe-2.txt '^kernel-option deny: denied \(exit 0\)$'
 check "boot 2: status denied afterwards"                  probe-2.txt '^kernel-option status after: denied$'
-check "boot 2: EFI partition not left mounted"            probe-2.txt '^esp mounted after: no$'
+check "boot 2: EFI partition not left mounted"            probe-2.txt '^esp: /dev/[a-z0-9]+1, mounted after: no$'
+check "image: GPT valid for firmware as built"            gpt-image.txt '^primary GPT valid, backup at LBA [0-9]+ valid$'
+check "image: sgdisk finds no problems"                   gpt-image.txt '^No problems found'
+check "stale stick: firmware-visible GPT valid before boot" gpt-stale-before.txt '^primary GPT valid, backup at LBA [0-9]+ valid$'
+check "stale stick: boots, zencurved active"              probe-stale.txt '^zencurved: active$'
+check "stale stick: data partition fills the 8 GiB"       probe-stale.txt '7\.[0-9]G +zencurve-data +ext4'
+check "stale stick: stale signatures wiped by repart"     probe-stale.txt 'wiped file system signatures from future partition'
+check "stale stick: data mounted from the new partition"  probe-stale.txt '^data: /dev/sd[a-z]3 ext4$'
+check "stale stick: GPT repaired, backup at the end"      gpt-stale-after.txt '^No problems found'
+check "stale stick: no failed units"                      probe-stale.txt '^failed units: \[\]$'
+check "minimum stick: data partition created"             probe-min.txt '^data: /dev/sd[a-z]3 ext4$'
+check "minimum stick: zencurved active"                   probe-min.txt '^zencurved: active$'
+check "minimum stick: GPT valid after first boot"         gpt-min-after.txt '^No problems found'
+check "too small stick: data-partition message on tty1"   probe-small.txt '^tty1: .*zencurve: the data partition could not be mounted'
+check "NVMe: root found on the NVMe disk"                 probe-nvme1.txt '^root: /dev/nvme0n1p2 erofs on disk nvme0n1$'
+check "NVMe: data partition created and grown"            probe-nvme1.txt '3\.[0-9]G +zencurve-data +ext4'
+check "NVMe: data mounted, zencurved active"              probe-nvme1.txt '^zencurved: active$'
+check "NVMe: kernel-option allow on its ESP"              probe-nvme1.txt '^kernel-option allow: allowed \(exit 0\)$'
+check "NVMe: ESP not left mounted"                        probe-nvme1.txt '^esp: /dev/nvme0n1p1, mounted after: no$'
+check "NVMe: reboot with the add-on applied"              probe-nvme2.txt '^cmdline lax: yes$'
+check "NVMe: kernel-option deny"                          probe-nvme2.txt '^kernel-option deny: denied \(exit 0\)$'
+check "NVMe: no failed units"                             probe-nvme1.txt '^failed units: \[\]$'
+check "second disk: data partition on the boot disk"      probe-second1.txt '^data on root disk: yes$'
+check "second disk: nothing of it mounted (boot 1)"       probe-second1.txt '^mounted from other disks: \[\]$'
+check "second disk: nothing of it mounted (boot 2)"       probe-second2.txt '^mounted from other disks: \[\]$'
+check "second disk: byte-identical after two boots"       other-disk.txt '^identical: yes$'
+check "second disk: no failed units"                      probe-second1.txt '^failed units: \[\]$'
 check "boot 3: acpi_enforce_resources gone again"         probe-3.txt '^cmdline lax: no$'
 check "zencurved's delegated cgroup has cpuset"           probe-1.txt '^unit cgroup /sys/fs/cgroup/zencurve\.slice/zencurved\.service controllers: .*cpuset'
 check "ctl/test sub-cgroups with disjoint cpusets"        probe-1.txt '^ctl cpuset 0-1, test cpuset 2-3$'

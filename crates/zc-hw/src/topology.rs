@@ -60,16 +60,16 @@ impl HwTopology {
 const CPU_DIR: &str = "/sys/devices/system/cpu";
 
 #[derive(Debug, Default)]
-struct CpuInfo {
-    vendor: String,
-    model_name: String,
-    family: u32,
-    model: u32,
-    stepping: u32,
+pub(crate) struct CpuInfo {
+    pub(crate) vendor: String,
+    pub(crate) model_name: String,
+    pub(crate) family: u32,
+    pub(crate) model: u32,
+    pub(crate) stepping: u32,
 }
 
 /// First processor block of `/proc/cpuinfo` (upstream `_parse_cpuinfo`, identity fields).
-fn parse_cpuinfo(text: &str) -> CpuInfo {
+pub(crate) fn parse_cpuinfo(text: &str) -> CpuInfo {
     let mut info = CpuInfo::default();
     let (mut fam, mut model, mut step) = (None, None, None);
     for line in text.lines() {

@@ -13,8 +13,8 @@ use crate::machine::Rules;
 use crate::order::{self, Cursors};
 use crate::state::{CoreState, Phase};
 use crate::{
-    ActionError, ActionOutcome, Command, ConfigError, CoreAction, CoreStatus, Level, Narrative,
-    RecoverOutcome, SessionPhase, SnapshotError, TunerStatus,
+    ActionError, ActionOutcome, Command, ConfigError, CoreAction, CoreResult, CoreStatus, Level,
+    Narrative, RecoverOutcome, ResultSummary, SessionPhase, SnapshotError, TunerStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -175,6 +175,67 @@ pub(crate) struct State {
     pub(crate) narrative: Vec<Narrative>,
 }
 
+fn result_summary(
+    cores: impl Iterator<Item = (CoreId, Phase, Option<CoOffset>)>,
+    completed: bool,
+    validated: bool,
+    reason: Option<String>,
+) -> ResultSummary {
+    ResultSummary {
+        completed,
+        reason,
+        cores: cores
+            .map(|(core, phase, best)| CoreResult {
+                core,
+                phase,
+                best,
+                provisional: !validated && phase != Phase::Excluded,
+            })
+            .collect(),
+    }
+}
+
+/// The parts of any snapshot version (1 onwards) that results need; unknown fields are
+/// ignored, fields added after version 1 default.
+#[derive(Deserialize)]
+struct LooseSnapshot {
+    state: LooseState,
+}
+
+#[derive(Deserialize)]
+struct LooseState {
+    cores: BTreeMap<CoreId, LooseCore>,
+    #[serde(default)]
+    completed: Option<serde::de::IgnoredAny>,
+    #[serde(default)]
+    validated: bool,
+    #[serde(default)]
+    provisional_reason: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct LooseCore {
+    phase: Phase,
+    best_offset: Option<CoOffset>,
+}
+
+impl ResultSummary {
+    /// Results from a stored snapshot of ANY version (history written by an older build).
+    /// None when even the core table cannot be read.
+    pub fn from_snapshot_json(json: &str) -> Option<ResultSummary> {
+        let loose: LooseSnapshot = serde_json::from_str(json).ok()?;
+        let st = loose.state;
+        Some(result_summary(
+            st.cores
+                .into_iter()
+                .map(|(core, c)| (core, c.phase, c.best_offset)),
+            st.completed.is_some(),
+            st.validated,
+            st.provisional_reason,
+        ))
+    }
+}
+
 /// Serializable full tuner state, persisted after every `record`/`recover` (I2).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TunerSnapshot {
@@ -183,6 +244,19 @@ pub struct TunerSnapshot {
 }
 
 impl TunerSnapshot {
+    /// The session's results as history keeps them (see [`ResultSummary`]).
+    pub fn results(&self) -> ResultSummary {
+        let st = &self.state;
+        result_summary(
+            st.cores
+                .values()
+                .map(|cs| (cs.core, cs.phase, cs.best_offset)),
+            st.completed.is_some(),
+            st.validated,
+            st.provisional_reason.clone(),
+        )
+    }
+
     /// Persistence-boundary guard (write direction): the store refuses an insane snapshot.
     pub fn validate(&self) -> Result<(), SnapshotError> {
         if self.version != SNAPSHOT_VERSION {
@@ -787,20 +861,11 @@ impl Tuner {
             }
         };
 
-        let cancel = match &mut self.st.outstanding {
-            Some(o) if !o.stale => {
-                let involved = match o.ctx {
-                    TestCtx::Search { core: c } => c == core,
-                    TestCtx::Validation { .. } | TestCtx::Soak | TestCtx::Hunt { .. } => true,
-                    // Every core at stock: the action changes nothing under it.
-                    TestCtx::Preflight { .. } => false,
-                };
-                o.stale = involved;
-                involved
-            }
-            Some(_) | None => false,
-        };
+        let cancel = self.involves(core);
         if cancel {
+            if let Some(o) = &mut self.st.outstanding {
+                o.stale = true;
+            }
             line.push_str("; the running test is cancelled and re-planned");
         }
         let had_validation = self.st.saved.stage > 0
@@ -827,6 +892,20 @@ impl Tuner {
             narrative: self.take_narrative(),
             cancel_outstanding: cancel,
         })
+    }
+
+    /// An owner action on `core` would cancel the outstanding test: it is that core's search
+    /// test, or any all-core validation/soak/hunt test. A preflight (every core at stock), a
+    /// test already cancelled by an action, or no test: false.
+    pub fn involves(&self, core: CoreId) -> bool {
+        match &self.st.outstanding {
+            Some(o) if !o.stale => match o.ctx {
+                TestCtx::Search { core: c } => c == core,
+                TestCtx::Validation { .. } | TestCtx::Soak | TestCtx::Hunt { .. } => true,
+                TestCtx::Preflight { .. } => false,
+            },
+            Some(_) | None => false,
+        }
     }
 
     /// A core starts over in `phase` at `start`; crash and thermal counters and the kernel
