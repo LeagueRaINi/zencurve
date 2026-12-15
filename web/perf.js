@@ -40,11 +40,15 @@ function summary(s) {
   return { all, single, best };
 }
 
-/** `{ stock, tuned, margin }` of a session's `bench`, or null when there is nothing to show. */
+/**
+ * `{ stock, tuned, margin }` of a session's `bench`, or null when there is nothing to show.
+ * `margin` is in counts, the unit of the sheet's margin (`bench.margin`); `margin_steps`
+ * is in fine steps and is not comparable with it.
+ */
 export function benchModel(bench) {
   if (!isObj(bench)) return null;
   const stock = summary(bench.stock), tuned = summary(bench.tuned);
-  return stock || tuned ? { stock, tuned, margin: num(bench.margin_steps) } : null;
+  return stock || tuned ? { stock, tuned, margin: num(bench.margin) } : null;
 }
 
 /** One line for the copied text, when both runs exist. */
@@ -108,7 +112,7 @@ export function renderPerformance(box, bench, ctx) {
 
   const notes = [];
   if (both) {
-    notes.push(`Measured by the tuner’s benchmark: at stock before the search, then with every core at its validated offset less a margin of ${b.margin ?? '?'}. Scores compare only on this machine.`);
+    notes.push(`Measured by the tuner’s benchmark: at stock before the search, then with every core at its validated offset less ${b.margin != null ? `a margin of ${b.margin}` : 'the benchmark’s margin'}. Scores compare only on this machine.`);
     if (b.margin != null && ctx.sheetMargin != null && ctx.sheetMargin !== b.margin) {
       notes.push(`This sheet shows margin ${ctx.sheetMargin}: ${ctx.sheetMargin > b.margin ? 'closer to stock than' : 'further from stock than'} the values the tuned run measured.`);
     }

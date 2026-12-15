@@ -242,6 +242,10 @@ pub(crate) struct State {
     /// at the test program and pauses the session once.
     #[serde(default)]
     pub(crate) tier_failed_near_stock: BTreeMap<usize, BTreeSet<CoreId>>,
+    /// Something failed at stock settings (the baselines, or CO 0) since this session last
+    /// proved them: any stored stock check of this machine is wrong.
+    #[serde(default)]
+    pub(crate) stock_refuted: bool,
 }
 
 fn session_bench(st: &State) -> SessionBench {
@@ -906,6 +910,7 @@ impl Tuner {
             stock_check: None,
             bench: BenchState::default(),
             tier_failed_near_stock: BTreeMap::new(),
+            stock_refuted: false,
         };
         let mut t = Tuner {
             st,
@@ -917,6 +922,13 @@ impl Tuner {
         }
         t.info(None, msg);
         if let Some(stock) = taken {
+            // The stock check proved the machine survives every baseline, like the preflight
+            // it replaces (whose finished tests record them).
+            for cs in t.st.cores.values() {
+                if cs.baseline_offset != 0 {
+                    t.st.co_survived.insert(cs.core, cs.baseline_offset);
+                }
+            }
             t.st.bench.stock = stock.bench.map(|mut b| {
                 b.single_core.retain(|c, _| t.st.cores.contains_key(c));
                 b
@@ -954,6 +966,39 @@ impl Tuner {
         self.st.stock_check.clone()
     }
 
+    /// True once something failed at stock settings in this session (the preflight, the
+    /// stock benchmark, a crash or machine check during either, or later a machine check on a
+    /// core at offset 0 or at its baseline), until a new stock check passes in this session:
+    /// any stored stock check of this machine is wrong and must be forgotten. While true,
+    /// `stock_check()` is None.
+    pub fn stock_refuted(&self) -> bool {
+        self.st.stock_refuted
+    }
+
+    /// A machine check named `core` while it ran at offset 0 or at its baseline: the stock
+    /// check's proof no longer stands.
+    fn refute_stock_at(&mut self, core: CoreId, resident: CoOffset) {
+        let at_stock = self
+            .st
+            .cores
+            .get(&core)
+            .is_some_and(|cs| resident == 0 || resident == cs.baseline_offset);
+        if !at_stock {
+            return;
+        }
+        self.st.stock_check = None;
+        if !self.st.stock_refuted {
+            self.st.stock_refuted = true;
+            self.warn(
+                Some(core),
+                format!(
+                    "The stock check of this machine no longer stands: a machine check named {core} at its \
+                     stock setting ({resident}). The next session runs it again."
+                ),
+            );
+        }
+    }
+
     /// Every tuned core's baseline offset.
     fn baselines(&self) -> BTreeMap<CoreId, CoOffset> {
         self.st
@@ -981,6 +1026,7 @@ impl Tuner {
                 baselines: self.baselines(),
                 bench: self.st.bench.stock.clone(),
             });
+            self.st.stock_refuted = false;
         }
         self.st.flow = Flow::Running;
         self.st.cont = Cont::SearchNext;
@@ -2968,6 +3014,7 @@ impl Tuner {
             return;
         }
         self.with_core(core, |_, cs| cs.evidence.mce_rows += 1);
+        self.refute_stock_at(core, resident);
         if let Some(why) = self.not_blamable(core, resident, detail) {
             self.error(Some(core), why);
             return;
@@ -3763,6 +3810,7 @@ impl Tuner {
     /// is owed again on resume, and no stock check of this session stands.
     fn fail_preflight(&mut self, detail: &str) {
         self.st.stock_check = None;
+        self.st.stock_refuted = true;
         self.st.bench.stock = None;
         if self.st.cfg.preflight {
             self.st.preflight_step = Some(0);
@@ -4342,6 +4390,7 @@ impl Tuner {
                 .first()
                 .map(|e| e.message.chars().take(120).collect::<String>())
                 .unwrap_or_default();
+            self.refute_stock_at(core, resident);
             if let Some(why) = self.not_blamable(core, resident, &format!("'{first}'")) {
                 self.with_core(core, |_, cs| cs.evidence.mce_rows += 1);
                 self.error(Some(core), why);

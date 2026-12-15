@@ -119,7 +119,8 @@ Priority order:
 2. A persisted hunt slot (`hunting_core`): the box died while one core was stressed alone
    with every other core at stock: proof by isolation.
 3. A single in-test core in the search flow: direct blame.
-4. The CO journal's un-survived residents.
+4. The CO journal's un-survived residents (a stock check, run or taken over, proves every
+   baseline survived).
 5. Anything ambiguous (several cores in test, or any crash with all offsets live:
    validation, soak, tuned benchmark): penalize nobody; run the isolated crash hunt (per-core
    slots at the tuned value with every other core at stock, most suspect first). A slot
@@ -127,6 +128,8 @@ Priority order:
    the session pauses for the owner.
 
 A crash at stock settings (preflight, stock benchmark) indicts the system, never an offset:
-the stock check fails and nobody is penalized. Machine checks on other cores during a live
+the stock check fails and nobody is penalized. That, and later a machine check naming a
+core at offset 0 or at its baseline, refutes any stored stock check of the machine
+(`Tuner::stock_refuted`). Machine checks on other cores during a live
 test use `apply_crash_penalty` with one step and no crash count for corrected errors and
 the full penalty for uncorrected ones, so the chart above holds.

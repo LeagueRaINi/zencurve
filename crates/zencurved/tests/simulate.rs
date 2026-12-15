@@ -1541,7 +1541,7 @@ fn a_test_abandoned_over_a_store_failure_is_no_crash_after_the_reboot() {
 #[test]
 fn the_stock_check_runs_once_per_machine_until_it_is_forgotten() {
     let (_t, dir) = tmp();
-    let d = Daemon::start_with(&dir, &["--pace-ms", "150"]);
+    let d = Daemon::start_with(&dir, &["--pace-ms", "400"]);
     let phone = d.pair("Pixel 8");
     let status = || d.call("GET", "/api/status", None, "").1;
     let preflights = || {
@@ -1566,6 +1566,9 @@ fn the_stock_check_runs_once_per_machine_until_it_is_forgotten() {
     assert_eq!(status()["machine"]["stock_check"], Value::Null);
 
     start();
+    // Forgetting it while the session is in the check would be undone when it passes.
+    let (code, body) = phone.call(&d, "DELETE", "/api/machine/stock-check", "");
+    assert_eq!(code, 409, "{body}");
     let s = eventually("the stock check is not kept", 30, || {
         let s = status();
         (s["machine"]["stock_check"]["passed_at"].is_u64(), s)

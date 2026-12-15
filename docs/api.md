@@ -194,6 +194,7 @@ fine) and loads nothing from other origins.
         "single_core": { "0": { "score": 1420.9, "effective_mhz": 5540.0, "package_w": 52.0, "max_temp_c": 71.0 } }
       },
       "tuned": null,
+      "margin": 2,
       "margin_steps": 2
     }
   },
@@ -267,8 +268,11 @@ fine) and loads nothing from other origins.
 - `session.bench`: the session's benchmark results, null when its saved state cannot be
   loaded here. `stock`: measured at the baseline offsets after the stock check (or taken
   over from the machine's stock check when that was skipped); `tuned`: measured once
-  validation passed, with every core at its validated offset moved `margin_steps` fine
-  steps toward its baseline (what `/api/results` recommends by default). Either is null
+  validation passed, with every core at its validated offset moved `margin` counts toward
+  its baseline (what `/api/results` recommends by default). `margin` is in Curve Optimizer
+  counts, the unit of `/api/results`' `margin`: compare those two. `margin_steps` is the
+  same distance in fine steps, as the config has it (`bench_margin_steps`); the two differ
+  when `fine_step` is not 1. Either result is null
   until measured, and stays null when the benchmark is switched off or could not run.
   A summary is `{ "all_core": <result> | null, "single_core": { "<core>": <result> } }`
   (all tuned cores loaded at once; each core alone, the others idle). A result:
@@ -425,7 +429,11 @@ else, and the session checks again.
   <benchmark summary> | null }` when this machine, as it is now, has passed; else null.
 - `DELETE /api/machine/stock-check` → 200 `{}`: forgets it, so the next session runs the
   stock check again ("run it again on next start"). Also 200 when there was none. A
-  session that is running keeps going; 412 when the daemon runs without its store.
+  session that is running keeps going; 412 when the daemon runs without its store. 409
+  while the session is still in its stock check (running it, or paused before it
+  passed): its result is kept when it passes, so forgetting now would not last.
+- The daemon forgets it by itself when a session fails at stock settings (a preflight or
+  stock benchmark failure, or a crash during either): the next session checks again.
 
 ## Diagnostics: GET /api/diagnostics (signed)
 

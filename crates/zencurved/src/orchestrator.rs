@@ -531,6 +531,8 @@ impl Orchestrator {
         if self.session.as_ref().is_some_and(Loaded::active) {
             self.warn_weak_board();
         }
+        // (A crash during the stock check, found by the recovery above, refutes it.)
+        self.keep_stock_check();
         // Every core is at its idle offset now (what the BIOS set, or the session's
         // resting values after an interrupted test was reverted), unless an earlier
         // start of this boot could not revert: then before the next test (`step`).
@@ -919,6 +921,7 @@ impl Orchestrator {
             phase: None,
             search: None,
             default_margin: zc_tuner::SessionBench::default().margin_steps,
+            stock_check_owed: false,
             poweroff_when_done: s.poweroff_when_done,
         });
     }
@@ -1130,9 +1133,11 @@ impl Orchestrator {
                     status_reason: s.status_reason.clone(),
                     phase: Some(phase_json(tuner.phase, cfg)),
                     search: Some((cfg.max_offset, cfg.direction)),
-                    default_margin: cfg
-                        .bench_margin_steps
-                        .saturating_mul(cfg.fine_step.unsigned_abs()),
+                    default_margin: crate::api::bench_margin(cfg),
+                    stock_check_owed: cfg.preflight
+                        && s.stock_kept.is_none()
+                        && !s.stopped()
+                        && matches!(tuner.phase, SessionPhase::Preflight | SessionPhase::Paused),
                     tuner: Some(tuner),
                     poweroff_when_done: s.poweroff_when_done,
                 })
@@ -1395,18 +1400,29 @@ impl Orchestrator {
         self.keep_stock_check();
     }
 
-    /// The session's stock check (preflight and stock benchmark) finished or changed:
-    /// this machine, as it is now, need not repeat it for its next session.
+    /// The machine's stock check follows the session's: kept when the session's
+    /// (preflight and stock benchmark) finished or changed, so that this machine, as it
+    /// is now, need not repeat it for its next session; forgotten when the session saw
+    /// the machine fail at stock settings, whoever proved it stable before.
     fn keep_stock_check(&mut self) {
         let Some(s) = self.session.as_mut() else {
             return;
         };
+        if s.tuner.stock_refuted() {
+            s.stock_kept = None;
+            // (Once: what the status shows is what the record holds.)
+            if lock(&self.shared.stock_check).is_some() {
+                must(self.store.clear_stock_check(self.machine_id));
+                *lock(&self.shared.stock_check) = None;
+                self.shared.bump();
+            }
+            return;
+        }
         let now = s.tuner.stock_check();
         if now == s.stock_kept {
             return;
         }
         let before = std::mem::replace(&mut s.stock_kept, now.clone());
-        // (Gone: something failed at stock. The record stays until a session passes.)
         let Some(check) = now else {
             return;
         };
@@ -2435,6 +2451,65 @@ mod tests {
                 "{core} not at rest"
             );
         }
+    }
+
+    /// A machine's proof of stability at stock must not outlive a failure at stock: a
+    /// session that took the proof over and then fails its own stock benchmark leaves
+    /// none, so the session after it checks again instead of tuning an unstable machine.
+    #[test]
+    fn a_failure_at_stock_forgets_the_stock_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("zencurve.db");
+        let co = Arc::new(RecCo {
+            db: db.clone(),
+            now: Mutex::new(BTreeMap::new()),
+            sets: Mutex::new(Vec::new()),
+        });
+        let script = Arc::new(Script {
+            co: co.clone(),
+            verdicts: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+            self_tests: Mutex::new(Vec::new()),
+        });
+        let mut o = orchestrator(&db, &co, script.clone());
+        let cfg = |benchmark| TunerConfig {
+            cores_to_test: Some(vec![CoreId(0)]),
+            benchmark,
+            ..TunerConfig::default()
+        };
+        let kept = |o: &Orchestrator| {
+            let stored = o.store.stock_check(o.machine_id, "test").unwrap();
+            assert_eq!(
+                stored.is_some(),
+                lock(&o.shared.stock_check).is_some(),
+                "the status and the record disagree"
+            );
+            stored.is_some()
+        };
+
+        // The preflight's two tests pass: the machine has its stock check.
+        o.start(Some(cfg(false))).unwrap();
+        o.step();
+        o.step();
+        assert!(kept(&o), "a passed stock check was not kept");
+        o.stop().unwrap();
+
+        // The next session takes it over, owes the stock benchmark, and fails it.
+        o.start(Some(cfg(true))).unwrap();
+        let before = lock(&script.seen).len();
+        lock(&script.verdicts).push_back(Verdict::Fail {
+            core: CoreId(0),
+            class: FailClass::Computation,
+            message: "wrong result".into(),
+        });
+        o.step();
+        assert_eq!(lock(&script.seen).len(), before + 1, "no test ran");
+        assert!(!kept(&o), "the stock check outlived a failure at stock");
+        o.stop().unwrap();
+
+        // So the session after it has nothing to take over.
+        o.start(Some(cfg(true))).unwrap();
+        assert!(o.tuner().unwrap().stock_check().is_none());
     }
 
     /// I2 + revert: every CO write of a test happens with the write-ahead row durable, the

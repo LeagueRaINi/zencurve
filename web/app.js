@@ -1281,7 +1281,7 @@ function renderResults() {
   const bench = hist ? R.histBench : copy ? copy.bench : sess?.bench;
   const sheetMargin = num(r.margin) ?? R.margin;
   renderPerformance($('#results-perf'), rows.length ? bench : null, { sheetMargin, final, running: !hist && !copy && sessionLive() && !finished });
-  const tunedAt = num(obj(bench).margin_steps);
+  const tunedAt = num(obj(bench).margin); // counts, as the stepper beside it
   setText($('#margin-desc'), `Counts taken off each validated offset, toward 0.${isObj(obj(bench).tuned) && tunedAt != null ? ` The tuned benchmark ran at ${tunedAt}.` : ''}`);
   // The text that is copied says what it is in its first line; the tuner marks each provisional value in its own.
   const sid = str(r.session_id);
@@ -1561,7 +1561,7 @@ function init() {
   showMargin();
   $('#margin-dec').addEventListener('click', () => setMargin(R.margin - 1));
   $('#margin-inc').addEventListener('click', () => setMargin(R.margin + 1));
-  $('#stock-forget').addEventListener('click', forgetStockCheck);
+  $('#stock-forget').addEventListener('hold', forgetStockCheck); // a hold: an accidental tap would cost the next start its 20 minutes
   initDiagnostics();
   window.addEventListener('resize', () => { if (S.view === 'settings' && S.sub === 'system') renderDevice(); });
   $('#copy-results').addEventListener('click', () => {

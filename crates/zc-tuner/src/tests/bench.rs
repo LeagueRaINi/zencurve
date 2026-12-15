@@ -357,3 +357,116 @@ fn tier_search_and_benchmark_progress_survive_a_restore() {
     assert_eq!(restored.status().bench, t.status().bench);
     assert!(t.status().bench.stock.unwrap().all_core.is_some());
 }
+
+/// Anything failing at stock settings refutes the stored stock check (the daemon forgets
+/// it): the preflight, the stock benchmark, a crash during the check. A new check passing in
+/// the same session proves them again.
+#[test]
+fn a_failure_at_stock_refutes_the_stored_stock_check() {
+    // (case, tests passed before the failing one, how it fails)
+    let cases: [(&str, usize, fn(&mut Tuner, TestRequest)); 3] = [
+        ("the preflight fails", 0, |t, req| {
+            t.record(&fail(req.id, c(0)));
+        }),
+        ("the stock benchmark fails", 3, |t, req| {
+            t.record(&fail(req.id, c(1)));
+        }),
+        ("the machine crashes during the preflight", 1, |t, req| {
+            t.recover(&crash_evidence(&req, true, Vec::new()));
+        }),
+    ];
+    for (name, before, failing) in cases {
+        let mut t = tuner(&topo_dual_ccd(), two_cores(|cfg| cfg.preflight = true));
+        for _ in 0..before {
+            let req = run(&mut t);
+            t.record(&bench_pass(req.id));
+        }
+        let req = run(&mut t);
+        failing(&mut t, req);
+        assert!(matches!(t.next(), Command::Paused { .. }), "{name}");
+        assert_eq!((t.stock_refuted(), t.stock_check()), (true, None), "{name}");
+        t.resume();
+        let search = loop {
+            let req = run(&mut t);
+            if !req.label.starts_with("Preflight") && req.workload != Workload::Bench {
+                break req;
+            }
+            t.record(&bench_pass(req.id));
+        };
+        assert!(search.label.starts_with("Core 0: coarse search"), "{name}");
+        assert_eq!(
+            (t.stock_refuted(), t.stock_check().is_some()),
+            (false, true),
+            "{name}: proven again"
+        );
+    }
+}
+
+/// Later in the session a machine check on a core at its baseline refutes the stock check
+/// too; on a core at a tuned value it does not.
+#[test]
+fn a_machine_check_at_a_baseline_refutes_the_stock_check() {
+    for (at_baseline, refuted) in [(false, false), (true, true)] {
+        let stock = StockCheck {
+            baselines: (0..8u16).map(|i| (CoreId(i), 0)).collect(),
+            bench: None,
+        };
+        let mut t = Tuner::new(
+            cfg_with(|cfg| cfg.preflight = true),
+            &topo_dual_ccd(),
+            CO_RANGE,
+            BTreeMap::new(),
+            Some(stock),
+        )
+        .unwrap();
+        assert!(t.stock_check().is_some());
+        seed_validating(&mut t, 1);
+        if at_baseline {
+            let core1 = cs_mut(&mut t, c(1));
+            core1.best_offset = Some(core1.baseline_offset);
+        }
+        let req = run(&mut t);
+        assert_eq!(req.stressed, [c(0)]);
+        let mut r = pass(req.id);
+        r.foreign_mce = vec![mce(Some(c(1)), None, true, "MC1 corrected")];
+        t.record(&r);
+        assert_eq!(
+            (t.stock_refuted(), t.stock_check().is_none()),
+            (refuted, refuted),
+            "core 1 at its baseline: {at_baseline}"
+        );
+    }
+}
+
+/// A taken-over stock check proves the inherited baselines like the preflight did: a crash
+/// while core 0 is searched blames core 0 alone, not every core sitting at its baseline.
+#[test]
+fn a_taken_over_stock_check_proves_the_inherited_baselines() {
+    let cores = [c(0), c(1), c(2), c(3)];
+    let bios: BTreeMap<CoreId, CoOffset> = cores.iter().map(|&core| (core, -10)).collect();
+    let mut t = Tuner::new(
+        cfg_with(|cfg| {
+            cfg.preflight = true;
+            cfg.inherit_current = true;
+            cfg.cores_to_test = Some(cores.to_vec());
+        }),
+        &topo_dual_ccd(),
+        CO_RANGE,
+        bios.clone(),
+        Some(StockCheck {
+            baselines: bios,
+            bench: None,
+        }),
+    )
+    .unwrap();
+    let req = run(&mut t);
+    assert_eq!((req.stressed.as_slice(), req.co[&c(0)]), (&[c(0)][..], -15));
+    t.recover(&crash_evidence(&req, true, Vec::new()));
+    let crashes: Vec<u32> = cores.iter().map(|&core| cs(&t, core).crash_count).collect();
+    assert_eq!(crashes, [1, 0, 0, 0]);
+    assert!(
+        cores[1..]
+            .iter()
+            .all(|&core| cs(&t, core).current_offset == -10)
+    );
+}

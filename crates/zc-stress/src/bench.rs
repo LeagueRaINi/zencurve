@@ -5,7 +5,9 @@
 //! Clock: APERF counts a CPU's actual clock cycles while it executes, so on a CPU that is
 //! loaded without a pause its increase per microsecond is the effective clock in MHz
 //! (clock stretch included, which a frequency read from cpufreq would not show). Power:
-//! the energy counters of the package domains under `/sys/class/powercap`.
+//! the energy counters of the package domains under `/sys/class/powercap`. Those are
+//! narrow (about 65 kJ on AMD: a loaded desktop CPU goes round in minutes), so the energy
+//! is summed from sample to sample, each step short enough to see every wrap.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -27,6 +29,11 @@ const SETTLE: Duration = Duration::from_millis(500);
 pub(crate) fn warmup(duration: Duration) -> Duration {
     WARMUP.min(duration / 4)
 }
+
+/// More than any package draws. A step between two samples in which a package could have
+/// used its counter's whole range at this power may hide a wrap: the energy is then
+/// unknown.
+const MAX_PACKAGE_W: f64 = 2000.0;
 
 /// A package energy counter.
 struct Energy {
@@ -51,6 +58,9 @@ pub(crate) struct Meter {
     from: Instant,
     first: Option<Sample>,
     last: Option<Sample>,
+    /// What the packages used since the first sample, joules. `None` without a package
+    /// domain, and for good once a step between two samples could not be measured.
+    joules: Option<f64>,
 }
 
 fn read_u64(path: &Path) -> Option<u64> {
@@ -89,17 +99,39 @@ impl Meter {
         warmup: Duration,
     ) -> Self {
         let device = |cpu: &CpuId| File::open(msr_root.join(cpu.0.to_string()).join("msr"));
+        let energy = package_domains(powercap_root);
         Self {
             msr: cpus
                 .iter()
                 .map(device)
                 .collect::<Result<_, _>>()
                 .unwrap_or_default(),
-            energy: package_domains(powercap_root),
+            joules: (!energy.is_empty()).then_some(0.0),
+            energy,
             from: launch + warmup + SETTLE,
             first: None,
             last: None,
         }
+    }
+
+    /// What the packages used between two samples, joules; `None` when a counter was
+    /// unreadable or may have gone round more often than its reading shows.
+    fn used_between(&self, before: &Sample, after: &Sample) -> Option<f64> {
+        let seconds = after.at.checked_duration_since(before.at)?.as_secs_f64();
+        let (before, after) = (before.energy_uj.as_ref()?, after.energy_uj.as_ref()?);
+        let mut joules = 0.0;
+        for ((before, after), domain) in before.iter().zip(after).zip(&self.energy) {
+            if seconds * MAX_PACKAGE_W * 1e6 >= domain.max_uj as f64 {
+                return None;
+            }
+            let uj = match after.checked_sub(*before) {
+                Some(uj) => uj,
+                // lower than before: it went round, and the step is too short for twice
+                None => domain.max_uj.checked_sub(*before)? + after,
+            };
+            joules += uj as f64 / 1e6;
+        }
+        Some(joules)
     }
 
     /// Call often while the benchmark runs.
@@ -117,6 +149,10 @@ impl Meter {
                 .then(|| self.energy.iter().map(|e| read_u64(&e.counter)).collect())
                 .flatten(),
         };
+        if let Some(previous) = self.last.as_ref().or(self.first.as_ref()) {
+            let used = self.used_between(previous, &sample);
+            self.joules = self.joules.zip(used).map(|(sum, used)| sum + used);
+        }
         if self.first.is_none() {
             self.first = Some(sample);
         } else {
@@ -145,18 +181,8 @@ impl Meter {
 
     /// Average power of the packages over the window, watts.
     pub(crate) fn package_w(&self) -> Option<f32> {
-        let (first, last, seconds) = self.window()?;
-        let (before, after) = (first.energy_uj.as_ref()?, last.energy_uj.as_ref()?);
-        let mut joules = 0.0;
-        for ((before, after), domain) in before.iter().zip(after).zip(&self.energy) {
-            let uj = match after.checked_sub(*before) {
-                Some(uj) => uj,
-                // wrapped once (a second wrap inside one test would take megawatts)
-                None => domain.max_uj.checked_sub(*before)? + after,
-            };
-            joules += uj as f64 / 1e6;
-        }
-        Some((joules / seconds) as f32)
+        let (_, _, seconds) = self.window()?;
+        Some((self.joules? / seconds) as f32)
     }
 }
 
@@ -164,6 +190,53 @@ impl Meter {
 mod tests {
     use super::*;
     use std::os::unix::fs::FileExt;
+
+    /// `max_energy_range_uj` of the package domain on the 7700X.
+    const AMD_RANGE_UJ: u64 = 65_532_610_987;
+
+    /// A powercap zone under `powercap`.
+    fn zone(powercap: &Path, name: &str, label: &str, uj: u64) {
+        let zone = powercap.join(name);
+        fs::create_dir_all(&zone).expect("mkdir");
+        fs::write(zone.join("name"), format!("{label}\n")).expect("name");
+        fs::write(zone.join("energy_uj"), format!("{uj}\n")).expect("energy");
+        fs::write(
+            zone.join("max_energy_range_uj"),
+            format!("{AMD_RANGE_UJ}\n"),
+        )
+        .expect("range");
+    }
+
+    /// A benchmark at a steady `watts`, sampled at the times in `ticks_s`, on a package
+    /// whose counter starts just below its range: the power the meter reports.
+    fn metered(watts: u64, ticks_s: impl Iterator<Item = u64>) -> Option<f32> {
+        let dir = tempfile::tempdir().expect("tempdir");
+        zone(dir.path(), "intel-rapl:0", "package-0", 0);
+        let counter = dir.path().join("intel-rapl:0/energy_uj");
+        let t0 = Instant::now();
+        let mut meter = Meter::open(dir.path(), dir.path(), &[], t0, Duration::ZERO);
+        for s in ticks_s {
+            let uj = (AMD_RANGE_UJ - 1_000_000 + watts * 1_000_000 * s) % (AMD_RANGE_UJ + 1);
+            fs::write(&counter, format!("{uj}\n")).expect("energy");
+            meter.tick(t0 + Duration::from_secs(s));
+        }
+        meter.package_w()
+    }
+
+    #[test]
+    fn power_is_summed_through_every_wrap_of_the_counter_or_not_reported() {
+        // 20 minutes at 150 W are 180 kJ: the 65.5 kJ counter goes round three times
+        let watts = metered(150, 1..=1200).expect("measured");
+        assert!((watts - 150.0).abs() < 0.01, "{watts} W");
+        // the review's case: 600 s at 140 W read as 29 W from the first and last sample
+        let watts = metered(140, 1..=600).expect("measured");
+        assert!((watts - 140.0).abs() < 0.01, "{watts} W");
+        // a step of 40 s could hide a whole round (at 2 kW the counter lasts 32 s):
+        // whatever was sampled before and after it, the energy is unknown
+        assert_eq!(metered(150, (1..=10).chain(50..=60)), None);
+        assert_eq!(metered(150, [1, 41].into_iter()), None);
+        assert!(metered(150, [1, 31].into_iter()).is_some());
+    }
 
     #[test]
     fn clock_and_power_are_averages_over_the_window_after_the_warmup() {
@@ -180,16 +253,9 @@ mod tests {
             fs::write(msr(cpu), [0u8; 256]).expect("msr");
         }
         // a package with its core subdomain (not to be counted twice) and another zone
-        let zone = |name: &str, label: &str, uj: u64| {
-            let zone = powercap.join(name);
-            fs::create_dir_all(&zone).expect("mkdir");
-            fs::write(zone.join("name"), format!("{label}\n")).expect("name");
-            fs::write(zone.join("energy_uj"), format!("{uj}\n")).expect("energy");
-            fs::write(zone.join("max_energy_range_uj"), "1000000000\n").expect("range");
-        };
-        zone("intel-rapl:0", "package-0", 999_000_000);
-        zone("intel-rapl:0:0", "core", 5);
-        zone("other:0", "psys", 7);
+        zone(&powercap, "intel-rapl:0", "package-0", 999_000_000);
+        zone(&powercap, "intel-rapl:0:0", "core", 5);
+        zone(&powercap, "other:0", "psys", 7);
 
         let cpus = [CpuId(4), CpuId(5)];
         let t0 = Instant::now();
@@ -202,10 +268,10 @@ mod tests {
         meter.tick(at(2000));
         assert_eq!(meter.effective_mhz(), None, "one sample is no window");
         // 4 s later: CPU 4 ran 20e9 cycles (its counter wrapped), CPU 5 16e9; the package
-        // used 400 J and its counter wrapped at 1000 J
+        // used 400 J
         set_aperf(4, 19_000_000_000 - 1);
         set_aperf(5, 16_000_000_000);
-        fs::write(powercap.join("intel-rapl:0/energy_uj"), "399000000\n").expect("energy");
+        fs::write(powercap.join("intel-rapl:0/energy_uj"), "1399000000\n").expect("energy");
         meter.tick(at(4000));
         meter.tick(at(6000));
         assert_eq!(meter.effective_mhz(), Some(4500.0));

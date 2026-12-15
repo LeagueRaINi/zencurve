@@ -666,6 +666,21 @@ async fn forget_stock_check(State(shared): AppState, req: Request) -> ApiResult 
                 .unwrap_or_else(|| "no machine profile".into()),
         )
     })?;
+    // Forgotten now, it would be back the moment that check passes. (Paused before it
+    // passed, with nothing on record: nothing to forget, and nothing to refuse.)
+    let owed = lock(&shared.view).session.as_ref().is_some_and(|s| {
+        let running = s
+            .tuner
+            .as_ref()
+            .is_some_and(|t| t.phase == zc_tuner::SessionPhase::Preflight);
+        s.stock_check_owed && (running || lock(&shared.stock_check).is_some())
+    });
+    if owed {
+        return Err(ApiError::new(
+            409,
+            "This session is still in its stock check, and the result is kept when it passes. Stop the session first, or ask again once the check has passed.",
+        ));
+    }
     store(&shared)?
         .clear_stock_check(profile.id)
         .map_err(internal)?;

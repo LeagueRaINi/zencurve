@@ -669,7 +669,7 @@ class Sim:
             if machine == 2:
                 tuned = {r["core"]: min(0, r["best"] + 2) for r in rows if r["best"] is not None}
                 bench = {"stock": self.stock_check["bench"] if self.stock_check else self.bench_summary({c: 0 for c in range(n)}, list(range(n))),
-                         "tuned": self.bench_summary(tuned, list(range(n))) if status == "completed" else None, "margin_steps": 2}
+                         "tuned": self.bench_summary(tuned, list(range(n))) if status == "completed" else None, "margin_steps": 2, "margin": 2}
             self.sessions.append({"id": sid, "machine": machine, "created_at": t - age * day, "updated_at": t - age * day + int(hours * 3600000),
                                   "status": status, "status_reason": reason, "cpu_model": cpu, "bios_version": bios,
                                   "cores_done": done, "cores_total": n, "rows": rows, "order": list(range(n)), "tests": [],
@@ -1407,7 +1407,9 @@ class Sim:
                "cpu_model": CPU_MODELS.get(self.n), "bios_version": "3854", "cores_done": 0, "cores_total": len(order),
                "cfg": cfg, "phase": {"kind": "preflight"}, "reason": None, "validation_dirty": False,
                "poweroff_when_done": False, "retest": {}, "replan": False, "val_attempts": 0,
-               "bench": {"stock": None, "tuned": None, "margin_steps": cfg["bench_margin_steps"]},
+               # `margin_steps` in fine steps as configured; `margin` the same in counts, the unit of /api/results
+               "bench": {"stock": None, "tuned": None, "margin_steps": cfg["bench_margin_steps"],
+                         "margin": cfg["bench_margin_steps"] * cfg["fine_step"]},
                "rows": rows, "tests": [], "order": order, "validated_once": False,
                "base_spec": {"backend": cfg["backend"], "mode": cfg["stress_mode"], "fft": cfg["fft_preset"]},
                "thermal_done": False, "crash_done": False, "confirm_fail_done": False,
@@ -1928,6 +1930,9 @@ class Handler(BaseHTTPRequestHandler):
             return SIM.answer_machine(self.body())
         if method == "DELETE" and path == "/api/machine/stock-check":  # the next session runs the stock check again
             self.signed(method)
+            s = SIM.s
+            if s and s["status"] in ("running", "paused") and "preflight" in ((s.get("phase") or {}).get("kind"), (s.get("saved_phase") or {}).get("kind") if s["status"] == "paused" else None):
+                raise ApiError(409, "The stock check is running in this session; it can be asked for again once it has passed or the session has ended.")
             if SIM.stock_check is not None:
                 SIM.stock_check = None
                 SIM.log("info", None, "The stock check of this machine was forgotten from a paired device: the next session runs it again.")
@@ -2091,7 +2096,7 @@ class Handler(BaseHTTPRequestHandler):
         if not s:
             raise ApiError(404, "no session")
         if margin is None:
-            margin = (s.get("bench") or {}).get("margin_steps", 2)
+            margin = min(10, (s.get("bench") or {}).get("margin", 2))
         complete = s["status"] == "completed" and not any(r["provisional"] for r in s["rows"] if r["core"] in s["order"])
         rows, lines = [], []
         for r in s["rows"]:

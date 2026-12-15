@@ -62,6 +62,9 @@ pub struct SessionView {
     /// Counts between a validated value and the one the tuned benchmark ran at (the
     /// config's `bench_margin_steps` fine steps): the default margin of its results.
     pub default_margin: u32,
+    /// The session still owes its stock check (it is in it, or paused before it passed):
+    /// when it passes, the result is kept for the machine.
+    pub stock_check_owed: bool,
     pub poweroff_when_done: bool,
 }
 

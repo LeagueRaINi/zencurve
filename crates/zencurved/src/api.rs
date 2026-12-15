@@ -79,7 +79,36 @@ pub struct SessionJson {
     pub max_offset: Option<CoOffset>,
     pub direction: Option<&'static str>,
     /// Stock and tuned benchmark; null when the session cannot be loaded here.
-    pub bench: Option<zc_tuner::SessionBench>,
+    pub bench: Option<BenchJson>,
+}
+
+/// A session's benchmark results.
+#[derive(Debug, Clone, Serialize)]
+pub struct BenchJson {
+    pub stock: Option<zc_core::BenchSummary>,
+    pub tuned: Option<zc_core::BenchSummary>,
+    /// Counts between a validated value and the one the tuned benchmark ran at: the unit
+    /// of `/api/results`' margin, and its default.
+    pub margin: u32,
+    /// The same in fine steps, as the config has it (`bench_margin_steps`).
+    pub margin_steps: u32,
+}
+
+impl BenchJson {
+    fn new(bench: zc_tuner::SessionBench, margin: u32) -> Self {
+        Self {
+            stock: bench.stock,
+            tuned: bench.tuned,
+            margin,
+            margin_steps: bench.margin_steps,
+        }
+    }
+}
+
+/// The session's benchmark margin in counts (`bench_margin_steps` fine steps).
+pub fn bench_margin(cfg: &TunerConfig) -> u32 {
+    cfg.bench_margin_steps
+        .saturating_mul(cfg.fine_step.unsigned_abs())
 }
 
 #[derive(Debug, Serialize)]
@@ -238,7 +267,10 @@ pub fn status(shared: &Shared) -> StatusJson {
         direction: s
             .search
             .map(|(_, d)| if d < 0 { "negative" } else { "positive" }),
-        bench: s.tuner.as_ref().map(|t| t.bench.clone()),
+        bench: s
+            .tuner
+            .as_ref()
+            .map(|t| BenchJson::new(t.bench.clone(), s.default_margin)),
     });
     let tuner = view.session.as_ref().and_then(|s| s.tuner.as_ref());
     let test = match (&view.activity, tuner, view.test_started_at) {
@@ -500,7 +532,7 @@ pub struct SessionDetailJson {
     pub item: SessionListItem,
     /// As `session.bench` of the status (from the results kept as history when the
     /// saved state does not load here).
-    pub bench: Option<zc_tuner::SessionBench>,
+    pub bench: Option<BenchJson>,
     pub cores: Vec<CoreJson>,
     pub tests: Vec<TestRowJson>,
 }
@@ -517,7 +549,8 @@ pub fn session_detail(
         bench: status
             .as_ref()
             .map(|s| s.bench.clone())
-            .or(d.results.map(|r| r.bench)),
+            .or(d.results.map(|r| r.bench))
+            .map(|bench| BenchJson::new(bench, bench_margin(&d.config))),
         cores: status
             .as_ref()
             .map(|s| s.cores.iter().map(CoreJson::from).collect())
@@ -639,6 +672,7 @@ mod tests {
             machine: zc_store::MachineId(1),
             search: None,
             default_margin: 2,
+            stock_check_owed: false,
             created_at: UnixMillis(0),
             status: zc_store::SessionStatus::Completed,
             status_reason: None,
