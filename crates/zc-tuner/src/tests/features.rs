@@ -287,6 +287,43 @@ fn curve_tier_without_max_frequency_is_skipped_loudly() {
     );
 }
 
+/// A curve point that cannot run (its frequency cap did not apply) skips the tier and the
+/// session goes on; it never pauses waiting for the owner (the real 7700X sat paused all
+/// night on this).
+#[test]
+fn a_curve_point_that_cannot_run_skips_the_tier_instead_of_pausing() {
+    let avx2 = HardeningTier::new(
+        Backend::Mprime,
+        StressMode::Avx2,
+        FftPreset::Small,
+        TierProfile::Sustained,
+    );
+    let mut t = hardening_at(&topo_single_ccd(), vec![curve_tier(), avx2], -20);
+    let req = run(&mut t);
+    assert_eq!(req.freq_cap_mhz, Some(2970));
+    let story = t.record(&report(
+        req.id,
+        Verdict::Startup {
+            message: "frequency cap of 2970 MHz not applied (fail closed)".into(),
+        },
+    ));
+    let req = run(&mut t);
+    assert_eq!(req.freq_cap_mhz, None);
+    assert_eq!(
+        req.co[&c(0)],
+        -20,
+        "the next tier starts where the curve tier stood"
+    );
+    assert!(matches!(req.workload, Workload::Single { spec, .. } if spec.mode == StressMode::Avx2));
+    assert!(
+        story.iter().any(|n| n.level == Level::Warn
+            && n.core == Some(c(0))
+            && n.message
+                .contains("hardening step 1 of 2 (frequency curve points) is skipped, because its test could not run")),
+        "{story:?}"
+    );
+}
+
 /// An inherited offset beyond max_offset would put the search outside its envelope: the
 /// session refuses to start, with a reason the owner can act on.
 #[test]

@@ -5,6 +5,7 @@
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
 
 use zc_core::CpuId;
 
@@ -12,6 +13,13 @@ pub const DEFAULT_CPU_ROOT: &str = "/sys/devices/system/cpu";
 
 /// amd-pstate rounds a written cap to its own frequency steps.
 const READBACK_TOLERANCE_PERCENT: u64 = 2;
+
+/// A write to `scaling_max_freq` only updates a frequency QoS request; the kernel applies
+/// it to the policy (what the file reads back) from a work item a moment later
+/// (`cpufreq_notifier_max` -> `handle_update`). The real 7700X read back the old value
+/// right after the write, so the read-back is polled until it holds or this passes.
+const READBACK_TIMEOUT: Duration = Duration::from_secs(2);
+const READBACK_POLL: Duration = Duration::from_millis(5);
 
 fn policy_file(cpu_root: &Path, cpu: u32, name: &str) -> PathBuf {
     cpu_root
@@ -58,12 +66,20 @@ impl FreqCap {
             let previous = read_khz(&path)?;
             cap.saved.push((path.clone(), previous));
             write_khz(&path, requested)?;
-            let read_back = read_khz(&path)?;
-            if !holds(requested, read_back, previous) {
-                return Err(format!(
-                    "{} reads back {read_back} kHz after writing {requested} (was {previous})",
-                    path.display()
-                ));
+            let deadline = Instant::now() + READBACK_TIMEOUT;
+            loop {
+                let read_back = read_khz(&path)?;
+                if holds(requested, read_back, previous) {
+                    break;
+                }
+                if Instant::now() >= deadline {
+                    return Err(format!(
+                        "{} reads back {read_back} kHz {} ms after writing {requested} (was {previous})",
+                        path.display(),
+                        READBACK_TIMEOUT.as_millis()
+                    ));
+                }
+                std::thread::sleep(READBACK_POLL);
             }
         }
         Ok(cap)

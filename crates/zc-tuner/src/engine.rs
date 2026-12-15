@@ -1542,28 +1542,45 @@ impl Tuner {
         u32::try_from((u64::from(max) * u64::from(pct) + 50) / 100).ok()
     }
 
+    /// The core's current hardening tier is the curve tier.
+    fn in_curve_tier(&self, core: CoreId) -> bool {
+        self.st
+            .cores
+            .get(&core)
+            .and_then(|cs| self.tier_of(cs))
+            .is_some_and(|tier| tier.profile == TierProfile::Curve)
+    }
+
+    /// Skip the core's current (curve) tier at its current offset, loudly; `why` completes
+    /// "is skipped, because ...".
+    fn skip_curve_tier(&mut self, core: CoreId, why: &str) {
+        let Some(cs) = self.st.cores.get(&core) else {
+            return;
+        };
+        let (step, steps, at) = (
+            cs.hardening_tier_index + 1,
+            self.st.cfg.hardening_tiers.len(),
+            cs.current_offset,
+        );
+        self.with_core(core, |rules, cs| rules.next_tier(cs, at));
+        self.warn(
+            Some(core),
+            format!(
+                "{core}: hardening step {step} of {steps} (frequency curve points) is skipped, because {why}. \
+                 The other hardening steps and the final validation still apply."
+            ),
+        );
+    }
+
     /// `_run_next` precondition: a core whose curve tier cannot run (maximum frequency
     /// unknown) skips that tier, loudly.
     fn skip_unrunnable_curve_tiers(&mut self) {
         let ids: Vec<CoreId> = self.st.cores.keys().copied().collect();
         for core in ids {
-            while let Some(cs) = self.st.cores.get(&core)
-                && let Some(tier) = self.tier_of(cs)
-                && tier.profile == TierProfile::Curve
-                && self.curve_cap(core, 100).is_none()
-            {
-                let (step, steps, at) = (
-                    cs.hardening_tier_index + 1,
-                    self.st.cfg.hardening_tiers.len(),
-                    cs.current_offset,
-                );
-                self.with_core(core, |rules, cs| rules.next_tier(cs, at));
-                self.warn(
-                    Some(core),
-                    format!(
-                        "{core}: hardening step {step} of {steps} (frequency curve points) is skipped, because \
-                         the core's maximum frequency is unknown and no curve point can be set."
-                    ),
+            while self.in_curve_tier(core) && self.curve_cap(core, 100).is_none() {
+                self.skip_curve_tier(
+                    core,
+                    "the core's maximum frequency is unknown and no curve point can be set",
                 );
             }
         }
@@ -3394,6 +3411,13 @@ impl Tuner {
                 TestCtx::Bench { .. } => {
                     // The benchmark never blocks tuning.
                     self.skip_bench(&format!("it could not run ({msg})"));
+                    return;
+                }
+                TestCtx::Search { core: c } if self.in_curve_tier(c) => {
+                    // A curve point that cannot run (its frequency cap did not apply) skips
+                    // the tier like an unknown maximum frequency does: a paused session
+                    // waited all night for this on the real 7700X.
+                    self.skip_curve_tier(c, &format!("its test could not run ({msg})"));
                     return;
                 }
                 TestCtx::Validation { .. }
