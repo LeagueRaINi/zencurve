@@ -1,7 +1,7 @@
 // Device pairing and signed requests (docs/api.md, "Auth"). The device id and key live in
-// localStorage; nothing secret is ever sent: the pairing code arrives optically (QR or
-// typed) and every state-changing request carries an HMAC over method, target, a counter
-// and the body hash.
+// localStorage and nowhere else; nothing secret is ever sent: the pairing code arrives
+// optically (QR or typed) and every state-changing request carries an HMAC over method,
+// target, a counter, the daemon's clock and the body hash.
 import {
   utf8, hex, unhex, normalizeCode, pairingId, pairMac, deviceKey, pairConfirm, requestSignature,
   authorization, randomHex, sameHex,
@@ -70,8 +70,20 @@ export function suggestName() {
   return browser ? `${base} · ${browser}` : base;
 }
 
-/** Trimmed, control characters removed, at most 40 characters (the server's rule). */
-export const cleanName = (name) => [...String(name ?? '').replace(/[\u0000-\u001f\u007f]/g, ' ').trim()].slice(0, 40).join('').trim();
+/**
+ * The server's rule for names: no control, format (bidi, zero-width), line or paragraph
+ * separator, private-use, surrogate or unassigned characters; trimmed; at most 40.
+ */
+export const cleanName = (name) => [...String(name ?? '').replace(/[\p{Cc}\p{Zl}\p{Zp}]/gu, ' ').replace(/[\p{Cf}\p{Co}\p{Cs}\p{Cn}]/gu, '').trim()].slice(0, 40).join('').trim();
+
+// ------------------------------------------------------------------ the daemon's clock
+
+let clock = null; // { epoch, ms, at: performance.now() when it was received }
+
+/** Every status carries `clock`; a signed request names its epoch and the estimated ms. */
+export function setClock(c) {
+  if (isObj(c) && /^[0-9a-f]{8}$/.test(str(c.epoch)) && num(c.ms) != null) clock = { epoch: c.epoch, ms: c.ms, at: performance.now() };
+}
 
 async function fetchJson(target, init) {
   let r;
@@ -81,7 +93,8 @@ async function fetchJson(target, init) {
     throw new Error('zencurved is unreachable');
   }
   let data = null;
-  try { data = await r.json(); } catch { data = null; }
+  const text = await r.text().catch(() => '');
+  try { data = JSON.parse(text); } catch { data = text.trim() ? { error: text.trim().slice(0, 300) } : null; } // 421 answers in plain text
   return { ok: r.ok, status: r.status, data, code: str(obj(data).code), headers: r.headers };
 }
 
@@ -95,7 +108,7 @@ function fail(code, message) {
  */
 export async function pair(codeInput, nameInput) {
   const code = normalizeCode(codeInput);
-  if (!code) throw fail('bad_code', 'The code has 16 characters: letters A–Z and digits 2–7.');
+  if (!code) throw fail('bad_code', 'The code has 20 characters: letters A–Z and digits 2–7.');
   const name = cleanName(nameInput);
   if (!name) throw fail('bad_name', 'Give this device a name, so you can tell it apart later.');
   const pid = pairingId(code), nonce = randomHex(16);
@@ -107,10 +120,7 @@ export async function pair(codeInput, nameInput) {
   if (!r.ok) {
     if (r.code === 'bad_pairing') throw fail(r.code, 'That code is not valid: mistyped, already used or expired. The tuner’s screen always shows the current one.');
     if (r.code === 'device_limit') throw fail(r.code, 'The tuner already has its maximum of paired devices. Revoke one from a paired device first.');
-    if (r.code === 'rate_limited' || r.status === 429) {
-      const wait = Number(r.headers.get('Retry-After'));
-      throw fail('rate_limited', `Too many pairing attempts. Try again in ${Number.isFinite(wait) && wait > 0 ? `${Math.ceil(wait)} s` : 'a minute'}.`);
-    }
+    if (r.status === 421) throw fail('wrong_host', str(obj(r.data).error) || 'Open the tuner by the address shown on its screen.');
     throw fail('rejected', `Pairing failed (${r.status}): ${str(obj(r.data).error) || 'no details from the daemon'}`);
   }
   const d = obj(r.data);
@@ -129,15 +139,22 @@ let queue = Promise.resolve();
 async function send(method, target, body, forcedCounter) {
   const d = load(); // re-read: another tab may have moved the counter
   if (!d) return { ok: false, status: 401, code: 'unpaired', data: { error: 'this device is not paired' }, local: true };
+  if (!clock) { // no status seen yet: a signed request needs the daemon's clock first
+    const s = await fetchJson('/api/status', {});
+    setClock(obj(s.data).clock);
+    if (!clock) return { ok: false, status: s.ok ? 500 : s.status, code: '', data: { error: s.ok ? 'the daemon reports no clock to sign against' : str(obj(s.data).error) || 'the daemon did not answer with its status' } };
+  }
   // docs/api.md: max(last sent + 1, Date.now())
   const counter = forcedCounter ?? Math.max(d.counter + 1, Date.now());
   d.counter = counter;
   dev = d;
   store.set(DEVICE_KEY, JSON.stringify(d));
   const key = unhex(d.key);
+  const t = Math.max(1, Math.round(clock.ms + performance.now() - clock.at));
   const payload = typeof body === 'function' ? body(counter, key) : body;
   const text = payload === undefined ? '' : JSON.stringify(payload);
-  const headers = { Authorization: authorization(d.id, counter, requestSignature(key, method, target, counter, utf8(text))) };
+  const sig = requestSignature(key, method, target, counter, clock.epoch, t, utf8(text));
+  const headers = { Authorization: authorization(d.id, counter, clock.epoch, t, sig) };
   if (payload !== undefined) headers['Content-Type'] = 'application/json';
   return fetchJson(target, { method, headers, body: payload === undefined ? undefined : text });
 }
@@ -145,15 +162,28 @@ async function send(method, target, body, forcedCounter) {
 /**
  * A signed request. `target` is the absolute path plus query exactly as sent. `body` is a
  * JSON value, undefined for none, or a function (counter, keyBytes) => value for bodies
- * that depend on the counter (the wrapped add-device code). One retry on `stale_counter`;
- * `unpaired` drops the key. Returns { ok, status, data, code }; throws when unreachable.
+ * that depend on the counter (the wrapped add-device code). One request may meet
+ * `stale_counter` and then `stale_time`, or the other way round: each gets one retry on
+ * that request, never a second, so at most three sends. `unpaired` drops the key. Returns
+ * { ok, status, data, code }; throws when unreachable.
  */
 export function signed(method, target, body) {
   const run = async () => {
-    let r = await send(method, target, body);
-    const last = num(obj(r.data).last_counter);
-    if (r.status === 401 && r.code === 'stale_counter' && last != null && Number.isSafeInteger(last + 1)) {
-      r = await send(method, target, body, last + 1);
+    let r = await send(method, target, body), forced;
+    const retried = new Set();
+    while (r.status === 401 && (r.code === 'stale_counter' || r.code === 'stale_time') && !retried.has(r.code)) {
+      retried.add(r.code);
+      if (r.code === 'stale_counter') {
+        const last = num(obj(r.data).last_counter);
+        if (last == null || !Number.isSafeInteger(last + 1)) break;
+        forced = last + 1;
+      } else { // the daemon restarted or this device slept: take the clock it answered with
+        const before = clock;
+        setClock(obj(r.data).clock);
+        if (clock === before) break;
+        forced = undefined;
+      }
+      r = await send(method, target, body, forced);
     }
     if (r.status === 401 && r.code === 'unpaired' && dev) forget('revoked');
     return r;

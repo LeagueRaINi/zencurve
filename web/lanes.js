@@ -1,0 +1,432 @@
+// The offset track and everything built from it: one lane per core (a dense grid of mini
+// tracks for many cores) and the core detail with its offset history and core actions.
+//
+// A track runs from the core's baseline (left) to the session's max offset (right). The
+// proven best is the fill, the offset under test is the marker that moves along it, and
+// failures, crashes and thermal stops are ticks at the offsets where they happened.
+import { $, h, isObj, obj, arr, num, str, clamp, setText, setAttr, setClass, show, flash, fmtOff, fmtDur, fmtTime } from './util.js';
+import {
+  S, getJSON, command, daemonState, session, sessionStopped, sessionLive, coreRows, valuesFinal,
+  configMaxOffset, generalGate, setWhy,
+} from './state.js';
+
+const PHASES = {
+  not_started: 'not started', coarse_search: 'coarse search', fine_search: 'fine search', settled: 'settled',
+  confirming: 'confirming', confirmed: 'confirmed', failed_confirm: 'failed confirm',
+  backoff_preconfirm: 'back-off, pre-confirm', backoff_confirming: 'back-off, confirming',
+  hardening_t1: 'hardening', hardening_t2: 'hardening', hardened: 'hardened', excluded: 'excluded',
+};
+export function phaseLabel(p) {
+  const k = str(p);
+  if (Object.hasOwn(PHASES, k)) return PHASES[k];
+  return /^hardening_t\d+$/.test(k) ? 'hardening' : k ? k.replace(/_/g, ' ') : 'unknown';
+}
+const SEARCHING = /^(coarse_search|fine_search|settled|confirming|failed_confirm|backoff_\w+|hardening_t\d+)$/;
+const TICK_VERDICTS = new Set(['fail', 'crash', 'thermal']);
+
+// ------------------------------------------------------------------ track
+
+function makeTrack(big) {
+  const fill = h('div', { class: 'track__fill' }), mark = h('div', { class: 'track__mark' });
+  const ticks = h('div', { class: 'track__ticks' });
+  const el = h('div', { class: big ? 'track track--big' : 'track' },
+    h('div', { class: 'track__rail' }), fill, h('div', { class: 'track__pulse' }), ticks, mark);
+  return { el, fill, mark, ticks, tickKey: null, div: null, f: null, m: null };
+}
+
+/** Range of a track: baseline to max offset, widened by every offset that must be on it. */
+function rangeOf(row, extra) {
+  const base = num(row.baseline) ?? 0;
+  let max = configMaxOffset();
+  const dir = max < base ? -1 : 1;
+  for (const v of [num(row.best), num(row.current), ...extra]) if (v != null && (v - max) * dir > 0) max = v;
+  return { base, max };
+}
+const posOf = (range, off) => (off == null || range.max === range.base ? 0 : clamp((off - range.base) / (range.max - range.base), 0, 1));
+
+function setTrack(t, range, { best, cur, mark, final, ticks }) {
+  const f = posOf(range, best).toFixed(4);
+  if (f !== t.f) { t.f = f; t.fill.style.transform = `scaleX(${f})`; }
+  const m = (posOf(range, cur) * 100).toFixed(2);
+  if (m !== t.m) { t.m = m; t.mark.style.transform = `translateX(${m}%)`; }
+  t.el.classList.toggle('has-mark', !!mark);
+  setAttr(t.el, 'data-final', final ? 'true' : 'false');
+  const div = (Math.abs(range.max - range.base) / 10 || 1).toFixed(3);
+  if (div !== t.div) { t.div = div; t.el.style.setProperty('--div', div); }
+  const key = `${range.base}|${range.max}|${ticks.map((k) => `${k.off}${k.v[0]}`).join(',')}`;
+  if (key !== t.tickKey) {
+    t.tickKey = key;
+    t.ticks.replaceChildren(...ticks.map((k) => {
+      const el = h('i', { class: 'track__tick', 'data-v': k.v });
+      el.style.left = `${(posOf(range, k.off) * 100).toFixed(2)}%`;
+      return el;
+    }));
+  }
+}
+
+function uniqueTicks(list, withPass) {
+  const seen = new Set(), out = [];
+  for (const k of list) {
+    if (k.off == null || (!withPass && !TICK_VERDICTS.has(k.v)) || (withPass && k.v !== 'pass' && !TICK_VERDICTS.has(k.v))) continue;
+    const id = `${k.off}|${k.v}`;
+    if (!seen.has(id)) { seen.add(id); out.push(k); }
+  }
+  return out;
+}
+
+// ------------------------------------------------------------------ lanes
+
+const lanes = new Map();
+
+function makeLane(core, index) {
+  const t = makeTrack(false);
+  const k = {
+    t, id: h('span', { class: 'lane__id' }, String(core).padStart(2, '0')), meta: h('span', { class: 'lane__meta' }),
+    num: h('span', { class: 'lane__num' }), metaKey: null,
+  };
+  k.btn = h('a', { class: 'lane', href: `#/cores/${core}` }, k.id, h('span', { class: 'lane__mid' }, t.el, k.meta), k.num);
+  k.btn.style.setProperty('--i', String(index));
+  k.el = h('li', {}, k.btn);
+  return k;
+}
+
+function plural(n, word) {
+  return `${n} ${word}${n === 1 ? '' : word.endsWith('sh') ? 'es' : 's'}`;
+}
+
+export function renderLanes() {
+  const list = $('#lanes');
+  const seen = new Set();
+  const rows = coreRows().sort((a, b) => a.core - b.core).filter((r) => !seen.has(r.core) && seen.add(r.core));
+  const dense = rows.length > 32, compact = !dense && rows.length > 16;
+  setClass(list, `lanes${dense ? ' lanes--dense' : compact ? ' lanes--compact' : ''}`);
+  setAttr($('#axis'), 'data-dense', dense ? 'true' : null);
+  show($('#lanes-legend'), rows.length > 0);
+  setText($('#cores-count'), rows.length ? String(rows.length) : '');
+
+  const sess = session(), stopped = sessionStopped(), final = valuesFinal();
+  const detected = arr(obj(obj(S.system).cpu).cores).length;
+  const empty = $('#cores-empty');
+  show(empty, !rows.length);
+  if (!rows.length) {
+    setText(empty, !S.status ? 'Waiting for the daemon…'
+      : sess ? `${stopped ? 'This session’s per-core state is not available here.' : 'No per-core data yet.'}`
+        : `No session yet${detected ? `: ${detected} cores detected` : ''}. Each core gets a lane here once a session runs.`);
+  }
+  show($('#axis'), rows.length > 0 && !dense);
+  const fin = $('#cores-final');
+  show(fin, rows.length > 0);
+  setAttr(fin, 'data-tone', final ? 'ok' : stopped ? null : 'warn');
+  setText($('#cores-final-text'), final ? 'Final: validated' : stopped ? 'Stopped session' : 'Provisional');
+
+  const running = daemonState() === 'running' && !S.stale;
+  const mhz = obj(obj(S.status?.telemetry).core_mhz);
+  let axisRange = null;
+  rows.forEach((r, i) => {
+    let k = lanes.get(r.core);
+    if (!k) { k = makeLane(r.core, i); lanes.set(r.core, k); }
+    if (list.children[i] !== k.el) list.insertBefore(k.el, list.children[i] ?? null);
+    const phase = str(r.phase), excluded = phase === 'excluded', testing = r.in_test === true;
+    const best = num(r.best), cur = num(r.current);
+    const ticks = uniqueTicks(S.hist?.byCore.get(r.core) ?? [], false);
+    const range = rangeOf(r, ticks.map((x) => x.off));
+    if (!axisRange) axisRange = range;
+    const probing = !excluded && !stopped && (testing || SEARCHING.test(phase)) && cur != null;
+    setTrack(k.t, range, { best, cur, mark: probing, final, ticks });
+    setClass(k.btn, `lane${testing && running ? ' is-load' : ''}${excluded ? ' is-excluded' : ''}${k.btn.classList.contains('glitch') ? ' glitch' : ''}`);
+    setAttr(k.btn, 'aria-current', S.core === r.core ? 'true' : null);
+    setText(k.num, excluded ? 'excluded' : fmtOff(best));
+    k.num.classList.toggle('is-none', best == null && !excluded);
+
+    const crashes = num(r.crash_count) || 0, thermal = num(r.thermal_aborts) || 0, tier = num(r.hardening_tier);
+    const clock = testing ? num(mhz[String(r.core)]) : null;
+    const metaKey = [phase, probing && cur !== best ? cur : '', crashes, thermal, tier, clock == null ? '' : Math.round(clock / 10)].join('|');
+    if (metaKey !== k.metaKey && !dense) {
+      k.metaKey = metaKey;
+      k.meta.replaceChildren(
+        h('span', {}, `${phaseLabel(phase)}${tier != null ? ` · tier ${tier + 1}` : ''}`),
+        probing && cur !== best ? h('b', {}, `testing ${fmtOff(cur)}`) : '',
+        crashes ? h('span', { class: 'is-bad' }, plural(crashes, 'crash')) : '',
+        thermal ? h('span', { class: 'is-warn' }, plural(thermal, 'thermal stop')) : '',
+        clock != null ? h('span', { class: 'num' }, `${Math.round(clock)} MHz`) : '');
+    }
+    setAttr(k.btn, 'aria-label', `Core ${r.core}: ${phaseLabel(phase)}, proven best ${fmtOff(best)}${probing ? `, testing ${fmtOff(cur)}` : ''}`
+      + `${crashes ? `, ${plural(crashes, 'crash')}` : ''}${thermal ? `, ${plural(thermal, 'thermal stop')}` : ''}${final ? ', final' : excluded ? '' : ', provisional'}. Open details`);
+  });
+  for (const [c, k] of lanes) if (!seen.has(c)) { k.el.remove(); lanes.delete(c); }
+  if (axisRange) {
+    setText($('#axis-a'), fmtOff(axisRange.base));
+    setText($('#axis-b'), fmtOff(axisRange.max));
+  }
+  if (S.core != null) renderCore();
+}
+
+/** A finished test plays on its lanes: a sweep of the accent for a pass, a glitch for a failure. */
+function animateTest(t) {
+  const v = str(t.verdict);
+  if (v !== 'pass' && v !== 'fail' && v !== 'crash') return;
+  arr(t.cores).slice(0, 128).forEach((c, i) => {
+    const k = lanes.get(c);
+    if (!k) return;
+    setTimeout(() => (v === 'pass' ? flash(k.t.el, 'sweep') : flash(k.btn, 'glitch')), Math.min(i, 24) * 14);
+    if (c === S.core && detail) flash(v === 'pass' ? detail.t.el : $('#cs-track'), v === 'pass' ? 'sweep' : 'glitch');
+  });
+}
+
+// ------------------------------------------------------------------ session test history (ticks)
+
+let histTimer = 0, histKey = null, histSeq = 0, seenTests = null, seenSid = null;
+
+/** Called on every status: refetches the session's tests when a test started or ended. */
+export function watchHistory() {
+  const sess = session();
+  const key = sess ? `${str(sess.id)}|${str(obj(S.status?.test).id)}|${daemonState()}` : '';
+  if (key === histKey) return;
+  histKey = key;
+  clearTimeout(histTimer);
+  histTimer = setTimeout(loadHistory, 250);
+}
+
+async function loadHistory() {
+  const seq = ++histSeq;
+  const sid = num(session()?.id);
+  if (sid == null) { S.hist = null; seenTests = null; seenSid = null; return renderLanes(); }
+  let d;
+  try { d = obj(await getJSON(`/api/sessions/${sid}`)); } catch { return; } // the next test change retries
+  if (seq !== histSeq) return;
+  const byCore = new Map(), fresh = [];
+  const first = seenSid !== sid;
+  if (first) { seenTests = new Set(); seenSid = sid; }
+  for (const t of arr(d.tests).filter(isObj)) {
+    const cores = arr(t.cores).map(num).filter((c) => c != null), v = str(t.verdict), id = num(t.id);
+    if (id != null && !seenTests.has(id)) { seenTests.add(id); if (!first) fresh.push(t); }
+    if (cores.length !== 1 || !TICK_VERDICTS.has(v)) continue; // only a single-core test pins an offset
+    const off = num(obj(t.co)[String(cores[0])]);
+    if (off == null) continue;
+    if (!byCore.has(cores[0])) byCore.set(cores[0], []);
+    byCore.get(cores[0]).push({ off, v });
+  }
+  S.hist = { sid, byCore };
+  renderLanes();
+  for (const t of fresh.slice(0, 4)) animateTest(t);
+  if (S.core != null) loadCoreHistory();
+}
+
+// ------------------------------------------------------------------ core detail
+
+let detail = null; // { t, tests, pick, pickEl, seq }
+
+function ensureDetail() {
+  if (detail) return detail;
+  const t = makeTrack(true);
+  const pickEl = h('div', { class: 'track__pick' });
+  t.el.append(pickEl);
+  $('#cs-track-inner').replaceWith(t.el);
+  t.el.id = 'cs-track-inner';
+  detail = { t, pickEl, tests: null, pick: null, seq: 0, range: { base: 0, max: -50 }, histKey: null, scaleKey: null };
+  return detail;
+}
+
+const rowOf = (core) => coreRows().find((r) => r.core === core) ?? null;
+
+export function openCore(core) {
+  const d = ensureDetail();
+  if (S.core !== core) { d.tests = null; d.pick = null; d.histKey = null; }
+  S.core = core;
+  show($('#core-sheet'), true);
+  show($('#scrim'), true);
+  document.body.dataset.sheet = 'open';
+  renderLanes();
+  loadCoreHistory();
+}
+
+export function closeCore() {
+  if (S.core == null) return;
+  S.core = null;
+  show($('#core-sheet'), false);
+  show($('#scrim'), false);
+  delete document.body.dataset.sheet;
+  renderLanes();
+}
+
+async function loadCoreHistory() {
+  const d = ensureDetail(), core = S.core, sid = num(session()?.id);
+  if (core == null || sid == null) return;
+  const seq = ++d.seq;
+  try {
+    const data = obj(await getJSON(`/api/sessions/${sid}?core=${core}`));
+    if (seq !== d.seq || S.core !== core) return;
+    d.tests = arr(data.tests).filter(isObj);
+    d.error = '';
+  } catch (e) {
+    if (seq !== d.seq) return;
+    d.error = `Could not load the history: ${e.message}`;
+  }
+  renderCore();
+}
+
+function testsOffsets(d, core) {
+  return arr(d.tests).map((t) => ({
+    off: num(obj(t.co)[String(core)]), v: str(t.verdict), single: arr(t.cores).length === 1,
+  }));
+}
+
+function setPick(off) {
+  const d = ensureDetail();
+  const lo = Math.min(d.range.base, d.range.max), hi = Math.max(d.range.base, d.range.max);
+  d.pick = clamp(Math.round(off), lo, hi);
+  renderCore();
+}
+
+export function renderCore() {
+  const core = S.core;
+  if (core == null) return;
+  const d = ensureDetail(), r = rowOf(core);
+  setText($('#cs-title'), `Core ${core}`);
+  const phase = str(r?.phase), excluded = phase === 'excluded', testing = r?.in_test === true;
+  const final = valuesFinal(), stopped = sessionStopped();
+  setText($('#cs-phase-text'), !r ? 'not part of the current session'
+    : `${phaseLabel(phase)}${num(r.hardening_tier) != null ? ` · tier ${r.hardening_tier + 1}` : ''}${testing ? ' · in test now' : ''}`);
+  setAttr($('#cs-phase'), 'data-tone', testing ? 'ok' : null);
+  setAttr($('#cs-phase'), 'data-live', testing && !S.stale ? 'true' : null);
+  const best = num(r?.best), cur = num(r?.current), base = num(r?.baseline);
+  setText($('#cs-best'), fmtOff(best));
+  setText($('#cs-best-sub'), !r || excluded ? '' : best == null ? 'none yet' : final ? 'final' : 'provisional');
+  setText($('#cs-cur-label'), testing ? 'Under test' : 'Applied now');
+  setText($('#cs-cur'), fmtOff(stopped ? base : cur));
+  setText($('#cs-cur-sub'), testing ? 'this test' : stopped ? 'session stopped' : '');
+  setText($('#cs-base'), fmtOff(base));
+
+  const hist = testsOffsets(d, core);
+  const ticks = uniqueTicks(hist.filter((x) => x.single), true);
+  d.range = rangeOf(r ?? {}, ticks.map((x) => x.off));
+  if (d.pick == null) d.pick = clamp(best ?? cur ?? d.range.base, Math.min(d.range.base, d.range.max), Math.max(d.range.base, d.range.max));
+  const probing = !!r && !excluded && !stopped && (testing || SEARCHING.test(phase)) && cur != null;
+  setTrack(d.t, d.range, { best, cur, mark: probing, final, ticks });
+  d.pickEl.style.transform = `translateX(${(posOf(d.range, d.pick) * 100).toFixed(2)}%)`;
+  setText($('#cs-from'), fmtOff(d.pick));
+  const slider = $('#cs-track');
+  setAttr(slider, 'aria-valuemin', Math.min(d.range.base, d.range.max));
+  setAttr(slider, 'aria-valuemax', Math.max(d.range.base, d.range.max));
+  setAttr(slider, 'aria-valuenow', d.pick);
+  setAttr(slider, 'aria-valuetext', `retest from ${fmtOff(d.pick)}`);
+
+  const scaleKey = `${d.range.base}|${d.range.max}`;
+  if (scaleKey !== d.scaleKey) {
+    d.scaleKey = scaleKey;
+    const marks = [], step = d.range.max < d.range.base ? -10 : 10;
+    for (let v = d.range.base; (d.range.max - v) * step >= 0; v += step) marks.push(v);
+    if (marks[marks.length - 1] !== d.range.max) marks.push(d.range.max);
+    $('#cs-scale').replaceChildren(...marks.map((v) => {
+      const el = h('span', {}, fmtOff(v));
+      el.style.left = `${(posOf(d.range, v) * 100).toFixed(2)}%`;
+      return el;
+    }));
+  }
+
+  // Controls: disabled with the reason, never hidden.
+  const gate = generalGate();
+  const live = sessionLive();
+  const st = daemonState();
+  const sessWhy = live ? '' : !session() || stopped ? 'Core actions need a running session: there is none.'
+    : `Core actions need a running, waiting or paused session; this one is ${st === 'complete' ? 'complete' : st || 'not active'}.`;
+  const others = coreRows().filter((x) => str(x.phase) !== 'excluded').length;
+  const why = [];
+  const base0 = gate || sessWhy || (!r ? 'This core is not part of the session.' : '');
+  if (base0) why.push(base0);
+  const retestOff = base0 || (excluded ? 'An excluded core cannot be retested: include it first.' : '');
+  const excludeOff = base0 || (!excluded && others <= 1 ? 'The last core that is not excluded cannot be excluded.' : '');
+  if (!base0 && retestOff) why.push(retestOff);
+  if (!base0 && excludeOff) why.push(excludeOff);
+  $('#cs-retest').disabled = !!retestOff || busy;
+  $('#cs-from-dec').disabled = $('#cs-from-inc').disabled = !!retestOff;
+  $('#cs-exclude').disabled = !!excludeOff || busy;
+  $('#cs-include').disabled = !!base0 || busy;
+  show($('#cs-exclude'), !excluded);
+  show($('#cs-include'), excluded);
+  setText($('#cs-excl-label'), excluded ? 'This core is excluded' : 'Exclude this core');
+  setText($('#cs-excl-desc'), excluded
+    ? 'It stays at its baseline and is never the core under test. Including it starts its search from scratch.'
+    : 'It goes back to its baseline and leaves the session. All-core stages still stress it, at the baseline.');
+  setWhy($('#cs-why'), why[0] === 'unpaired' ? 'unpaired' : why.join(' '));
+
+  const clock = num(obj(obj(S.status?.telemetry).core_mhz)[String(core)]);
+  const meta = [
+    ['Clock now', clock == null ? '—' : `${Math.round(clock)} MHz`],
+    ['Tested', fmtDur(r?.tested_s)],
+    ['Crashes', String(num(r?.crash_count) ?? '—')],
+    ['Thermal stops', String(num(r?.thermal_aborts) ?? '—')],
+  ];
+  const metaBox = $('#cs-meta');
+  if (metaBox.childElementCount !== meta.length) metaBox.replaceChildren(...meta.map(([k]) => h('div', {}, h('dt', {}, k), h('dd', {}))));
+  meta.forEach(([, v], i) => setText(metaBox.children[i].lastElementChild, v));
+
+  const hk = d.error || (d.tests ? `${d.tests.length}|${str(d.tests[0]?.id)}|${str(d.tests[0]?.verdict)}` : 'loading');
+  if (hk !== d.histKey) {
+    d.histKey = hk;
+    setText($('#cs-hist-count'), d.tests?.length ? String(d.tests.length) : '');
+    $('#cs-hist').replaceChildren(...(d.error ? [h('li', { class: 'empty' }, d.error)]
+      : !d.tests ? [h('li', { class: 'empty' }, session() ? 'Loading…' : 'No session.')]
+        : !d.tests.length ? [h('li', { class: 'empty' }, 'No test has stressed this core yet.')]
+          : d.tests.map((t) => {
+            const v = str(t.verdict) || 'unknown';
+            return h('li', {},
+              h('time', {}, fmtTime(t.started_at)),
+              h('span', { class: 'off' }, fmtOff(obj(t.co)[String(core)])),
+              h('span', { class: 'v', 'data-v': v }, v),
+              h('span', { class: 'what' }, str(t.label) || `test ${str(t.id)}`, t.message ? h('small', {}, str(t.message)) : ''));
+          })));
+  }
+}
+
+let busy = false;
+async function coreAction(body, okText) {
+  const core = S.core;
+  if (core == null || busy) return;
+  busy = true;
+  renderCore();
+  await command('POST', `/api/session/cores/${core}`, body, okText);
+  busy = false;
+  renderCore();
+}
+
+export function initLanes() {
+  const slider = $('#cs-track');
+  const fromPointer = (e) => {
+    const d = ensureDetail();
+    const box = d.t.el.getBoundingClientRect();
+    setPick(d.range.base + clamp((e.clientX - box.left) / box.width, 0, 1) * (d.range.max - d.range.base));
+  };
+  slider.addEventListener('pointerdown', (e) => {
+    if (e.button !== 0) return;
+    slider.setPointerCapture(e.pointerId);
+    fromPointer(e);
+  });
+  slider.addEventListener('pointermove', (e) => { if (slider.hasPointerCapture(e.pointerId)) fromPointer(e); });
+  const step = (away) => {
+    const d = ensureDetail();
+    const dir = d.range.max < d.range.base ? -1 : 1;
+    setPick((d.pick ?? d.range.base) + (away ? dir : -dir));
+  };
+  slider.addEventListener('keydown', (e) => {
+    const d = ensureDetail();
+    if (e.key === 'ArrowRight' || e.key === 'ArrowUp') step(true);
+    else if (e.key === 'ArrowLeft' || e.key === 'ArrowDown') step(false);
+    else if (e.key === 'Home') setPick(d.range.base);
+    else if (e.key === 'End') setPick(d.range.max);
+    else return;
+    e.preventDefault();
+  });
+  $('#cs-from-dec').addEventListener('click', () => step(false));
+  $('#cs-from-inc').addEventListener('click', () => step(true));
+  $('#cs-retest').addEventListener('hold', () => {
+    const from = ensureDetail().pick;
+    coreAction({ action: 'retest', from }, `Core ${S.core}: search restarts at ${fmtOff(from)}. Results are provisional until a clean validation pass.`);
+  });
+  $('#cs-exclude').addEventListener('hold', () => coreAction({ action: 'exclude' }, `Core ${S.core} excluded: back at its baseline.`));
+  $('#cs-include').addEventListener('click', () => coreAction({ action: 'include' }, `Core ${S.core} included again.`));
+  $('#scrim').addEventListener('click', () => { location.hash = '#/cores'; });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && S.core != null) location.hash = '#/cores';
+  });
+}

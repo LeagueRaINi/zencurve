@@ -88,15 +88,15 @@ export function unhex(s) {
 // ------------------------------------------------------------------ pairing codes
 
 export const CODE_ALPHABET = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
-export const CODE_LENGTH = 16;
+export const CODE_LENGTH = 20;
 
-/** Uppercase, dashes and whitespace removed. Returns the 16 characters or null. */
+/** Uppercase, dashes and whitespace removed. Returns the 20 characters or null. */
 export function normalizeCode(input) {
   const code = String(input ?? '').toUpperCase().replace(/[-\s]/g, '');
-  return /^[A-Z2-7]{16}$/.test(code) ? code : null;
+  return /^[A-Z2-7]{20}$/.test(code) ? code : null;
 }
 
-/** XXXX-XXXX-XXXX-XXXX */
+/** XXXX-XXXX-XXXX-XXXX-XXXX */
 export const formatCode = (code) => code.replace(/(.{4})(?=.)/g, '$1-');
 
 /** A fresh code from crypto.getRandomValues: 5 bits per byte, no modulo bias (256 = 8 * 32). */
@@ -111,7 +111,7 @@ export const randomHex = (bytes) => hex(crypto.getRandomValues(new Uint8Array(by
 
 // ------------------------------------------------------------------ the scheme (docs/api.md)
 
-/** `code` is the normalized code; its 16 ASCII bytes are the secret S. */
+/** `code` is the normalized code; its 20 ASCII bytes are the secret S. */
 export const pairingId = (code) => hex(sha256(utf8(`zc-pair-id-v1\n${code}`))).slice(0, 16);
 
 export const pairMac = (code, pairingIdHex, clientNonce, name) =>
@@ -123,11 +123,15 @@ export const deviceKey = (code, clientNonce, serverNonce) =>
 
 export const pairConfirm = (key, deviceId) => hex(hmacSha256(key, utf8(`zc-pair-confirm-v1\n${deviceId}`)));
 
-/** `target` = path plus ?query exactly as sent; `body` = the raw bytes (empty for none). */
-export const requestSignature = (key, method, target, counter, body) =>
-  hex(hmacSha256(key, utf8(`zc1\n${method.toUpperCase()}\n${target}\n${counter}\n${hex(sha256(body))}`)));
+/**
+ * `target` = path plus ?query exactly as sent; `epoch` and `t` name the daemon's clock
+ * (status `clock.epoch`, and the estimate of `clock.ms`); `body` = the raw bytes (empty
+ * for none).
+ */
+export const requestSignature = (key, method, target, counter, epoch, t, body) =>
+  hex(hmacSha256(key, utf8(`zc1\n${method.toUpperCase()}\n${target}\n${counter}\n${epoch}\n${t}\n${hex(sha256(body))}`)));
 
-/** An add-device code XOR the first 16 bytes of HMAC(K, "zc-wrap-v1\n" ‖ counter). */
+/** An add-device code XOR the first 20 bytes of HMAC(K, "zc-wrap-v1\n" ‖ counter). */
 export function wrapCode(key, counter, code) {
   const pad = hmacSha256(key, utf8(`zc-wrap-v1\n${counter}`));
   const out = utf8(code);
@@ -135,7 +139,7 @@ export function wrapCode(key, counter, code) {
   return hex(out);
 }
 
-export const authorization = (deviceId, counter, sig) => `ZC1 ${deviceId}:${counter}:${sig}`;
+export const authorization = (deviceId, counter, epoch, t, sig) => `ZC1 ${deviceId}:${counter}:${epoch}:${t}:${sig}`;
 
 /** Compares two hex strings without an early exit. */
 export function sameHex(a, b) {

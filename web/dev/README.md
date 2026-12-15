@@ -1,14 +1,45 @@
 # Web UI dev mock
 
-`mock_server.py` serves `web/` and fakes every endpoint of `docs/api.md` (SSE included)
-against a simulated tuning session, so the dashboard can be developed and checked without
-hardware or the daemon. Dev only: nothing in `web/dev/` is shipped or embedded.
+`mock_server.py` serves `web/` and fakes every endpoint of `docs/api.md` (the event stream
+included) against a simulated tuning session, so the UI can be developed and checked
+without hardware or the daemon. Pairing, request signatures, counters, the clock window
+and device management are verified for real, with the contract's derivations. Dev only:
+nothing in `web/dev/` is shipped or embedded.
 
 Python 3.8+ standard library only, no install step.
 
 ```sh
-python web/dev/mock_server.py            # http://127.0.0.1:8090/, control token: dev
+python web/dev/mock_server.py                  # http://127.0.0.1:8090/
 python web/dev/mock_server.py --host 0.0.0.0   # reachable from a phone on the LAN
+```
+
+At start, and whenever the console code changes (when used, every 5 minutes, at every
+simulated daemon start), the mock prints what the real machine shows on its own screen:
+
+```
+console pairing code: K7QF-2M5X-PD4T-HW3A-Z6BN   http://127.0.0.1:8090/#pair=K7QF2M5XPD4THW3AZ6BN
+```
+
+Open that link to pair, or open the page and type the code. `http://127.0.0.1:8090/dev/tty`
+stands in for the machine's own screen: it shows the current console code as a QR and as
+text, the way the real tuner's monitor does, so the scan flow can be tried with a phone on
+the same network (start the mock with `--host 0.0.0.0` for that). It exists only in the
+mock. `GET /dev/console` returns the
+current code and link as JSON. Like the daemon, the mock answers 421 to a `Host` that is
+not an IP literal, `zencurve` or `zencurve.local`: use `127.0.0.1`, not `localhost`.
+
+## Checking the crypto
+
+`check_vectors.mjs` runs `web/crypto.js` (SHA-256, HMAC-SHA256, pairing derivation,
+request signing, code wrapping) against known answers and every row of the test vector
+table in `docs/api.md`, then the retry rule of `web/auth.js` against scripted answers (one
+request may meet `stale_counter` and `stale_time` in either order; each is retried once on
+that request, never twice). With `--mock` the retry rule also runs against a running mock,
+which is told through `/dev/stale` to answer both in sequence:
+
+```sh
+bun web/dev/check_vectors.mjs      # or: node web/dev/check_vectors.mjs
+bun web/dev/check_vectors.mjs --mock http://127.0.0.1:8090
 ```
 
 ## What it simulates
@@ -19,40 +50,57 @@ y-cruncher fails its checksum once and retries), then `idle`. **Start** runs a s
 1. **Preflight** at stock offsets (all-core memory, then all-core CPU stress).
 2. **Search**, core by core: coarse and fine search, a thermal stop with a cooldown
    (`waiting`) on the first core, a system crash on the second core (the API goes dark for
-   `--downtime` seconds like a reboot, then the daemon comes back `starting` and attributes
-   the crash), a failed confirm with back-off on the third core, hardening tiers including
-   a frequency-capped **curve** tier (`test.freq_cap_mhz` set).
+   `--downtime` seconds like a reboot, then the daemon comes back `starting` with a new
+   clock epoch and attributes the crash), a failed confirm with back-off on the third
+   core, hardening tiers including a frequency-capped **curve** tier
+   (`test.freq_cap_mhz` set).
 3. **Validation** stages 1-7; stage 2 fails without attribution once, a **crash hunt**
    finds the core, backs it off and validation restarts (`validation_dirty`).
 4. **Complete**: results are final (`provisional: false`). With `auto_validate` off the
    session finishes after the search without validation: `complete` state, every core
    still `provisional`, `/api/results` `complete: false`, the reason in `session.reason`.
 
-Pause, resume and stop behave as `docs/api.md` describes (409/412 included). Every control
-needs `Authorization: Bearer dev`; anything else gets `401 {"error": "token required"}`.
-Config PUT validates like `TunerConfig::validate()` and reports unknown or wrong-typed
-fields as warnings.
+Everything signed behaves as `docs/api.md` describes, error codes included: session
+start/pause/resume/stop, core exclude/include/retest (the plan is rebuilt, results become
+provisional again), `poweroff_when_done` with its grace countdown (`--grace`), reboot and
+power off (the API goes dark and comes back; with `--simulate-flag` only the log line),
+config PUT with `TunerConfig::validate()`, devices (rename, revoke, add-device codes with
+their 5 minute life, at most 4 pending, 16 devices), key expiry. `/api/pair` has no attempt
+limit, as in the contract.
+
+**Fans:** a simulated nct6799 with four headers: `CPU fan` (BIOS), `Pump` (curve on two
+sensors), one fixed header and one that is not controllable. Curves, ramp limit, failsafe,
+identify (8 s) and the stall detection work; PUT validates like the contract and answers
+400 with `errors`. **Machines:** two profiles with sessions (another PC as history, and
+this one); `POST /api/machine` answers the undecided question.
 
 ## Options
 
 | Option | Default | Meaning |
 |---|---|---|
-| `--host`, `--port` | `127.0.0.1`, `8090` | Bind address (exclusive: a busy port fails instead of being shared) |
+| `--host`, `--port` | `127.0.0.1`, `8090` | Bind address (exclusive: a busy port fails instead of being shared; 8080 is refused) |
 | `--cores N` | 8 | Core count (6, 8, 12, 16 and 96 get a matching CPU model) |
 | `--speed X` | 20 | Simulated seconds per real second (test durations shrink accordingly) |
 | `--seed N` | 7 | Hidden per-core limits |
-| `--downtime S` | 6 | Seconds the API stays dark after a simulated crash |
+| `--downtime S` | 6 | Seconds the API stays dark after a simulated crash or reboot (power off: 2.5 times that) |
+| `--pair-code CODE` | random | First console pairing code |
+| `--grace S` | 60 | Countdown before a completed session powers off |
 | `--preflight-fail` | off | The first preflight fails: paused with a "fix RAM/EXPO first" reason |
 | `--null-sensors` | off | Package power and Vcore are `null` |
 | `--supervisor` | off | Report an ESP32 supervisor with a last action |
-| `--simulate-flag` | off | Report `daemon.simulate: true` |
+| `--supervisor-lost` | off | Report `supervisor.lost` |
+| `--simulate-flag` | off | Report `daemon.simulate: true`; power actions only write their log line |
+| `--fans-access` | off | The firmware reserves the fan controller: `/api/fans` is unavailable with `access.needed` until access is allowed and the mock rebooted |
+| `--efi-readonly` | off | `POST /api/fans/access` answers 412 |
+| `--undecided` | off | Start with `machine.undecided` (same board and CPU model, other per-core ratings) |
 | `--chaos P` | 0 | Replace each field of status, log, results, system and session JSON with `null` or a wrong type with probability P; the UI must keep rendering without errors |
 | `--verbose` | off | Log every request |
 
-## Jumping to a state
+## Dev endpoints
 
-`POST /dev/jump?to=<target>` (mock only, no token) resets the simulation and fast-forwards
-to a state, which is handy for screenshots:
+Mock only, unsigned. All answer JSON.
+
+`POST /dev/jump?to=<target>` resets the simulation and fast-forwards to a state:
 
 | Target | State |
 |---|---|
@@ -67,12 +115,28 @@ to a state, which is handy for screenshots:
 | `validating` | Validation stage 4 of 7 |
 | `hunting` | Crash hunt after a failed validation stage |
 | `paused` | Paused by the tuner: preflight failed, "fix RAM/EXPO first" |
-| `paused_owner` | Paused by the owner |
+| `paused_owner` | Paused from a paired device |
+| `stalled` | The pump stopped: paused with `Pump stopped (0 RPM for 10 s at <n> %)`, header `stalled` |
+| `undecided` | `machine.undecided`: a paused session and the CPU question |
 | `quarantined` | Quarantined with a reason |
+| `stopped` | A stopped session (stays in status, daemon idle) |
+| `foreign` | A session this machine cannot load: stopped, `phase` null, no cores |
 | `complete` | Session complete, results final |
 | `complete_unvalidated` | Session finished without validation (`auto_validate` off): values stay provisional |
+| `grace` | Complete with power off when finished: the grace countdown |
 | `error` | Daemon cannot operate (Secure Boot on) |
 | `crash` | Crash the running test now (API dark for `--downtime` seconds) |
+
+| Endpoint | Effect |
+|---|---|
+| `GET /dev/console` | The current console pairing code and link |
+| `POST /dev/devices` | Add three fake paired devices (a populated list) |
+| `POST /dev/expire` | Every add-device code expires now; `?keys=1` also expires every device key |
+| `POST /dev/stale?seq=counter,time` | The next signed requests are answered 401 `stale_counter` / `stale_time` in that order, whatever they carry (the retry rule: one retry for each on one request) |
+| `GET /dev/tty` | A page that stands in for the tuner's own screen: the console code as QR and text |
+| `POST /dev/fan?id=<header>&stuck=1` | The header's rotor stops (stalls after 10 s; `&now=1` at once); `stuck=0` frees it |
+| `POST /dev/fan?blind=<sensor ids>` | Those sensors cannot be read (a curve on only them goes to failsafe after 10 s; `&now=1` at the next tick); `blind=` clears |
+| `POST /dev/streams?max=N` | At most N event streams; more get 503 with `Retry-After: 5` |
 
 ```sh
 curl -X POST "http://127.0.0.1:8090/dev/jump?to=validating"

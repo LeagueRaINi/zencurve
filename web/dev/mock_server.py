@@ -12,7 +12,6 @@ the same derivations as docs/api.md. Python 3 standard library only. See README.
 from __future__ import annotations
 
 import argparse
-import collections
 import copy
 import hashlib
 import hmac
@@ -24,6 +23,7 @@ import socket
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -45,18 +45,28 @@ TYPES = {
 CSP = "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 MAX_DEVICES, MAX_PENDING_CODES, CODE_TTL_S = 16, 4, 300
-PAIR_ATTEMPTS_PER_MINUTE = 10
 MAX_BODY = 64 * 1024
-AUTH_RE = re.compile(r"ZC1 ([0-9a-f]{16}):([1-9][0-9]{0,15}):([0-9a-f]{64})")
+CODE_LEN = 20
+CONSOLE_ROTATE_S, CONSOLE_GRACE_S = 300, 60
+CLOCK_WINDOW_MS = 120_000
+KEY_IDLE_DAYS = 30
+AUTH_RE = re.compile(r"ZC1 ([0-9a-f]{16}):([1-9][0-9]{0,15}):([0-9a-f]{8}):([1-9][0-9]{0,15}):([0-9a-f]{64})")
+BAD_NAME_CATEGORIES = {"Cc", "Cf", "Zl", "Zp", "Co", "Cn", "Cs"}
+WHO = "a paired device"  # the log is open on the LAN: it never names a device
 
 
 def new_code() -> str:
-    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(16))
+    return "".join(secrets.choice(CODE_ALPHABET) for _ in range(CODE_LEN))
 
 
 def normalize_code(text: str):
     code = re.sub(r"[-\s]", "", text.upper())
-    return code if re.fullmatch(r"[A-Z2-7]{16}", code) else None
+    return code if re.fullmatch(r"[A-Z2-7]{%d}" % CODE_LEN, code) else None
+
+
+def name_ok(name, limit=40) -> bool:
+    return (isinstance(name, str) and name == name.strip() and 1 <= len(name) <= limit
+            and not any(unicodedata.category(ch) in BAD_NAME_CATEGORIES for ch in name))
 
 
 def pairing_id(code: str) -> str:
@@ -224,6 +234,222 @@ class Replan(Exception):
     """A core action changed the plan: the tuner script rebuilds it."""
 
 
+class Fans:
+    """Fan and pump headers of a simulated nct6799 (docs/api.md, /api/fans)."""
+
+    def __init__(self, sim, a):
+        self.sim, self.rng = sim, random.Random(a.seed + 1)
+        self.needed = bool(a.fans_access)  # the firmware reserves the chip until access is allowed and active
+        self.allowed = self.active = False
+        self.blind = set()  # sensor ids that cannot be read (dev switch)
+        self.sensors = [["cpu", "CPU (Tctl)", 42.0], ["nct6799-temp1", "SYSTIN", 33.0], ["nct6799-temp2", "CPUTIN", 37.5],
+                        ["spd5118-temp1", "DIMM A2", 38.2], ["nvme-temp1", "Composite", 41.0]]
+
+        def header(n, name, mode, max_rpm, **kw):
+            return {"id": f"nct6799-pwm{n}", "chip": "nct6799", "label": kw.get("label"), "name": name,
+                    "controllable": kw.get("controllable", True), "reason": kw.get("reason"), "mode": mode,
+                    "fixed_pct": kw.get("fixed_pct"), "curve": kw.get("curve"), "failsafe": False, "stalled": False,
+                    "_max": max_rpm, "_duty": 40.0, "_target": None, "_rpm": 0, "_stuck": False, "_zero": None,
+                    "_blind": None, "_ident": 0.0, "_spun": False}
+
+        self.headers = [
+            header(1, "CPU fan", "bios", 1850, label="CPU_FAN"),
+            header(2, "Pump", "curve", 3100, curve={"sources": ["cpu", "nct6799-temp2"], "points": [[35, 55], [55, 70], [75, 100]],
+                                                  "hysteresis_c": 3, "ramp_pct_per_s": 8}),
+            header(3, None, "fixed", 1500, fixed_pct=55),
+            header(4, None, "bios", 1200, controllable=False,
+                   reason="the header has no writable control (pwm4_enable is read-only on this board)"),
+        ]
+
+    def boot(self):
+        self.active = self.allowed
+        if self.active:
+            self.needed = False
+        for h in self.headers:
+            h.update(stalled=False, failsafe=False, _zero=None, _blind=None, _spun=False)
+
+    @property
+    def available(self):
+        return not self.needed
+
+    def find(self, hid):
+        return next((h for h in self.headers if h["id"] == hid), None)
+
+    def temp(self, sid):
+        if sid in self.blind:
+            return None
+        return next((round(s[2], 1) for s in self.sensors if s[0] == sid), None)
+
+    def tick(self, tctl):
+        t = time.time()
+        self.sensors[0][2] = tctl
+        self.sensors[2][2] += (tctl * 0.55 + 14 - self.sensors[2][2]) * 0.1
+        for s in self.sensors[1:]:
+            s[2] += self.rng.uniform(-0.08, 0.08)
+        if not self.available:
+            return
+        for h in self.headers:
+            target = None
+            if h["mode"] == "fixed":
+                target = float(h["fixed_pct"])
+            elif h["mode"] == "curve":
+                temps = [v for v in (self.temp(s) for s in h["curve"]["sources"]) if v is not None]
+                if temps:
+                    h["_blind"], pts = None, h["curve"]["points"]
+                    hot = max(temps)
+                    target = float(pts[0][1] if hot <= pts[0][0] else pts[-1][1])
+                    for (t0, d0), (t1, d1) in zip(pts, pts[1:]):
+                        if t0 <= hot <= t1:
+                            target = d0 + (d1 - d0) * (hot - t0) / (t1 - t0)
+                    if h["failsafe"]:
+                        h["failsafe"] = False
+                        self.sim.log("info", None, f"{h['name'] or h['id']}: a curve sensor is readable again; failsafe ended")
+                else:
+                    h["_blind"] = h["_blind"] or t
+                    if t - h["_blind"] >= 10 and not h["failsafe"]:
+                        h["failsafe"] = True
+                        self.sim.log("warn", None, f"{h['name'] or h['id']}: no sensor of its curve readable for 10 s; running at 100 % (failsafe)")
+                    target = 100.0 if h["failsafe"] else h["_target"] or 100.0
+            h["_target"] = None if target is None else round(target)
+            if t < h["_ident"]:
+                h["_duty"] = 100.0
+            elif target is None:  # BIOS in control: its own quiet curve
+                h["_duty"] += (max(28.0, min(100.0, 28 + (tctl - 40) * 1.6)) - h["_duty"]) * 0.3
+            else:
+                step = h["curve"]["ramp_pct_per_s"] if h["mode"] == "curve" else 100
+                h["_duty"] += max(-step, min(step, target - h["_duty"]))
+            spin = h["_max"] * (0.12 + 0.88 * h["_duty"] / 100)
+            h["_rpm"] = 0 if h["_stuck"] else int(spin + self.rng.uniform(-18, 18))
+            h["_spun"] = h["_spun"] or h["_rpm"] > 0
+            # stalled: commanded to 20 % or more, spun before, 0 RPM for 10 s
+            if target is not None and target >= 20 and h["_spun"] and h["_rpm"] == 0:
+                h["_zero"] = h["_zero"] or t
+                if t - h["_zero"] >= 10 and not h["stalled"]:
+                    self.stall(h)
+            else:
+                h["_zero"] = None
+
+    def stall(self, h):
+        h["stalled"] = True
+        reason = f"{h['name'] or h['id']} stopped (0 RPM for 10 s at {h['_target']} %)"
+        self.sim.log("error", None, reason)
+        if self.sim.s and self.sim.act and self.sim.act["kind"] in ("test", "wait"):
+            self.sim.pause(reason=reason)
+        self.sim.bump()
+
+    def clear_stalled(self):
+        for h in self.headers:
+            h.update(stalled=False, _zero=None)
+
+    def telemetry(self):
+        if not self.available:
+            return []
+        return [{"id": h["id"], "name": h["name"], "rpm": h["_rpm"], "duty_pct": round(h["_duty"])}
+                for h in self.headers if h["_rpm"] > 0 or h["mode"] != "bios"]
+
+    def body(self):
+        rows = []
+        for h in self.headers if self.available else []:
+            row = {k: copy.deepcopy(v) for k, v in h.items() if not k.startswith("_")}
+            row.update(rpm=h["_rpm"], duty_pct=round(h["_duty"]), target_pct=h["_target"])
+            rows.append({k: row[k] for k in ("id", "chip", "label", "name", "rpm", "duty_pct", "target_pct", "controllable",
+                                             "reason", "mode", "fixed_pct", "curve", "failsafe", "stalled")})
+        return {"available": self.available,
+                "reason": None if self.available else "the firmware reserves the fan controller's I/O ports (ACPI resource conflict at 0x290-0x299), so the kernel refused the nct6775 driver",
+                "access": {"needed": self.needed, "allowed": self.allowed, "active": self.active},
+                "sensors": [{"id": s[0], "label": s[1], "temp_c": self.temp(s[0])} for s in self.sensors],
+                "headers": rows}
+
+    def put(self, body):
+        if not self.available:
+            raise ApiError(412, "fan control is not available on this boot")
+        want = body.get("headers") if isinstance(body, dict) else None
+        if not isinstance(want, dict):
+            raise ApiError(400, "invalid fan settings", {"errors": ["headers must be an object keyed by header id"]})
+        errors, plans, known = [], [], {s[0] for s in self.sensors}
+        for hid, cfg in want.items():
+            h = self.find(hid)
+            if not h or not isinstance(cfg, dict):
+                errors.append(f"{hid}: unknown header")
+                continue
+            mode = cfg.get("mode", h["mode"])
+            plan = {"mode": mode}
+            if mode not in ("bios", "fixed", "curve"):
+                errors.append(f"{hid}: mode must be bios, fixed or curve")
+            elif mode != "bios" and not h["controllable"]:
+                errors.append(f"{hid}: mode {mode} on a header that is not controllable")
+            if mode == "fixed":
+                pct = cfg.get("fixed_pct", h["fixed_pct"])
+                if not is_int(pct) or not 20 <= pct <= 100:
+                    errors.append(f"{hid}: fixed_pct must be 20-100")
+                plan["fixed_pct"] = pct
+            if mode == "curve":
+                c = cfg.get("curve", h["curve"])
+                if not isinstance(c, dict):
+                    errors.append(f"{hid}: curve is missing")
+                    c = {}
+                src, pts = c.get("sources"), c.get("points")
+                hyst, ramp = c.get("hysteresis_c", 3), c.get("ramp_pct_per_s", 8)
+                if not isinstance(src, list) or not 1 <= len(src) <= 4:
+                    errors.append(f"{hid}: curve.sources must name 1-4 sensors")
+                else:
+                    errors += [f"{hid}: curve.sources: unknown sensor {s}" for s in src if s not in known]
+                num_ok = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+                if not isinstance(pts, list) or not 2 <= len(pts) <= 8 or not all(
+                        isinstance(p, list) and len(p) == 2 and num_ok(p[0]) and num_ok(p[1]) for p in pts):
+                    errors.append(f"{hid}: curve.points must be 2-8 pairs [temp_c, duty_pct]")
+                else:
+                    for i, (tc, d) in enumerate(pts):
+                        if not 0 <= tc <= 120:
+                            errors.append(f"{hid}: curve.points[{i}]: temperature {tc} must be 0-120")
+                        if not 0 <= d <= 100:
+                            errors.append(f"{hid}: curve.points[{i}]: duty {d} must be 0-100")
+                        if i and tc <= pts[i - 1][0]:
+                            errors.append(f"{hid}: curve.points[{i}]: temperature {tc} must be above {pts[i - 1][0]}")
+                        if i and d < pts[i - 1][1]:
+                            errors.append(f"{hid}: curve.points[{i}]: duty {d} must not fall below {pts[i - 1][1]}")
+                if not num_ok(hyst) or not 0 <= hyst <= 10:
+                    errors.append(f"{hid}: curve.hysteresis_c must be 0-10")
+                if not num_ok(ramp) or not 1 <= ramp <= 100:
+                    errors.append(f"{hid}: curve.ramp_pct_per_s must be 1-100")
+                plan["curve"] = {"sources": src, "points": pts, "hysteresis_c": hyst, "ramp_pct_per_s": ramp}
+            if "name" in cfg:
+                name = cfg["name"]
+                if name is not None and not name_ok(name, 24):
+                    errors.append(f"{hid}: name must be 1-24 characters without control or format characters")
+                plan["name"] = name
+            plans.append((h, plan))
+        if errors:
+            raise ApiError(400, "invalid fan settings", {"errors": errors})
+        for h, plan in plans:
+            h.update(copy.deepcopy(plan))
+            if h["mode"] != "curve":
+                h["failsafe"], h["_blind"] = False, None
+        self.clear_stalled()
+        self.sim.log("info", None, "Fan settings changed by a paired device")
+        self.sim.bump()
+        return self.body()
+
+    def identify(self, hid):
+        h = self.find(hid) if self.available else None
+        if not h or not h["controllable"]:
+            raise ApiError(400, f"{hid}: unknown or not controllable")
+        if time.time() < h["_ident"]:
+            raise ApiError(409, f"{hid} is being identified already")
+        h["_ident"] = time.time() + 8
+        return {}
+
+    def access(self, body):
+        allow = body.get("allow") if isinstance(body, dict) else None
+        if not isinstance(allow, bool):
+            raise ApiError(400, "allow must be true or false")
+        if self.sim.a.efi_readonly:
+            raise ApiError(412, "the stick's EFI partition is write-protected: the kernel option cannot be stored")
+        self.allowed = allow
+        self.sim.log("warn", None, f"Kernel option acpi_enforce_resources=lax {'switched on' if allow else 'removed'} for the next boots by a paired device")
+        return {"needed": self.needed, "allowed": self.allowed, "active": self.active}
+
+
 class Sim:
     def __init__(self, a):
         self.a = a
@@ -244,34 +470,37 @@ class Sim:
         self.ff = False
         self.preflight_fail = a.preflight_fail
         self.devices = {}  # id -> {id, name, created_at, last_seen_at, key, counter}
-        self.codes = {}  # pairing_id -> {code, expires (time.time or None), console}
-        self.pair_attempts = collections.deque()
+        # pairing_id -> {code, expires (time.time or None), console, by (device id of an add-device code)}
+        self.codes = {}
+        self.force_stale = []  # POST /dev/stale: answers the next signed requests get, in order
         self.power_at = None  # (action, time.time) while a power action is under way
         self.power_boot = False
+        self.epoch, self.mono0 = secrets.token_hex(4), time.monotonic() - 86400.0
+        self.streams, self.max_streams = 0, 32
+        self.fans = Fans(self, a)
         self.new_console_code(a.pair_code)
         self._seed_history()
         self.boot(fresh=True)
 
+    def clock(self):
+        return {"epoch": self.epoch, "ms": int((time.monotonic() - self.mono0) * 1000)}
+
     # ----------------------------------------------------------------- pairing and devices
     def new_console_code(self, code=None):
-        for pid in [p for p, c in self.codes.items() if c["console"]]:
-            del self.codes[pid]
+        t = time.time()
+        for c in self.codes.values():  # the replaced code stays valid for 60 s: a scan in progress still works
+            if c["console"]:
+                c.update(console=False, expires=t + CONSOLE_GRACE_S)
         code = code or new_code()
-        self.console_code = code
-        self.codes[pairing_id(code)] = {"code": code, "expires": None, "console": True}
-        shown = "-".join(code[i:i + 4] for i in range(0, 16, 4))
+        self.console_code, self.console_at = code, t
+        self.codes[pairing_id(code)] = {"code": code, "expires": None, "console": True, "by": None}
+        shown = "-".join(code[i:i + 4] for i in range(0, CODE_LEN, 4))
         host = "127.0.0.1" if self.a.host in ("0.0.0.0", "") else self.a.host
         print(f"console pairing code: {shown}   http://{host}:{self.a.port}/#pair={code}", flush=True)
+        print(f"  as on the machine's own screen (QR): http://{host}:{self.a.port}/dev/tty", flush=True)
 
-    def pair(self, body):
+    def pair(self, body, addr):
         t = time.time()
-        while self.pair_attempts and self.pair_attempts[0] <= t - 60:
-            self.pair_attempts.popleft()
-        if len(self.pair_attempts) >= PAIR_ATTEMPTS_PER_MINUTE:
-            wait = max(1, int(self.pair_attempts[0] + 60 - t) + 1)
-            raise ApiError(429, "too many pairing attempts; wait a moment", {"code": "rate_limited"},
-                           {"Retry-After": str(wait)})
-        self.pair_attempts.append(t)
         if not isinstance(body, dict):
             raise ApiError(400, "body must be a JSON object")
         pid, nonce, name, sent = (body.get(k) for k in ("pairing_id", "client_nonce", "name", "mac"))
@@ -279,15 +508,14 @@ class Sim:
             raise ApiError(400, "pairing_id, client_nonce, name and mac are required strings")
         if not re.fullmatch(r"[0-9a-f]{32}", nonce):
             raise ApiError(400, "client_nonce must be 32 lowercase hex characters")
-        if name != name.strip() or not 1 <= len(name) <= 40 or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
-            raise ApiError(400, "name must be 1-40 characters, trimmed, without control characters")
-        bad = ApiError(403, "pairing code not valid", {"code": "bad_pairing"})
+        if not name_ok(name):
+            raise ApiError(400, "name must be 1-40 characters, trimmed, without control or format characters")
         entry = self.codes.get(pid)
-        if not entry or (entry["expires"] is not None and entry["expires"] <= t):
-            raise bad
-        secret = entry["code"].encode()
-        if not hmac.compare_digest(mac(secret, f"zc-pair-v1\n{pid}\n{nonce}\n{name}").hex(), sent):
-            raise bad
+        good = bool(entry) and (entry["expires"] is None or entry["expires"] > t)
+        secret = entry["code"].encode() if entry else b""
+        good = good and hmac.compare_digest(mac(secret, f"zc-pair-v1\n{pid}\n{nonce}\n{name}").hex(), sent)
+        if not good:  # no attempt limit: the same answer for an unknown, used or expired code and a wrong mac
+            raise ApiError(403, "pairing code not valid", {"code": "bad_pairing"})
         if len(self.devices) >= MAX_DEVICES:
             raise ApiError(409, f"{MAX_DEVICES} devices are paired already; revoke one first", {"code": "device_limit"})
         del self.codes[pid]
@@ -295,8 +523,8 @@ class Sim:
         key = mac(secret, f"zc-device-key-v1\n{nonce}\n{server_nonce}")
         device_id = secrets.token_hex(8)
         self.devices[device_id] = {"id": device_id, "name": name, "created_at": now_ms(), "last_seen_at": None,
-                                   "key": key, "counter": 0}
-        self.log("info", None, f"Device paired: {name} ({'console code' if entry['console'] else 'add-device code'})")
+                                   "key": key, "counter": 0, "used": t}
+        self.log("info", None, "A device was paired")
         if entry["console"]:
             self.new_console_code()
         return {"device_id": device_id, "server_nonce": server_nonce,
@@ -308,22 +536,30 @@ class Sim:
 
     def register_code(self, dev, counter, body):
         wrapped = body.get("wrapped") if isinstance(body, dict) else None
-        if not isinstance(wrapped, str) or not re.fullmatch(r"[0-9a-f]{32}", wrapped):
-            raise ApiError(400, "wrapped must be 32 lowercase hex characters")
-        pad = mac(dev["key"], f"zc-wrap-v1\n{counter}")[:16]
+        if not isinstance(wrapped, str) or not re.fullmatch(r"[0-9a-f]{%d}" % (CODE_LEN * 2), wrapped):
+            raise ApiError(400, f"wrapped must be {CODE_LEN * 2} lowercase hex characters")
+        pad = mac(dev["key"], f"zc-wrap-v1\n{counter}")[:CODE_LEN]
         raw = bytes(a ^ b for a, b in zip(bytes.fromhex(wrapped), pad))
         code = raw.decode("ascii", "replace")
-        if not re.fullmatch(r"[A-Z2-7]{16}", code):
+        if not re.fullmatch(r"[A-Z2-7]{%d}" % CODE_LEN, code):
             raise ApiError(400, "the unwrapped bytes are not a pairing code")
         t = time.time()
         for pid in [p for p, c in self.codes.items() if c["expires"] is not None and c["expires"] <= t]:
             del self.codes[pid]
-        if sum(not c["console"] for c in self.codes.values()) >= MAX_PENDING_CODES:
-            raise ApiError(409, f"{MAX_PENDING_CODES} add-device codes are pending already; wait for one to expire")
         pid = pairing_id(code)
-        self.codes[pid] = {"code": code, "expires": t + CODE_TTL_S, "console": False}
-        self.log("info", None, f"Add-device code registered by {dev['name']}; valid 5 minutes")
+        if pid in self.codes:
+            raise ApiError(400, "that code is pending already")
+        if sum(c["by"] is not None for c in self.codes.values()) >= MAX_PENDING_CODES:
+            raise ApiError(409, f"{MAX_PENDING_CODES} add-device codes are pending already; wait for one to expire",
+                           {"code": "too_many_codes"})
+        self.codes[pid] = {"code": code, "expires": t + CODE_TTL_S, "console": False, "by": dev["id"]}
         return {"pairing_id": pid, "expires_at": int((t + CODE_TTL_S) * 1000)}
+
+    def revoke(self, target, by):
+        del self.devices[target["id"]]
+        for pid in [p for p, c in self.codes.items() if c["by"] == target["id"]]:
+            del self.codes[pid]  # the codes it registered go with it
+        self.log("warn", None, "A device unpaired itself" if target is by else "A device was revoked by a paired device")
 
     # ----------------------------------------------------------------- plumbing
     def bump(self):
@@ -354,17 +590,77 @@ class Sim:
         return max(2.0, nominal / self.a.speed)
 
     def _seed_history(self):
+        """Two machine profiles (docs/api.md "Machines"): another PC with its history, and this one."""
         t = now_ms()
         model = CPU_MODELS.get(self.n, f"AMD Ryzen {self.n}-Core Processor")
-        for status, reason, done, age in (("stopped", "Stopped by the owner", 3, 5), ("completed", None, self.n, 2)):
+        day = 86400000
+        self.machines = [
+            {"id": 1, "name": "Workshop PC", "label": "MSI MAG B650 TOMAHAWK WIFI · Ryzen 9 7950X",
+             "board": {"vendor": "Micro-Star International Co., Ltd.", "name": "MAG B650 TOMAHAWK WIFI", "id": "strong"},
+             "cpu": {"model": CPU_MODELS[16], "id_kind": "ppin"}, "first_seen_at": t - 41 * day, "last_seen_at": t - 20 * day},
+            {"id": 2, "name": None, "label": f"ASUS ROG STRIX X670E-E GAMING WIFI · {model.replace('AMD ', '').split(' ' + str(self.n) + '-Core')[0]}",
+             "board": {"vendor": "ASUSTeK COMPUTER INC.", "name": "ROG STRIX X670E-E GAMING WIFI", "id": "strong"},
+             "cpu": {"model": model, "id_kind": "fingerprint"}, "first_seen_at": t - 9 * day, "last_seen_at": t},
+        ]
+        self.machine_id, self.undecided = 2, bool(self.a.undecided)
+        rng = random.Random(self.a.seed + 7)
+        for machine, cpu, n, bios, status, reason, age, done, tests, hours, crashes in (
+                (1, CPU_MODELS[16], 16, "1.74", "stopped", "Stopped from a paired device", 40, 5, 310, 6.5, 2),
+                (1, CPU_MODELS[16], 16, "1.74", "completed", None, 21, 16, 1490, 31.0, 5),
+                (2, model, self.n, "3854", "stopped", "Stopped from a paired device", 5, 3, 240, 4.2, 1),
+                (2, model, self.n, "3854", "completed", None, 2, self.n, 1380, 19.5, 3)):
             sid = self.next_session
             self.next_session += 1
-            self.sessions.append({"id": sid, "created_at": t - age * 86400000, "updated_at": t - age * 86400000 + 5 * 3600000,
-                                  "status": status, "status_reason": reason, "cpu_model": model, "bios_version": "3854",
-                                  "cores_done": done, "cores_total": self.n, "cores": [], "tests": []})
+            rows = [{"core": c, "phase": "hardened" if c < done else "not_started", "current": 0,
+                     "best": rng.randint(-44, -12) if c < done else None, "baseline": 0,
+                     "provisional": status != "completed", "in_test": False, "crash_count": 0, "thermal_aborts": 0,
+                     "tested_s": int(hours * 3600 / n), "hardening_tier": None} for c in range(n)]
+            self.sessions.append({"id": sid, "machine": machine, "created_at": t - age * day, "updated_at": t - age * day + int(hours * 3600000),
+                                  "status": status, "status_reason": reason, "cpu_model": cpu, "bios_version": bios,
+                                  "cores_done": done, "cores_total": n, "rows": rows, "order": list(range(n)), "tests": [],
+                                  "_tests": tests, "_tested_s": int(hours * 3600), "_crashes": crashes})
+
+    def machine_rows(self):
+        out = []
+        for m in self.machines:
+            mine = [s for s in self.sessions if s.get("machine") == m["id"]]
+            done = [s["id"] for s in mine if s["status"] == "completed"]
+            out.append({**m, "current": m["id"] == self.machine_id, "sessions": len(mine),
+                        "last_completed_session": done[-1] if done else None,
+                        "tests": sum(s.get("_tests", len(s["tests"])) for s in mine),
+                        "tested_s": sum(s.get("_tested_s", sum(r["tested_s"] for r in s.get("rows", []))) for s in mine),
+                        "crashes": sum(s.get("_crashes", sum(r["crash_count"] for r in s.get("rows", []))) for s in mine)})
+        return {"machines": list(reversed(out))}
+
+    def answer_machine(self, body):
+        cpu = body.get("cpu") if isinstance(body, dict) else None
+        if cpu not in ("same", "new"):
+            raise ApiError(400, "cpu must be same or new")
+        if not self.undecided:
+            raise ApiError(409, "nothing is undecided")
+        self.undecided = False
+        if cpu == "same":
+            self.log("info", None, "The owner confirmed the same CPU: the profile keeps its sessions; the new per-core ratings are recorded")
+        else:
+            old = next(m for m in self.machines if m["id"] == self.machine_id)
+            new = {**copy.deepcopy(old), "id": max(m["id"] for m in self.machines) + 1, "name": None,
+                   "first_seen_at": now_ms(), "last_seen_at": now_ms()}
+            self.machines.append(new)
+            self.machine_id = new["id"]
+            if self.s and self.s["status"] != "completed":
+                self.s["status"], self.s["status_reason"] = "stopped", "The CPU was replaced: this session belongs to the previous CPU"
+            self.s, self.act = None, None
+            self.config = copy.deepcopy(DEFAULT_CONFIG)
+            self.log("warn", None, "The owner answered: a different CPU. A new machine profile was created; earlier sessions are history")
+        self.bump()
+        return {}
 
     def boot(self, fresh=False):
         t = time.time()
+        if not fresh:  # a daemon start: new clock epoch, new console code, kernel options take effect
+            self.epoch, self.mono0 = secrets.token_hex(4), time.monotonic() - self.rng.uniform(20, 40)
+            self.new_console_code()
+            self.fans.boot()
         self.boot_id = str(uuid.UUID(int=self.rng.getrandbits(128)))
         self.boot_until = t + 2.0
         self.error_reason = None
@@ -418,12 +714,15 @@ class Sim:
             wait = {"reason": a["reason"], "until_at": int(a["end"] * 1000)}
         if s and a and a["kind"] == "complete" and a.get("poweroff_at"):
             wait = {"reason": "powering off", "until_at": int(a["poweroff_at"] * 1000)}
-        sup = {"present": False, "armed": False, "last": None}
+        sup = {"present": False, "armed": False, "lost": False, "last": None}
         if self.a.supervisor:
-            sup = {"present": True, "armed": bool(s and st in ("running", "waiting")),
+            sup = {"present": True, "armed": bool(s and st in ("running", "waiting")), "lost": False,
                    "last": {"at": now_ms() - 3 * 3600000, "cause": "heartbeat lost for 60 s", "outcome": "cold power cycle, host said HELLO after 41 s"}}
+        if self.a.supervisor_lost:
+            sup = {"present": False, "armed": True, "lost": True, "last": None}
         return {
             "at": now_ms(),
+            "clock": self.clock(),
             "daemon": {"state": st, "reason": reason, "since_at": self.since_at, "version": "0.1.0", "simulate": self.a.simulate_flag},
             "session": None if not s else {"id": s["id"], "created_at": s["created_at"], "status": s["status"],
                                            "status_reason": s["status_reason"], "phase": s["phase"],
@@ -451,6 +750,7 @@ class Sim:
             "kernel": "6.17.0-zencurve",
             "boot_id": self.boot_id,
             "network": {"hostname": "zencurve", "addresses": ["192.168.1.50", "fe80::1c2b:3ff:fe4d:5e6f"]},
+            "machine": {"id": self.machine_id, "undecided": self.undecided},
         }
 
     # ----------------------------------------------------------------- time
@@ -459,6 +759,8 @@ class Sim:
         if t < self.down_until:
             return
         a = self.act
+        if t - self.console_at >= CONSOLE_ROTATE_S:
+            self.new_console_code()
         if self.power_at and self.power_at[1] <= t:
             action, self.power_at = self.power_at[0], None
             if self.a.simulate_flag:
@@ -552,6 +854,8 @@ class Sim:
                     "package_w": None if null else round(watts, 1),
                     "vcore_v": None if null else round(vcore + self.rng.uniform(-0.01, 0.01), 3),
                     "core_mhz": {str(c): round(self.mhz[c], 0) for c in range(self.n)}}
+        self.fans.tick(self.tel["tctl_c"])
+        self.tel["fans"] = self.fans.telemetry()
 
     # ----------------------------------------------------------------- activities
     def _advance(self, result):
@@ -911,7 +1215,7 @@ class Sim:
         rows = [{"core": c, "phase": "not_started", "current": 0, "best": None, "baseline": 0, "provisional": True,
                  "in_test": False, "crash_count": 0, "thermal_aborts": 0, "tested_s": 0, "hardening_tier": None}
                 for c in range(self.n)]
-        rec = {"id": sid, "created_at": now_ms(), "updated_at": now_ms(), "status": "running", "status_reason": None,
+        rec = {"id": sid, "machine": self.machine_id, "created_at": now_ms(), "updated_at": now_ms(), "status": "running", "status_reason": None,
                "cpu_model": CPU_MODELS.get(self.n), "bios_version": "3854", "cores_done": 0, "cores_total": len(order),
                "cfg": cfg, "phase": {"kind": "preflight"}, "reason": None, "validation_dirty": False,
                "poweroff_when_done": False, "retest": {}, "replan": False, "val_attempts": 0,
@@ -928,6 +1232,10 @@ class Sim:
 
     # ----------------------------------------------------------------- owner actions
     def start(self, body):
+        if self.power_at:
+            raise ApiError(409, f"a {self.power_at[0]} is under way")
+        if self.undecided:
+            raise ApiError(409, "answer first whether this is the same CPU (POST /api/machine)")
         if self.error_reason:
             raise ApiError(412, self.error_reason)
         if self.s and self.s["status"] in ("running", "paused", "quarantined"):
@@ -943,16 +1251,21 @@ class Sim:
                 raise ApiError(400, "invalid config", {"errors": errors})
         return {"session_id": self.new_session(copy.deepcopy(cfg))}
 
-    def pause(self, who="the owner", reason=None):
+    def pause(self, who=WHO, reason=None):
         if not self.s or not self.act or self.act["kind"] not in ("test", "wait"):
             raise ApiError(409, "nothing is running")
         item = self._cancel_running(f"paused from {who}")
         self._hold("pause", reason or f"Paused from {who}", item)
         return {}
 
-    def resume(self, who="the owner"):
+    def resume(self, who=WHO):
+        if self.power_at:
+            raise ApiError(409, f"a {self.power_at[0]} is under way")
+        if self.undecided:
+            raise ApiError(409, "answer first whether this is the same CPU (POST /api/machine)")
         if not self.s or not self.act or self.act["kind"] not in ("pause", "quarantine"):
             raise ApiError(409, "the session is not paused or quarantined")
+        self.fans.clear_stalled()
         s, item = self.s, self.act["resume"]
         s["phase"], s["reason"] = s["saved_phase"], None
         s["status"], s["status_reason"] = "running", None
@@ -965,7 +1278,7 @@ class Sim:
             self._advance(None)
         return {}
 
-    def stop(self, who="the owner"):
+    def stop(self, who=WHO):
         if not self.s or self.s["status"] not in ("running", "paused", "quarantined"):
             raise ApiError(409, "no active session")
         s = self.s
@@ -1007,7 +1320,7 @@ class Sim:
             lo, hi = sorted((cfg["max_offset"], row["baseline"]))
             if not is_int(frm) or not lo <= frm <= hi:
                 raise ApiError(400, f"from must be an integer between {lo} and {hi}")
-            row.update(phase="not_started", current=row["baseline"], best=None, hardening_tier=None)
+            row.update(phase="not_started", current=row["baseline"], best=None, hardening_tier=None, tested_s=0)
             s["retest"][core] = frm
             told = f"Core {core} retest from {frm} requested from {who}; its search starts again"
         else:
@@ -1074,6 +1387,10 @@ class Sim:
                 self.s["status"], self.s["status_reason"] = "stopped", "Stopped by a dev jump"
             self.s, self.act, self.error_reason, self.down_until = None, None, None, 0.0
             self.boot_until = 0.0
+            self.undecided = False
+            self.fans.blind = set()
+            for h in self.fans.headers:
+                h.update(_stuck=False, stalled=False, failsafe=False, _zero=None, _blind=None)
             if not fresh_tools:
                 self.verify_tools()
 
@@ -1118,7 +1435,7 @@ class Sim:
             reset()
             sid = self.next_session
             self.next_session += 1
-            self.s = {"id": sid, "created_at": now_ms() - 86400000, "updated_at": now_ms() - 80000000, "status": "stopped",
+            self.s = {"id": sid, "machine": self.machine_id, "created_at": now_ms() - 86400000, "updated_at": now_ms() - 80000000, "status": "stopped",
                       "status_reason": "Saved on another machine (Ryzen 9 7950X, board B650E-F): it cannot continue here",
                       "cpu_model": "AMD Ryzen 9 7950X 16-Core Processor", "bios_version": "1654", "cores_done": None,
                       "cores_total": None, "phase": None, "reason": None, "validation_dirty": False,
@@ -1138,6 +1455,8 @@ class Sim:
                 "complete_unvalidated": lambda: False,
                 "grace": lambda: False,
                 "stopped": lambda: any(r["phase"] == "fine_search" for r in rows()),
+                "stalled": lambda: any(r["phase"] == "fine_search" for r in rows()),
+                "undecided": lambda: any(r["phase"] == "fine_search" for r in rows()),
                 "paused_owner": lambda: any(r["phase"] == "fine_search" for r in rows()),
                 "quarantined": lambda: any(r["phase"] == "coarse_search" and r["core"] > 1 for r in rows()),
             }
@@ -1161,6 +1480,15 @@ class Sim:
                 self.pause()
             elif to == "stopped":
                 self.stop()
+            elif to == "undecided":  # same board and model, other per-core ratings: the owner must answer
+                self.undecided = True
+                item = self._cancel_running("interrupted by a reboot")
+                self._hold("pause", "the CPU's per-core ratings differ from when this session was saved: "
+                                    "the CPU was replaced or a BIOS update changed them", item)
+            elif to == "stalled":  # the pump stops: the session pauses with that reason
+                pump = self.fans.find("nct6799-pwm2")
+                pump.update(_stuck=True, _rpm=0, _spun=True, _target=pump["_target"] or 72)
+                self.fans.stall(pump)
             elif to == "grace":
                 self.s["poweroff_when_done"] = True
                 self.act["poweroff_at"] = time.time() + self.a.grace
@@ -1243,17 +1571,32 @@ class Handler(BaseHTTPRequestHandler):
         """docs/api.md "Signed requests", in its order. Returns (device, counter)."""
         m = AUTH_RE.fullmatch(self.headers.get("Authorization", ""))
         dev = SIM.devices.get(m[1]) if m else None
-        counter = int(m[2]) if m else 0
-        if not dev or counter > 2**53 - 1:
+        counter, t = (int(m[2]), int(m[4])) if m else (0, 0)
+        if dev and time.time() - dev["used"] > KEY_IDLE_DAYS * 86400:  # the key expired: gone like a revoked one
+            del SIM.devices[dev["id"]]
+            dev = None
+        if not dev or counter > 2**53 - 1 or t > 2**53 - 1:
             raise ApiError(401, "this device is not paired", {"code": "unpaired"})
-        if counter <= dev["counter"]:
+        forced = SIM.force_stale.pop(0) if SIM.force_stale else None
+        if forced == "counter" or counter <= dev["counter"]:
             raise ApiError(401, "counter already used", {"code": "stale_counter", "last_counter": dev["counter"]})
+        clock = SIM.clock()
+        if forced == "time" or m[3] != clock["epoch"] or abs(t - clock["ms"]) > CLOCK_WINDOW_MS:
+            raise ApiError(401, "request time is outside the daemon's clock window", {"code": "stale_time", "clock": clock})
         raw = self.raw_body()
-        want = mac(dev["key"], f"zc1\n{method}\n{self.path}\n{counter}\n{hashlib.sha256(raw).hexdigest()}").hex()
-        if not hmac.compare_digest(want, m[3]):
+        want = mac(dev["key"], f"zc1\n{method}\n{self.path}\n{counter}\n{m[3]}\n{t}\n{hashlib.sha256(raw).hexdigest()}").hex()
+        if not hmac.compare_digest(want, m[5]):
             raise ApiError(401, "signature does not match", {"code": "bad_signature"})
-        dev["counter"], dev["last_seen_at"] = counter, now_ms()
+        dev["counter"], dev["last_seen_at"], dev["used"] = counter, now_ms(), time.time()
         return dev, counter
+
+    def host_ok(self):
+        """docs/api.md "Host header": an IP literal, the hostname or <hostname>.local."""
+        host = (self.headers.get("Host") or "").strip().lower()
+        if host.startswith("["):
+            return "]" in host
+        name = host.rsplit(":", 1)[0] if host.count(":") == 1 else host
+        return bool(re.fullmatch(r"\d{1,3}(\.\d{1,3}){3}", name)) or name in ("zencurve", "zencurve.local")
 
     def do_GET(self):
         self.route("GET")
@@ -1275,11 +1618,22 @@ class Handler(BaseHTTPRequestHandler):
         if SIM.is_down():
             self.close_connection = True  # a rebooting machine answers nothing
             return
+        if not self.host_ok():
+            body = b"zencurve: open this page by the address shown on the machine's own screen, not by this name.\n"
+            self.send_response(421)
+            self.send_header("Content-Type", "text/plain; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
         url = urlsplit(self.path)
         path, q = url.path, parse_qs(url.query)
         try:
             if path == "/api/stream" and method == "GET":
                 return self.stream()
+            if method == "GET" and path in ("/dev/tty", "/dev/tty.html", "/dev/tty.js", "/dev/tty.css"):
+                # the stand-in for the machine's own screen: the console code as QR and text
+                return self.static("/dev/tty.html" if path == "/dev/tty" else path)
             if path.startswith("/api/") or path.startswith("/dev/"):
                 with SIM.cond:
                     result = self.api(method, path, q)
@@ -1328,29 +1682,64 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/devices":
                 dev, _ = self.signed(method)
                 return {"devices": [SIM.device_row(d, dev) for d in SIM.devices.values()], "max": MAX_DEVICES}
+            if path == "/api/fans":
+                return SIM.fans.body()
             if path == "/dev/console":
                 host = self.headers.get("Host") or f"127.0.0.1:{SIM.a.port}"
                 return {"code": SIM.console_code, "url": f"http://{host}/#pair={SIM.console_code}"}
             if path == "/api/results":
-                return self.results(qint("margin", 2, 0, 10))
+                return self.results(qint("margin", 2, 0, 10), qint("session", None, 0, 2**53))
+            if path == "/api/machines":
+                return SIM.machine_rows()
             if path == "/api/sessions":
-                keys = ("id", "created_at", "updated_at", "status", "status_reason", "cpu_model", "bios_version", "cores_done", "cores_total")
+                keys = ("id", "machine", "created_at", "updated_at", "status", "status_reason", "cpu_model", "bios_version", "cores_done", "cores_total")
+                machine = qint("machine", None, 0, 2**31)
                 for s in SIM.sessions:
-                    if s.get("rows") is not None and s["status"] != "stopped":
+                    if s is SIM.s and s["status"] != "stopped":
                         s["cores_done"] = sum(r["phase"] == "hardened" for r in s["rows"])
-                return {"sessions": [{k: s[k] for k in keys} for s in reversed(SIM.sessions)]}
+                return {"sessions": [{k: s[k] for k in keys} for s in reversed(SIM.sessions)
+                                     if machine is None or s.get("machine") == machine]}
             if path.startswith("/api/sessions/"):
                 sid = path.rsplit("/", 1)[1]
                 core = qint("core", None, 0, 4096)
                 for s in SIM.sessions:
                     if str(s["id"]) == sid:
-                        keys = ("id", "created_at", "updated_at", "status", "status_reason", "cpu_model", "bios_version", "cores_done", "cores_total")
+                        keys = ("id", "machine", "created_at", "updated_at", "status", "status_reason", "cpu_model", "bios_version", "cores_done", "cores_total")
                         tests = s["tests"] if core is None else [t for t in s["tests"] if core in t["cores"]]
                         return {**{k: s[k] for k in keys}, "cores": [dict(r) for r in s.get("rows", [])],
                                 "tests": list(reversed(tests[-200:]))}
                 raise ApiError(404, f"session {sid} not found")
+        if method == "POST" and path == "/api/machine":
+            self.signed(method)
+            return SIM.answer_machine(self.body())
+        if method == "PATCH" and path.startswith("/api/machines/"):
+            self.signed(method)
+            m = next((x for x in SIM.machines if str(x["id"]) == path.rsplit("/", 1)[1]), None)
+            if not m:
+                raise ApiError(404, "no such machine")
+            body = self.body()
+            name = body.get("name") if isinstance(body, dict) else 0
+            if name is not None and not name_ok(name):
+                raise ApiError(400, "name must be 1-40 characters, trimmed, without control or format characters, or null")
+            m["name"] = name
+            return next(x for x in SIM.machine_rows()["machines"] if x["id"] == m["id"])
         if method == "POST" and path == "/api/pair":
-            return SIM.pair(self.body())
+            if (self.headers.get("Content-Type") or "").split(";")[0].strip().lower() != "application/json":
+                raise ApiError(415, "Content-Type must be application/json")
+            origin = self.headers.get("Origin")
+            if origin and urlsplit(origin).netloc != self.headers.get("Host"):
+                raise ApiError(403, "Origin does not name this host")
+            return SIM.pair(self.body(), self.client_address[0])
+        if path.startswith("/api/fans") and method in ("PUT", "POST"):
+            self.signed(method)
+            if method == "PUT" and path == "/api/fans":
+                return SIM.fans.put(self.body())
+            if method == "POST" and path == "/api/fans/access":
+                return SIM.fans.access(self.body())
+            m = re.fullmatch(r"/api/fans/([^/]+)/identify", path)
+            if method == "POST" and m:
+                return 202, SIM.fans.identify(m[1])
+            raise ApiError(404, "not found")
         if path.startswith("/api/devices"):
             dev, counter = self.signed(method)
             if method == "POST" and path == "/api/devices/pairing":
@@ -1359,15 +1748,13 @@ class Handler(BaseHTTPRequestHandler):
             if not target or method not in ("PATCH", "DELETE"):
                 raise ApiError(404, "no such device")
             if method == "DELETE":
-                del SIM.devices[target["id"]]
-                SIM.log("warn", None, f"Device {'unpaired' if target is dev else 'revoked'}: {target['name']}"
-                                      + ("" if target is dev else f" (from {dev['name']})"))
+                SIM.revoke(target, dev)
                 return {}
             body = self.body()
             name = body.get("name") if isinstance(body, dict) else None
-            if not isinstance(name, str) or not 1 <= len(name.strip()) <= 40 or any(ord(ch) < 32 or ord(ch) == 127 for ch in name):
-                raise ApiError(400, "name must be 1-40 characters without control characters")
-            target["name"] = name.strip()
+            if not name_ok(name):
+                raise ApiError(400, "name must be 1-40 characters, trimmed, without control or format characters")
+            target["name"] = name
             SIM.bump()
             return SIM.device_row(target, dev)
         if method == "PUT" and path == "/api/config":
@@ -1383,22 +1770,22 @@ class Handler(BaseHTTPRequestHandler):
             SIM.log("info", None, "Tuner config updated; it applies to the next session")
             return {"config": cfg, "warnings": warnings}
         if method == "POST" and path == "/api/power":
-            dev, _ = self.signed(method)
-            return 202, SIM.power(self.body(), dev["name"])
+            self.signed(method)
+            return 202, SIM.power(self.body(), WHO)
         if method == "POST" and path.startswith("/api/session/"):
-            dev, _ = self.signed(method)
+            self.signed(method)
             action = path.rsplit("/", 1)[1]
             body = self.body()
             if path.startswith("/api/session/cores/"):
                 if not action.isdigit():
                     raise ApiError(404, "unknown core")
-                return SIM.core_action(int(action), body, dev["name"])
+                return SIM.core_action(int(action), body, WHO)
             if action == "start":
                 return SIM.start(body)
             if action == "options":
-                return SIM.options(body, dev["name"])
+                return SIM.options(body, WHO)
             if action in ("pause", "resume", "stop"):
-                return getattr(SIM, action)(dev["name"])
+                return getattr(SIM, action)(WHO)
         if path == "/dev/jump" and method in ("GET", "POST"):
             return SIM.jump(q.get("to", [""])[0])
         if path == "/dev/devices" and method == "POST":  # fake devices for a populated list
@@ -1407,17 +1794,46 @@ class Handler(BaseHTTPRequestHandler):
                 if len(SIM.devices) < MAX_DEVICES:
                     did = secrets.token_hex(8)
                     SIM.devices[did] = {"id": did, "name": name, "created_at": t - 9 * 86400_000, "last_seen_at": seen,
-                                        "key": secrets.token_bytes(32), "counter": 0}
+                                        "key": secrets.token_bytes(32), "counter": 0, "used": time.time()}
             return {"devices": len(SIM.devices)}
-        if path == "/dev/expire" and method == "POST":  # every add-device code expires now
+        if path == "/dev/stale" and method == "POST":  # ?seq=counter,time: the next signed requests get these 401s in order
+            seq = [x for x in q.get("seq", [""])[0].split(",") if x]
+            if any(x not in ("counter", "time") for x in seq):
+                raise ApiError(400, "seq is a comma separated list of counter and time")
+            SIM.force_stale = seq
+            return {"seq": seq}
+        if path == "/dev/expire" and method == "POST":  # every add-device code expires now; ?keys=1: every device key too
             for c in SIM.codes.values():
                 if not c["console"]:
                     c["expires"] = 0
+            if q.get("keys"):
+                for d in SIM.devices.values():
+                    d["used"] = 0
             return {}
+        if path == "/dev/fan" and method == "POST":  # ?id=<header>&stuck=1|0 (rotor), &now=1 (stall at once); ?blind=<sensor ids>
+            h = SIM.fans.find(q.get("id", [""])[0])
+            if "stuck" in q and h:
+                h["_stuck"] = q["stuck"][0] == "1"
+                if h["_stuck"] and q.get("now"):
+                    h["_rpm"], h["_zero"] = 0, time.time() - 10
+                    if h["_target"] is None:
+                        h["_target"] = h["fixed_pct"] or 100
+                    SIM.fans.stall(h)
+            if "blind" in q:
+                SIM.fans.blind = set(filter(None, q["blind"][0].split(",")))
+                if q.get("now"):
+                    for x in SIM.fans.headers:
+                        if x["mode"] == "curve" and all(s in SIM.fans.blind for s in x["curve"]["sources"]):
+                            x["_blind"] = time.time() - 10
+            SIM.bump()
+            return SIM.fans.body()
+        if path == "/dev/streams" and method == "POST":  # ?max=N event streams (0 refuses every new one)
+            SIM.max_streams = int(q.get("max", ["32"])[0])
+            return {"max": SIM.max_streams, "open": SIM.streams}
         raise ApiError(404, "not found")
 
-    def results(self, margin):
-        s = SIM.s
+    def results(self, margin, sid=None):
+        s = SIM.s if sid is None else next((x for x in SIM.sessions if x["id"] == sid), None)
         if not s:
             raise ApiError(404, "no session")
         complete = s["status"] == "completed" and not any(r["provisional"] for r in s["rows"] if r["core"] in s["order"])
@@ -1443,6 +1859,19 @@ class Handler(BaseHTTPRequestHandler):
             last = int(raw) if raw is not None else None
         except ValueError:
             last = None
+        with SIM.cond:
+            refused = SIM.streams >= SIM.max_streams
+            if not refused:
+                SIM.streams += 1
+        if refused:  # docs/api.md "Connection limits"
+            return self.send_json(503, {"error": "too many event streams"}, {"Retry-After": "5"})
+        try:
+            self.stream_body(last)
+        finally:
+            with SIM.cond:
+                SIM.streams -= 1
+
+    def stream_body(self, last):
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
@@ -1504,6 +1933,12 @@ def main():
     p.add_argument("--pair-code", default=None, metavar="CODE",
                    help="first console pairing code (default: random); replaced by a random one once used")
     p.add_argument("--grace", type=float, default=60.0, help="seconds of the power-off-when-finished grace period")
+    p.add_argument("--fans-access", action="store_true",
+                   help="the firmware reserves the fan controller: /api/fans is unavailable until access is allowed and the mock rebooted")
+    p.add_argument("--efi-readonly", action="store_true", help="POST /api/fans/access answers 412")
+    p.add_argument("--supervisor-lost", action="store_true", help="report supervisor.lost = true")
+    p.add_argument("--undecided", action="store_true",
+                   help="start with machine.undecided: same board and CPU model, other per-core ratings")
     p.add_argument("--verbose", action="store_true", help="log every request")
     a = p.parse_args()
     if not 1 <= a.cores <= 256:

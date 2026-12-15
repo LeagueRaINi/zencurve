@@ -31,45 +31,117 @@ check('HMAC-SHA256 RFC 4231 case 6 (key longer than a block)',
   hex(hmacSha256(new Uint8Array(131).fill(0xaa), utf8('Test Using Larger Than Block-Size Key - Hash Key First'))),
   '60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54');
 
-// ---- docs/api.md test vector, code K7QF-2M5X-PD4T-HW3A
-const code = normalizeCode('k7qf-2m5x pd4t-hw3a');
-check('code normalization', code, 'K7QF2M5XPD4THW3A');
-check('code formatting', formatCode(code), 'K7QF-2M5X-PD4T-HW3A');
+// ---- docs/api.md test vector, code K7QF-2M5X-PD4T-HW3A-Z6BN, epoch 9f3a1c20
+const code = normalizeCode('k7qf-2m5x pd4t-hw3a-z6bn');
+check('code normalization', code, 'K7QF2M5XPD4THW3AZ6BN');
+check('code formatting', formatCode(code), 'K7QF-2M5X-PD4T-HW3A-Z6BN');
 const pid = pairingId(code);
-check('pairing_id', pid, '5e8bf8b78833d93a');
+check('pairing_id', pid, '6aaf215b6b978af4');
 const clientNonce = '000102030405060708090a0b0c0d0e0f';
 const name = 'Pixel 8';
-check('mac', pairMac(code, pid, clientNonce, name), '30782dbea6e36efc2bce35385f80e445aa19813637721b1a32821d2d00ac02b4');
+check('mac', pairMac(code, pid, clientNonce, name), '2e210134ab67f1ab84b20ee2b37f2cc29137049b6471576e9f6e3627e51309e4');
 const serverNonce = 'f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff';
 const K = deviceKey(code, clientNonce, serverNonce);
-check('K', hex(K), '415c3ff6b9130981fc7f300f6ed0d73db9e4b8002c3e15830e07a5a0bbac8f64');
+check('K', hex(K), '972535063f3ef939055edbddef9bff9cf64265533cd3d4a898f491b23dccdd78');
 const deviceId = '0123456789abcdef';
 check('confirm for device_id 0123456789abcdef', pairConfirm(K, deviceId),
-  '0a0c5f8ddf019dfe0aca1f1a03a8e1f0a2ed5636efbd7b7da0e2ec406020c1ca');
-check('sig: POST /api/session/pause, counter 1765750142500, body {}',
-  requestSignature(K, 'POST', '/api/session/pause', 1765750142500, utf8('{}')),
-  '1d399605642f134269d0ac56b20fd07e73c063b8db617ff0d328d3f34d5f8f3f');
-check('sig: GET /api/devices, counter 1765750142501, no body',
-  requestSignature(K, 'GET', '/api/devices', 1765750142501, new Uint8Array(0)),
-  'e9b65b6b0bb41bf8756428343f6158fde758df68fe26eeab8183e43c20ee98e8');
-const newCode = 'ZENC2URVE5PAIR7Q';
+  'db8a0ff9e5b3e5a9c553abfcddd718ff29d12911e4f653cdabf2b4f741427028');
+const epoch = '9f3a1c20';
+check('sig: POST /api/session/pause, counter 1765750142500, t 86400000, body {}',
+  requestSignature(K, 'POST', '/api/session/pause', 1765750142500, epoch, 86400000, utf8('{}')),
+  '410fff82938fb30a71c4ba6f9f31774ed3fb13113e99105d2b2b40f5602d4018');
+check('sig: GET /api/devices, counter 1765750142501, t 86401000, no body',
+  requestSignature(K, 'GET', '/api/devices', 1765750142501, epoch, 86401000, new Uint8Array(0)),
+  '22eda9d63d179f981bf8b12a590778a32389d89e722fe1431700002caadd03c8');
+const newCode = 'ZENC2URVE5PAIR7QCODE';
 const wrapped = wrapCode(K, 1765750142502, newCode);
-check('wrapped for new code ZENC2URVE5PAIR7Q, counter 1765750142502', wrapped, '7afb966d64ea837e0c89319869140ba3');
+check('wrapped for new code ZENC2URVE5PAIR7QCODE, counter 1765750142502', wrapped, 'e230566ad246134039e579b97b7d3e3040fca9c4');
 const body = JSON.stringify({ wrapped });
-check('request body as the UI serializes it', body, '{"wrapped":"7afb966d64ea837e0c89319869140ba3"}');
-const sig = requestSignature(K, 'POST', '/api/devices/pairing', 1765750142502, utf8(body));
-check('sig: POST /api/devices/pairing, that counter, wrapped body', sig,
-  'fd892f4ab53bf8e3f5eeffaf16d7cdcd44eb6776e3452e6ea8bcee90ea3fff2a');
-check('pairing_id of the new code', pairingId(newCode), 'dba6c23e32aad35e');
+check('request body as the UI serializes it', body, '{"wrapped":"e230566ad246134039e579b97b7d3e3040fca9c4"}');
+const sig = requestSignature(K, 'POST', '/api/devices/pairing', 1765750142502, epoch, 86402000, utf8(body));
+check('sig: POST /api/devices/pairing, that counter, t 86402000, wrapped body', sig,
+  'fb13b7eaef998648f874f19848f03ca97d89b6e62d7a8f823ec11137d6164b4c');
+check('pairing_id of the new code', pairingId(newCode), '8f3ed97479948a61');
 
 // ---- round trips the UI relies on
-check('Authorization header', authorization(deviceId, 1765750142502, sig),
-  `ZC1 0123456789abcdef:1765750142502:${sig}`);
+check('Authorization header', authorization(deviceId, 1765750142502, epoch, 86402000, sig),
+  `ZC1 0123456789abcdef:1765750142502:9f3a1c20:86402000:${sig}`);
 check('K survives hex storage', hex(unhex(hex(K))), hex(K));
 const fresh = randomCode();
-check('randomCode: 16 characters of the alphabet', String(fresh.length === 16 && [...fresh].every((c) => CODE_ALPHABET.includes(c))), 'true');
-check('normalizeCode rejects 0, 1, 8, 9 and short input',
-  String([normalizeCode('K7QF-2M5X-PD4T-HW30'), normalizeCode('K7QF-2M5X-PD4T'), normalizeCode('')]), ',,');
+check('randomCode: 20 characters of the alphabet', String(fresh.length === 20 && [...fresh].every((c) => CODE_ALPHABET.includes(c))), 'true');
+check('normalizeCode rejects 0, 1, 8, 9, short and the old 16-character length',
+  String([normalizeCode('K7QF-2M5X-PD4T-HW3A-Z6B0'), normalizeCode('K7QF-2M5X-PD4T'), normalizeCode('K7QF-2M5X-PD4T-HW3A'), normalizeCode('')]), ',,,');
+
+// ---- the retry rule of web/auth.js: one request may meet stale_counter and stale_time,
+// in either order; each gets one retry on that request and never a second.
+const mem = new Map();
+globalThis.localStorage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => { mem.set(k, String(v)); }, removeItem: (k) => { mem.delete(k); } };
+globalThis.window = { addEventListener() {} };
+const realFetch = globalThis.fetch;
+const auth = await import('../auth.js');
+const AUTH = /^ZC1 ([0-9a-f]{16}):(\d+):([0-9a-f]{8}):(\d+):([0-9a-f]{64})$/;
+const reply = (status, data) => new Response(JSON.stringify(data), { status, headers: { 'Content-Type': 'application/json' } });
+
+/** Runs one signed GET against scripted answers; returns what was sent and the outcome. */
+async function scripted(answers) {
+  mem.set('zencurve.device', JSON.stringify({ id: deviceId, key: hex(K), name: 'check', counter: 0 }));
+  auth.setClock({ epoch: 'aaaaaaaa', ms: 5000 });
+  const sent = [];
+  globalThis.fetch = async (target, init) => {
+    const m = AUTH.exec(init.headers.Authorization);
+    const good = m && m[5] === requestSignature(K, init.method, target, Number(m[2]), m[3], Number(m[4]), new Uint8Array(0));
+    sent.push(m ? { counter: Number(m[2]), epoch: m[3], good } : { good: false });
+    const a = answers[sent.length - 1];
+    return a ? reply(401, a) : reply(200, { devices: [] });
+  };
+  const r = await auth.signed('GET', '/api/devices');
+  return { sent, r, signedOk: sent.every((s) => s.good) };
+}
+const staleCounter = (last) => ({ error: 'counter already used', code: 'stale_counter', last_counter: last });
+const staleTime = (epoch) => ({ error: 'outside the clock window', code: 'stale_time', clock: { epoch, ms: 9000 } });
+const FAR = 8e15; // a counter far ahead of Date.now(), as another tab would have left it
+
+let run = await scripted([staleCounter(FAR), staleTime('bbbbbbbb')]);
+check('retry: stale_counter then stale_time on one request succeeds in 3 sends',
+  `${run.r.ok} ${run.sent.length} ${run.signedOk}`, 'true 3 true');
+check('retry: the second send takes last_counter + 1, the third the new epoch',
+  `${run.sent[1].counter} ${run.sent[1].epoch} ${run.sent[2].epoch} ${run.sent[2].counter > run.sent[1].counter}`, `${FAR + 1} aaaaaaaa bbbbbbbb true`);
+run = await scripted([staleTime('cccccccc'), staleCounter(FAR)]);
+check('retry: stale_time then stale_counter on one request succeeds in 3 sends',
+  `${run.r.ok} ${run.sent.length} ${run.signedOk} ${run.sent[1].epoch} ${run.sent[2].counter}`, `true 3 true cccccccc ${FAR + 1}`);
+run = await scripted([staleCounter(FAR), staleCounter(FAR + 5), staleCounter(FAR + 9)]);
+check('retry: a second stale_counter is not retried', `${run.r.ok} ${run.r.code} ${run.sent.length}`, 'false stale_counter 2');
+run = await scripted([staleTime('dddddddd'), staleTime('eeeeeeee'), staleTime('ffffffff')]);
+check('retry: a second stale_time is not retried', `${run.r.ok} ${run.r.code} ${run.sent.length}`, 'false stale_time 2');
+run = await scripted([staleCounter(FAR), staleTime('bbbbbbbb'), staleCounter(FAR + 5), staleTime('cccccccc')]);
+check('retry: never more than one retry for each (3 sends at most)', `${run.r.ok} ${run.r.code} ${run.sent.length}`, 'false stale_counter 3');
+run = await scripted([{ error: 'this device is not paired', code: 'unpaired' }]);
+check('unpaired is not retried and drops the stored key', `${run.r.code} ${run.sent.length} ${auth.isPaired()}`, 'unpaired 1 false');
+
+// ---- the same rule against the dev mock (optional): --mock http://127.0.0.1:8090
+const mockAt = process.argv.indexOf('--mock');
+if (mockAt > 0) {
+  const base = String(process.argv[mockAt + 1] || '').replace(/\/$/, '');
+  let sends = 0;
+  globalThis.fetch = (target, init) => {
+    if (target === '/api/devices') sends++;
+    return realFetch(base + target, init);
+  };
+  const dev = async (path) => (await realFetch(base + path, { method: 'POST' })).json();
+  auth.forget();
+  const { code } = await (await realFetch(`${base}/dev/console`)).json();
+  await auth.pair(code, 'check_vectors');
+  auth.setClock((await (await realFetch(`${base}/api/status`)).json()).clock);
+  for (const [seq, want] of [['counter,time', 'true  3'], ['time,counter', 'true  3'], ['counter,counter', 'false stale_counter 2'], ['time,time', 'false stale_time 2']]) {
+    await dev(`/dev/stale?seq=${seq}`);
+    sends = 0;
+    const r = await auth.signed('GET', '/api/devices');
+    check(`mock: one request answered ${seq}`, `${r.ok} ${r.ok ? '' : r.code} ${sends}`, want);
+  }
+  await dev('/dev/stale?seq=');
+  const gone = await auth.signed('DELETE', `/api/devices/${auth.device().id}`);
+  check('mock: the check device removed itself again', String(gone.ok), 'true');
+}
 
 console.log(failed ? `\n${failed} check(s) FAILED` : '\nall checks passed');
 process.exit(failed ? 1 : 0);

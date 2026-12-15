@@ -2,188 +2,517 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="color-scheme" content="light dark">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark">
+<meta name="theme-color" content="#0b0c0f">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="zencurve">
 <title>zencurve</title>
-<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%231e3a8a'/%3E%3Cpath d='M5 24c5 0 6-14 11-14s6 8 11 8' fill='none' stroke='%2393c5fd' stroke-width='3' stroke-linecap='round'/%3E%3Ccircle cx='16' cy='10' r='2.6' fill='%23fbbf24'/%3E%3C/svg%3E">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="apple-touch-icon.png">
+<link rel="preload" href="fonts/GeistMono.woff2" as="font" type="font/woff2" crossorigin>
 <link rel="stylesheet" href="style.css">
 <script type="module" src="app.js"></script>
 </head>
-<body>
-<a class="skip" href="#main">Skip to content</a>
-<header class="top">
-  <div class="top-id">
-    <h1 class="brand"><svg viewBox="0 0 32 32" aria-hidden="true"><rect width="32" height="32" rx="7" fill="#1e3a8a"/><path d="M5 24c5 0 6-14 11-14s6 8 11 8" fill="none" stroke="#93c5fd" stroke-width="3" stroke-linecap="round"/><circle cx="16" cy="10" r="2.6" fill="#fbbf24"/></svg>zencurve</h1>
-    <p class="ident"><span id="cpu-model">CPU unknown</span> <span class="sep" aria-hidden="true">·</span> <span>BIOS <span id="bios">unknown</span></span></p>
-  </div>
-  <div class="top-state">
-    <p class="state-line">
-      <span id="state-badge" class="badge st-unknown">connecting</span>
-      <span id="sim-badge" class="badge st-sim" hidden>SIMULATION</span>
-      <span id="phase" class="phase"></span>
-      <span id="conn" class="conn" title="Connection to the daemon">connecting…</span>
-    </p>
-    <p id="reason" class="reason" hidden><strong id="reason-kind"></strong> <span id="reason-text"></span></p>
-    <p id="reason2" class="reason" hidden><strong id="reason2-kind">Session:</strong> <span id="reason2-text"></span></p>
-  </div>
-  <section class="controls" aria-labelledby="h-controls">
-    <h2 id="h-controls" class="sr-only">Controls</h2>
-    <div class="ctl-buttons">
-      <button type="button" class="btn primary" data-action="start" disabled>Start</button>
-      <button type="button" class="btn" data-action="pause" disabled>Pause</button>
-      <button type="button" class="btn" data-action="resume" disabled>Resume</button>
-      <button type="button" class="btn danger" data-action="stop" disabled>Stop</button>
+<body data-view="status" data-sub="">
+
+<div class="shell">
+  <aside class="sidebar">
+    <a class="brand" href="#/status">
+      <svg class="brand__mark" viewBox="96 96 320 320" aria-hidden="true"><path d="M132 146H380C380 262 132 250 132 366H380"/><circle class="lit" cx="256" cy="256" r="46"/></svg>
+      <span>zencurve</span>
+    </a>
+    <p class="sidebar__machine" id="side-machine"></p>
+    <nav class="nav" id="nav" aria-label="Sections">
+      <span class="nav__indicator" aria-hidden="true"></span>
+      <a class="nav__link" data-tab="status" href="#/status">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2.5-7 5 14 2.5-7h4"/></svg><span>Status</span>
+      </a>
+      <a class="nav__link" data-tab="cores" href="#/cores">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5h16M4 12h16M4 17.5h16"/><circle class="dot" cx="14.5" cy="6.5" r="1.9"/><circle class="dot" cx="8" cy="12" r="1.9"/><circle class="dot" cx="17" cy="17.5" r="1.9"/></svg><span>Cores</span>
+      </a>
+      <a class="nav__link" data-tab="results" href="#/results">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7.5A2.5 2.5 0 0 0 5 5.5v13A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V8zM14 3v5h5M9 14.5l2 2 4-4.5"/></svg><span>Results</span>
+      </a>
+      <a class="nav__link" data-tab="log" href="#/log">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/></svg><span>Log</span>
+      </a>
+      <a class="nav__link" data-tab="settings" href="#/settings">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5h8.5M17.5 7.5H20M4 16.5h2.5M11.5 16.5H20"/><circle cx="15" cy="7.5" r="2.5"/><circle cx="9" cy="16.5" r="2.5"/></svg><span>Settings</span>
+      </a>
+    </nav>
+    <div class="sidebar__foot">
+      <a class="side-pair" id="side-pair" href="#/settings/devices"></a>
+      <p class="side-version" id="side-version"></p>
     </div>
-    <p id="ctl-hint" class="hint"></p>
-    <p id="ctl-msg" class="msg" role="status" aria-live="polite"></p>
-    <button type="button" id="forget-token" class="linkish" hidden>Forget saved token</button>
-  </section>
-</header>
-<div id="banner" class="banner" role="alert" hidden></div>
-<div id="announce" class="sr-only" aria-live="polite" aria-atomic="true"></div>
+  </aside>
 
-<main id="main" class="layout">
-  <div class="col col-main">
-    <section id="test-panel" class="panel" aria-labelledby="h-test">
-      <h2 id="h-test">Current test</h2>
-      <div id="test-none" class="empty"></div>
-      <div id="test-box" hidden>
-        <p id="test-label" class="test-label"></p>
-        <dl class="kv">
-          <div><dt>Workload</dt><dd id="test-workload"></dd></div>
-          <div><dt>Stressed</dt><dd id="test-cores"></dd></div>
-          <div id="test-cap-row" hidden><dt>Frequency cap</dt><dd id="test-cap"></dd></div>
-          <div><dt>Test</dt><dd id="test-id"></dd></div>
-        </dl>
-        <div class="prog">
-          <progress id="test-progress" max="1" value="0" aria-labelledby="test-time"></progress>
-          <span id="test-time" class="num"></span>
-        </div>
-        <h3 class="sub">Curve Optimizer map <span class="hint">(stressed cores highlighted)</span></h3>
-        <ul id="test-co" class="co-map"></ul>
-      </div>
-      <div id="wait-box" class="wait" hidden>
-        <p><strong>Cooldown</strong> <span id="wait-reason"></span></p>
-        <p class="num big" id="wait-left"></p>
-      </div>
-      <div id="test-tools" hidden>
-        <h3 class="sub">Stress tools</h3>
-        <ul class="tools" data-tools></ul>
-      </div>
-    </section>
-
-    <section id="cores-panel" class="panel" aria-labelledby="h-cores">
-      <h2 id="h-cores">Cores <span id="cores-count" class="hint"></span></h2>
-      <ul class="legend" aria-label="Phase colors">
-        <li class="ph-idle">not started</li><li class="ph-search">search</li><li class="ph-confirm">confirm</li><li class="ph-harden">harden</li><li class="ph-done">done</li><li class="ph-backoff">back-off</li><li class="ph-failed">failed</li><li class="lg-test">in test</li>
-      </ul>
-      <p id="cores-empty" class="empty" hidden></p>
-      <ul id="cores" class="cores"></ul>
-    </section>
-
-    <section id="results-panel" class="panel" aria-labelledby="h-results">
-      <h2 id="h-results">Results</h2>
-      <p id="results-state" class="final provisional"></p>
-      <div class="results-tools">
-        <div class="stepper" role="group" aria-labelledby="margin-label">
-          <span id="margin-label">Margin toward 0</span>
-          <button type="button" class="btn sq" id="margin-dec" aria-label="Decrease margin">−</button>
-          <input id="margin" type="number" min="0" max="10" step="1" value="2" inputmode="numeric" aria-labelledby="margin-label">
-          <button type="button" class="btn sq" id="margin-inc" aria-label="Increase margin">+</button>
-        </div>
-        <button type="button" class="btn" id="copy-results" disabled>Copy as text</button>
-        <span id="copy-msg" class="msg" role="status"></span>
-      </div>
-      <div class="table-wrap" id="results-table" hidden>
-        <table class="results">
-          <caption class="sr-only">Per-core results: BIOS core number, tuned offset, recommended BIOS value</caption>
-          <thead><tr><th scope="col">Core</th><th scope="col">Phase</th><th scope="col" class="num">Tuned</th><th scope="col" class="num">BIOS value</th></tr></thead>
-          <tbody id="results-body"></tbody>
-        </table>
-      </div>
-      <details id="results-text-box" hidden><summary>Show as text</summary><pre id="results-text" tabindex="0"></pre></details>
-    </section>
-
-    <section id="log-panel" class="panel" aria-labelledby="h-log">
-      <h2 id="h-log">Event log</h2>
-      <div class="log-tools">
-        <label>Level <select id="log-level"><option value="info">all</option><option value="warn">warnings + errors</option><option value="error">errors</option></select></label>
-        <label>Core <select id="log-core"><option value="">all</option><option value="none">daemon only</option></select></label>
-        <button type="button" class="btn small" id="log-newer" hidden></button>
-      </div>
-      <ol id="log" class="log" tabindex="0" aria-label="Event log, newest first"></ol>
-    </section>
-
-    <section id="config-panel" class="panel" aria-labelledby="h-config">
-      <h2 id="h-config">Tuner config</h2>
-      <p class="note">Changes apply to the <strong>next</strong> session; a running session keeps its config.</p>
-      <form id="config-form" novalidate></form>
-      <details id="config-raw-box">
-        <summary>Advanced: raw JSON</summary>
-        <label for="config-raw" class="sr-only">Raw TunerConfig JSON</label>
-        <textarea id="config-raw" rows="16" spellcheck="false" autocapitalize="off" autocomplete="off"></textarea>
-        <div class="row-btns">
-          <button type="button" class="btn primary" id="config-save-raw">Save JSON</button>
-          <button type="button" class="btn" id="config-raw-to-form">Load into form</button>
-        </div>
-      </details>
-      <div id="config-msg" class="msg" role="status" aria-live="polite"></div>
-    </section>
-  </div>
-
-  <div class="col col-side">
-    <section id="telemetry-panel" class="panel" aria-labelledby="h-tele">
-      <h2 id="h-tele">Telemetry <span class="hint" id="tele-span"></span></h2>
-      <div class="metrics">
-        <div class="metric" data-m="tctl"><span class="m-label">Tctl</span><span class="m-val num"></span><svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><path/></svg><span class="m-range num"></span></div>
-        <div class="metric" data-m="power"><span class="m-label">Package power</span><span class="m-val num"></span><svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><path/></svg><span class="m-range num"></span></div>
-        <div class="metric" data-m="vcore"><span class="m-label">Vcore</span><span class="m-val num"></span><svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><path/></svg><span class="m-range num"></span></div>
-        <div class="metric" data-m="mhz"><span class="m-label">Max core clock</span><span class="m-val num"></span><svg class="spark" viewBox="0 0 100 24" preserveAspectRatio="none" aria-hidden="true"><path/></svg><span class="m-range num"></span></div>
-      </div>
-      <h3 class="sub">Per-core clocks <span class="hint">(stressed cores highlighted)</span></h3>
-      <svg id="mhz-bars" class="bars" viewBox="0 0 100 40" preserveAspectRatio="none" role="img" aria-label="Per-core clocks"></svg>
-      <p id="mhz-axis" class="hint axis"></p>
-    </section>
-
-    <section id="system-panel" class="panel" aria-labelledby="h-system">
-      <h2 id="h-system">System</h2>
-      <dl class="kv" id="system-kv"></dl>
-      <h3 class="sub">Stress tools</h3>
-      <ul class="tools" data-tools></ul>
-    </section>
-
-
-    <section id="sessions-panel" class="panel" aria-labelledby="h-sessions">
-      <h2 id="h-sessions">Sessions</h2>
-      <ul id="sessions" class="sessions"></ul>
-    </section>
-  </div>
-</main>
-
-<dialog id="token-dialog" aria-labelledby="token-title">
-  <form method="dialog" id="token-form">
-    <h2 id="token-title">Control token</h2>
-    <p>Controls need the token shown on the machine's console (tty1). It is saved in this browser and sent only in the <code>Authorization</code> header.</p>
-    <p id="token-error" class="error" role="alert" hidden></p>
-    <label for="token-input">Token</label>
-    <input id="token-input" type="password" autocomplete="off" autocapitalize="off" spellcheck="false" required>
-    <label class="check"><input type="checkbox" id="token-show"> Show token</label>
-    <div class="row-btns">
-      <button value="ok" class="btn primary">Save and continue</button>
-      <button value="cancel" class="btn" formnovalidate>Cancel</button>
+  <div class="main">
+    <header class="topbar">
+      <a class="brand brand--top" href="#/status">
+        <svg class="brand__mark" viewBox="96 96 320 320" aria-hidden="true"><path d="M132 146H380C380 262 132 250 132 366H380"/><circle class="lit" cx="256" cy="256" r="46"/></svg>
+        <span>zencurve</span>
+      </a>
+      <h1 class="topbar__title" id="page-title">Status</h1>
+      <span class="spacer"></span>
+      <span class="badge badge--warning" id="top-sim" hidden title="The daemon runs with --simulate: nothing touches the CPU">Simulation</span>
+      <a class="status top-state" id="top-state" href="#/status"><i class="status__dot"></i><span id="top-state-text">Connecting</span><span class="num" id="top-state-time"></span></a>
+      <span class="status conn" id="conn" data-tone="wait"><i class="status__dot"></i><span id="conn-text">Connecting</span></span>
+    </header>
+    <div class="stale" id="stale" role="status" hidden>
+      <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h5l1.5-3 2 6 1.5-3h8"/><path d="M4 4l16 16"/></svg>
+      <span id="stale-text"></span>
     </div>
-  </form>
-</dialog>
 
-<dialog id="confirm-dialog" aria-labelledby="confirm-title">
-  <form method="dialog">
-    <h2 id="confirm-title">Stop the session?</h2>
-    <p id="confirm-text"></p>
-    <div class="row-btns">
-      <button value="cancel" class="btn">Keep running</button>
-      <button value="ok" class="btn danger" id="confirm-ok">Stop session</button>
+    <main id="views">
+      <!-- ============================== Status ============================== -->
+      <section class="view" id="v-status" aria-label="Status">
+        <div class="col col-test">
+          <div class="notices" id="notices"></div>
+          <article class="card hero" id="hero">
+            <header class="card__header">
+              <h2 class="card__title" id="hero-kicker">Current test</h2>
+              <span class="status" id="hero-phase"><i class="status__dot"></i><span id="hero-phase-text"></span></span>
+            </header>
+            <p class="hero__title" id="hero-title">Waiting for the daemon…</p>
+            <p class="hero__sub" id="hero-sub"></p>
+            <div class="stats" id="hero-stats" hidden>
+              <div class="stat" id="stat-a">
+                <span class="stat__label" id="stat-a-label">Offset</span>
+                <span class="stat__num num" id="stat-a-num">—</span>
+                <span class="stat__sub" id="stat-a-sub"></span>
+              </div>
+              <div class="stat" id="stat-b">
+                <span class="stat__label" id="stat-b-label">Remaining</span>
+                <span class="stat__num num" id="stat-b-num">—</span>
+                <span class="stat__sub num" id="stat-b-sub"></span>
+              </div>
+            </div>
+            <div class="progress" id="test-progress" role="progressbar" aria-label="Test progress" aria-valuemin="0" aria-valuemax="100" hidden><i></i></div>
+            <p class="hero__cap" id="test-cap" hidden></p>
+            <ul class="co-map" id="test-co" aria-label="Offsets applied in this test" hidden></ul>
+            <ul class="tools" id="hero-tools" hidden></ul>
+            <footer class="hero__actions">
+              <div class="hero__buttons">
+                <button type="button" class="btn btn--primary btn--lg" id="primary" disabled><span class="hold-fill"></span><span class="btn__label" id="primary-label">Start</span></button>
+                <button type="button" class="btn btn--danger btn--lg" id="stop" data-hold disabled><span class="hold-fill"></span><span class="btn__label">Hold to stop</span></button>
+              </div>
+              <p class="why" id="ctl-why"></p>
+              <label class="switch" id="poweroff-row">
+                <span class="switch__text">
+                  <span class="switch__label">Power off when finished</span>
+                  <span class="switch__desc" id="poweroff-desc">Only a completed session powers the machine off, after a 60 s countdown you can cancel.</span>
+                </span>
+                <input class="switch__input" type="checkbox" id="poweroff" disabled>
+                <span class="switch__track"><span class="switch__thumb"></span></span>
+              </label>
+            </footer>
+          </article>
+        </div>
+        <div class="col col-tele">
+          <article class="card tele" id="tele">
+            <header class="card__header">
+              <h2 class="card__title">Telemetry</h2>
+              <span class="card__note" id="tele-note"></span>
+            </header>
+            <div class="scope" id="scope">
+              <canvas class="scope__canvas" id="scope-canvas" aria-hidden="true"></canvas>
+              <div class="scope__row">
+                <span class="scope__label">Temperature</span>
+                <span class="scope__val"><span class="num" id="t-tctl">—</span><span class="unit">°C</span></span>
+                <span class="scope__range num" id="t-tctl-range" aria-hidden="true"><span></span><span></span></span>
+              </div>
+              <div class="scope__row">
+                <span class="scope__label">Package power</span>
+                <span class="scope__val"><span class="num" id="t-power">—</span><span class="unit">W</span></span>
+                <span class="scope__range num" id="t-power-range" aria-hidden="true"><span></span><span></span></span>
+              </div>
+              <div class="scope__row">
+                <span class="scope__label" id="t-clock-label">Core clock</span>
+                <span class="scope__val"><span class="num" id="t-clock">—</span><span class="unit">MHz</span></span>
+                <span class="scope__range num" id="t-clock-range" aria-hidden="true"><span></span><span></span></span>
+              </div>
+            </div>
+            <div class="fans">
+              <div class="fanread"><span class="fanread__name">Vcore</span><span class="fanread__val"><span class="num" id="t-vcore">—</span><span class="unit">V</span></span></div>
+              <ul class="fans__list" id="tele-fans" aria-label="Fan and pump speeds" hidden></ul>
+            </div>
+            <p class="tele__foot" id="tele-age"></p>
+          </article>
+          <article class="card recent" id="recent">
+            <header class="card__header">
+              <h2 class="card__title">Latest events</h2>
+              <a class="card__note" href="#/log">Open log</a>
+            </header>
+            <ol class="log log--mini" id="recent-log"></ol>
+          </article>
+        </div>
+      </section>
+
+      <!-- ============================== Cores ============================== -->
+      <section class="view" id="v-cores" aria-label="Cores">
+        <article class="card cores" id="cores-card">
+          <header class="card__header">
+            <h2 class="card__title">Cores <span class="num" id="cores-count"></span></h2>
+            <span class="status" id="cores-final"><i class="status__dot"></i><span id="cores-final-text"></span></span>
+          </header>
+          <div class="axis" id="axis" aria-hidden="true">
+            <span class="axis__pad"></span>
+            <span class="axis__scale"><span class="num" id="axis-a">0</span><span class="axis__hint" id="axis-hint">offset</span><span class="num" id="axis-b">−50</span></span>
+            <span class="axis__pad axis__pad--val">best</span>
+          </div>
+          <p class="empty" id="cores-empty" hidden></p>
+          <ol class="lanes" id="lanes"></ol>
+          <p class="legend" id="lanes-legend"><span><i class="lg lg--fill"></i>proven best</span><span><i class="lg lg--mark"></i>under test</span><span><i class="lg lg--fail"></i>failed</span><span><i class="lg lg--crash"></i>crash</span><span><i class="lg lg--therm"></i>thermal stop</span></p>
+        </article>
+      </section>
+
+      <!-- ============================== Results ============================== -->
+      <section class="view" id="v-results" aria-label="Results">
+        <div class="page page--narrow">
+          <header class="page-header">
+            <div class="page-header__titles">
+              <h2 class="page-title" id="results-title">BIOS entry sheet</h2>
+              <p class="page-subtitle" id="results-sub">Curve Optimizer, per core</p>
+            </div>
+            <div class="page-header__actions">
+              <span class="hint" id="copy-msg" role="status"></span>
+              <button type="button" class="btn" id="copy-results" disabled>Copy as text</button>
+            </div>
+          </header>
+          <div class="notice" id="results-state" data-tone="quiet">
+            <strong class="notice__head" id="results-head"></strong>
+            <p class="notice__text" id="results-why"></p>
+            <div class="actions" id="results-back" hidden><a class="btn btn--sm" href="#/results">Show the current session</a></div>
+          </div>
+          <div class="margin" id="margin-row">
+            <div class="margin__text">
+              <span class="switch__label">Safety margin</span>
+              <span class="switch__desc">Counts taken off each validated offset, toward 0. The daemon’s default is 2.</span>
+            </div>
+            <div class="stepper" role="group" aria-label="Safety margin">
+              <button type="button" class="btn btn--icon" id="margin-dec" aria-label="Smaller margin">−</button>
+              <output class="stepper__val num" id="margin" aria-live="polite">2</output>
+              <button type="button" class="btn btn--icon" id="margin-inc" aria-label="Larger margin">+</button>
+            </div>
+          </div>
+          <div class="sheet-head" id="sheet-head" hidden><span>Core</span><span>BIOS value</span><span></span><span>Proven</span></div>
+          <ol class="sheet-rows" id="results-rows"></ol>
+          <p class="hint" id="results-entered" hidden></p>
+          <details class="raw" id="results-text-box" hidden>
+            <summary>Plain text, as copied</summary>
+            <pre id="results-text"></pre>
+          </details>
+        </div>
+      </section>
+
+      <!-- ============================== Log ============================== -->
+      <section class="view" id="v-log" aria-label="Log">
+        <div class="page">
+          <header class="page-header">
+            <div class="page-header__titles">
+              <h2 class="page-title">Log</h2>
+              <p class="page-subtitle" id="log-sub">What the tuner did and why</p>
+            </div>
+            <div class="segmented" role="radiogroup" aria-label="Log section" id="log-seg">
+              <button type="button" class="segmented__item" role="radio" data-seg="events" aria-checked="true">Events</button>
+              <button type="button" class="segmented__item" role="radio" data-seg="sessions" aria-checked="false">Sessions</button>
+            </div>
+          </header>
+          <div id="log-events">
+            <div class="toolbar">
+              <div class="segmented" role="radiogroup" aria-label="Level" id="log-level">
+                <button type="button" class="segmented__item" role="radio" data-level="info" aria-checked="true">All</button>
+                <button type="button" class="segmented__item" role="radio" data-level="warn" aria-checked="false">Warnings</button>
+                <button type="button" class="segmented__item" role="radio" data-level="error" aria-checked="false">Errors</button>
+              </div>
+              <label class="select-wrap"><span class="sr-only">Core</span>
+                <select class="select" id="log-core"><option value="">Every core</option></select>
+              </label>
+              <button type="button" class="btn btn--sm" id="log-newer" hidden></button>
+            </div>
+            <ol class="log" id="log" aria-label="Events, newest first"></ol>
+            <div class="log-more"><button type="button" class="btn" id="log-older" hidden>Load older events</button></div>
+          </div>
+          <div id="log-sessions" hidden>
+            <div class="toolbar">
+              <label class="select-wrap"><span class="sr-only">Machine</span>
+                <select class="select" id="sess-machine"><option value="this">This machine</option></select>
+              </label>
+            </div>
+            <ul class="sessions" id="sessions"></ul>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================== Settings ============================== -->
+      <section class="view" id="v-settings" aria-label="Settings">
+        <div class="page">
+          <header class="page-header">
+            <div class="page-header__titles">
+              <a class="back" id="set-back" href="#/settings"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 6-6 6 6 6"/></svg>Settings</a>
+              <h2 class="page-title" id="set-title">Settings</h2>
+            </div>
+          </header>
+          <nav class="set-index" id="set-index" aria-label="Settings sections">
+            <a class="set-link" data-sub="devices" href="#/settings/devices"><span class="set-link__text"><span class="set-link__title">Devices</span><span class="set-link__desc" id="idx-devices">Pairing, paired phones and browsers</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
+            <a class="set-link" data-sub="power" href="#/settings/power"><span class="set-link__text"><span class="set-link__title">Session &amp; power</span><span class="set-link__desc">Power off when finished, reboot, power off</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
+            <a class="set-link" data-sub="cooling" href="#/settings/cooling"><span class="set-link__text"><span class="set-link__title">Cooling</span><span class="set-link__desc" id="idx-cooling">Fan and pump headers: names, fixed duty, curves</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
+            <a class="set-link" data-sub="machines" href="#/settings/machines"><span class="set-link__text"><span class="set-link__title">Machines</span><span class="set-link__desc" id="idx-machines">Every PC this stick ran on, with its history</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
+            <a class="set-link" data-sub="config" href="#/settings/config"><span class="set-link__text"><span class="set-link__title">Tuner config</span><span class="set-link__desc">Search, durations, validation; applies to the next session</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
+            <a class="set-link" data-sub="system" href="#/settings/system"><span class="set-link__text"><span class="set-link__title">System</span><span class="set-link__desc" id="idx-system">CPU, BIOS, stress tools, watchdog</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
+          </nav>
+
+          <div class="set-pane" data-pane="devices">
+            <div id="dev-unpaired" hidden>
+              <div class="notice" data-tone="quiet">
+                <strong class="notice__head">This device is read-only</strong>
+                <p class="notice__text">Anyone on the network can watch. Starting, stopping and every other control needs a paired device.</p>
+              </div>
+              <div class="actions"><a class="btn btn--primary" href="#/pair">Pair this device</a></div>
+            </div>
+            <div id="dev-paired" hidden>
+              <article class="card">
+                <header class="card__header">
+                  <h3 class="card__title">Paired devices <span class="num" id="dev-count"></span></h3>
+                  <button type="button" class="btn btn--sm" id="dev-add">Add device</button>
+                </header>
+                <p class="form-msg" id="dev-msg" role="status"></p>
+                <ul class="devices" id="devices"></ul>
+                <p class="card__lede">Two ways to pair another phone or browser: scan the QR code on the tuner’s own screen (the monitor of the PC being tuned always shows the current one, with its 20 characters to type), or press Add device here and let the new device scan this one.</p>
+              </article>
+              <article class="card add" id="add-device" hidden>
+                <header class="card__header">
+                  <h3 class="card__title">Add a device</h3>
+                  <button type="button" class="btn btn--sm btn--ghost" id="add-close">Done</button>
+                </header>
+                <div class="add__body">
+                  <div class="qr" id="add-qr-box"><canvas id="add-qr" role="img" aria-label="QR code with the pairing link"></canvas></div>
+                  <div class="add__text">
+                    <p id="add-how">Scan this with the new phone’s camera, or open this page there and type the code.</p>
+                    <p class="code num" id="add-code" aria-label="Pairing code"></p>
+                    <p class="add__timer"><span class="status" id="add-status"><i class="status__dot"></i><span id="add-status-text"></span></span></p>
+                    <div class="actions">
+                      <button type="button" class="btn btn--sm" id="add-copy">Copy link</button>
+                      <button type="button" class="btn btn--sm" id="add-new">New code</button>
+                    </div>
+                  </div>
+                </div>
+              </article>
+              <article class="card">
+                <div class="rowline">
+                  <div class="switch__text">
+                    <span class="switch__label">Unpair this device</span>
+                    <span class="switch__desc">Removes its key from the tuner and from this browser. To control again, pair with the code on the tuner’s screen.</span>
+                  </div>
+                  <button type="button" class="btn btn--danger" id="dev-unpair" data-hold><span class="hold-fill"></span><span class="btn__label">Hold to unpair</span></button>
+                </div>
+              </article>
+            </div>
+          </div>
+
+          <div class="set-pane" data-pane="power">
+            <article class="card">
+              <header class="card__header"><h3 class="card__title">Session</h3></header>
+              <label class="switch">
+                <span class="switch__text">
+                  <span class="switch__label">Power off when finished</span>
+                  <span class="switch__desc" id="poweroff2-desc">Only a completed session powers the machine off, after a 60 s countdown you can cancel. A paused, quarantined, stopped or failed session keeps it on.</span>
+                </span>
+                <input class="switch__input" type="checkbox" id="poweroff2" disabled>
+                <span class="switch__track"><span class="switch__thumb"></span></span>
+              </label>
+              <p class="why" id="poweroff2-why"></p>
+            </article>
+            <article class="card">
+              <header class="card__header"><h3 class="card__title">Machine</h3></header>
+              <p class="card__lede">A running session is paused first, with the request as its reason, and it stays paused after the next boot: resume it yourself.</p>
+              <div class="rowline">
+                <div class="switch__text">
+                  <span class="switch__label">Reboot</span>
+                  <span class="switch__desc">Restarts the tuner. This page reconnects when it is back.</span>
+                </div>
+                <button type="button" class="btn btn--danger" id="pw-reboot" data-hold data-power="reboot" disabled><span class="hold-fill"></span><span class="btn__label">Hold to reboot</span></button>
+              </div>
+              <div class="rowline">
+                <div class="switch__text">
+                  <span class="switch__label">Power off</span>
+                  <span class="switch__desc">Shuts the machine down. Someone has to press its power button to continue.</span>
+                </div>
+                <button type="button" class="btn btn--danger" id="pw-off" data-hold data-power="poweroff" disabled><span class="hold-fill"></span><span class="btn__label">Hold to power off</span></button>
+              </div>
+              <p class="why" id="power-why"></p>
+            </article>
+          </div>
+
+          <div class="set-pane" data-pane="cooling">
+            <div class="notice" id="fans-access" data-tone="quiet" hidden></div>
+            <div class="notice" id="fans-unavailable" data-tone="quiet" hidden>
+              <strong class="notice__head">Fan control is not available on this board</strong>
+              <p class="notice__text" id="fans-reason"></p>
+            </div>
+            <article class="card" id="fans-card">
+              <header class="card__header">
+                <h3 class="card__title">Fan and pump headers <span class="num" id="fans-count"></span></h3>
+              </header>
+              <p class="card__lede" id="fans-lede">A header left on BIOS is never written. A fixed duty or a curve holds for as long as the tuner runs, session or not; when it stops, the BIOS has the fans back.</p>
+              <p class="why" id="fans-why"></p>
+              <p class="form-msg" id="fans-msg" role="status"></p>
+              <ul class="fanlist" id="fans"></ul>
+            </article>
+          </div>
+
+          <div class="set-pane" data-pane="machines">
+            <p class="card__lede">The stick keeps a profile for every PC it ran on. Sessions, results, tuner config and fan settings belong to one machine and are never carried to another: there they are history.</p>
+            <div class="notice" id="machines-question" data-tone="warn" hidden></div>
+            <p class="form-msg" id="machines-msg" role="status"></p>
+            <ul class="machines" id="machines"></ul>
+          </div>
+
+          <div class="set-pane" data-pane="config">
+            <p class="card__lede">Saved changes apply to the next session; a running session keeps the config it started with.</p>
+            <p class="why" id="config-why"></p>
+            <form id="config-form" novalidate></form>
+            <div class="form-msg" id="config-msg" role="status"></div>
+            <details class="raw" id="config-raw-box">
+              <summary>Every field, as JSON</summary>
+              <textarea id="config-raw" class="input code-area" rows="14" spellcheck="false" autocomplete="off" aria-label="Tuner config as JSON"></textarea>
+              <div class="actions">
+                <button type="button" class="btn btn--sm" id="config-raw-to-form">Load into the form</button>
+                <button type="button" class="btn btn--sm" id="config-save-raw">Save this JSON</button>
+              </div>
+            </details>
+          </div>
+
+          <div class="set-pane" data-pane="system">
+            <article class="card">
+              <header class="card__header"><h3 class="card__title">Machine</h3></header>
+              <dl class="kv" id="system-kv"></dl>
+            </article>
+            <article class="card">
+              <header class="card__header"><h3 class="card__title">Stress tools</h3></header>
+              <ul class="tools" id="system-tools"></ul>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============================== Pairing ============================== -->
+      <section class="view" id="v-pair" aria-label="Pair this device">
+        <div class="pair">
+          <svg class="pair__mark" viewBox="96 96 320 320" aria-hidden="true"><path d="M132 146H380C380 262 132 250 132 366H380"/><circle class="lit" cx="256" cy="256" r="46"/></svg>
+          <h2 class="pair__title" id="pair-title">Pair this device</h2>
+          <div class="notice" id="pair-notice" data-tone="warn" hidden><strong class="notice__head" id="pair-notice-text"></strong></div>
+          <p class="pair__lede" id="pair-lede"></p>
+          <p class="pair__lede" id="pair-standalone" hidden>Opened from the home screen: this app keeps its own pairing, separate from Safari, and a scanned QR code opens in Safari. Type the code here, or use “Add device” on a device that is already paired and type the code it shows.</p>
+          <form class="pair__form" id="pair-form" novalidate>
+            <fieldset class="codegroups" id="pair-code">
+              <legend class="field__label">Pairing code</legend>
+              <div class="codegroups__row">
+                <input class="input codegroups__in num" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="4" aria-label="Characters 1 to 4">
+                <span aria-hidden="true">–</span>
+                <input class="input codegroups__in num" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="4" aria-label="Characters 5 to 8">
+                <span aria-hidden="true">–</span>
+                <input class="input codegroups__in num" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="4" aria-label="Characters 9 to 12">
+                <span aria-hidden="true">–</span>
+                <input class="input codegroups__in num" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="4" aria-label="Characters 13 to 16">
+                <span aria-hidden="true">–</span>
+                <input class="input codegroups__in num" inputmode="text" autocomplete="off" autocapitalize="characters" spellcheck="false" maxlength="4" aria-label="Characters 17 to 20">
+              </div>
+            </fieldset>
+            <label class="field">
+              <span class="field__label">Name of this device</span>
+              <input class="input" id="pair-name" maxlength="40" autocomplete="off" spellcheck="false">
+              <span class="field__hint">Shown in the device list here and on the tuner’s own screen.</span>
+            </label>
+            <p class="form-msg" id="pair-msg" role="alert"></p>
+            <div class="actions">
+              <button type="submit" class="btn btn--primary btn--lg" id="pair-go">Pair</button>
+              <a class="btn btn--ghost btn--lg" href="#/status" id="pair-skip">Not now</a>
+            </div>
+          </form>
+          <p class="pair__foot">Watching needs no pairing. Controls change voltages on your CPU, so the tuner only accepts them from devices that proved they saw its screen. The code never travels over the network.</p>
+        </div>
+      </section>
+    </main>
+
+    <nav class="tabbar" id="tabbar" aria-label="Sections">
+      <span class="tabbar__indicator" aria-hidden="true"></span>
+      <a class="tabbar__tab" data-tab="status" href="#/status">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h4l2.5-7 5 14 2.5-7h4"/></svg><span>Status</span>
+      </a>
+      <a class="tabbar__tab" data-tab="cores" href="#/cores">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 6.5h16M4 12h16M4 17.5h16"/><circle class="dot" cx="14.5" cy="6.5" r="1.9"/><circle class="dot" cx="8" cy="12" r="1.9"/><circle class="dot" cx="17" cy="17.5" r="1.9"/></svg><span>Cores</span>
+      </a>
+      <a class="tabbar__tab" data-tab="results" href="#/results">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7.5A2.5 2.5 0 0 0 5 5.5v13A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V8zM14 3v5h5M9 14.5l2 2 4-4.5"/></svg><span>Results</span>
+      </a>
+      <a class="tabbar__tab" data-tab="log" href="#/log">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/></svg><span>Log</span><i class="tabbar__flag" id="log-flag" hidden></i>
+      </a>
+      <a class="tabbar__tab" data-tab="settings" href="#/settings">
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5h8.5M17.5 7.5H20M4 16.5h2.5M11.5 16.5H20"/><circle cx="15" cy="7.5" r="2.5"/><circle cx="9" cy="16.5" r="2.5"/></svg><span>Settings</span>
+      </a>
+    </nav>
+  </div>
+</div>
+
+<!-- Core detail: bottom sheet on phones, side panel on desktop -->
+<div class="scrim" id="scrim" hidden></div>
+<aside class="sheet" id="core-sheet" role="dialog" aria-labelledby="cs-title" hidden>
+  <span class="sheet__grip" aria-hidden="true"></span>
+  <header class="sheet__head">
+    <div>
+      <h2 class="sheet__title" id="cs-title">Core</h2>
+      <span class="status" id="cs-phase"><i class="status__dot"></i><span id="cs-phase-text"></span></span>
     </div>
-  </form>
-</dialog>
+    <a class="btn btn--ghost btn--icon" id="cs-close" href="#/cores" aria-label="Close core details"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></a>
+  </header>
+  <div class="sheet__body">
+    <div class="stats stats--3">
+      <div class="stat"><span class="stat__label">Proven best</span><span class="stat__num num" id="cs-best">—</span><span class="stat__sub" id="cs-best-sub"></span></div>
+      <div class="stat"><span class="stat__label" id="cs-cur-label">Applied now</span><span class="stat__num num" id="cs-cur">—</span><span class="stat__sub" id="cs-cur-sub"></span></div>
+      <div class="stat"><span class="stat__label">Baseline</span><span class="stat__num num" id="cs-base">—</span><span class="stat__sub">stock</span></div>
+    </div>
+    <div class="bigtrack" id="cs-track" role="slider" tabindex="0" aria-label="Offset to retest from">
+      <div class="track track--big" id="cs-track-inner"></div>
+      <div class="bigtrack__scale num" id="cs-scale" aria-hidden="true"></div>
+    </div>
+    <div class="rowline">
+      <div class="switch__text">
+        <span class="switch__label">Retest from <span class="num pick" id="cs-from">—</span></span>
+        <span class="switch__desc">Tap the track or use the steppers. The search for this core starts again there; its proven best is cleared.</span>
+      </div>
+      <div class="rowline__ctl">
+        <div class="stepper" role="group" aria-label="Offset to retest from">
+          <button type="button" class="btn btn--icon" id="cs-from-dec" aria-label="Towards the baseline">−</button>
+          <button type="button" class="btn btn--icon" id="cs-from-inc" aria-label="Away from the baseline">+</button>
+        </div>
+        <button type="button" class="btn btn--danger" id="cs-retest" data-hold disabled><span class="hold-fill"></span><span class="btn__label">Hold to retest</span></button>
+      </div>
+    </div>
+    <div class="rowline">
+      <div class="switch__text">
+        <span class="switch__label" id="cs-excl-label">Exclude this core</span>
+        <span class="switch__desc" id="cs-excl-desc">It goes back to its baseline and leaves the session. All-core stages still stress it, at the baseline.</span>
+      </div>
+      <div class="rowline__ctl">
+        <button type="button" class="btn btn--danger" id="cs-exclude" data-hold disabled><span class="hold-fill"></span><span class="btn__label">Hold to exclude</span></button>
+        <button type="button" class="btn" id="cs-include" hidden>Include again</button>
+      </div>
+    </div>
+    <p class="why" id="cs-why"></p>
+    <dl class="kv kv--tiles" id="cs-meta"></dl>
+    <h3 class="card__title sheet__h">Offset history <span class="num" id="cs-hist-count"></span></h3>
+    <ol class="hist" id="cs-hist"></ol>
+  </div>
+</aside>
+
+<div class="toasts" id="toasts" role="status" aria-live="polite"></div>
+<div class="sr-only" id="announce" aria-live="polite"></div>
+<noscript><p class="noscript">zencurve’s interface needs JavaScript.</p></noscript>
 </body>
 </html>

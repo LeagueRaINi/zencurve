@@ -1,0 +1,22 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>zencurve mock: the tuner's own screen</title>
+<link rel="stylesheet" href="/dev/tty.css">
+<script type="module" src="/dev/tty.js"></script>
+</head>
+<body>
+<p class="note">Dev mock only. This stands in for the monitor of the PC being tuned (tty1): it shows the console pairing code the way the real machine does. Scan the QR with a phone on this network, or open the link, to try the pairing flow. The code is replaced when it is used and every 5 minutes.</p>
+<main class="tty">
+  <pre class="head">zencurve          mock
+Pair a phone or browser: scan, or open the address and type the code.</pre>
+  <canvas id="qr" role="img" aria-label="QR code of the pairing link"></canvas>
+  <pre class="code" id="code">…</pre>
+  <pre class="url" id="url"></pre>
+  <pre class="foot" id="foot"></pre>
+</main>
+<p class="note"><a href="/">Open the UI</a> · <a id="link" href="/">Open the pairing link in this browser</a></p>
+</body>
+</html>

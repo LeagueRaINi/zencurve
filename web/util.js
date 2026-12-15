@@ -1,5 +1,6 @@
-// Small helpers shared by the dashboard modules. Every reader tolerates null and
-// unexpected types: the UI must never throw on what the daemon sends.
+// Small helpers shared by the UI modules. Every reader tolerates null and unexpected
+// types: the UI must never throw on what the daemon sends. Daemon strings only ever reach
+// the page through textContent (h() children, setText) or element properties.
 
 export const isObj = (v) => v !== null && typeof v === 'object' && !Array.isArray(v);
 export const obj = (v) => (isObj(v) ? v : {});
@@ -13,8 +14,10 @@ export function str(v) {
   }
   return String(v);
 }
+export const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
 export const $ = (sel, root = document) => root.querySelector(sel);
+export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
 /** h('button', { class: 'btn', onclick: fn, 'aria-label': 'x' }, 'text', child) */
 export function h(tag, props, ...kids) {
@@ -45,6 +48,10 @@ export function setAttr(el, name, value) {
   if (el.getAttribute(name) !== v) el.setAttribute(name, v);
 }
 
+export function setClass(el, name) {
+  if (el && el.className !== name) el.className = name;
+}
+
 export function show(el, visible) {
   if (el && el.hidden === !!visible) el.hidden = !visible;
 }
@@ -61,13 +68,24 @@ export const store = {
   },
 };
 
+export const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+/** Restarts a one-shot CSS animation class on an element. */
+export function flash(el, name) {
+  if (!el || reducedMotion()) return;
+  el.classList.remove(name);
+  void el.offsetWidth;
+  el.classList.add(name);
+  el.addEventListener('animationend', () => el.classList.remove(name), { once: true });
+}
+
 // ------------------------------------------------------------------ formatting
 
-/** Curve Optimizer offset: -39, 0, +5. */
+/** Curve Optimizer offset with a real minus sign: −39, 0, +5. */
 export function fmtOff(v) {
   const n = num(v);
   if (n == null) return '—';
-  return n > 0 ? `+${n}` : String(n);
+  return n > 0 ? `+${n}` : n < 0 ? `−${-n}` : '0';
 }
 
 export function fmtNum(v, digits = 0, unit = '') {
@@ -102,17 +120,31 @@ function validDate(ms) {
   return Number.isNaN(d.getTime()) ? null : d;
 }
 
+const two = (n) => String(n).padStart(2, '0');
+
+/** 24 h wall clock, with the date when it is not today. */
 export function fmtTime(ms) {
   const d = validDate(ms);
   if (!d) return '—';
-  const sameDay = d.toDateString() === new Date().toDateString();
-  const time = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' });
-  return sameDay ? time : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
+  const time = `${two(d.getHours())}:${two(d.getMinutes())}:${two(d.getSeconds())}`;
+  return d.toDateString() === new Date().toDateString() ? time : `${d.toLocaleDateString([], { month: 'short', day: 'numeric' })} ${time}`;
 }
 
 export function fmtDateTime(ms) {
   const d = validDate(ms);
-  return d ? d.toLocaleString([], { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }) : '—';
+  return d ? `${d.toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' })} ${two(d.getHours())}:${two(d.getMinutes())}` : '—';
+}
+
+/** "just now", "42 s ago", "5 min ago", "3 h ago", "2 d ago" relative to `now`. */
+export function fmtAgo(ms, now) {
+  const n = num(ms);
+  if (n == null) return 'never';
+  const s = Math.max(0, (now - n) / 1000);
+  if (s < 10) return 'just now';
+  if (s < 90) return `${Math.round(s)} s ago`;
+  if (s < 5400) return `${Math.round(s / 60)} min ago`;
+  if (s < 129600) return `${Math.round(s / 3600)} h ago`;
+  return `${Math.round(s / 86400)} d ago`;
 }
 
 /** [0,1,2,3,5,7] -> "0–3, 5, 7" */
@@ -128,55 +160,80 @@ export function coreRanges(list) {
   return out.join(', ');
 }
 
-// ------------------------------------------------------------------ sparklines
-
-const GAP_MS = 8000; // a hole in the samples longer than this breaks the line
-
-/**
- * SVG path for points [[at, value|null], ...] on a 100 x 24 viewBox spanning [t0, t1].
- * `minSpan` keeps sensor noise from looking like a cliff.
- */
-export function sparkPath(points, t0, t1, minSpan) {
-  let lo = Infinity, hi = -Infinity;
-  for (const [, v] of points) {
-    if (v == null) continue;
-    if (v < lo) lo = v;
-    if (v > hi) hi = v;
-  }
-  if (lo === Infinity) return { d: '', lo: null, hi: null };
-  const dataLo = lo, dataHi = hi;
-  if (hi - lo < minSpan) {
-    const mid = lo / 2 + hi / 2; // no overflow near Number.MAX_VALUE
-    lo = mid - minSpan / 2;
-    hi = mid + minSpan / 2;
-  }
-  const span = Math.max(1, t1 - t0), range = hi - lo || 1;
-  let d = '', prev = null;
-  for (const [at, v] of points) {
-    const y = 22.5 - ((v - lo) / range) * 21;
-    if (v == null || at < t0 || !Number.isFinite(y)) { prev = null; continue; }
-    const x = (((at - t0) / span) * 100).toFixed(2);
-    d += `${prev == null || at - prev > GAP_MS ? 'M' : 'L'}${x} ${y.toFixed(2)}`;
-    prev = at;
-  }
-  return { d, lo: dataLo, hi: dataHi };
-}
-
 // ------------------------------------------------------------------ clipboard
 
-/** Clipboard API needs a secure context; a LAN http:// page usually is not one. */
-export async function copyText(text) {
-  try {
-    if (navigator.clipboard && window.isSecureContext) {
-      await navigator.clipboard.writeText(text);
-      return true;
-    }
-  } catch { /* fall through to the legacy path */ }
-  const ta = h('textarea', { value: text, readOnly: true, class: 'offscreen', 'aria-hidden': 'true' });
+/**
+ * navigator.clipboard needs a secure context, which a LAN http:// page is not: copy goes
+ * through a selected off-screen textarea and execCommand('copy').
+ */
+export function copyText(text) {
+  const ta = h('textarea', { value: text, readOnly: true, className: 'offscreen' });
+  ta.setAttribute('aria-hidden', 'true');
   document.body.append(ta);
   ta.select();
+  ta.setSelectionRange(0, text.length);
   let ok = false;
   try { ok = document.execCommand('copy'); } catch { ok = false; }
   ta.remove();
   return ok;
+}
+
+// ------------------------------------------------------------------ press and hold
+
+const HOLD_MS = 900;
+
+/**
+ * Press-and-hold for destructive or disruptive actions: a [data-hold] element fires a
+ * bubbling `hold` event after it was held for HOLD_MS with the pointer, Enter or Space.
+ * Releasing early cancels. The fill is CSS (.holding); nothing here confirms by dialog.
+ */
+export function initHold() {
+  let cur = null;
+  const cancel = () => {
+    if (!cur) return;
+    clearTimeout(cur.timer);
+    cur.el.classList.remove('holding');
+    cur.el.classList.add('nudge'); // released early: the label reminds to hold
+    const el = cur.el;
+    setTimeout(() => el.classList.remove('nudge'), 1200);
+    cur = null;
+  };
+  const start = (el) => {
+    if (cur || el.disabled) return;
+    el.classList.remove('nudge');
+    el.classList.add('holding');
+    cur = {
+      el,
+      timer: setTimeout(() => {
+        cur = null;
+        el.classList.remove('holding');
+        el.classList.add('held');
+        setTimeout(() => el.classList.remove('held'), 500);
+        el.dispatchEvent(new CustomEvent('hold', { bubbles: true }));
+      }, HOLD_MS),
+    };
+  };
+  const target = (e) => (e.target instanceof Element ? e.target.closest('[data-hold]') : null);
+  document.addEventListener('pointerdown', (e) => {
+    const el = target(e);
+    if (el && e.button === 0) start(el);
+  });
+  for (const ev of ['pointerup', 'pointercancel']) document.addEventListener(ev, cancel);
+  document.addEventListener('pointermove', (e) => {
+    if (!cur) return;
+    const r = cur.el.getBoundingClientRect();
+    if (e.clientX < r.left - 12 || e.clientX > r.right + 12 || e.clientY < r.top - 12 || e.clientY > r.bottom + 12) cancel();
+  });
+  document.addEventListener('keydown', (e) => {
+    const el = target(e);
+    if (!el || (e.key !== 'Enter' && e.key !== ' ')) return;
+    e.preventDefault(); // no synthetic click
+    if (!e.repeat) start(el);
+  });
+  document.addEventListener('keyup', (e) => {
+    if (cur && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); cancel(); }
+  });
+  document.addEventListener('focusout', (e) => { if (cur && e.target === cur.el) cancel(); });
+  document.addEventListener('contextmenu', (e) => { if (target(e)) e.preventDefault(); }); // long press on touch
+  window.addEventListener('blur', cancel);
 }
