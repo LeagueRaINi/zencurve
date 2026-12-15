@@ -506,6 +506,12 @@ class Sim:
         self.epoch, self.mono0 = secrets.token_hex(4), time.monotonic() - 86400.0
         self.streams, self.max_streams = 0, 32
         self.net_down = False  # no default route yet: the tool fetcher waits
+        # `ui_build`: an id of every served file's path and bytes (web/ without web/dev/), as the daemon computes it
+        # for its embedded copy. Here the files are read from disk, so POST /dev/ui-build stands in for a new image.
+        digest = hashlib.sha256()
+        for f in sorted(p for p in WEB.rglob("*") if p.is_file() and "dev" not in p.relative_to(WEB).parts and "__pycache__" not in p.parts):
+            digest.update(f.relative_to(WEB).as_posix().encode() + b"\0" + f.read_bytes())
+        self.ui_build = digest.hexdigest()[:16]
         self.stock_checks = {}  # machine id -> {passed_at, bench}: the stock check that passed there
         self.diag_running, self.diag_next = False, None  # GET /api/diagnostics; POST /dev/diag?next=500|503
         self.fans = Fans(self, a)
@@ -558,6 +564,8 @@ class Sim:
         good = good and hmac.compare_digest(mac(secret, f"zc-pair-v1\n{pid}\n{nonce}\n{name}").hex(), sent)
         if not good:  # no attempt limit: the same answer for an unknown, used or expired code and a wrong mac
             raise ApiError(403, "pairing code not valid", {"code": "bad_pairing"})
+        for did in [d["id"] for d in self.devices.values() if time.time() - d["used"] > KEY_IDLE_DAYS * 86400]:
+            del self.devices[did]  # docs/api.md: the limit counts after expired keys were removed
         if len(self.devices) >= MAX_DEVICES:
             raise ApiError(409, f"{MAX_DEVICES} devices are paired already; revoke one first", {"code": "device_limit"})
         del self.codes[pid]
@@ -813,6 +821,7 @@ class Sim:
             sup = {"present": False, "armed": True, "lost": True, "last": None}
         return {
             "at": now_ms(),
+            **({"ui_build": self.ui_build} if self.ui_build else {}),  # ?clear=1: a daemon from before the field
             "clock": self.clock(),
             "daemon": {"state": st, "reason": reason, "since_at": self.since_at, "version": "0.1.0", "simulate": self.a.simulate_flag},
             "session": None if not s else {"id": s["id"], "created_at": s["created_at"], "status": s["status"],
@@ -2060,6 +2069,10 @@ class Handler(BaseHTTPRequestHandler):
                             x["_blind"] = time.time() - 10
             SIM.bump()
             return SIM.fans.body()
+        if path == "/dev/ui-build" and method == "POST":  # the stick got a new image: another `ui_build` (?set=<16 hex>, else a random one)
+            SIM.ui_build = None if q.get("clear") else q.get("set", [secrets.token_hex(8)])[0]
+            SIM.bump()
+            return {"ui_build": SIM.ui_build}
         if path == "/dev/diag" and method == "POST":  # ?next=500|503: what the next GET /api/diagnostics answers
             SIM.diag_next = q.get("next", [None])[0]
             return {"next": SIM.diag_next}

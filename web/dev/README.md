@@ -173,6 +173,7 @@ Mock only, unsigned. All answer JSON.
 | `POST /dev/fan?blind=<sensor ids>` | Those sensors cannot be read (a curve on only them goes to failsafe after 10 s; `&now=1` at the next tick); `blind=` clears |
 | `POST /dev/fan?id=<header>&reject=curve.points.1,curve.sources.0` | The next PUT of that header is refused with errors at those fields (the UI cannot send an invalid curve itself: this shows where a refusal lands) |
 | `POST /dev/fan?id=<header>&fallback=1` | The header carries a `reason` while it stays controllable (its BIOS mode was lost, it runs at full speed when not driven); `fallback=0` clears |
+| `POST /dev/ui-build` | The status reports another `ui_build`, as after a new image (`?set=<16 hex>` for a given one; `?clear=1` leaves the field out, as a daemon from before it): an open page reloads itself, or shows "zencurve was updated. Reload" while a sheet or an input is in the way |
 | `POST /dev/diag?next=503` | The next `GET /api/diagnostics` answers 503 (a run in progress); `next=500`: it did not finish in time |
 | `POST /dev/streams?max=N` | At most N event streams; more get 503 with `Retry-After: 5` |
 

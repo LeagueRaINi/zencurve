@@ -170,6 +170,7 @@ fine) and loads nothing from other origins.
 ```json
 {
   "at": 1765750142500,
+  "ui_build": "8c1f02d97a4be635",
   "daemon": {
     "state": "running",
     "reason": null,
@@ -248,6 +249,8 @@ fine) and loads nothing from other origins.
 - `at`: server time when this status was built. Clients count `wait.until_at` and test
   progress against it, not against their own clock (phone clocks drift; SSE carries no
   `Date` header).
+- `ui_build`: 16 hex digits naming the web UI this daemon serves (every served file's
+  path and bytes); the UI reloads itself when this differs from the value it saw at load.
 - `daemon.state`: `starting` | `fetching_tools` | `idle` (no session) | `running` (a test
   runs) | `waiting` (cooldown, see `wait`) | `paused` | `quarantined` | `complete` |
   `error` (cannot operate; `reason` says why, e.g. unsupported CPU, Secure Boot on).

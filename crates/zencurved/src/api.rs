@@ -167,6 +167,8 @@ impl From<&CoreStatus> for CoreJson {
 pub struct StatusJson {
     /// Server time: clients count `until_at` and test progress against it.
     pub at: UnixMillis,
+    /// Which web UI this daemon serves: a page that was loaded from another one reloads.
+    pub ui_build: &'static str,
     pub daemon: DaemonJson,
     pub session: Option<SessionJson>,
     pub test: Option<TestJson>,
@@ -301,6 +303,7 @@ pub fn status(shared: &Shared) -> StatusJson {
         .unwrap_or_default();
     StatusJson {
         at: now,
+        ui_build: crate::http::assets::UI_BUILD,
         daemon: DaemonJson {
             state,
             reason,

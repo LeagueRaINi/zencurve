@@ -295,6 +295,17 @@ body[data-view='pair'] .tabbar__indicator, body[data-view='pair'] .nav__indicato
   border-bottom: 1px solid var(--line);
 }
 .stale .ico { color: var(--danger); width: 18px; height: 18px; }
+/* The tuner serves a newer page than the one that is open: one line, one button. */
+.update {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s-12);
+  padding: var(--s-4) calc(var(--s-16) + var(--safe-r)) var(--s-4) calc(var(--s-16) + var(--safe-l));
+  background: var(--accent-soft);
+  border-bottom: 1px solid var(--line);
+}
 
 /* ───────────────────────── Panels, notices, disclosures ───────────────────────── */
 .card { display: flex; flex-direction: column; gap: var(--s-12); min-width: 0; padding: var(--s-20) var(--s-16); border-bottom: 1px solid var(--line); }
@@ -990,6 +1001,8 @@ body:not([data-sub='']) .back { display: inline-flex; }
 .pair__title { font-size: var(--t-display); letter-spacing: -0.02em; }
 .pair__lede { color: var(--text-2); }
 .pair__form { display: flex; flex-direction: column; gap: var(--s-16); }
+.pair__scan { display: flex; flex-direction: column; gap: var(--s-8); }
+.pair__scan .btn { gap: var(--s-8); }
 .pair__foot { color: var(--text-3); font-size: var(--t-small); padding-top: var(--s-16); border-top: 1px solid var(--line-faint); }
 .codegroups { border: 0; padding: 0; min-width: 0; display: flex; flex-direction: column; gap: var(--s-8); }
 .codegroups__row { display: grid; grid-template-columns: 1fr auto 1fr auto 1fr auto 1fr auto 1fr; gap: var(--s-4); align-items: center; color: var(--text-3); }
@@ -1037,7 +1050,9 @@ body[data-stale='true'] .track__pulse { display: none !important; }
   .conn { padding-left: 0; border-left: 0; }
   body[data-conn='live'] .conn { display: none; }
   body:not([data-conn='live']) .conn #conn-text { display: inline; }
-  .top-state { max-width: 62vw; overflow: hidden; }
+  /* Long states are cut at 62 % of the width; the padding is the room the dot's pulse ring
+     needs inside that clip (the ring grows to 2.6 times the dot: 7.4 px beyond its edge). */
+  .top-state { max-width: 62vw; overflow: hidden; padding-left: var(--s-8); }
   .cores { border-bottom: 0; padding-bottom: var(--s-32); }
   .tele { border-bottom: 0; padding-bottom: var(--s-32); }
   .page-header--stack { flex-direction: column; align-items: flex-start; } /* the switch keeps its place whatever the subtitle's length */
@@ -1046,6 +1061,9 @@ body[data-stale='true'] .track__pulse { display: none !important; }
   .notice__row { flex-direction: column; align-items: flex-start; }
   .notice__row > div:first-child { flex: none; }
   .notice__ctl { align-self: stretch; justify-content: space-between; }
+  /* a notice whose one control is its close button keeps it beside the text, top right */
+  .notice__row--close { flex-direction: row; }
+  .notice__row--close > div:first-child { flex: 1 1 0; }
   .hist li { grid-template-columns: 64px 40px minmax(0, 1fr); }
   .hist .what { grid-column: 1 / -1; }
   .sess__body { padding-left: 0; }

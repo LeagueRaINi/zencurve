@@ -30,7 +30,7 @@ use crate::api;
 use crate::auth::{self, PairRequest, Signed};
 use crate::shared::{Activity, ApiError, BY, Owner, OwnerMsg, PowerAction, Shared, lock};
 
-mod assets {
+pub(crate) mod assets {
     include!(concat!(env!("OUT_DIR"), "/web_assets.rs"));
 }
 

@@ -13,6 +13,7 @@ export const S = {
   conn: 'connecting',
   system: null,
   cfg: null, // GET /api/config: { config, defaults }
+  homeScreenHint: false, // just paired in Safari on an iPhone: the home-screen app will ask again
   samples: [], // telemetry history for the scope
   hist: null, // { sid, byCore: Map(core -> [{ off, v }]) } from the session's tests
   results: null,

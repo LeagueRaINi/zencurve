@@ -261,7 +261,46 @@ function setConn(mode) {
 
 // ------------------------------------------------------------------ status intake
 
+// ---- a newer page on the tuner. A home-screen app on iOS is resumed from memory and never
+// loads again by itself, so after the stick got a new image it would show the old UI for
+// good. The tuner names the UI it serves in every status (`ui_build`); when that is no
+// longer the one this page was loaded with, the page loads again.
+let uiBuild = '', uiNewer = '';
+
+/** Something of the owner's is open that a reload would take away: then a banner asks instead. */
+function reloadWouldDisturb() {
+  const a = document.activeElement;
+  return S.core != null // the core sheet
+    || !!(a && a.matches?.('input:not([type="checkbox"]), textarea, select')) // typing
+    || !$('#add-device').hidden // a pairing code on screen
+    || !$('#diag-text').hidden // a diagnostics report
+    || !!$('#config-dirty')?.textContent // unsaved tuner config
+    || !!$('.holding'); // a hold in progress
+}
+
+function reloadApp() {
+  location.reload();
+}
+
+/** Reloads for the newer UI if nothing is in the way; otherwise the banner stays until it can or is tapped. */
+function checkUpdate() {
+  if (!uiNewer) return;
+  if (!reloadWouldDisturb()) return reloadApp();
+  show($('#update'), true);
+}
+
+function watchUiBuild(s) {
+  const build = str(s.ui_build);
+  if (!build) return; // a tuner that does not say: nothing to compare
+  if (!uiBuild) uiBuild = build; // the first status after this page loaded
+  else if (build !== uiBuild && build !== uiNewer) {
+    uiNewer = build;
+    checkUpdate();
+  }
+}
+
 function onStatus(s) {
+  watchUiBuild(s);
   const prev = S.status;
   S.status = s;
   S.statusPerf = performance.now();
@@ -651,6 +690,10 @@ function renderNotices() {
   } else if (!isPaired()) {
     items.push({ tone: 'quiet', fold: true, head: 'Read-only: this device is not paired', text: 'It can watch. Every control needs a paired device.', link: ['#/pair', 'Pair this device'] });
   }
+  if (S.homeScreenHint && isPaired()) {
+    items.push({ tone: 'quiet', head: 'Adding this to your home screen?', text: 'The installed app pairs separately: scan the code again from inside it.',
+      close: () => { S.homeScreenHint = false; renderNotices(); } });
+  }
   items.push(...fanAlerts()); // a stopped pump is the reason the session paused; a blind curve runs at 100 % (I8)
   if (streamBusy && !S.stale) {
     items.push({ tone: 'quiet', fold: true, head: 'Live stream busy', text: `The tuner already serves its maximum of live viewers. This page fetches the status every ${POLL_BUSY_MS / 1000} s instead and keeps retrying the stream.` });
@@ -695,7 +738,7 @@ function renderNotices() {
       return h('details', { class: 'notice notice--fold disc', 'data-tone': n.tone },
         h('summary', {}, h('strong', { class: 'notice__head' }, n.head), link, close), h('p', { class: 'notice__text' }, n.text));
     }
-    return h('div', { class: 'notice', 'data-tone': n.tone }, h('div', { class: 'notice__row' },
+    return h('div', { class: 'notice', 'data-tone': n.tone }, h('div', { class: `notice__row${close && !link ? ' notice__row--close' : ''}` },
       h('div', {}, h('strong', { class: 'notice__head' }, n.head), h('p', { class: 'notice__text' }, n.text)),
       link && close ? h('div', { class: 'notice__ctl' }, link, close) : link || close));
   }));
@@ -1109,13 +1152,14 @@ function renderDevice() {
   probe.remove();
   const page = document.body.getBoundingClientRect();
   const rows = [
+    ['Interface', uiBuild ? `build ${uiBuild}${uiNewer ? `; the tuner now serves ${uiNewer}` : ''}` : ''],
     ['Opened as', installed ? `App on the home screen${mode ? ` (${mode})` : ''}` : 'Browser tab'],
     ['Page', `${Math.round(page.width)} × ${Math.round(page.height)}`],
     ['Window', `${window.innerWidth} × ${window.innerHeight}`],
     ['Screen', `${screen.width} × ${screen.height}`],
     ['Safe areas', inset.some(Boolean) ? `top ${inset[0]}, bottom ${inset[2]}${inset[1] || inset[3] ? `, left ${inset[3]}, right ${inset[1]}` : ''}` : 'none'],
   ];
-  $('#device-kv').replaceChildren(...rows.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
+  $('#device-kv').replaceChildren(...rows.filter(([, v]) => v).flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
 }
 
 async function loadSystem() {
@@ -1508,6 +1552,7 @@ function route() {
     if (restartedAt) { restartedAt = 0; renderNotices(); } // the Log is where that notice points
   }
   if (view === 'status' || view === 'cores') { scopeKick(); renderRecent(); }
+  checkUpdate(); // a sheet or panel that closed may have been all that held a reload back
 }
 
 // ------------------------------------------------------------------ clock
@@ -1561,6 +1606,8 @@ function init() {
   showMargin();
   $('#margin-dec').addEventListener('click', () => setMargin(R.margin - 1));
   $('#margin-inc').addEventListener('click', () => setMargin(R.margin + 1));
+  $('#update-reload').addEventListener('click', reloadApp);
+  $('#reload-app').addEventListener('click', reloadApp);
   $('#stock-forget').addEventListener('hold', forgetStockCheck); // a hold: an accidental tap would cost the next start its 20 minutes
   initDiagnostics();
   window.addEventListener('resize', () => { if (S.view === 'settings' && S.sub === 'system') renderDevice(); });
@@ -1632,7 +1679,9 @@ function init() {
   setInterval(tick, 1000);
   setInterval(loadSystem, 5 * 60 * 1000);
   document.addEventListener('visibilitychange', () => { // back from the lock screen: reconnect at once
-    if (!document.hidden && !stream && !streamBusy) { streamRetryAt = 0; poll(); }
+    if (document.hidden) return;
+    if (!stream && !streamBusy) { streamRetryAt = 0; poll(); }
+    else refreshStatus(); // a resumed app asks at once, also for a newer UI (`ui_build`)
   });
 }
 

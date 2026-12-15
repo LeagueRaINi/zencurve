@@ -401,6 +401,7 @@ mod tests {
             .collect();
         let s = StatusJson {
             at: UnixMillis(0),
+            ui_build: "",
             daemon: DaemonJson {
                 state: "paused",
                 reason: Some(long.into()),

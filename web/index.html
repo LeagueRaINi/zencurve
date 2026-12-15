@@ -62,6 +62,10 @@
       <a class="status top-state" id="top-state" href="#/status"><i class="status__dot"></i><span id="top-state-text">Connecting</span><span class="num" id="top-state-time"></span></a>
       <span class="status conn" id="conn" data-tone="wait"><i class="status__dot"></i><span id="conn-text">Connecting</span></span>
     </header>
+    <div class="update" id="update" role="status" hidden>
+      <span>zencurve was updated.</span>
+      <button type="button" class="btn btn--sm" id="update-reload">Reload</button>
+    </div>
     <div class="stale" id="stale" role="status" hidden>
       <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 12h5l1.5-3 2 6 1.5-3h8"/><path d="M4 4l16 16"/></svg>
       <span id="stale-text"></span>
@@ -451,6 +455,13 @@
             <article class="card">
               <header class="card__header"><h3 class="card__title">This device</h3></header>
               <dl class="kv" id="device-kv"></dl>
+              <div class="rowline">
+                <div class="switch__text">
+                  <span class="switch__label">Reload app</span>
+                  <span class="switch__desc" id="reload-desc">Loads this page again from the tuner. It reloads by itself when the tuner serves a newer one; this is for when it did not.</span>
+                </div>
+                <button type="button" class="btn" id="reload-app">Reload</button>
+              </div>
             </article>
           </div>
         </div>
@@ -464,8 +475,14 @@
           <div class="notice" id="pair-notice" data-tone="warn" hidden><strong class="notice__head" id="pair-notice-text"></strong></div>
           <p class="pair__lede" id="pair-lede"></p>
           <p class="pair__lede" id="pair-storage" hidden>This browser does not let the page store anything (a private window, or site data is blocked), so a pairing made here lasts only until this page is closed or reloaded.</p>
-          <p class="pair__lede" id="pair-standalone" hidden>Opened from the home screen: this app keeps its own pairing, separate from Safari, and a scanned QR code opens in Safari. Type the code here, or use “Add device” on a device that is already paired and type the code it shows.</p>
+          <p class="pair__lede" id="pair-standalone" hidden>Opened from the home screen: this app keeps its own pairing, separate from Safari, and the phone’s own camera opens a QR code in Safari, not here. So scan the code from here with the button below, or type it.</p>
           <form class="pair__form" id="pair-form" novalidate>
+            <div class="pair__scan">
+              <button type="button" class="btn btn--lg" id="pair-scan"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 8V6a2 2 0 0 1 2-2h2M16 4h2a2 2 0 0 1 2 2v2M20 16v2a2 2 0 0 1-2 2h-2M8 20H6a2 2 0 0 1-2-2v-2M8 8h3v3H8zM13 13h3v3h-3zM13 8h3M8 13v3h2"/></svg><span>Scan QR code</span></button>
+              <input class="offscreen" type="file" accept="image/*" capture="environment" id="pair-scan-file" tabindex="-1" aria-hidden="true">
+              <p class="form-msg" id="pair-scan-msg" role="alert"></p>
+              <span class="field__hint">Takes one photo of the code on the tuner’s screen and reads it on this device. Or type the code:</span>
+            </div>
             <fieldset class="codegroups" id="pair-code">
               <legend class="field__label">Pairing code</legend>
               <div class="codegroups__row">

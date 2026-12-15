@@ -72,6 +72,17 @@ check('randomCode: 20 characters of the alphabet', String(fresh.length === 20 &&
 check('normalizeCode rejects 0, 1, 8, 9, short and the old 16-character length',
   String([normalizeCode('K7QF-2M5X-PD4T-HW3A-Z6B0'), normalizeCode('K7QF-2M5X-PD4T'), normalizeCode('K7QF-2M5X-PD4T-HW3A'), normalizeCode('')]), ',,,');
 
+// ---- what a scanned QR code may say (web/scan.js): the console's link, or the bare code
+{
+  const { codeFromText } = await import('../scan.js');
+  const C = 'K7QF2M5XPD4THW3AZ6BC';
+  check('scan: the console link, with a port, the bare code with dashes and in lower case',
+    [codeFromText(`http://192.168.1.50/#pair=${C}`), codeFromText(`http://192.168.1.50:8473/#pair=${C}`), codeFromText('K7QF-2M5X-PD4T-HW3A-Z6BC'), codeFromText(' k7qf2m5xpd4thw3az6bc\n')].join(' '),
+    [C, C, C, C].join(' '));
+  check('scan: another link, a code that is too short and an empty link give nothing',
+    [codeFromText('https://example.com/'), codeFromText('http://192.168.1.50/#pair=K7QF2M5X'), codeFromText('http://192.168.1.50/#pair='), codeFromText('')].join('|'), '|||');
+}
+
 // ---- the client rules of web/auth.js against scripted answers.
 // Retry: one request may meet stale_counter and stale_time, in either order; each gets one
 // retry on that request and never a second. Answers are not authenticated: none deletes the

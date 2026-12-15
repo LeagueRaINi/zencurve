@@ -6,6 +6,7 @@ import { S, serverNow, command, toast, failText } from './state.js';
 import { pair, signed, device, isPaired, isRefused, canStore, forget, suggestName, cleanName, setLocalName } from './auth.js';
 import { normalizeCode, formatCode, randomCode, wrapCode, pairingId, CODE_ALPHABET, CODE_LENGTH } from './crypto.js';
 import { drawQr } from './qr.js';
+import { scanPhoto } from './scan.js';
 
 // ------------------------------------------------------------------ pairing view
 
@@ -72,6 +73,45 @@ export function renderPairView() {
   setText($('#pair-skip'), dev ? 'Cancel' : 'Not now');
 }
 
+/** "Scan QR code": one photo from the camera (or a picture file), read here; a code that is found pairs at once. */
+async function scanPicked(input) {
+  const file = input.files?.[0];
+  input.value = ''; // the same photo can be picked again
+  if (!file || pairBusy) return;
+  const scan = $('#pair-scan');
+  // its own line, under the button that was pressed: the form's message is further down
+  const say = (tone, text) => { const el = $('#pair-scan-msg'); el.dataset.tone = tone; setText(el, text); };
+  scan.disabled = true;
+  sayPair('', '');
+  say('', 'Reading the photo…');
+  try {
+    const { code, other } = await scanPhoto(file);
+    if (!code) {
+      say('bad', other
+        ? 'The QR code in the photo is not a pairing code of the tuner. Scan the one on the tuner’s own screen.'
+        : 'No pairing code found in the photo. Hold the phone so the code fills most of the picture.');
+      return;
+    }
+    fillCode(code);
+    if (!$('#pair-name').value.trim()) { // pairing needs a name: the code waits in the form for it
+      say('', 'Code read. Give this device a name and press Pair.');
+      $('#pair-name').focus();
+      return;
+    }
+    say('', 'Code read.');
+    await submitPair({ preventDefault() {} }); // as the Pair button
+    say('', '');
+  } catch (e) {
+    say('bad', `The photo could not be read: ${e.message}`);
+  } finally {
+    scan.disabled = false;
+  }
+}
+
+/** iPhone and iPad (an iPad calls itself a Mac). Their home-screen apps keep storage apart from Safari. */
+const isIos = () => /iPad|iPhone|iPod/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+const isInstalled = () => navigator.standalone === true || ['standalone', 'fullscreen'].some((m) => matchMedia(`(display-mode: ${m})`).matches);
+
 async function submitPair(e) {
   e.preventDefault();
   if (pairBusy) return;
@@ -93,6 +133,8 @@ async function submitPair(e) {
     sayPair('ok', `Paired as “${dev.name}”.`);
     box.classList.add('is-ok');
     toast('ok', `Paired as “${dev.name}”. Controls are unlocked on this device.`);
+    // Paired in Safari on an iPhone: an app added to the home screen afterwards will not have this pairing.
+    if (isIos() && !isInstalled()) { S.homeScreenHint = true; }
     setTimeout(() => {
       box.classList.remove('is-ok');
       fillCode('');
@@ -102,6 +144,7 @@ async function submitPair(e) {
     }, 700);
   } catch (err) {
     sayPair('bad', err.message);
+    $('#pair-msg').scrollIntoView({ block: 'nearest' }); // on a short screen it sits below the fold
     flash(box, 'is-bad');
     // the typed code stays, selected: one wrong character is corrected, not all twenty retyped
     if (err.code === 'bad_pairing') { const first = groups()[0]; first.focus(); first.select(); }
@@ -112,6 +155,9 @@ async function submitPair(e) {
 }
 
 function initPairForm() {
+  const file = $('#pair-scan-file');
+  $('#pair-scan').addEventListener('click', () => file.click());
+  file.addEventListener('change', () => scanPicked(file));
   const inputs = groups();
   inputs.forEach((input, i) => {
     input.addEventListener('input', () => {
