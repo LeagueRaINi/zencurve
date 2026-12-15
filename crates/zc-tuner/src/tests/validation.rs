@@ -375,7 +375,7 @@ fn a_stage_with_nothing_left_to_give_pauses() {
     let req = run(&mut t);
     t.record(&fail(req.id, c(1)));
     match t.next() {
-        Command::Paused { reason } => assert!(reason.contains("nothing left")),
+        Command::Paused { reason } => assert!(reason.contains("no core can be backed off further")),
         other => panic!("{other:?}"),
     }
 }

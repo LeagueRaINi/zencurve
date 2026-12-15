@@ -27,7 +27,8 @@ use crate::api::phase_json;
 use crate::isolation::Isolation;
 use crate::platform::{CoFault, Machine, WEDGED, apply, read_all};
 use crate::shared::{
-    Activity, ApiError, BY, Owner, OwnerMsg, PowerAction, Profile, Reply, SessionView, Shared, lock,
+    Activity, ApiError, BY, Owner, OwnerMsg, PowerAction, Profile, Reply, SessionView, Shared,
+    capitalized, lock,
 };
 use crate::supervisor::SupervisorCtl;
 use crate::{store_failures, tools};
@@ -50,7 +51,7 @@ const POWEROFF_MARKER: &str = "poweroff-pending";
 /// must still know that the daemon abandoned that test, the machine did not crash in it.
 const ABANDONED_MARKER: &str = "abandoned-test";
 /// I11 case 5, as the contract words it.
-const UNDECIDED: &str = "the CPU's per-core ratings differ from when this session was saved: the CPU was replaced or a BIOS update changed them";
+const UNDECIDED: &str = "The CPU's per-core ratings differ from when this session was saved: the CPU was replaced or a BIOS update changed them";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PoweroffPending {
@@ -227,6 +228,23 @@ fn failsafe_pending(test: Option<(&BootId, u64)>) {
 }
 
 static FAILSAFE: Mutex<Option<Failsafe>> = Mutex::new(None);
+
+/// From here on a store failure is counted under `run_dir` and leaves `cores` at stock
+/// (N1). `main` arms it before the first store call that may fail, the machine profile.
+pub(crate) fn arm_failsafe(
+    run_dir: &std::path::Path,
+    data_dir: &std::path::Path,
+    co: Option<Arc<dyn CoControl>>,
+    cores: Vec<CoreId>,
+) {
+    *lock(&FAILSAFE) = Some(Failsafe {
+        run_dir: run_dir.to_owned(),
+        data_dir: data_dir.to_owned(),
+        co,
+        cores,
+        pending: None,
+    });
+}
 /// A store write succeeded since this daemon started (the failure count was cleared).
 static STORE_WROTE: AtomicBool = AtomicBool::new(false);
 
@@ -248,7 +266,7 @@ pub(crate) fn store_failed(e: impl std::fmt::Display) -> ! {
             write_marker(
                 &f.run_dir,
                 OFFSETS_MARKER,
-                "the data store failed and the cores could not be put at stock: test offsets may still be applied, reboot to clear them",
+                "The data store failed and the cores could not be put at stock: test offsets may still be applied, reboot to clear them",
             );
         }
         // F3: the row of the test this exit abandons may never be recovered in this boot
@@ -292,7 +310,9 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 fn rest_error(f: &CoFault) -> String {
     match f {
         CoFault::Wedged => WEDGED.to_owned(),
-        CoFault::Other(m) => format!("cannot restore the resting Curve Optimizer offsets: {m}"),
+        CoFault::Other(m) => {
+            format!("The resting Curve Optimizer offsets could not be restored: {m}")
+        }
     }
 }
 
@@ -319,13 +339,6 @@ fn undecided_conflict() -> ApiError {
 /// The running test of `session` involves `core` (the tuner's rule, N8).
 fn s_involves(session: Option<&Loaded>, core: CoreId) -> bool {
     session.is_some_and(|s| s.tuner.involves(core))
-}
-
-fn capitalized(s: &str) -> String {
-    let mut c = s.chars();
-    c.next()
-        .map(|f| f.to_uppercase().chain(c).collect())
-        .unwrap_or_default()
 }
 
 fn after(d: Duration) -> UnixMillis {
@@ -385,13 +398,12 @@ impl Orchestrator {
         connect_supervisor: bool,
         machine_id: MachineId,
     ) -> Self {
-        *lock(&FAILSAFE) = Some(Failsafe {
-            run_dir: shared.run_dir.clone(),
-            data_dir: shared.data_dir.clone(),
-            co: co.clone(),
-            cores: shared.topo.cores.iter().map(|c| c.id).collect(),
-            pending: None,
-        });
+        arm_failsafe(
+            &shared.run_dir,
+            &shared.data_dir,
+            co.clone(),
+            shared.topo.cores.iter().map(|c| c.id).collect(),
+        );
         Self {
             topo: shared.topo.clone(),
             supervisor: SupervisorCtl::absent(shared.clone()),
@@ -456,7 +468,7 @@ impl Orchestrator {
                 self.recover_unreadable(&e)?;
             }
             Err(zc_store::StoreError::Json(e)) => self.shared.amend_fatal(&format!(
-                "an interrupted test's record is unreadable ({e}): its offsets may still be applied, reboot to clear them"
+                "An interrupted test's record is unreadable ({e}): its offsets may still be applied, reboot to clear them"
             )),
             Err(e) => store_failed(e),
         }
@@ -530,7 +542,7 @@ impl Orchestrator {
         };
         result.map_err(|e| {
             format!(
-                "an interrupted test's offsets may still be applied and could not be reverted ({e}): reboot required"
+                "An interrupted test's offsets may still be applied and could not be reverted ({e}): reboot required"
             )
         })
     }
@@ -655,7 +667,7 @@ impl Orchestrator {
             return Ok(());
         }
         let still_applied = format!(
-            "test {} was interrupted in this boot and its offsets may still be applied: reboot to clear them",
+            "Test {} was interrupted in this boot and its offsets may still be applied: reboot to clear them",
             p.request.id
         );
         // Without a machine the topology may be missing: an unloadable session proves
@@ -720,11 +732,13 @@ impl Orchestrator {
         let Some(raw) = must_read(self.store.pending_raw(self.machine_id)) else {
             return Ok(());
         };
-        let detail = format!(
-            "{e}; raw row: test {} of session {}, boot {}, started at {}, request {}",
+        // The raw row is kept in the event log; the pause reason only says which test.
+        let raw_row = format!(
+            "{e}; test {} of session {}, boot {}, started at {}, request {}",
             raw.test_id, raw.session.0, raw.boot_id, raw.started_at.0, raw.request_json
         );
-        tracing::error!("unreadable write-ahead row: {detail}");
+        tracing::error!("unreadable write-ahead row: {raw_row}");
+        let detail = format!("test {} of session {}", raw.test_id, raw.session.0);
         let mut tuner = match self.load_tuner(raw.session)? {
             Load::Tuner(t) => *t,
             Load::Unloadable(reason) => {
@@ -741,13 +755,12 @@ impl Orchestrator {
             }
         };
         let mut outcome = tuner.recover_unreadable(&detail);
-        // The tuner's pause reason carries `detail` (the raw row) into the event log.
         let mut narrative = vec![Narrative {
             level: Level::Error,
             core: None,
-            message:
-                "A test was interrupted and its record is unreadable; the record was discarded"
-                    .into(),
+            message: format!(
+                "A test was interrupted and its record is unreadable; the record was discarded ({raw_row})"
+            ),
         }];
         narrative.append(&mut outcome.narrative);
         must(self.store.discard_pending_and_park(
@@ -772,7 +785,12 @@ impl Orchestrator {
     fn load_tuner(&self, session: SessionId) -> Result<Load, String> {
         let snap = match self.store.session_snapshot(session) {
             Ok(Some(s)) => s,
-            Ok(None) => return Err(format!("unknown session {}", session.0)),
+            Ok(None) => {
+                return Err(format!(
+                    "Session {} is missing from the data store",
+                    session.0
+                ));
+            }
             Err(e @ zc_store::StoreError::Json(_)) => {
                 return Ok(Load::Unloadable(self.unloadable_reason(session, &e)));
             }
@@ -787,7 +805,7 @@ impl Orchestrator {
     fn unloadable_reason(&self, session: SessionId, e: &dyn std::fmt::Display) -> String {
         match must_read(self.store.snapshot_version(session)) {
             Some(v) if v != SNAPSHOT_VERSION => format!(
-                "Saved by {} zencurve version (snapshot v{v}, this build reads v{SNAPSHOT_VERSION}); start a new session",
+                "Saved by {} zencurve version, which this version cannot continue; start a new session",
                 if v < SNAPSHOT_VERSION {
                     "an older"
                 } else {
@@ -1455,7 +1473,7 @@ impl Orchestrator {
     /// I10: a fixed header stopped. The session pauses with the reason (I8); the pause
     /// gives every header back to the BIOS.
     fn fan_stall(&mut self, reason: &str) {
-        self.log(Level::Error, &format!("Fan stall: {reason}"));
+        self.log(Level::Error, reason);
         let Some(s) = self.session.as_mut().filter(|s| s.active()) else {
             return;
         };
@@ -1582,9 +1600,17 @@ impl Orchestrator {
         };
         let mut tuner =
             Tuner::new(cfg.clone(), &self.topo, lo..=hi, baselines).map_err(|e| match e {
-                ConfigError::Invalid(errors) => {
-                    ApiError::new(400, format!("invalid config: {}", errors.join("; ")))
-                }
+                ConfigError::Invalid(errors) => ApiError::new(
+                    400,
+                    format!(
+                        "invalid config: {}",
+                        errors
+                            .iter()
+                            .map(ToString::to_string)
+                            .collect::<Vec<_>>()
+                            .join("; ")
+                    ),
+                ),
             })?;
         let now = UnixMillis::now();
         let info = MachineInfo {

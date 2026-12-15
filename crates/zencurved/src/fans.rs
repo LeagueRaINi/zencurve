@@ -37,7 +37,7 @@ const DUTY_TOLERANCE: u8 = 1;
 /// but said only this often.
 const TAKEN_BACK_LOG_EVERY: Duration = Duration::from_secs(600);
 /// A header's `reason` once its saved BIOS mode was lost (F5).
-const FULL_SPEED_REASON: &str = "the saved BIOS mode of this header was unreadable: it cannot be given back to the BIOS in this boot and runs at full speed whenever zencurve does not drive it";
+const FULL_SPEED_REASON: &str = "The saved BIOS mode of this header was unreadable: it cannot be given back to the BIOS in this boot and runs at full speed whenever zencurve does not drive it";
 
 /// A header as discovered, nothing written.
 #[derive(Debug, Clone)]
@@ -211,7 +211,7 @@ impl Header {
     /// The api's `reason`: why it is not controllable, and a lost BIOS mode.
     fn reason(&self) -> Option<String> {
         match (self.controllable().err(), self.full_speed) {
-            (Some(e), true) => Some(format!("{e}; {FULL_SPEED_REASON}")),
+            (Some(e), true) => Some(format!("{e}. {FULL_SPEED_REASON}")),
             (Some(e), false) => Some(e),
             (None, true) => Some(FULL_SPEED_REASON.to_owned()),
             (None, false) => None,
@@ -388,7 +388,7 @@ impl Fans {
             match r {
                 Ok(None) => tracing::info!("fan {id}: back to its BIOS mode after a restart"),
                 Ok(Some(notice)) => {
-                    notes.push((Level::Warn, format!("Fans: {notice}")));
+                    notes.push((Level::Warn, crate::shared::capitalized(&notice)));
                     full_speed.push(id);
                 }
                 Err(e) => tracing::error!("fan {id}: cannot return it to its BIOS mode: {e}"),
@@ -603,7 +603,8 @@ impl Fans {
             match self.hw.release(id) {
                 Ok(None) => {}
                 Ok(Some(notice)) => {
-                    out.lines.push((Level::Warn, format!("Fans: {notice}")));
+                    out.lines
+                        .push((Level::Warn, crate::shared::capitalized(&notice)));
                     full_speed.push(id);
                 }
                 Err(e) => tracing::error!("fan {id}: cannot return it to its BIOS mode: {e}"),
@@ -756,13 +757,13 @@ impl Fans {
                             format!(
                                 "Fan {name}: {duty} % did not read back ({e}); left to the BIOS"
                             ),
-                            format!("a write did not read back: {e}"),
+                            format!("A write did not read back: {e}"),
                         ),
                         Ok(Some(notice)) => {
                             h.full_speed = true;
                             (
                                 format!("Fan {name}: {duty} % could not be set ({e}); {notice}"),
-                                format!("a write failed: {e}"),
+                                format!("A write failed: {e}"),
                             )
                         }
                         Err(stuck) => (
@@ -770,7 +771,7 @@ impl Fans {
                                 "Fan {name}: {duty} % could not be set ({e}), and the header could not be given back to the BIOS ({stuck})"
                             ),
                             format!(
-                                "a write failed: {e}; the header could not be given back to the BIOS: {stuck}"
+                                "A write failed: {e}. The header could not be given back to the BIOS: {stuck}"
                             ),
                         ),
                     };
@@ -789,8 +790,7 @@ impl Fans {
             }
             let known = h.setting.spun;
             if let Some(reason) = stall(h, now) {
-                out.lines
-                    .push((Level::Error, format!("Fan stall: {reason}")));
+                out.lines.push((Level::Error, reason));
             }
             if h.setting.spun && !known {
                 st_dirty = true;
@@ -1144,10 +1144,10 @@ pub fn reconcile_kernel_option(
         (true, false) => {
             let note = match option(Some(false)) {
                 Ok(_) => {
-                    "the fan kernel option was another machine's: it was removed from the stick, and the fan driver is not loaded in this boot"
+                    "The fan kernel option was another machine's: it was removed from the stick, and the fan driver is not loaded in this boot"
                 }
                 Err(_) => {
-                    "the fan kernel option is another machine's and could not be removed: the fan driver is not loaded in this boot"
+                    "The fan kernel option is another machine's and could not be removed: the fan driver is not loaded in this boot"
                 }
             };
             tracing::warn!("{note}");
@@ -1197,7 +1197,7 @@ fn stall(h: &mut Header, now: Instant) -> Option<String> {
     }
     h.stalled = true;
     h.stall_reason = format!(
-        "{} stopped (0 RPM for {} s at {} %)",
+        "Fan {} stopped (0 RPM for {} s at {} %)",
         h.display_name(),
         STALL_AFTER.as_secs(),
         commanded.unwrap_or(0)
@@ -1249,7 +1249,7 @@ pub fn spawn_control(
                 };
                 for (level, line) in tick.lines {
                     // A stall that pauses a session is logged by the session.
-                    if !(session_runs && tick.stall.is_some() && line.starts_with("Fan stall"))
+                    if !(session_runs && tick.stall.as_deref() == Some(line.as_str()))
                         && log_tx.try_send((level, line)).is_err()
                     {
                         tracing::warn!("fan log lines are backing up: one dropped");
@@ -1421,7 +1421,7 @@ impl FanHw for SimFans {
                 control: if *controllable {
                     Ok(())
                 } else {
-                    Err("the driver exposes no writable pwm3_enable".into())
+                    Err("The driver exposes no writable control for this header".into())
                 },
             })
             .collect()

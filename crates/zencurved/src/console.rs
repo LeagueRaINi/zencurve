@@ -434,6 +434,10 @@ mod tests {
             tools: Vec::new(),
             supervisor: crate::shared::SupervisorView::default(),
             watchdog: crate::sysinfo::WatchdogDevice::default(),
+            machine: crate::api::MachineJson {
+                id: Some(1),
+                undecided: false,
+            },
             clock: crate::auth::Clock {
                 epoch: "9f3a1c20".into(),
                 ms: 0,

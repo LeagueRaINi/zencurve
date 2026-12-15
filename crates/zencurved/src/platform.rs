@@ -407,7 +407,10 @@ pub fn simulated(dir: &Path, seed: u64, pace: std::time::Duration) -> Platform {
         }
         Err(e) => (
             empty_topology(),
-            Err(format!("simulated machine in {}: {e}", dir.display())),
+            Err(format!(
+                "The simulated machine in {} cannot be opened: {e}",
+                dir.display()
+            )),
             None,
         ),
     };
@@ -447,7 +450,9 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
         Ok(hw) => (hw.topology.clone(), Ok(hw)),
         Err(e) => (
             empty_topology(),
-            Err(format!("cannot read the CPU topology: {e}")),
+            Err(format!(
+                "The CPU's cores cannot be read from the kernel: {e}"
+            )),
         ),
     };
     let sys_tel = SysTelemetry::new(root, &topo);
@@ -460,16 +465,19 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
     let machine = (|| -> Result<Machine, String> {
         let hw = hw?;
         if sysinfo::secure_boot() == Some(true) {
-            return Err("Secure Boot is on: the kernel locks down the SMN debugfs. Turn Secure Boot off in the BIOS.".into());
+            return Err("Secure Boot is on, and with it the kernel blocks the access to the CPU that tuning needs. Turn Secure Boot off in the BIOS.".into());
         }
         if hw.codename.and_then(|c| c.generation()).is_none() {
             return Err(format!(
-                "unsupported CPU: {} (family {:#x}, model {:#x}) has no supported per-core Curve Optimizer",
+                "Unsupported CPU: {} (family {:#x}, model {:#x}) has no supported per-core Curve Optimizer",
                 topo.cpu_model, topo.family, topo.model
             ));
         }
-        let smn = DebugfsSmn::open(root).map_err(|e| e.to_string())?;
-        let co = SmuCo::new(smn, &hw).map_err(|e| format!("SMU: {e}"))?;
+        let smn = DebugfsSmn::open(root).map_err(|e| {
+            format!("The kernel gives no access to the CPU's power management: {e}")
+        })?;
+        let co = SmuCo::new(smn, &hw)
+            .map_err(|e| format!("The CPU's power management (SMU) cannot be used: {e}"))?;
         smu_version = match co.smu_version() {
             Ok(v) => Some(v.to_string()),
             Err(e) if is_mailbox_wedged(&e) => return Err(WEDGED.into()),
@@ -481,11 +489,12 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
         let co: Arc<dyn CoControl> = Arc::new(co);
         usable_co = Some(co.clone());
         let kernel = JournalKernelEvents::new(Box::new(Journalctl::default()), topo.clone(), root)
-            .map_err(|e| format!("kernel journal: {e}"))?;
+            .map_err(|e| format!("The kernel log cannot be read: {e}"))?;
         let iso = isolation
             .as_ref()
-            .map_err(|e| format!("controller isolation: {e}"))?;
-        let exe = std::env::current_exe().map_err(|e| format!("own executable: {e}"))?;
+            .map_err(|e| format!("The daemon cannot be kept off the cores under test: {e}"))?;
+        let exe = std::env::current_exe()
+            .map_err(|e| format!("The daemon cannot find its own program file: {e}"))?;
         let helper = ContainHelper::new(exe, vec![OsString::from(HELPER_SUBCOMMAND)]);
         let cgroups = zc_stress::Cgroups::new(CGROUP_MOUNT, iso.test_root());
         let cfg = RunnerConfig::new(data_dir, helper, cgroups);
@@ -512,8 +521,7 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
 
 /// Shown when a process died mid-command and left the SMU mailbox busy: only a reboot
 /// clears it, so the daemon does not retry.
-pub const WEDGED: &str =
-    "SMU mailbox is wedged (a previous process died mid-command): reboot required";
+pub const WEDGED: &str = "The CPU's power management (SMU) no longer takes commands (a previous process died in the middle of one): reboot required";
 
 /// A Curve Optimizer access failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -549,7 +557,7 @@ pub fn read_all(co: &dyn CoControl, topo: &Topology) -> Result<Vec<(CoreId, i32)
         .map(|c| {
             co.get(c.id).map(|v| (c.id, v)).map_err(|e| {
                 CoFault::of(&e, || {
-                    format!("the Curve Optimizer of {} is unreadable", c.id)
+                    format!("The Curve Optimizer of {} is unreadable", c.id)
                 })
             })
         })

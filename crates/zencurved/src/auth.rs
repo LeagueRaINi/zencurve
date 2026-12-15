@@ -382,6 +382,9 @@ pub struct Auth {
     start: Instant,
     state: Mutex<State>,
     io: Mutex<()>,
+    /// The marker took effect but could not be retired: it is ignored for the rest of
+    /// this run (P5).
+    marker_ignored: std::sync::atomic::AtomicBool,
 }
 
 /// A device row for the API.
@@ -501,19 +504,16 @@ fn persist_to(path: &Path, devices: &[Device]) -> Result<(), ApiError> {
     write_durably(path, &bytes).map_err(|e| ApiError::new(500, format!("{}: {e}", path.display())))
 }
 
-/// `zencurved forget-devices`: every paired device removed, also from a running daemon
-/// (which consumes the marker within a second, or at its next request). Returns how many
-/// devices the file listed.
+/// `zencurved forget-devices`: every paired device removed. It only writes the marker:
+/// a running daemon consumes it within a second (or at its next request), one that is
+/// not running at its start, and the daemon alone writes the device list (P4). Returns
+/// how many devices the file lists.
 pub fn forget_all(dir: &Path) -> std::io::Result<usize> {
-    let path = dir.join(FILE);
-    let count = fs::read(&path)
+    let count = fs::read(dir.join(FILE))
         .ok()
         .and_then(|b| serde_json::from_slice::<DevicesFile>(&b).ok())
         .map_or(0, |f| f.devices.len());
     write_durably(&dir.join(FORGET_MARKER), b"forget-devices\n")?;
-    // Also for a daemon that is not running (it would consume the marker at its start).
-    let bytes = serde_json::to_vec(&DevicesFile::default()).map_err(std::io::Error::other)?;
-    write_durably(&path, &bytes)?;
     Ok(count)
 }
 
@@ -568,6 +568,7 @@ impl Auth {
                 forget_notice: false,
             }),
             io: Mutex::new(()),
+            marker_ignored: std::sync::atomic::AtomicBool::new(false),
         };
         auth.forget_if_asked();
         Ok(auth)
@@ -593,15 +594,44 @@ impl Auth {
     /// `forget-devices` asked (its marker exists): every device and add-device code goes,
     /// in memory first, then on disk. Rare and blocking; the check itself is one `stat`.
     fn forget_if_asked(&self) {
-        if self.marker.exists() {
+        if self.asked_to_forget() {
             let _io = lock(&self.io);
             self.forget_locked();
         }
     }
 
+    fn asked_to_forget(&self) -> bool {
+        !self
+            .marker_ignored
+            .load(std::sync::atomic::Ordering::SeqCst)
+            && self.marker.exists()
+    }
+
+    /// The marker took effect and is still there. It must not take effect again every
+    /// second (devices paired since would be removed, the log would fill): once, with one
+    /// log line, it is moved aside or, failing that, ignored until the daemon restarts.
+    fn retire_marker(&self, why: &str) {
+        let aside = self.marker.with_extension("forget.stuck");
+        match fs::rename(&self.marker, &aside) {
+            Ok(()) => tracing::error!(
+                "{}: {why}; moved aside to {}",
+                self.marker.display(),
+                aside.display()
+            ),
+            Err(e) => {
+                self.marker_ignored
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                tracing::error!(
+                    "{}: {why}, and it cannot be moved aside ({e}): forget-devices is ignored until the daemon restarts",
+                    self.marker.display()
+                );
+            }
+        }
+    }
+
     /// `forget_if_asked` with `io` held.
     fn forget_locked(&self) {
-        if !self.marker.exists() {
+        if !self.asked_to_forget() {
             return;
         }
         {
@@ -617,10 +647,18 @@ impl Auth {
                 lock(&self.state).problem = None;
                 // Only once the empty list is on disk: until then a restart still sees it.
                 if let Err(e) = fs::remove_file(&self.marker) {
-                    tracing::error!("{}: {e}", self.marker.display());
+                    self.retire_marker(&format!("it cannot be removed ({e})"));
                 }
             }
-            Err(e) => tracing::error!("forget-devices: {}", e.message),
+            // The marker stays for the next start, but not to be applied every second.
+            Err(e) => {
+                self.marker_ignored
+                    .store(true, std::sync::atomic::Ordering::SeqCst);
+                tracing::error!(
+                    "forget-devices: the empty device list could not be stored ({}); it is applied again when the daemon restarts",
+                    e.message
+                );
+            }
         }
     }
 
@@ -944,6 +982,11 @@ impl Auth {
             ));
         }
         let mut st = lock(&self.state);
+        // Revoked or forgotten since its request was accepted (P3): a removed device
+        // must not leave a code behind.
+        if !st.devices.iter().any(|d| d.id == by.device_id) {
+            return Err(unpaired());
+        }
         st.rotate(now).map_err(internal)?;
         if st.pending().any(|p| p.code == code) {
             return Err(ApiError::new(400, "this pairing code is already pending"));
@@ -1234,6 +1277,40 @@ mod tests {
             pair(&auth2, &shown, "Old", gone).unwrap_err().code,
             Some("bad_pairing")
         );
+    }
+
+    /// P3: a device removed between its accepted request and the registration leaves no
+    /// add-device code behind. P5: a `forget-devices` marker that cannot be removed takes
+    /// effect once, not again for every device paired afterwards.
+    #[test]
+    fn a_removed_device_registers_no_code_and_a_stuck_marker_forgets_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = Auth::open(dir.path()).unwrap();
+        let t0 = Instant::now();
+        let (id, k) = pair(&auth, &auth.console_code(), "Laptop", t0).unwrap();
+        let h = header(&auth, &id, &k, 7, 1000, "/api/devices/pairing", b"");
+        let by = send(&auth, &h, "/api/devices/pairing", b"", 1000).unwrap();
+        auth.revoke(&id).unwrap();
+        let code = normalize("ZENC2URVE5PAIR7QCODE").unwrap();
+        let e = auth
+            .register(&by, &hex(&wrap(&k, 7, &code)), t0)
+            .unwrap_err();
+        assert_eq!(e.code, Some("unpaired"));
+        assert_eq!(
+            pair(&auth, &code, "Eve", t0).unwrap_err().code,
+            Some("bad_pairing")
+        );
+
+        // A marker `unlink` cannot remove: a directory with something in it.
+        pair(&auth, &auth.console_code(), "Phone", t0).unwrap();
+        let marker = dir.path().join(FORGET_MARKER);
+        fs::create_dir(&marker).unwrap();
+        fs::write(marker.join("x"), b"").unwrap();
+        assert!(auth.take_forget_notice());
+        assert!(auth.list("").is_empty());
+        pair(&auth, &auth.console_code(), "Phone", t0).unwrap();
+        assert!(!auth.take_forget_notice(), "it took effect again");
+        assert_eq!(auth.list("").len(), 1);
     }
 
     /// Rotation is lazy: nobody may have looked for more than a whole period. The code

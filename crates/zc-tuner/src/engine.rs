@@ -8,7 +8,7 @@
 //! Upstream's SQLite queries (test log, CO journal, session row) become running summaries in
 //! the snapshot ([`crate::CoreEvidence`], `co_survived`, the validation cursor).
 
-use crate::config::{HardeningTier, TierProfile, TunerConfig};
+use crate::config::{ConfigIssue, HardeningTier, TierProfile, TunerConfig};
 use crate::machine::Rules;
 use crate::order::{self, Cursors};
 use crate::state::{CoreState, Phase};
@@ -331,7 +331,7 @@ impl TunerSnapshot {
                 .flatten()
             {
                 if rules.exceeds_max(v) && v != cs.baseline_offset {
-                    return corrupt(format!("{}: offset {v} beyond max_offset", cs.core));
+                    return corrupt(format!("{}: offset {v} beyond the offset limit", cs.core));
                 }
             }
             if cs.phase == Phase::Excluded
@@ -359,7 +359,7 @@ impl TunerSnapshot {
             return corrupt(format!("unknown {c} in the validation/hunt/survival state"));
         }
         if st.co_survived.values().any(|v| !in_range(*v)) {
-            return corrupt("co_survived outside the CO range".into());
+            return corrupt("a survived offset outside the CO range".into());
         }
         if let Some(out) = &st.outstanding {
             if out
@@ -482,6 +482,37 @@ fn spec_label(spec: &StressSpec) -> String {
     }
 }
 
+/// A phase in words, for narrative lines (never its identifier).
+fn phase_words(phase: Phase) -> &'static str {
+    match phase {
+        Phase::NotStarted => "not started",
+        Phase::CoarseSearch => "in the coarse search",
+        Phase::FineSearch => "in the fine search",
+        Phase::Settled => "settled",
+        Phase::Confirming => "being confirmed",
+        Phase::Confirmed => "confirmed",
+        Phase::FailedConfirm => "not confirmed",
+        Phase::BackoffPreconfirm | Phase::BackoffConfirming => "backing off",
+        Phase::HardeningT1 | Phase::HardeningT2 => "being hardened",
+        Phase::Hardened => "hardened",
+        Phase::Excluded => "excluded",
+    }
+}
+
+/// Narrative lines and reasons are sentences for the owner: they start with a capital
+/// letter, also when they open with a core's name (`core 2`).
+fn sentence(mut text: String) -> String {
+    if let Some(first) = text.get_mut(..1) {
+        first.make_ascii_uppercase();
+    }
+    text
+}
+
+/// `1 core`, `8 cores`.
+fn core_count(n: usize) -> String {
+    format!("{n} core{}", if n == 1 { "" } else { "s" })
+}
+
 fn secs_f64(secs: f64) -> Duration {
     Duration::try_from_secs_f64(secs).unwrap_or(Duration::ZERO)
 }
@@ -492,9 +523,6 @@ fn secs_f64(secs: f64) -> Duration {
 fn spectrum_total_secs(secs: u64) -> u64 {
     secs + secs / 3 + 15
 }
-
-/// Pause reason prefix of a failed preflight (stock-stability check).
-const UNSTABLE_AT_STOCK: &str = "System is unstable at stock Curve Optimizer settings";
 
 impl Tuner {
     // ----------------------------------------------------------------------------------
@@ -512,12 +540,13 @@ impl Tuner {
         cfg.clamp_max_offset(&co_range);
         let mut errors = cfg.validate();
         if co_range.start() > co_range.end() {
-            errors.push(format!(
-                "empty CO range {}..={}",
+            errors.push(ConfigIssue::general(format!(
+                "This CPU reports an empty Curve Optimizer range ({} to {}).",
                 co_range.start(),
                 co_range.end()
-            ));
+            )));
         }
+        let (lo, hi) = (*co_range.start(), *co_range.end());
         let mut ids: Vec<CoreId> = match &cfg.cores_to_test {
             Some(list) => list.clone(),
             None => topo.cores.iter().map(|c| c.id).collect(),
@@ -525,34 +554,71 @@ impl Tuner {
         ids.sort_unstable();
         ids.dedup();
         if ids.is_empty() {
-            errors.push("no cores to test".into());
+            errors.push(ConfigIssue {
+                field: cfg.cores_to_test.as_ref().map(|_| "cores_to_test".into()),
+                message: "There is no core to test.".into(),
+            });
         }
+        let existing = topo.cores.iter().map(|c| c.id.0);
+        let existing = match (existing.clone().min(), existing.max()) {
+            (Some(first), Some(last)) => format!(" (cores {first} to {last})"),
+            _ => String::new(),
+        };
         for id in &ids {
             if topo.core(*id).is_none() {
-                errors.push(format!("{id} is not in the topology"));
+                errors.push(ConfigIssue::new(
+                    "cores_to_test",
+                    sentence(format!("{id} does not exist on this CPU{existing}.")),
+                ));
             }
         }
         let mut cores = BTreeMap::new();
+        // Whether a core starts at `start_offset` (none does when every one inherits).
+        let mut configured_start = false;
         for id in ids {
-            let start = if cfg.inherit_current {
-                baselines.get(&id).copied().unwrap_or(cfg.start_offset)
-            } else {
-                cfg.start_offset
-            };
-            if !co_range.contains(&start) {
-                errors.push(format!("{id}: start offset {start} outside the CO range"));
-            } else if Rules::new(&cfg).exceeds_max(start) {
-                errors.push(format!(
-                    "{id}'s current offset {start} is beyond max_offset {}: raise max_offset or reset the BIOS offset",
-                    cfg.max_offset
-                ));
+            let inherited = cfg
+                .inherit_current
+                .then(|| baselines.get(&id).copied())
+                .flatten();
+            configured_start |= inherited.is_none();
+            if let Some(bios) = inherited {
+                if !co_range.contains(&bios) {
+                    // The offset comes from the BIOS, not from a key of the config.
+                    errors.push(ConfigIssue::general(format!(
+                        "The BIOS already applies {bios} to {id}, outside this CPU's Curve Optimizer range \
+                         ({lo} to {hi}). Reset the offset in the BIOS."
+                    )));
+                } else if Rules::new(&cfg).exceeds_max(bios) {
+                    errors.push(ConfigIssue::new(
+                        "max_offset",
+                        format!(
+                            "The BIOS already applies {bios} to {id}, beyond the limit of {}. Raise the \
+                             limit or reset the offset in the BIOS.",
+                            cfg.max_offset
+                        ),
+                    ));
+                }
             }
-            cores.insert(id, CoreState::new(id, start));
+            cores.insert(
+                id,
+                CoreState::new(id, inherited.unwrap_or(cfg.start_offset)),
+            );
         }
         if !co_range.contains(&cfg.start_offset) {
-            errors.push(format!(
-                "start_offset {} outside the CO range",
-                cfg.start_offset
+            errors.push(ConfigIssue::new(
+                "start_offset",
+                format!(
+                    "Must be within this CPU's Curve Optimizer range ({lo} to {hi}), not {}.",
+                    cfg.start_offset
+                ),
+            ));
+        } else if configured_start && Rules::new(&cfg).exceeds_max(cfg.start_offset) {
+            errors.push(ConfigIssue::new(
+                "start_offset",
+                format!(
+                    "Must not be beyond the offset limit ({}), not {}.",
+                    cfg.max_offset, cfg.start_offset
+                ),
             ));
         }
         if !errors.is_empty() {
@@ -560,15 +626,20 @@ impl Tuner {
         }
         let n = cores.len();
         let msg = format!(
-            "Started tuner session — {n} cores, coarse step {}, fine step {}",
-            cfg.coarse_step, cfg.fine_step
+            "Tuning started: {}, coarse step {}, fine step {}.",
+            core_count(n),
+            cfg.coarse_step,
+            cfg.fine_step
         );
         let inherited = cfg.inherit_current.then(|| {
             let list: Vec<String> = cores
                 .values()
-                .map(|c| format!("{}={}", c.core.0, c.baseline_offset))
+                .map(|c| format!("{} at {}", c.core, c.baseline_offset))
                 .collect();
-            format!("Inherited current CO offsets: {}", list.join(", "))
+            format!(
+                "Starting from the offsets that are already set: {}.",
+                list.join(", ")
+            )
         });
         let preflight = cfg.preflight;
         let st = State {
@@ -621,7 +692,7 @@ impl Tuner {
         if preflight {
             t.info(
                 None,
-                "Preflight: checking the system is stable at stock Curve Optimizer settings before tuning",
+                "Preflight: checking that the system is stable at stock Curve Optimizer settings before tuning.",
             );
         }
         Ok(t)
@@ -678,7 +749,7 @@ impl Tuner {
         self.st.narrative.push(Narrative {
             level,
             core,
-            message: message.into(),
+            message: sentence(message.into()),
         });
     }
 
@@ -733,20 +804,28 @@ impl Tuner {
             );
             return;
         }
-        self.pause_internal(reason.to_string());
+        // The caller's reason is kept verbatim: the daemon and the owner word their own.
+        let line = if self.st.outstanding.is_some() {
+            format!("Pause requested, the running test finishes first: {reason}")
+        } else {
+            format!("Paused: {reason}")
+        };
+        self.info(None, line);
+        self.st.paused = Some(reason.to_string());
     }
 
-    fn pause_internal(&mut self, reason: String) {
-        self.info(
-            None,
-            format!("Tuner paused — will stop after current test ({reason})"),
-        );
+    /// The tuner pauses itself. `reason` is what the owner reads as the session's status
+    /// and in the log: whole sentences that say what happened and what to do about it.
+    fn pause_internal(&mut self, level: Level, core: Option<CoreId>, reason: String) {
+        let reason = sentence(reason);
+        self.say(level, core, reason.clone());
         self.st.paused = Some(reason);
     }
 
     /// Upstream `abort()`: stop now, every flow reset; the owner resumes. Represented as a
-    /// pause with the reason (I8).
+    /// pause with the reason (I8), which is worded like [`Self::pause_internal`]'s.
     fn abort(&mut self, reason: String) {
+        let reason = sentence(reason);
         for cs in self.st.cores.values_mut() {
             cs.in_test = false;
         }
@@ -759,7 +838,7 @@ impl Tuner {
         self.st.flow = Flow::Idle;
         self.st.cont = Cont::SearchNext;
         self.st.wait = None;
-        self.error(None, format!("Tuner stopped: {reason}"));
+        self.error(None, reason.clone());
         self.st.paused = Some(reason);
     }
 
@@ -778,7 +857,7 @@ impl Tuner {
         self.st.paused = None;
         if self.st.outstanding.is_some() {
             // The in-flight test finishes first; its flow continues unchanged.
-            self.info(None, "Resumed — the current test continues");
+            self.info(None, "Resumed: the current test continues.");
             return;
         }
         self.reconcile_confirmed_evidence();
@@ -787,7 +866,7 @@ impl Tuner {
         if !self.st.hunting {
             self.reenter();
         }
-        self.info(None, "Resumed session");
+        self.info(None, "Tuning resumed.");
     }
 
     /// An owner action on one core of a live session (running, waiting or paused). Every
@@ -854,7 +933,7 @@ impl Tuner {
                 let (lo, hi) = (max.min(baseline), max.max(baseline));
                 if !(lo..=hi).contains(&from) {
                     return Err(ActionError::OutOfRange(format!(
-                        "from {from} is outside {lo}..={hi} (between max_offset {max} and {core}'s baseline \
+                        "from {from} is outside {lo}..={hi} (between the offset limit {max} and {core}'s baseline \
                          {baseline})"
                     )));
                 }
@@ -999,7 +1078,7 @@ impl Tuner {
             };
         }
         Command::Paused {
-            reason: "stopped".into(),
+            reason: "Stopped.".into(),
         }
     }
 
@@ -1025,7 +1104,13 @@ impl Tuner {
                 Step::Stop => return self.halt_command(),
             }
         }
-        self.pause_internal("internal error: the planner did not converge".into());
+        self.pause_internal(
+            Level::Error,
+            None,
+            "Internal error: the planner did not converge. Tuning is paused; please report this with the \
+             event log."
+                .into(),
+        );
         self.halt_command()
     }
 
@@ -1122,13 +1207,16 @@ impl Tuner {
                 && tier.profile == TierProfile::Curve
                 && self.curve_cap(core, 100).is_none()
             {
-                let tier_no = cs.hardening_tier_index + 1;
+                let (step, steps) = (
+                    cs.hardening_tier_index + 1,
+                    self.st.cfg.hardening_tiers.len(),
+                );
                 self.with_core(core, |rules, cs| rules.advance(cs, true));
                 self.warn(
                     Some(core),
                     format!(
-                        "{core}: curve hardening tier {tier_no} skipped — the core's maximum frequency is \
-                         unknown, so no curve point can be set"
+                        "{core}: hardening step {step} of {steps} (frequency curve points) is skipped, because \
+                         the core's maximum frequency is unknown and no curve point can be set."
                     ),
                 );
             }
@@ -1140,7 +1228,9 @@ impl Tuner {
         let limit = self.st.cfg.abort_on_consecutive_failures;
         if limit > 0 && self.st.consecutive_start_failures >= limit {
             let msg = format!(
-                "{} consecutive cores failed at start offset {}",
+                "Tuning is stopped: {} cores in a row failed at the starting offset {}. The starting offset is \
+                 too aggressive for this CPU, or the stress test itself is not working. Choose a milder \
+                 starting offset or check the event log, then resume.",
                 self.st.consecutive_start_failures, self.st.cfg.start_offset
             );
             self.abort(msg);
@@ -1311,7 +1401,7 @@ impl Tuner {
         self.info(
             None,
             format!(
-                "Preflight {} of 2: {what} on all {n} cores at their baseline offsets",
+                "Preflight {} of 2: {what} on all {n} cores at their baseline offsets.",
                 step + 1
             ),
         );
@@ -1345,7 +1435,7 @@ impl Tuner {
             if promoted > 0 {
                 self.info(
                     None,
-                    format!("Promoting {promoted} confirmed core(s) to hardening"),
+                    format!("Moving {promoted} confirmed core(s) on to hardening."),
                 );
                 self.st.cont = Cont::SearchNext;
                 return Step::Continue;
@@ -1362,7 +1452,11 @@ impl Tuner {
         });
         if !all_done {
             self.pause_internal(
-                "internal error: no core is testable yet the set is unfinished".into(),
+                Level::Error,
+                None,
+                "Internal error: no core can be tested although the search is not finished. Tuning is \
+                 paused; please report this with the event log."
+                    .into(),
             );
             return Step::Stop;
         }
@@ -1370,8 +1464,8 @@ impl Tuner {
             self.info(
                 None,
                 format!(
-                    "All {} cores confirmed — entering multi-core validation",
-                    profile.len()
+                    "All confirmed ({}). Starting validation: the offsets are now tested together.",
+                    core_count(profile.len())
                 ),
             );
             self.enter_auto_validation(true);
@@ -1379,8 +1473,8 @@ impl Tuner {
         }
         self.warn(
             None,
-            "Validation is off: the session completes, but every value stays provisional until it passes the \
-             validation stages.",
+            "Validation is switched off in the settings: tuning completes, but every value stays provisional \
+             until it has passed the validation stages.",
         );
         self.finalize_session(profile, false)
     }
@@ -1397,13 +1491,14 @@ impl Tuner {
     /// enabled validation stage passed (I9: only then are the values final).
     fn finalize_session(&mut self, profile: BTreeMap<CoreId, CoOffset>, validated: bool) -> Step {
         if self.st.val.dirty {
-            self.error(
-                None,
-                "Refusing to declare completion: a final clean validation pass is still owed. \
-                 Reverting to baselines and pausing — Resume to run the owed pass.",
-            );
             self.save_validation_pos();
-            self.pause_internal("a final clean validation pass is owed".into());
+            self.pause_internal(
+                Level::Error,
+                None,
+                "Tuning cannot be declared complete: one final clean validation pass is still owed. All \
+                 cores are back at their baseline offsets; resume to run that pass."
+                    .into(),
+            );
             return Step::Stop;
         }
         self.st.unattributed_crashes = 0;
@@ -1413,22 +1508,30 @@ impl Tuner {
         self.st.flow = Flow::Idle;
         self.info(
             None,
-            format!("Tuner complete — {} cores confirmed", profile.len()),
+            format!("Tuning complete: {} confirmed.", core_count(profile.len())),
         );
         self.st.completed = Some(profile);
         self.st.provisional_reason = if !validated {
-            Some("validation is off: the values were never validated".into())
+            Some(
+                "Validation is switched off in the settings, so these values were never tested together."
+                    .into(),
+            )
         } else {
             self.st
                 .memory_skipped
                 .as_ref()
-                .map(|m| format!("memory validation could not run: {m}"))
+                .map(|m| {
+                    format!(
+                        "The memory stage of validation could not run ({m}), so these values were never \
+                         tested under memory load."
+                    )
+                })
         };
         self.st.validated = validated && self.st.provisional_reason.is_none();
         if let Some(why) = self.st.provisional_reason.clone() {
             self.warn(
                 None,
-                format!("Session complete, but every value stays provisional: {why}"),
+                format!("Tuning complete, but every value stays provisional. {why}"),
             );
         }
         Step::Stop
@@ -1531,7 +1634,7 @@ impl Tuner {
             }
             self.info(
                 None,
-                format!("Continuing validation at stage {stage} (position preserved; {owed} core(s) owe a solo re-test)"),
+                format!("Continuing validation at stage {stage} (position kept; {owed} core(s) are re-tested alone first)."),
             );
             self.save_validation_pos();
             self.st.cont = if owed > 0 {
@@ -1546,7 +1649,10 @@ impl Tuner {
         self.st.val.stage = 1;
         self.st.val.dirty = false;
         self.st.val.requeue.clear();
-        self.info(None, "Validation stage 1: per-core with all offsets live");
+        self.info(
+            None,
+            "Validation stage 1: each core in turn, with all offsets applied.",
+        );
         self.save_validation_pos();
         self.st.cont = Cont::ValidationNext;
     }
@@ -1665,7 +1771,7 @@ impl Tuner {
         let offset = self.best_or_baseline(core);
         self.info(
             Some(core),
-            format!("Validation re-test: {core} solo at {offset} ({owed} owed), then stage {stage} reruns"),
+            format!("Validation re-test: {core} alone at {offset} ({owed} owed), then stage {stage} runs again."),
         );
         let secs = self.st.cfg.validate_duration_seconds;
         self.val_single(stage, core, false, secs, true)
@@ -1697,7 +1803,7 @@ impl Tuner {
                     self.save_validation_pos();
                     self.info(
                         None,
-                        "Validation stage 1 passed — stage 2: all-core coverage",
+                        "Validation stage 1 passed. Stage 2: all cores loaded together.",
                     );
                     return Step::Continue;
                 }
@@ -1705,7 +1811,7 @@ impl Tuner {
                 self.info(
                     Some(core),
                     format!(
-                        "Validation 1/{n}: {core} at offset {} (all offsets live)",
+                        "Validation stage 1 ({n} cores): {core} at offset {} with all offsets applied.",
                         self.best_or_baseline(core)
                     ),
                 );
@@ -1715,7 +1821,7 @@ impl Tuner {
                 let cores = self.all_core_set();
                 self.info(
                     None,
-                    format!("Validation stage 2: stressing all {n} cores simultaneously"),
+                    format!("Validation stage 2: all {n} cores loaded at the same time."),
                 );
                 self.val_multi(
                     2,
@@ -1730,7 +1836,7 @@ impl Tuner {
                 let Some(half) = self.st.val.halves.get(half_index).cloned() else {
                     self.st.val.stage = 4;
                     self.save_validation_pos();
-                    self.info(None, "Validation stage 3 passed");
+                    self.info(None, "Validation stage 3 passed.");
                     return Step::Continue;
                 };
                 let label = if half_index == 0 { "A" } else { "B" };
@@ -1738,7 +1844,7 @@ impl Tuner {
                 self.info(
                     None,
                     format!(
-                        "Validation stage 3{label}: cores [{}] loaded simultaneously, the other half idle at their offsets",
+                        "Validation stage 3, half {label}: cores {} loaded at the same time, the other half idle at their offsets.",
                         list.join(", ")
                     ),
                 );
@@ -1759,7 +1865,7 @@ impl Tuner {
                 let cores = self.all_core_set();
                 self.info(
                     None,
-                    format!("Validation stage 4: rapid load/idle transitions on {n} cores"),
+                    format!("Validation stage 4: rapid load/idle transitions on {n} cores."),
                 );
                 self.val_multi(
                     4,
@@ -1779,14 +1885,14 @@ impl Tuner {
                     self.st.val.stage = 6;
                     self.st.val.index = 0;
                     self.save_validation_pos();
-                    self.info(None, "Validation stage 5 passed");
+                    self.info(None, "Validation stage 5 passed.");
                     return Step::Continue;
                 }
                 let core = self.st.val.order[self.st.val.index];
                 self.info(
                     Some(core),
                     format!(
-                        "Validation 5/{n}: {core} spectrum at {} (bursts + transitions + idle, all offsets live)",
+                        "Validation stage 5 ({n} cores): {core} under varying load at {} (bursts, transitions and idle, all offsets applied).",
                         self.best_or_baseline(core)
                     ),
                 );
@@ -1801,9 +1907,7 @@ impl Tuner {
                 let cores = self.all_core_set();
                 self.info(
                     None,
-                    format!(
-                        "Validation stage 6: memory-load stress on all {n} cores simultaneously"
-                    ),
+                    format!("Validation stage 6: memory load on all {n} cores at the same time."),
                 );
                 self.val_multi(
                     6,
@@ -1824,7 +1928,7 @@ impl Tuner {
                 self.info(
                     None,
                     format!(
-                        "Validation stage 7: real-world soak — watching the kernel error stream for {soak_secs}s with no synthetic load"
+                        "Validation stage 7: soak. Watching for hardware errors for {soak_secs} s with no synthetic load."
                     ),
                 );
                 self.val_multi(
@@ -1839,7 +1943,7 @@ impl Tuner {
                 if self.st.val.dirty {
                     self.info(
                         None,
-                        "All stages passed, but cores were backed off along the way — running one final clean \
+                        "All stages passed, but cores were backed off along the way. Running one final clean \
                          validation pass to prove the finished profile.",
                     );
                     let v = &mut self.st.val;
@@ -1851,14 +1955,21 @@ impl Tuner {
                     self.save_validation_pos();
                     return Step::Continue;
                 }
-                self.info(None, "All validation stages passed in one clean pass");
+                self.info(None, "All validation stages passed in one clean pass.");
                 self.st.val.index = 0;
                 self.st.val.half = 0;
                 let profile = self.profile();
                 self.finalize_session(profile, true)
             }
             stage => {
-                self.pause_internal(format!("internal error: corrupt validation stage {stage}"));
+                self.pause_internal(
+                    Level::Error,
+                    None,
+                    format!(
+                        "Internal error: validation is at an unknown stage ({stage}). Tuning is paused; \
+                         please report this with the event log."
+                    ),
+                );
                 Step::Stop
             }
         }
@@ -1870,8 +1981,8 @@ impl Tuner {
         self.warn(
             None,
             format!(
-                "Validation stage 6 (memory load) skipped: the memory stress could not run ({message}). Not a \
-                 stability verdict, but the values stay provisional."
+                "Validation stage 6 (memory load) skipped: the memory stress could not run ({message}). This \
+                 says nothing about stability, but the values stay provisional."
             ),
         );
         self.st.memory_skipped = Some(message.to_string());
@@ -1906,7 +2017,7 @@ impl Tuner {
             self.info(
                 Some(core),
                 format!(
-                    "Backed off {core}: offset {} (was {})",
+                    "Backed off {core}: offset {} (was {}).",
                     fmt_opt(new),
                     fmt_opt(old)
                 ),
@@ -1933,7 +2044,7 @@ impl Tuner {
             self.save_validation_pos();
             self.info(
                 Some(core),
-                format!("Validation re-test: {core} failed again — backed off one more step, retrying its solo slot"),
+                format!("Validation re-test: {core} failed again. Backed off one more step; it is tested alone again."),
             );
             self.st.cont = Cont::Requeue;
             return;
@@ -1962,7 +2073,7 @@ impl Tuner {
             if stage == 2 {
                 self.info(
                     None,
-                    "Validation stage 2 passed — stage 3: alternating half-core load",
+                    "Validation stage 2 passed. Stage 3: one half of the cores loaded, the other idle, then swapped.",
                 );
             }
             self.save_validation_pos();
@@ -1982,7 +2093,7 @@ impl Tuner {
         if stage == 1 || stage == 5 {
             self.info(
                 Some(target),
-                format!("Validation stage {stage}: {target} backed off — retrying its slot (position kept)"),
+                format!("Validation stage {stage}: {target} backed off; its test runs again (position kept)."),
             );
             self.save_validation_pos();
             self.st.cont = Cont::ValidationNext;
@@ -1991,7 +2102,7 @@ impl Tuner {
         self.st.val.requeue = vec![target];
         self.info(
             Some(target),
-            format!("Validation stage {stage} failed — {target} backed off; solo re-test, then stage {stage} reruns"),
+            format!("Validation stage {stage} failed: {target} backed off. It is re-tested alone, then stage {stage} runs again."),
         );
         self.save_validation_pos();
         self.st.cont = Cont::Requeue;
@@ -1999,15 +2110,16 @@ impl Tuner {
 
     /// `_finalize_exhausted`: validation failed with nothing left to give — fail closed.
     fn finalize_exhausted(&mut self) {
-        self.error(
-            None,
-            "Validation failed and no core can be backed off further — the profile cannot be proven. \
-             Reverting all cores to baseline and pausing: failures reached baseline values, so either the \
-             baseline itself is unstable or something else on this machine interfered. Investigate, then \
-             Resume to retry validation.",
-        );
         self.save_validation_pos();
-        self.pause_internal("validation failed with nothing left to back off".into());
+        self.pause_internal(
+            Level::Error,
+            None,
+            "Validation failed and no core can be backed off further, so the profile cannot be proven. All \
+             cores are back at their baseline offsets. The failures reached the baseline values: either the \
+             baseline itself is unstable or something else on this machine interfered. Investigate, then \
+             resume to retry validation."
+                .into(),
+        );
     }
 
     // ----------------------------------------------------------------------------------
@@ -2046,7 +2158,8 @@ impl Tuner {
         self.info(
             None,
             format!(
-                "Crash hunt: isolated per-core slots ({}s stress + transitions + idle each), most suspect first: [{}]",
+                "Crash hunt: each core is tested alone ({} s of load, transitions and idle each), most suspect \
+                 first: cores {}.",
                 self.st.cfg.hunt_slot_seconds,
                 list.join(", ")
             ),
@@ -2069,7 +2182,7 @@ impl Tuner {
         self.st.cursors.last_tested = Some(core);
         self.info(
             Some(core),
-            format!("Hunt slot: {core} at {target}, all other cores at stock"),
+            format!("Crash hunt: {core} at {target}, all other cores at stock."),
         );
         let co: BTreeMap<CoreId, CoOffset> = self
             .st
@@ -2103,22 +2216,22 @@ impl Tuner {
         self.st.unattributed_crashes += 1;
         let n = self.st.unattributed_crashes;
         if n >= self.st.cfg.max_unattributed_crash_hunts {
-            self.warn(
+            self.pause_internal(
+                Level::Warn,
                 None,
                 format!(
-                    "Crash hunt found no culprit ({n} unattributed crash(es) in a row). Pausing for your call \
-                     instead of guessing: check the kernel journal around the freeze, consider PSU/memory/thermals, \
-                     or lower max_offset, then Resume."
+                    "The crash hunt found no culprit ({n} crash(es) in a row that could not be pinned on a \
+                     core). Tuning is paused rather than guessing: check the kernel log around the freeze, \
+                     consider the power supply, memory and cooling, or lower the offset limit in the \
+                     settings, then resume."
                 ),
             );
-            self.pause_internal(format!(
-                "crash hunt found no culprit ({n} unattributed crashes in a row)"
-            ));
             return Step::Stop;
         }
         self.info(
             None,
-            "Crash hunt found no culprit — resuming validation; another unattributed crash will pause for your decision.",
+            "The crash hunt found no culprit. Validation continues; another crash that cannot be pinned on a \
+             core will pause tuning for your decision.",
         );
         self.enter_auto_validation(true);
         Step::Continue
@@ -2144,7 +2257,7 @@ impl Tuner {
         }
         self.warn(
             Some(core),
-            format!("Crash hunt: {core} FAILED in isolation at {resident} — culprit found."),
+            format!("Crash hunt: {core} failed alone at {resident}. Culprit found."),
         );
         self.with_core(core, |rules, cs| {
             cs.current_offset = resident;
@@ -2202,14 +2315,14 @@ impl Tuner {
             self.warn(
                 Some(core),
                 format!(
-                    "{core}: corrected hardware error at offset {resident} — backed off one step to {now}; the \
-                     core must re-earn confirmation. ({detail})"
+                    "{core}: corrected hardware error at offset {resident}. Backed off one step to {now}; the \
+                     core must earn its confirmation again. ({detail})"
                 ),
             );
         } else {
             self.error(
                 Some(core),
-                format!("{core}: UNCORRECTED hardware error at offset {resident} — crash-grade penalty applied, now {now}. ({detail})"),
+                format!("{core}: uncorrected hardware error at offset {resident}. It is treated like a crash: the offset is now {now}. ({detail})"),
             );
         }
     }
@@ -2228,7 +2341,7 @@ impl Tuner {
                 .messages
                 .first()
                 .cloned()
-                .unwrap_or_else(|| "kernel MCE".into());
+                .unwrap_or_else(|| "kernel machine check".into());
             self.apply_mce_evidence(core, resident, info.corrected, &detail);
         }
     }
@@ -2294,18 +2407,16 @@ impl Tuner {
             return false;
         }
         let rollback = self.rollback_core_to_evidence(core);
-        self.error(
+        self.pause_internal(
+            Level::Error,
             Some(core),
             format!(
-                "APPARATUS SUSPECT: {core} failed {streak} consecutive tests while every step ADDED voltage — \
-                 implausible for healthy tooling. Rolled back to the most aggressive proven pass ({rollback}); \
-                 backoff bounds cleared; the core must re-confirm. Check the stress backend and log, fix the \
-                 cause, then Resume."
+                "{core} failed {streak} tests in a row although every step added voltage, which a healthy \
+                 test setup does not do. It was rolled back to its most aggressive proven offset \
+                 ({rollback}) and must be confirmed again. Check the stress program and the event log, fix \
+                 the cause, then resume."
             ),
         );
-        self.pause_internal(format!(
-            "apparatus suspect on {core}: {streak} consecutive failures"
-        ));
         true
     }
 
@@ -2335,9 +2446,9 @@ impl Tuner {
             self.warn(
                 Some(core),
                 format!(
-                    "EVIDENCE MISMATCH: {core} claimed {} at best={best} with no logged pass to back it — demoted \
-                     to re-confirm at {rollback}.",
-                    claimed.as_str()
+                    "{core} was recorded as {} at {best} without a logged passing test to back it. It is \
+                     confirmed again at {rollback}.",
+                    phase_words(claimed)
                 ),
             );
         }
@@ -2354,7 +2465,7 @@ impl Tuner {
                 self.warn(
                     None,
                     format!(
-                        "Report for test {} ignored: no test is outstanding",
+                        "Report for test {} ignored: no test is outstanding.",
                         report.test_id
                     ),
                 );
@@ -2365,7 +2476,7 @@ impl Tuner {
                 self.warn(
                     None,
                     format!(
-                        "Report for test {} ignored: test {expected} is outstanding",
+                        "Report for test {} ignored: test {expected} is outstanding.",
                         report.test_id
                     ),
                 );
@@ -2495,8 +2606,8 @@ impl Tuner {
             self.info(
                 None,
                 format!(
-                    "Test {} ended after an owner action changed the plan — its result is discarded; the next \
-                     step is planned from the new state",
+                    "Test {} ended after an owner action changed the plan. Its result is discarded; the next \
+                     step is planned from the new state.",
                     req.id
                 ),
             );
@@ -2528,7 +2639,7 @@ impl Tuner {
             self.info(
                 Some(core),
                 format!(
-                    "Test {} cancelled — no verdict; the step will be re-run",
+                    "Test {} cancelled: no verdict, the step will be run again.",
                     req.id
                 ),
             );
@@ -2557,11 +2668,14 @@ impl Tuner {
                 | TestCtx::Search { .. }
                 | TestCtx::Soak => {}
             }
-            self.error(
+            self.pause_internal(
+                Level::Error,
                 Some(core),
-                format!("{core}: test could not run — {msg}. Pausing (environment issue, not a stability verdict)."),
+                format!(
+                    "{core}: the test could not run ({msg}). This is a problem with the test environment, \
+                     not a stability verdict. Fix it, then resume."
+                ),
             );
-            self.pause_internal(format!("test could not run: {msg}"));
             return;
         }
 
@@ -2573,8 +2687,8 @@ impl Tuner {
         if unattributed_mce {
             self.warn(
                 None,
-                "Machine check without core attribution observed during the test — resident offsets stay \
-                 unproven for this run.",
+                "A machine check that names no core was seen during the test. The offsets applied during it \
+                 stay unproven for this run.",
             );
         } else if !nothing_ran {
             for (&c, &v) in &req.co {
@@ -2623,7 +2737,7 @@ impl Tuner {
         {
             passed = false;
             class = Some(FailClass::ClockStretch { pct });
-            message = format!("clock stretch {pct:.1}% > {threshold:.1}% threshold");
+            message = format!("clock stretch {pct:.1} % above the {threshold:.1} % limit");
         }
 
         if let TestCtx::Preflight { step } = ctx {
@@ -2680,11 +2794,11 @@ impl Tuner {
                 }
             }
         }
-        let status = if passed { "PASS" } else { "FAIL" };
+        let status = if passed { "passed" } else { "failed" };
         let stretch = report
             .clock_stretch_pct
             .filter(|p| *p > 0.0)
-            .map(|p| format!(" stretch:{p:.1}%"))
+            .map(|p| format!(", clock stretch {p:.1} %"))
             .unwrap_or_default();
         let detail = if message.is_empty() {
             String::new()
@@ -2695,7 +2809,7 @@ impl Tuner {
             self.say(
                 if passed { Level::Info } else { Level::Warn },
                 Some(core),
-                format!("{core} offset {resident}: {status}{stretch}{detail}"),
+                format!("{core} at offset {resident}: {status}{stretch}{detail}."),
             );
         }
         if passed {
@@ -2758,7 +2872,7 @@ impl Tuner {
             Err(settled) => self.warn(
                 Some(core),
                 format!(
-                    "{core}: time budget exceeded (> {}s) — settled at {settled}",
+                    "{core}: its time budget of {} s is used up; settled at {settled}.",
                     self.st.cfg.max_core_time_seconds
                 ),
             ),
@@ -2797,14 +2911,17 @@ impl Tuner {
         self.st.val.thermal_aborts = 0;
         if step == 0 {
             self.st.preflight_step = Some(1);
-            self.info(None, "Preflight 1/2 passed: memory stable at stock CO");
+            self.info(
+                None,
+                "Preflight 1 of 2 passed: memory is stable at stock settings.",
+            );
         } else {
             self.st.preflight_step = None;
             self.st.flow = Flow::Running;
             self.st.cont = Cont::SearchNext;
             self.info(
                 None,
-                "Preflight passed: the system is stable at stock CO — starting the search",
+                "Preflight passed: the system is stable at stock settings. Starting the search.",
             );
         }
     }
@@ -2816,7 +2933,8 @@ impl Tuner {
         self.st.flow = Flow::Preflight;
         self.st.cont = Cont::Preflight;
         let reason = format!(
-            "{UNSTABLE_AT_STOCK} ({detail}): fix RAM/EXPO or other overclocks first; resume re-runs the check"
+            "The system is unstable at stock Curve Optimizer settings ({detail}). Fix the memory profile \
+             (EXPO/XMP) or other overclocks first, then resume; the check runs again."
         );
         self.error(None, reason.clone());
         self.st.paused = Some(reason);
@@ -2825,8 +2943,8 @@ impl Tuner {
     fn leave_validation_for_evidence(&mut self) {
         self.warn(
             None,
-            "Leaving validation: kernel evidence named other core(s); they must re-earn confirmation, then \
-             validation restarts.",
+            "Leaving validation: hardware errors named other core(s). They must earn their confirmation \
+             again, then validation restarts.",
         );
         // A back-off happened: the pass is no longer clean.
         self.st.val.dirty = true;
@@ -2850,7 +2968,8 @@ impl Tuner {
             self.save_validation_pos();
             self.warn(
                 None,
-                "Soak found hardware evidence — leaving validation; the named core(s) re-earn confirmation first.",
+                "The soak found hardware errors. Leaving validation; the named core(s) must earn their \
+                 confirmation again first.",
             );
             // Upstream leaves `_validation_stage` at 7 here, which routes the next search
             // result into the validation flow; the stage is cleared like the other
@@ -2861,7 +2980,7 @@ impl Tuner {
             return;
         }
         if passed {
-            self.info(None, "Real-world soak passed — no kernel events");
+            self.info(None, "Soak passed: the kernel reported no hardware errors.");
             self.st.val.stage = 8;
             self.save_validation_pos();
             self.st.cont = Cont::ValidationNext;
@@ -2872,22 +2991,21 @@ impl Tuner {
         let n = self.st.unattributed_crashes;
         self.save_validation_pos();
         if n >= self.st.cfg.max_unattributed_crash_hunts {
-            self.warn(
+            self.pause_internal(
+                Level::Warn,
                 None,
                 format!(
-                    "Soak saw an unattributed kernel event with no core named ({n} in a row): {message}. Pausing \
-                     for your call: check the kernel journal around the event, PSU/memory/thermals, or lower \
-                     max_offset, then Resume."
+                    "The soak saw a kernel hardware event that names no core ({n} in a row): {message}. \
+                     Tuning is paused for your decision: check the kernel log around the event, the power \
+                     supply, memory and cooling, or lower the offset limit in the settings, then resume."
                 ),
             );
-            self.pause_internal(format!(
-                "soak saw an unattributed kernel event ({n} in a row)"
-            ));
             return;
         }
         self.warn(
             None,
-            "Soak saw an unattributed kernel event — not a clean pass; re-proving the profile with a fresh validation pass.",
+            "The soak saw a kernel hardware event that names no core, so it is not a clean pass. Proving the \
+             profile again with a fresh validation pass.",
         );
         self.st.cont = Cont::ValidationNext;
     }
@@ -2907,29 +3025,39 @@ impl Tuner {
             let n = self.st.val.thermal_aborts;
             if n > max_retries {
                 self.abort(
-                    "Preflight: thermal limit hit repeatedly at stock settings — cooling cannot sustain testing. \
-                     Improve cooling, then resume."
+                    "Preflight: the temperature limit was hit repeatedly at stock settings, so the cooling \
+                     cannot sustain testing. Improve the cooling, then resume."
                         .into(),
                 );
                 return;
             }
             self.warn(
                 None,
-                format!("Preflight: thermal stop ({max_c:.1} °C, {n}/{max_retries}) — cooling down, re-running the same check"),
+                format!("Preflight: stopped at the temperature limit ({max_c:.1} °C, {n} of {max_retries}). Cooling down, then the same check runs again."),
             );
-            self.set_wait("thermal cooldown before re-running the preflight check".into());
+            self.set_wait("Cooling down before the preflight check runs again.".into());
             self.st.cont = Cont::Preflight;
         } else if self.st.hunting {
             self.st.val.thermal_aborts += 1;
             if self.st.val.thermal_aborts > max_retries {
-                self.abort("Crash hunt: thermal limit hit repeatedly — cooling cannot sustain hunting. Fix cooling, then Resume.".into());
+                self.abort(
+                    "Crash hunt: the temperature limit was hit repeatedly, so the cooling cannot sustain the \
+                     hunt. Improve the cooling, then resume."
+                        .into(),
+                );
                 return;
             }
             self.st.hunt_queue.insert(0, core);
             self.st.hunting_core = None;
-            self.info(Some(core), format!("Crash hunt: {core} thermal stop ({max_c:.1} °C) — cooling down, retrying the same slot"));
+            self.info(
+                Some(core),
+                format!(
+                    "Crash hunt: {core} stopped at the temperature limit ({max_c:.1} °C). Cooling down, then \
+                     the same test runs again."
+                ),
+            );
             self.set_wait(format!(
-                "thermal cooldown before re-running the hunt slot for {core}"
+                "Cooling down before the crash hunt test of {core} runs again."
             ));
             self.st.cont = Cont::HuntSlot;
         } else if self.st.val.stage == 0 {
@@ -2942,8 +3070,8 @@ impl Tuner {
                 .unwrap_or((0, 0));
             if aborts > max_retries {
                 self.abort(format!(
-                    "{core}: thermal limit hit {aborts} times at offset {offset} — cooling cannot sustain testing. \
-                     Lower load/ambient or improve cooling, then resume."
+                    "{core}: the temperature limit was hit {aborts} times at offset {offset}, so the cooling \
+                     cannot sustain testing. Lower the room temperature or improve the cooling, then resume."
                 ));
                 return;
             }
@@ -2951,27 +3079,30 @@ impl Tuner {
             self.warn(
                 Some(core),
                 format!(
-                    "{core} offset {offset}: thermal abort ({aborts}/{max_retries}, {max_c:.1} °C) — cooling down, will retry same offset"
+                    "{core} at offset {offset}: stopped at the temperature limit ({aborts} of {max_retries}, \
+                     {max_c:.1} °C). Cooling down, then the same offset is tested again."
                 ),
             );
-            self.set_wait(format!("thermal cooldown after {core} hit the limit"));
+            self.set_wait(format!(
+                "Cooling down after {core} hit the temperature limit."
+            ));
             self.st.cont = Cont::SearchNext;
         } else {
             self.st.val.thermal_aborts += 1;
             let n = self.st.val.thermal_aborts;
             if n > max_retries {
                 self.abort(
-                    "Validation: thermal limit hit repeatedly — cooling cannot sustain testing. Lower load/ambient \
-                     or improve cooling, then resume."
+                    "Validation: the temperature limit was hit repeatedly, so the cooling cannot sustain \
+                     testing. Lower the room temperature or improve the cooling, then resume."
                         .into(),
                 );
                 return;
             }
             self.warn(
                 Some(core),
-                format!("Validation: {core} thermal abort ({n}/{max_retries}) — cooling down, re-running the same step"),
+                format!("Validation: {core} stopped at the temperature limit ({n} of {max_retries}). Cooling down, then the same step runs again."),
             );
-            self.set_wait("thermal cooldown before re-running the validation step".into());
+            self.set_wait("Cooling down before the validation step runs again.".into());
             self.st.cont = if self.st.val.in_requeue {
                 Cont::Requeue
             } else {
@@ -3001,15 +3132,15 @@ impl Tuner {
         let limit = self.st.cfg.max_apparatus_retries;
         if streak > limit {
             self.abort(format!(
-                "Stress apparatus failed {streak} times in a row ({msg}) — the environment cannot run this test, \
-                 and repeating it would prove nothing. Fix the cause (backend install, foreign load, \
-                 permissions), then Resume."
+                "The stress test failed to run {streak} times in a row ({msg}). This machine cannot run the \
+                 test as it is, and repeating it would prove nothing. Fix the cause (installation of the \
+                 stress program, other load on the machine, permissions), then resume."
             ));
             return;
         }
         self.warn(
             Some(core),
-            format!("{core}: apparatus fault ({msg}) — retrying the same step without a verdict ({streak}/{limit})"),
+            format!("{core}: the stress test did not run properly ({msg}). Repeating the same step without a verdict ({streak} of {limit})."),
         );
         if self.st.flow == Flow::Preflight {
             self.st.cont = Cont::Preflight;
@@ -3064,8 +3195,8 @@ impl Tuner {
                 self.warn(
                     None,
                     format!(
-                        "Pending test {} does not match the tuner's plan ({planned}); attributing from the pending \
-                         request alone, as an ambiguous context.",
+                        "The interrupted test {} does not match the tuner's plan ({planned}). The crash is \
+                         attributed from the interrupted test alone, without assuming which core was under test.",
                         pending.id
                     ),
                 );
@@ -3109,9 +3240,9 @@ impl Tuner {
             self.warn(
                 None,
                 format!(
-                    "The supervisor cold-cycled the machine{at} (cause {}, outcome {}): a cold cycle clears the \
-                     machine-check banks, so the absence of MCE evidence proves nothing; attributing from the \
-                     remaining evidence.",
+                    "The supervisor cold-cycled the machine{at} (cause {}, outcome {}). A cold cycle clears the \
+                     CPU's machine-check records, so finding none proves nothing; the crash is attributed from \
+                     the remaining evidence.",
                     cc.cause, cc.outcome
                 ),
             );
@@ -3156,7 +3287,7 @@ impl Tuner {
                 self.st.hunting_core = None;
                 self.info(
                     None,
-                    format!("Test {} was interrupted without a reboot — no crash; the step will be re-run.", pending.id),
+                    format!("Test {} was interrupted without a reboot: not a crash. The step will be run again.", pending.id),
                 );
                 self.reenter();
                 self.stop_repeated_interruptions(&pending.label);
@@ -3166,8 +3297,8 @@ impl Tuner {
             // live (corrected = one step back, uncorrected = crash-grade penalty).
             self.warn(
                 None,
-                "The daemon restarted without a reboot, but kernel machine checks name cores — applying them as \
-                 hardware-error evidence.",
+                "The zencurve service restarted without a reboot, but kernel machine checks name cores. They \
+                 are applied as hardware-error evidence.",
             );
             for (&core, events) in &forensic {
                 let Some(current) = self.st.cores.get(&core).map(|cs| cs.current_offset) else {
@@ -3202,11 +3333,17 @@ impl Tuner {
         if !crashed.is_empty() || pending_hunt {
             let list: Vec<String> = crashed.iter().map(|c| c.0.to_string()).collect();
             if crashed.is_empty() {
-                self.warn(None, "Resumed after an unattributed crash");
+                self.warn(
+                    None,
+                    "Resumed after a crash that could not be pinned on a core.",
+                );
             } else {
                 self.warn(
                     None,
-                    format!("Resumed after crash (cores: [{}])", list.join(", ")),
+                    format!(
+                        "Resumed after a crash blamed on core(s) {}.",
+                        list.join(", ")
+                    ),
                 );
             }
             self.st.resume_crash_streak += 1;
@@ -3220,7 +3357,7 @@ impl Tuner {
         }
 
         if pending_hunt {
-            self.info(None, "Resumed — starting crash hunt");
+            self.info(None, "Resumed: starting a crash hunt.");
             self.reenter();
             self.start_hunt();
             return self.recover_outcome(true);
@@ -3236,12 +3373,15 @@ impl Tuner {
         if streak < INTERRUPTION_LIMIT || self.st.quarantined.is_some() {
             return;
         }
-        let reason = format!(
-            "the daemon was interrupted {streak} times in a row during {label} without a reboot: something kills \
-             it deterministically; see the event log"
+        self.pause_internal(
+            Level::Error,
+            None,
+            format!(
+                "The zencurve service was interrupted {streak} times in a row during the test \"{label}\" \
+                 without a reboot. Something stops it at the same point every time: see the event log, then \
+                 resume."
+            ),
         );
-        self.error(None, format!("Pausing: {reason}"));
-        self.pause_internal(reason);
     }
 
     /// The store's pending row exists but cannot be read: a test was interrupted, nothing
@@ -3256,12 +3396,14 @@ impl Tuner {
         }
         if self.st.quarantined.is_none() && self.st.completed.is_none() {
             self.reenter();
-            let reason = format!(
-                "a test was interrupted but its write-ahead record is unreadable ({detail}); no core was penalized — \
-                 check the kernel journal around the interruption, then resume"
+            self.pause_internal(
+                Level::Error,
+                None,
+                format!(
+                    "A test was interrupted, but its saved record cannot be read ({detail}). No core was \
+                     penalized. Check the kernel log around the interruption, then resume."
+                ),
             );
-            self.error(None, reason.clone());
-            self.st.paused = Some(reason);
         }
         self.recover_outcome(true)
     }
@@ -3300,13 +3442,13 @@ impl Tuner {
     fn not_blamable(&self, core: CoreId, resident: CoOffset, detail: &str) -> Option<String> {
         if self.is_excluded(core) {
             Some(format!(
-                "{core}: hardware error while excluded by the owner (held at baseline {resident}) — not penalized. \
-                 ({detail})"
+                "{core}: hardware error while excluded by the owner (held at baseline {resident}). Not \
+                 penalized. ({detail})"
             ))
         } else if resident == 0 {
             Some(format!(
-                "{core}: hardware error at STOCK settings (CO=0) — not a Curve Optimizer problem. Check cooling, \
-                 memory, or BIOS. ({detail})"
+                "{core}: hardware error at stock settings (offset 0). This is not a Curve Optimizer problem: \
+                 check the cooling, the memory or the BIOS. ({detail})"
             ))
         } else {
             None
@@ -3349,8 +3491,8 @@ impl Tuner {
             self.error(
                 Some(core),
                 format!(
-                    "Kernel forensics: {core} named by {} MCE line(s) (e.g. '{first}') at offset {resident} — \
-                     crash penalty applied, now {now}.",
+                    "Kernel forensics: {core} is named by {} machine-check line(s) (for example '{first}') at \
+                     offset {resident}. Crash penalty applied: the offset is now {now}.",
                     events.len()
                 ),
             );
@@ -3371,9 +3513,9 @@ impl Tuner {
             // 2. Persisted hunt slot: proof by isolation.
             self.error(
                 Some(core),
-                format!("Crash during isolated hunt slot — {core} is the proven culprit (every other core was at stock)."),
+                format!("Crash during a crash hunt test: {core} is the proven culprit (every other core was at stock)."),
             );
-            crashed.extend(self.penalize_cores(&[core], "isolated hunt slot"));
+            crashed.extend(self.penalize_cores(&[core], "it was tested alone in the crash hunt"));
             self.clear_all_in_test();
             self.st.hunting_core = None;
             self.st.unattributed_crashes = 0;
@@ -3391,13 +3533,13 @@ impl Tuner {
         let mut pending_hunt = false;
         if !in_test.is_empty() && !ambiguous {
             // 3. Single in-test core in the search flow (isolation mode).
-            crashed.extend(self.penalize_cores(&in_test, "single in-test core, isolation mode"));
+            crashed.extend(self.penalize_cores(&in_test, "it was the only core under test"));
         } else if !in_test.is_empty() {
             self.warn(
                 None,
                 format!(
-                    "Crash with {} core(s) under load in an all-offsets-live context — cannot attribute this by \
-                     policy without punishing an innocent core. Scheduling an isolated crash hunt instead of guessing.",
+                    "Crash with {} core(s) under load while all offsets were applied. Blaming one of them by \
+                     rule could punish an innocent core, so a crash hunt tests each core alone instead.",
                     in_test.len()
                 ),
             );
@@ -3430,7 +3572,7 @@ impl Tuner {
             };
             self.error(
                 Some(core),
-                format!("System reboot detected ({reason}). Offset {was} caused a hard crash on {core} — penalty applied, now {now}."),
+                format!("The system rebooted. Offset {was} caused a hard crash on {core} ({reason}). Penalty applied: the offset is now {now}."),
             );
             out.push(core);
         }
@@ -3468,8 +3610,8 @@ impl Tuner {
             self.error(
                 Some(core),
                 format!(
-                    "Reboot detected. Offset {value} was resident on {core} and not proven survivable — treated as a \
-                     hard crash; now {now}."
+                    "The system rebooted. Offset {value} was applied on {core} and never proven to survive, so \
+                     it is treated as a hard crash; the offset is now {now}."
                 ),
             );
             out.push(core);
@@ -3483,9 +3625,10 @@ impl Tuner {
         self.reenter();
         self.st.flow = Flow::Idle;
         let reason = format!(
-            "QUARANTINED after {streak} consecutive crash-resumes: no re-applied CO profile stays stable. All \
-             cores forced to stock (CO=0). The last offsets are unsafe on this machine — lower max_offset, \
-             improve cooling, or check BIOS PBO before tuning again."
+            "Quarantined: the PC crashed {streak} times in a row right after resuming, so tuning is stopped \
+             until you look at it. All cores are back at stock (offset 0). The last offsets are unsafe on \
+             this machine: lower the offset limit in the settings, improve the cooling, or check the PBO \
+             settings in the BIOS, then resume."
         );
         self.error(None, reason.clone());
         self.st.quarantined = Some(reason);
@@ -3521,14 +3664,14 @@ impl Tuner {
             "Every core was already at a proven offset.".to_string()
         } else {
             format!(
-                "Cores [{}] were holding offsets this machine never survived; they restart from their proven value.",
+                "Cores {} were holding offsets this machine never survived; they restart from their proven values.",
                 pulled.join(", ")
             )
         };
         self.warn(
             None,
             format!(
-                "Re-opening a QUARANTINED session. {what} If it quarantines again, the real limits are lower than the search assumed."
+                "Reopening a quarantined session. {what} If it is quarantined again, the real limits are lower than the search assumed."
             ),
         );
     }

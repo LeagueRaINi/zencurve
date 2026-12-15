@@ -639,7 +639,7 @@ fn a_paired_phone_drives_a_session_to_power_off() {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (_, s) = d.call("GET", "/api/status", None, "");
-        if s["wait"]["reason"] == json!("powering off") {
+        if s["wait"]["reason"] == json!("Powering off") {
             assert_eq!(s["daemon"]["state"], json!("complete"), "{s}");
             break;
         }
@@ -871,7 +871,7 @@ fn an_unreadable_interrupted_test_pauses_the_session() {
         s["daemon"]["reason"]
             .as_str()
             .unwrap()
-            .contains("unreadable"),
+            .contains("A test was interrupted"),
         "{s}"
     );
     assert_eq!(s["cores"][0]["crash_count"], json!(0));
@@ -1161,9 +1161,32 @@ fn each_machine_keeps_its_own_profile() {
     assert_eq!(status, 200, "{body}");
     let (status, body) = phone.call(&d, "POST", "/api/fans/access", r#"{"allow":true}"#);
     assert_eq!(status, 200, "{body}");
-    let cfg = r#"{"cores_to_test":[0],"preflight":false}"#;
+    // A value out of range is refused with the key the UI marks; an unknown key is
+    // dropped with a warning of the same shape.
+    let (status, body) = phone.call(
+        &d,
+        "PUT",
+        "/api/config",
+        r#"{"resume_crash_quarantine_threshold":0}"#,
+    );
+    assert_eq!(status, 400, "{body}");
+    let errors = body["errors"].as_array().unwrap();
+    assert!(
+        errors.len() == 1
+            && errors[0]["field"] == json!("resume_crash_quarantine_threshold")
+            && errors[0]["message"].is_string(),
+        "{body}"
+    );
+    let cfg = r#"{"cores_to_test":[0],"preflight":false,"no_such_setting":1}"#;
     let (status, body) = phone.call(&d, "PUT", "/api/config", cfg);
     assert_eq!(status, 200, "{body}");
+    let warnings = body["warnings"].as_array().unwrap();
+    assert!(
+        warnings.len() == 1
+            && warnings[0]["field"] == json!("no_such_setting")
+            && warnings[0]["message"].is_string(),
+        "{body}"
+    );
     let (status, body) = phone.call(&d, "POST", "/api/session/start", "{}");
     assert_eq!(status, 200, "{body}");
     let session = started(&d)["session"]["id"].clone();
@@ -1233,15 +1256,49 @@ fn each_machine_keeps_its_own_profile() {
     assert_eq!(
         s["session"]["status_reason"],
         json!(
-            "the CPU's per-core ratings differ from when this session was saved: the CPU was replaced or a BIOS update changed them"
+            "The CPU's per-core ratings differ from when this session was saved: the CPU was replaced or a BIOS update changed them"
         ),
         "{s}"
     );
     assert_eq!(pump(&d).0, json!("fixed"), "the same board keeps its fans");
     assert_eq!(phone.call(&d, "POST", "/api/session/resume", "{}").0, 409);
     assert_eq!(phone.call(&d, "POST", "/api/session/start", "{}").0, 409);
+    // An open page hears of the question and of its answer on the stream it already has.
+    let mut stream = TcpStream::connect(("127.0.0.1", d.port)).unwrap();
+    stream
+        .write_all(b"GET /api/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+        .unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .unwrap();
+    let mut stream = BufReader::new(stream);
+    let mut next_status = || -> Value {
+        loop {
+            let mut line = String::new();
+            let n = stream.read_line(&mut line).unwrap();
+            assert!(n > 0, "the event stream ended");
+            let status = line
+                .strip_prefix("data: ")
+                .and_then(|data| serde_json::from_str::<Value>(data).ok())
+                .filter(|v| v.get("daemon").is_some());
+            if let Some(status) = status {
+                return status;
+            }
+        }
+    };
+    assert_eq!(
+        next_status()["machine"],
+        json!({ "id": a["id"], "undecided": true })
+    );
     let (status, body) = phone.call(&d, "POST", "/api/machine", r#"{"cpu":"same"}"#);
     assert_eq!(status, 200, "{body}");
+    // (One status may have been on its way when the answer arrived.)
+    let told: Vec<Value> = (0..2).map(|_| next_status()["machine"].clone()).collect();
+    assert_eq!(
+        told.last(),
+        Some(&json!({ "id": a["id"], "undecided": false })),
+        "{told:?}"
+    );
     assert_eq!(machine(&d), json!({ "id": a["id"], "undecided": false }));
     let (status, body) = phone.call(&d, "POST", "/api/session/resume", "{}");
     assert_eq!(status, 200, "{body}");
@@ -1309,6 +1366,40 @@ fn a_store_that_keeps_failing_ends_in_error_not_a_restart_loop() {
         reason.contains("bogus"),
         "the store's own error is shown: {s}"
     );
+    std::thread::sleep(Duration::from_millis(500));
+    assert_eq!(
+        d.store_exits.load(Ordering::SeqCst),
+        2,
+        "it kept restarting"
+    );
+}
+
+/// N1 through its earlier door: a store that fails before the machine is even known (its
+/// profile cannot be written) is counted like every other store failure and ends in
+/// `error` with the reason, not in an endless restart.
+#[test]
+fn a_store_that_fails_before_the_machine_is_known_ends_in_error() {
+    let (_t, dir) = tmp();
+    std::fs::create_dir_all(&dir).unwrap();
+    drop(zc_store::Store::open(dir.join("zencurve.db")).unwrap());
+    rusqlite::Connection::open(dir.join("zencurve.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER broken BEFORE INSERT ON machines
+             BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END",
+        )
+        .unwrap();
+    let d = Daemon::start(&dir);
+    let s = eventually("never settled in error", 20, || {
+        let (_, s) = d.call("GET", "/api/status", None, "");
+        (s["daemon"]["state"] == json!("error"), s)
+    });
+    let reason = s["daemon"]["reason"].as_str().unwrap();
+    assert!(
+        reason.contains("data store failed on 2 starts") && reason.contains("disk I/O error"),
+        "{s}"
+    );
+    assert_eq!(s["machine"], json!({ "id": null, "undecided": false }));
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         d.store_exits.load(Ordering::SeqCst),
@@ -1576,7 +1667,7 @@ fn fans_follow_their_settings_and_a_stall_pauses_only_a_running_session() {
     });
     assert_eq!(
         s["daemon"]["reason"],
-        json!("Pump stopped (0 RPM for 10 s at 100 %)"),
+        json!("Fan Pump stopped (0 RPM for 10 s at 100 %)"),
         "{s}"
     );
 
@@ -1654,7 +1745,7 @@ fn power_off_when_done_survives_a_restart_and_fires_once() {
     assert_eq!(status, 200, "{body}");
     eventually("no power-off countdown", 120, || {
         let (_, s) = d.call("GET", "/api/status", None, "");
-        (s["wait"]["reason"] == json!("powering off"), s)
+        (s["wait"]["reason"] == json!("Powering off"), s)
     });
     d.restart();
     let count = || {

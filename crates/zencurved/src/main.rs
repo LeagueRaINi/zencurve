@@ -259,7 +259,7 @@ fn forget_devices(sim: Option<&Path>) -> ExitCode {
     match auth::forget_all(dir) {
         Ok(n) => {
             println!(
-                "{n} paired device(s) removed; a running zencurved drops them within a second"
+                "{n} paired device(s) removed: a running zencurved drops them within a second, one that is not running when it starts"
             );
             ExitCode::SUCCESS
         }
@@ -351,8 +351,8 @@ fn load_config(data_dir: &Path) -> TunerConfig {
     match std::fs::read_to_string(&path) {
         Ok(text) => {
             let (cfg, dropped) = TunerConfig::from_json(&text);
-            if !dropped.is_empty() {
-                tracing::warn!("{}: ignored fields {dropped:?}", path.display());
+            for issue in &dropped {
+                tracing::warn!("{}: {issue}", path.display());
             }
             cfg
         }
@@ -420,7 +420,7 @@ fn spawn_keeper(shared: Arc<Shared>, rx: mpsc::Receiver<shared::OwnerMsg>, conne
                             zc_tuner::Level::Info,
                             &format!(
                                 "{} requested from {}",
-                                capitalize(action.noun()),
+                                shared::capitalized(action.noun()),
                                 shared::BY
                             ),
                         );
@@ -446,13 +446,6 @@ fn spawn_keeper(shared: Arc<Shared>, rx: mpsc::Receiver<shared::OwnerMsg>, conne
     if let Err(e) = spawned {
         tracing::error!("cannot start the keeper thread: {e}");
     }
-}
-
-fn capitalize(s: &str) -> String {
-    let mut c = s.chars();
-    c.next()
-        .map(|f| f.to_uppercase().chain(c).collect())
-        .unwrap_or_default()
 }
 
 async fn terminated() {
@@ -491,12 +484,17 @@ fn serve(opts: ServeOpts) -> ExitCode {
     // Without the store nothing may run (I2), but the UI still says why (I8): one
     // connection for the orchestrator, one for the HTTP side.
     let stores = std::fs::create_dir_all(&data_dir)
-        .map_err(|e| format!("cannot create {}: {e}", data_dir.display()))
+        .map_err(|e| {
+            format!(
+                "The data directory {} cannot be created: {e}",
+                data_dir.display()
+            )
+        })
         .and_then(|()| {
             let path = data_dir.join("zencurve.db");
             let open = || {
                 Store::open(&path)
-                    .map_err(|e| format!("cannot open the store {}: {e}", path.display()))
+                    .map_err(|e| format!("The data store {} cannot be opened: {e}", path.display()))
             };
             Ok((open()?, open()?))
         });
@@ -548,6 +546,14 @@ fn serve(opts: ServeOpts) -> ExitCode {
     } else {
         zc_hw::identity::read_identity(Path::new("/"), &platform.topo)
     };
+    // From here on a store failure is counted, also before an orchestrator exists (N1):
+    // the machine profile is the first store call that can fail.
+    orchestrator::arm_failsafe(
+        &run_dir,
+        &data_dir,
+        platform.co.clone(),
+        platform.topo.cores.iter().map(|c| c.id).collect(),
+    );
     let mut store = store;
     let profile = match store.as_mut() {
         Some(s) => match machine_profile(s, &identity, &data_dir) {
@@ -672,7 +678,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
         shared.set_fatal(reason);
     }
     if let Some(note) = &driver_note {
-        shared.log_event(zc_tuner::Level::Warn, &format!("Fans: {note}"));
+        shared.log_event(zc_tuner::Level::Warn, note);
     }
 
     // No store: no orchestrator (owner commands answer 412 with the reason).

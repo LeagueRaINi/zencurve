@@ -76,8 +76,9 @@ to 2^53-1, no sign, no leading zeros), `body` the raw bytes (empty for none).
   never processed cannot be replayed later, and never after a daemon restart.
 
 The server, in this order:
-1. unknown, revoked or expired `device_id`: 401 `"code":"unpaired"` (the UI forgets its
-   key);
+1. unknown, revoked or expired `device_id`: 401 `"code":"unpaired"`. The UI keeps its key,
+   shows that this device is not accepted and offers to pair again (which replaces the
+   key): answers are not authenticated, so one must never be able to delete a pairing;
 2. `counter` not greater than the last accepted: 401 `"code":"stale_counter"` with
    `"last_counter": n` (the UI retries once with `n + 1`);
 3. wrong `epoch`, or `t` more than 120 s from the server's clock: 401 `"code":"stale_time"`
@@ -122,7 +123,8 @@ Test vector (code `K7QF-2M5X-PD4T-HW3A-Z6BN`, `epoch` `9f3a1c20`):
   `wrapped` = code bytes XOR the first 20 bytes of
   `HMAC-SHA256(K, "zc-wrap-v1\n" ‖ counter)` (`counter` = this request's), and shows the
   code as QR and text to the new device. 400 if the unwrapped bytes are not a code or the
-  code is already pending; 409 `"code":"too_many_codes"` with 4 codes pending.
+  code is already pending; 409 `"code":"too_many_codes"` with 4 codes pending. The code is
+  shown, never copied or sent: the UI offers no link or clipboard copy of it.
 
 `devices.json` that cannot be read or parsed: the daemon starts with no devices and says
 so on tty1 and in the log (I8); it does not exit.
@@ -229,7 +231,8 @@ fine) and loads nothing from other origins.
   ],
   "supervisor": { "present": false, "armed": false, "lost": false, "last": null },
   "watchdog": { "device": "sp5100-tco", "timeout_s": 20 },
-  "clock": { "epoch": "9f3a1c20", "ms": 86400000 }
+  "clock": { "epoch": "9f3a1c20", "ms": 86400000 },
+  "machine": { "id": 2, "undecided": false }
 }
 ```
 
@@ -274,6 +277,10 @@ fine) and loads nothing from other origins.
   reports a speed above 0 or is set to `fixed`; empty when fan control is unavailable.
 - `tools[].state`: `missing` | `downloading` (`progress` 0..1) | `verified` | `failed`
   (`error`).
+- `machine`: the same object as in `/api/system`, repeated here so an open page learns
+  about an undecided CPU, or its answer, from the stream. `id` null without a store.
+- Every `reason` and `status_reason` is one or more sentences for the owner: capital
+  letter, full stop, no configuration key or internal identifier.
 - `supervisor.armed`: the daemon is heartbeating, or the device may still be armed (a
   disarm is owed). `supervisor.lost`: a device was present and its port vanished.
 - `supervisor.last`: `{ "at": ms|null, "cause": "...", "outcome": "..." }` or null.
@@ -362,7 +369,8 @@ that stressed that core (the per-core offset history).
 ```
 
 Any field the daemon cannot determine is null. `machine.id` is this machine's row in
-`/api/machines`; `undecided` is explained there.
+`/api/machines` (null when the daemon runs without its store); `undecided` is explained
+there.
 
 ## Machines: GET /api/machines, PATCH /api/machines/{id}, POST /api/machine
 
@@ -413,8 +421,8 @@ Which profile a boot gets:
    replaced).
 5. Board and model match, no serial number, ratings differ: `machine.undecided` true.
    The daemon uses the existing profile's fan settings and kernel option (same board), but
-   a session of that profile is paused with the reason `the CPU's per-core ratings differ
-   from when this session was saved: the CPU was replaced or a BIOS update changed them`
+   a session of that profile is paused with the reason `The CPU's per-core ratings differ
+   from when this session was saved: the CPU was replaced or a BIOS update changed them.`
    and `start`/`resume` answer 409 until the owner answers `POST /api/machine` (signed):
    `{ "cpu": "same" }` keeps the profile and records the new ratings; `{ "cpu": "new" }`
    creates a new profile, and the old one's sessions become history. 409 if nothing is
@@ -435,7 +443,11 @@ What a profile holds, and what happens on another machine:
 GET: `{ "config": <TunerConfig>, "defaults": <TunerConfig> }`. TunerConfig is the
 zc-tuner config serialized as JSON (snake_case field names; see `crates/zc-tuner/src/config.rs`).
 PUT (signed): body `<TunerConfig>` → 200 `{ "config": ..., "warnings": [..] }` or 400
-`{ "error": "invalid config", "errors": [..] }`. Applies to the NEXT session only.
+`{ "error": "invalid config", "errors": [ { "field": "<config key>" | null, "message":
+"..." } ] }`. `field` is the TunerConfig key the UI marks (for nested values the key path,
+e.g. `hardening_tiers.2.fft`); `message` is a sentence that does not repeat the key
+(`"Must be at least 1."`). `warnings` have the same shape. Applies to the NEXT session
+only.
 
 ## POST /api/session/start | pause | resume | stop
 
@@ -474,7 +486,7 @@ unless a session is running, waiting, paused or in the power-off grace below. St
 the session, survives crashes and reboots, shown as `session.poweroff_when_done`.
 
 When that session reaches `complete` with the option set, the daemon shows `daemon.state`
-`complete` with `wait: { "reason": "powering off", "until_at": <now + 60 s> }` and then
+`complete` with `wait: { "reason": "Powering off.", "until_at": <now + 60 s> }` and then
 powers off as
 `POST /api/power` does. Setting the option to false during the 60 s cancels it. Nothing
 but `complete` triggers it: a paused, quarantined, stopped or failed session needs the
@@ -483,8 +495,8 @@ user, so the machine stays on.
 ## POST /api/power (signed)
 
 Body `{ "action": "reboot" | "poweroff" }` → 202 `{}`, then, in this order:
-1. a running or waiting session is paused with the reason `<reboot|power-off> requested
-   from a paired device` (running test cancelled, offsets reverted). It stays paused after
+1. a running or waiting session is paused with the reason `<Reboot|Power-off> requested
+   from a paired device.` (running test cancelled, offsets reverted). It stays paused after
    the next boot: no automatic resume.
 2. the store is flushed.
 3. a present supervisor must confirm `DISARM`. If it does not, nothing more happens and
@@ -568,8 +580,8 @@ Fan and pump headers of the board's Super I/O chip, through the kernel's hwmon i
   until one is; one log line when it starts and when it ends.
 - `stalled`: a `fixed` or `curve` header that was commanded to 20 % or more for 10 s, had
   a speed above 0 since zencurve took it over, and has read 0 or nothing for those 10 s.
-  With a session running or waiting this pauses it with the reason `<name or id> stopped
-  (0 RPM for 10 s at <n> %)`; the flag clears on resume or on the next PUT.
+  With a session running or waiting this pauses it with the reason `Fan <name or id>
+  stopped (0 RPM for 10 s at <n> %).`; the flag clears on resume or on the next PUT.
 
 Settings apply for as long as the daemon runs, session or not (I10).
 

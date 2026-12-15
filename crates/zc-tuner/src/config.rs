@@ -234,6 +234,44 @@ impl Default for TunerConfig {
     }
 }
 
+/// One finding about a config: an error of [`TunerConfig::validate`] or a warning of
+/// [`TunerConfig::from_json`]. Serializes as the API's `{ "field", "message" }`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ConfigIssue {
+    /// The config key the owner should change: the serde field name, or a key path for a
+    /// nested value (`hardening_tiers.2.points_pct`). `None`: not about one key.
+    pub field: Option<String>,
+    /// A sentence that does not repeat the key.
+    pub message: String,
+}
+
+impl ConfigIssue {
+    pub fn new(field: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            field: Some(field.into()),
+            message: message.into(),
+        }
+    }
+
+    /// A finding that is not about one key.
+    pub fn general(message: impl Into<String>) -> Self {
+        Self {
+            field: None,
+            message: message.into(),
+        }
+    }
+}
+
+/// `<field>: <message>`, for logs and one-line errors.
+impl std::fmt::Display for ConfigIssue {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match &self.field {
+            Some(field) => write!(f, "{field}: {}", self.message),
+            None => f.write_str(&self.message),
+        }
+    }
+}
+
 /// NaN and infinities fail closed.
 fn not_at_least(v: f64, lo: f64) -> bool {
     !v.is_finite() || v < lo
@@ -249,11 +287,19 @@ impl TunerConfig {
         }
     }
 
-    /// Every validation error; empty when valid.
-    pub fn validate(&self) -> Vec<String> {
+    /// Every validation error, each with the key it concerns; empty when valid.
+    pub fn validate(&self) -> Vec<ConfigIssue> {
+        const AT_LEAST_1: &str = "Must be at least 1.";
+        const NOT_NEGATIVE: &str = "Must be 0 or more.";
         let mut errors = Vec::new();
-        if self.preflight && (self.preflight_memory_seconds < 1 || self.preflight_cpu_seconds < 1) {
-            errors.push("preflight_memory_seconds and preflight_cpu_seconds must be >= 1".into());
+        let mut err = |field: &str, message: String| errors.push(ConfigIssue::new(field, message));
+        let between = |lo: u32, hi: u32| format!("Must be between {lo} and {hi}.");
+
+        if self.preflight && self.preflight_memory_seconds < 1 {
+            err("preflight_memory_seconds", AT_LEAST_1.into());
+        }
+        if self.preflight && self.preflight_cpu_seconds < 1 {
+            err("preflight_cpu_seconds", AT_LEAST_1.into());
         }
         for (i, tier) in self.hardening_tiers.iter().enumerate() {
             if tier.profile != TierProfile::Curve {
@@ -261,108 +307,142 @@ impl TunerConfig {
             }
             if tier.points_pct.is_empty() || tier.points_pct.iter().any(|p| !(1..=100).contains(p))
             {
-                errors.push(format!(
-                    "hardening_tiers[{i}] points_pct must be a non-empty list of 1-100"
-                ));
+                err(
+                    &format!("hardening_tiers.{i}.points_pct"),
+                    "Must be a list of at least one value, each between 1 and 100.".into(),
+                );
             }
             if tier.curve_point_seconds < 1 {
-                errors.push(format!(
-                    "hardening_tiers[{i}] curve_point_seconds must be >= 1"
-                ));
+                err(
+                    &format!("hardening_tiers.{i}.curve_point_seconds"),
+                    AT_LEAST_1.into(),
+                );
             }
         }
         if self.direction != -1 && self.direction != 1 {
-            errors.push(format!("direction must be -1 or 1, got {}", self.direction));
+            err(
+                "direction",
+                format!("Must be -1 or 1, not {}.", self.direction),
+            );
         }
         if self.coarse_step < 1 {
-            errors.push(format!(
-                "coarse_step must be >= 1, got {}",
-                self.coarse_step
-            ));
+            err(
+                "coarse_step",
+                format!("Must be at least 1, not {}.", self.coarse_step),
+            );
         }
         if self.fine_step < 1 {
-            errors.push(format!("fine_step must be >= 1, got {}", self.fine_step));
+            err(
+                "fine_step",
+                format!("Must be at least 1, not {}.", self.fine_step),
+            );
         }
         if self.fine_step > self.coarse_step {
-            errors.push(format!(
-                "fine_step ({}) must be <= coarse_step ({})",
-                self.fine_step, self.coarse_step
-            ));
+            err(
+                "fine_step",
+                format!(
+                    "Must not be larger than the coarse step ({}).",
+                    self.coarse_step
+                ),
+            );
         }
         if self.cores_to_test.as_ref().is_some_and(Vec::is_empty) {
-            errors.push("cores_to_test is empty — no cores to test".into());
+            err(
+                "cores_to_test",
+                "Must name at least one core; leave it unset to test every core.".into(),
+            );
         }
         if self.search_duration_seconds < 1 {
-            errors.push("search_duration_seconds must be >= 1".into());
+            err("search_duration_seconds", AT_LEAST_1.into());
         }
         if self.confirm_duration_seconds < 1 {
-            errors.push("confirm_duration_seconds must be >= 1".into());
+            err("confirm_duration_seconds", AT_LEAST_1.into());
         }
         if !(1..=10).contains(&self.crash_penalty_steps) {
-            errors.push("crash_penalty_steps must be 1-10".into());
+            err("crash_penalty_steps", between(1, 10));
         }
         if !(1..=20).contains(&self.resume_crash_quarantine_threshold) {
-            errors.push("resume_crash_quarantine_threshold must be 1-20".into());
+            err("resume_crash_quarantine_threshold", between(1, 20));
         }
         if !(30..=600).contains(&self.hunt_slot_seconds) {
-            errors.push("hunt_slot_seconds must be 30-600".into());
+            err("hunt_slot_seconds", between(30, 600));
         }
         if !(30..=600).contains(&self.spectrum_slot_seconds) {
-            errors.push("spectrum_slot_seconds must be 30-600".into());
+            err("spectrum_slot_seconds", between(30, 600));
         }
         if !(60..=14400).contains(&self.soak_duration_seconds) {
-            errors.push("soak_duration_seconds must be 60-14400".into());
+            err("soak_duration_seconds", between(60, 14400));
         }
         if !(1..=10).contains(&self.max_unattributed_crash_hunts) {
-            errors.push("max_unattributed_crash_hunts must be 1-10".into());
+            err("max_unattributed_crash_hunts", between(1, 10));
         }
         if self.apparatus_failure_streak > 100 {
-            errors.push("apparatus_failure_streak must be 0-100 (0 disables)".into());
+            err(
+                "apparatus_failure_streak",
+                "Must be between 0 and 100 (0 switches it off).".into(),
+            );
         }
         if self.apparatus_failure_streak > 0
             && self.apparatus_failure_streak <= self.max_confirm_retries
         {
-            errors.push(
-                "apparatus_failure_streak must exceed max_confirm_retries (legitimate confirm retries would trip it)"
-                    .into(),
+            err(
+                "apparatus_failure_streak",
+                format!(
+                    "Must be larger than the number of confirmation retries ({}), or ordinary retries \
+                     would trip it; 0 switches it off.",
+                    self.max_confirm_retries
+                ),
             );
         }
         if !(1800..=14400).contains(&self.max_core_time_seconds) {
-            errors.push("max_core_time_seconds must be 1800-14400".into());
+            err("max_core_time_seconds", between(1800, 14400));
         }
         if !(60.0..=110.0).contains(&self.max_temperature_c) {
-            errors.push(format!(
-                "max_temperature_c must be 60-110, got {}",
-                self.max_temperature_c
-            ));
+            err(
+                "max_temperature_c",
+                format!(
+                    "Must be between 60 and 110, not {}.",
+                    self.max_temperature_c
+                ),
+            );
         }
         if not_at_least(self.over_temp_grace_seconds, 0.0) {
-            errors.push("over_temp_grace_seconds must be >= 0".into());
+            err("over_temp_grace_seconds", NOT_NEGATIVE.into());
         }
         if not_at_least(self.over_temp_hard_margin_c, 0.0) {
-            errors.push("over_temp_hard_margin_c must be >= 0".into());
+            err("over_temp_hard_margin_c", NOT_NEGATIVE.into());
         }
         if not_at_least(self.thermal_cooldown_seconds, 0.0) {
-            errors.push("thermal_cooldown_seconds must be >= 0".into());
+            err("thermal_cooldown_seconds", NOT_NEGATIVE.into());
         }
         if self.validate_duration_seconds < 1 {
-            errors.push("validate_duration_seconds must be >= 1".into());
+            err("validate_duration_seconds", AT_LEAST_1.into());
         }
         if self.midpoint_jump_threshold < 1 {
-            errors.push("midpoint_jump_threshold must be >= 1".into());
+            err("midpoint_jump_threshold", AT_LEAST_1.into());
         }
         if not_at_least(self.backoff_preconfirm_multiplier, 0.0)
             || self.backoff_preconfirm_multiplier == 0.0
         {
-            errors.push("backoff_preconfirm_multiplier must be > 0".into());
+            err(
+                "backoff_preconfirm_multiplier",
+                "Must be greater than 0.".into(),
+            );
         }
         if not_at_least(self.stretch_threshold_pct, 0.0) {
-            errors.push("stretch_threshold_pct must be >= 0".into());
+            err("stretch_threshold_pct", NOT_NEGATIVE.into());
         }
-        if self.start_offset.abs() > crate::state::CO_SANE_LIMIT
-            || self.max_offset.abs() > crate::state::CO_SANE_LIMIT
-        {
-            errors.push("start_offset and max_offset must lie within the sane CO range".into());
+        let limit = crate::state::CO_SANE_LIMIT;
+        for (field, offset) in [
+            ("start_offset", self.start_offset),
+            ("max_offset", self.max_offset),
+        ] {
+            if offset.abs() > limit {
+                err(
+                    field,
+                    format!("Must be between -{limit} and {limit}, not {offset}."),
+                );
+            }
         }
         errors
     }
@@ -391,28 +471,36 @@ impl TunerConfig {
 
     /// Parse a config, failing closed: malformed JSON or a non-object yields the defaults; an
     /// unknown or wrong-typed field is dropped and its default kept. Returns the config and
-    /// the names of the dropped fields (callers must surface them: a silent fallback would
-    /// hide a corrupt config).
-    pub fn from_json(data: &str) -> (TunerConfig, Vec<String>) {
+    /// a warning per dropped field, sorted by key (callers must surface them: a silent
+    /// fallback would hide a corrupt config).
+    pub fn from_json(data: &str) -> (TunerConfig, Vec<ConfigIssue>) {
+        let not_an_object = || {
+            let warning =
+                ConfigIssue::general("Not a JSON object; every setting is at its default.");
+            (TunerConfig::default(), vec![warning])
+        };
         let Ok(Value::Object(input)) = serde_json::from_str::<Value>(data) else {
-            return (TunerConfig::default(), vec!["<document>".into()]);
+            return not_an_object();
         };
         let Ok(Value::Object(mut merged)) = serde_json::to_value(TunerConfig::default()) else {
-            return (TunerConfig::default(), vec!["<document>".into()]);
+            return not_an_object();
         };
         let mut dropped = Vec::new();
         for (key, value) in input {
             let Some(previous) = merged.get(&key).cloned() else {
-                dropped.push(key);
+                dropped.push(ConfigIssue::new(key, "Unknown setting; it is ignored."));
                 continue;
             };
             merged.insert(key.clone(), value);
             if serde_json::from_value::<TunerConfig>(Value::Object(merged.clone())).is_err() {
                 merged.insert(key.clone(), previous);
-                dropped.push(key);
+                dropped.push(ConfigIssue::new(
+                    key,
+                    "Not a valid value for this setting; the default is kept.",
+                ));
             }
         }
-        dropped.sort();
+        dropped.sort_by(|a, b| a.field.cmp(&b.field));
         let cfg = serde_json::from_value(Value::Object(merged)).unwrap_or_default();
         (cfg, dropped)
     }

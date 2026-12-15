@@ -16,7 +16,7 @@ mod machine;
 mod order;
 mod state;
 
-pub use config::{HardeningTier, TestOrder, TierProfile, TunerConfig};
+pub use config::{ConfigIssue, HardeningTier, TestOrder, TierProfile, TunerConfig};
 pub use engine::{SNAPSHOT_VERSION, Tuner, TunerSnapshot};
 pub use state::Phase;
 
@@ -189,8 +189,8 @@ pub struct TunerStatus {
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum ConfigError {
-    #[error("invalid tuner config: {}", .0.join("; "))]
-    Invalid(Vec<String>),
+    #[error("invalid tuner config: {}", .0.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "))]
+    Invalid(Vec<ConfigIssue>),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

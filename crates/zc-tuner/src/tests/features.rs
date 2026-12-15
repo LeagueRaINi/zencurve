@@ -5,8 +5,8 @@ use super::*;
 use crate::config::{HardeningTier, TierProfile};
 use zc_core::{Backend, ColdCycle, FftPreset, StressMode, StressSpec};
 
-const UNSTABLE: &str = "System is unstable at stock Curve Optimizer settings (";
-const ADVICE: &str = "): fix RAM/EXPO or other overclocks first; resume re-runs the check";
+const UNSTABLE: &str = "The system is unstable at stock Curve Optimizer settings (";
+const ADVICE: &str = "). Fix the memory profile (EXPO/XMP) or other overclocks first, then resume; the check runs again.";
 
 fn with_preflight() -> Tuner {
     tuner(&topo_dual_ccd(), cfg_with(|c| c.preflight = true))
@@ -275,7 +275,8 @@ fn curve_tier_without_max_frequency_is_skipped_loudly() {
     assert!(
         story.iter().any(|n| n.level == Level::Warn
             && n.core == Some(c(0))
-            && n.message.contains("curve hardening tier 1 skipped")),
+            && n.message
+                .contains("hardening step 1 of 2 (frequency curve points) is skipped")),
         "{story:?}"
     );
 }
@@ -295,10 +296,13 @@ fn an_inherited_offset_beyond_max_offset_is_refused() {
         BTreeMap::from([(c(2), -35)]),
     )
     .unwrap_err();
-    let msg = err.to_string();
-    assert!(
-        msg.contains("core 2's current offset -35 is beyond max_offset -30: raise max_offset or reset the BIOS offset"),
-        "{msg}"
+    assert_eq!(
+        err,
+        ConfigError::Invalid(vec![ConfigIssue::new(
+            "max_offset",
+            "The BIOS already applies -35 to core 2, beyond the limit of -30. Raise the limit or reset the \
+             offset in the BIOS."
+        )])
     );
 }
 
@@ -362,6 +366,9 @@ fn a_skipped_memory_stage_leaves_the_values_provisional() {
     assert!(status.cores.iter().all(|c| c.provisional));
     assert_eq!(
         status.reason.as_deref(),
-        Some("memory validation could not run: memory budget does not fit")
+        Some(
+            "The memory stage of validation could not run (memory budget does not fit), so these values were \
+             never tested under memory load."
+        )
     );
 }

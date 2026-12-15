@@ -308,6 +308,14 @@ pub struct Shared {
     pub deadline_ms: AtomicU64,
 }
 
+/// `s` with its first letter in upper case (a reason is a sentence).
+pub fn capitalized(s: &str) -> String {
+    let mut c = s.chars();
+    c.next()
+        .map(|f| f.to_uppercase().chain(c).collect())
+        .unwrap_or_default()
+}
+
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -393,8 +401,9 @@ impl Shared {
         tracing::error!("{extra}");
         {
             let mut f = lock(&self.fatal);
+            // Each part is a sentence of its own.
             *f = Some(match f.take() {
-                Some(r) => format!("{r}; {extra}"),
+                Some(r) => format!("{}. {extra}", r.trim_end_matches('.')),
                 None => extra.to_owned(),
             });
         }

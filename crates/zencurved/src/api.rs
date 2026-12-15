@@ -147,6 +147,23 @@ pub struct StatusJson {
     pub watchdog: WatchdogDevice,
     /// The clock signed requests name (`epoch`, `ms`).
     pub clock: crate::auth::Clock,
+    pub machine: MachineJson,
+}
+
+/// `machine` of `/api/status` and `/api/system`: this boot's profile.
+#[derive(Debug, Clone, Copy, Serialize)]
+pub struct MachineJson {
+    /// Null without a store.
+    pub id: Option<i64>,
+    pub undecided: bool,
+}
+
+pub fn machine(shared: &Shared) -> MachineJson {
+    let profile = shared.profile();
+    MachineJson {
+        id: profile.as_ref().map(|p| p.id.0),
+        undecided: profile.is_some_and(|p| p.undecided),
+    }
 }
 
 /// The sensors plus `fans` (every header that spins or is set to fixed).
@@ -230,7 +247,7 @@ pub fn status(shared: &Shared) -> StatusJson {
             until_at: *until_at,
         }),
         Activity::PoweringOff { until_at } => Some(WaitJson {
-            reason: "powering off".into(),
+            reason: "Powering off".into(),
             until_at: *until_at,
         }),
         Activity::Starting
@@ -264,6 +281,7 @@ pub fn status(shared: &Shared) -> StatusJson {
         supervisor: lock(&shared.supervisor).clone(),
         watchdog: shared.watchdog.clone(),
         clock: shared.auth.clock(),
+        machine: machine(shared),
     }
 }
 
@@ -523,10 +541,7 @@ pub fn system(shared: &Shared) -> serde_json::Value {
             "hostname": sysinfo::hostname(),
             "addresses": sysinfo::addresses(),
         },
-        "machine": shared.profile().map(|p| serde_json::json!({
-            "id": p.id.0,
-            "undecided": p.undecided,
-        })),
+        "machine": machine(shared),
     })
 }
 

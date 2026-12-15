@@ -24,7 +24,7 @@ use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use zc_core::CoreId;
 use zc_store::{MachineId, SessionId, Store};
-use zc_tuner::{ConfigError, CoreAction, Level, Tuner, TunerConfig};
+use zc_tuner::{ConfigError, ConfigIssue, CoreAction, Level, Tuner, TunerConfig};
 
 use crate::api;
 use crate::auth::{self, PairRequest, Signed};
@@ -652,7 +652,7 @@ async fn get_config(State(shared): AppState) -> ApiResult {
 }
 
 /// Every reason `cfg` would not start a session on this machine.
-fn config_errors(shared: &Shared, cfg: &TunerConfig) -> Vec<String> {
+fn config_errors(shared: &Shared, cfg: &TunerConfig) -> Vec<ConfigIssue> {
     match shared.co_range {
         Some((lo, hi)) if !shared.topo.cores.is_empty() => {
             match Tuner::new(cfg.clone(), &shared.topo, lo..=hi, BTreeMap::new()) {
@@ -664,7 +664,7 @@ fn config_errors(shared: &Shared, cfg: &TunerConfig) -> Vec<String> {
     }
 }
 
-fn invalid_config(errors: Vec<String>) -> Response {
+fn invalid_config(errors: Vec<ConfigIssue>) -> Response {
     (
         StatusCode::BAD_REQUEST,
         Json(json!({ "error": "invalid config", "errors": errors })),
@@ -696,11 +696,11 @@ async fn put_config(State(shared): AppState, req: Request) -> ApiResult {
     let (_, body) = signed(&shared, req).await?;
     let text = std::str::from_utf8(&body).map_err(|_| ApiError::new(400, "body is not UTF-8"))?;
     if !matches!(serde_json::from_str::<Value>(text), Ok(Value::Object(_))) {
-        return Ok(invalid_config(vec![
-            "the body must be a JSON object".into(),
-        ]));
+        return Ok(invalid_config(vec![ConfigIssue::general(
+            "The body must be a JSON object.",
+        )]));
     }
-    let (cfg, dropped) = TunerConfig::from_json(text);
+    let (cfg, warnings) = TunerConfig::from_json(text);
     let errors = config_errors(&shared, &cfg);
     if !errors.is_empty() {
         return Ok(invalid_config(errors));
@@ -713,10 +713,6 @@ async fn put_config(State(shared): AppState, req: Request) -> ApiResult {
     })?;
     crate::save_config(&dir, &cfg).map_err(internal)?;
     *lock(&shared.next_config) = cfg.clone();
-    let warnings: Vec<String> = dropped
-        .iter()
-        .map(|f| format!("{f}: unknown field or wrong type, default kept"))
-        .collect();
     json_ok(json!({ "config": cfg, "warnings": warnings }))
 }
 

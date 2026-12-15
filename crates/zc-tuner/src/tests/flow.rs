@@ -36,9 +36,10 @@ fn from_json_fails_closed_on_wrong_typed_and_unknown_fields() {
         cfg.stretch_threshold_pct, 4.0,
         "a JSON int is accepted for a float field"
     );
+    let keys: Vec<&str> = dropped.iter().filter_map(|w| w.field.as_deref()).collect();
     assert_eq!(
-        dropped,
-        vec![
+        keys,
+        [
             "bogus",
             "coarse_step",
             "hardening_tiers",
@@ -46,9 +47,19 @@ fn from_json_fails_closed_on_wrong_typed_and_unknown_fields() {
             "test_order"
         ]
     );
+    assert_eq!(dropped[0].message, "Unknown setting; it is ignored.");
+    assert_eq!(
+        dropped[1].message,
+        "Not a valid value for this setting; the default is kept."
+    );
     let (cfg, dropped) = TunerConfig::from_json("not json");
     assert_eq!(cfg, TunerConfig::default());
-    assert_eq!(dropped, vec!["<document>"]);
+    assert_eq!(
+        dropped,
+        [ConfigIssue::general(
+            "Not a JSON object; every setting is at its default."
+        )]
+    );
     let (cfg, _) = TunerConfig::from_json("[1,2]");
     assert_eq!(cfg, TunerConfig::default());
 }
@@ -69,86 +80,220 @@ fn clamp_max_offset() {
     assert_eq!(cfg.max_offset, 30);
 }
 
+/// Every rule reports the key the UI marks and a sentence that does not repeat it.
 #[test]
-fn each_invalid_field_is_rejected() {
-    let cases: Vec<(&str, Box<dyn Fn(&mut TunerConfig)>)> = vec![
-        ("direction", Box::new(|c| c.direction = 0)),
-        ("coarse_step", Box::new(|c| c.coarse_step = 0)),
-        ("fine_step", Box::new(|c| c.fine_step = 0)),
-        ("fine_step (6)", Box::new(|c| c.fine_step = 6)),
+fn each_invalid_field_is_reported_with_its_key() {
+    type Break = Box<dyn Fn(&mut TunerConfig)>;
+    const AT_LEAST_1: &str = "Must be at least 1.";
+    const NOT_NEGATIVE: &str = "Must be 0 or more.";
+    let cases: Vec<(&str, &str, Break)> = vec![
+        (
+            "direction",
+            "Must be -1 or 1, not 0.",
+            Box::new(|c| c.direction = 0),
+        ),
+        (
+            "coarse_step",
+            "Must be at least 1, not 0.",
+            Box::new(|c| c.coarse_step = 0),
+        ),
+        (
+            "fine_step",
+            "Must be at least 1, not 0.",
+            Box::new(|c| c.fine_step = 0),
+        ),
+        (
+            "fine_step",
+            "Must not be larger than the coarse step (5).",
+            Box::new(|c| c.fine_step = 6),
+        ),
         (
             "cores_to_test",
+            "Must name at least one core; leave it unset to test every core.",
             Box::new(|c| c.cores_to_test = Some(vec![])),
         ),
         (
-            "search_duration",
+            "search_duration_seconds",
+            AT_LEAST_1,
             Box::new(|c| c.search_duration_seconds = 0),
         ),
         (
-            "confirm_duration",
+            "confirm_duration_seconds",
+            AT_LEAST_1,
             Box::new(|c| c.confirm_duration_seconds = 0),
         ),
-        ("crash_penalty", Box::new(|c| c.crash_penalty_steps = 11)),
         (
-            "resume_crash",
+            "validate_duration_seconds",
+            AT_LEAST_1,
+            Box::new(|c| c.validate_duration_seconds = 0),
+        ),
+        (
+            "midpoint_jump_threshold",
+            AT_LEAST_1,
+            Box::new(|c| c.midpoint_jump_threshold = 0),
+        ),
+        (
+            "preflight_memory_seconds",
+            AT_LEAST_1,
+            Box::new(|c| {
+                c.preflight = true;
+                c.preflight_memory_seconds = 0;
+            }),
+        ),
+        (
+            "preflight_cpu_seconds",
+            AT_LEAST_1,
+            Box::new(|c| {
+                c.preflight = true;
+                c.preflight_cpu_seconds = 0;
+            }),
+        ),
+        (
+            "crash_penalty_steps",
+            "Must be between 1 and 10.",
+            Box::new(|c| c.crash_penalty_steps = 11),
+        ),
+        (
+            "resume_crash_quarantine_threshold",
+            "Must be between 1 and 20.",
             Box::new(|c| c.resume_crash_quarantine_threshold = 0),
         ),
-        ("hunt_slot", Box::new(|c| c.hunt_slot_seconds = 29)),
-        ("spectrum_slot", Box::new(|c| c.spectrum_slot_seconds = 601)),
-        ("soak_duration", Box::new(|c| c.soak_duration_seconds = 59)),
         (
-            "max_unattributed",
+            "hunt_slot_seconds",
+            "Must be between 30 and 600.",
+            Box::new(|c| c.hunt_slot_seconds = 29),
+        ),
+        (
+            "spectrum_slot_seconds",
+            "Must be between 30 and 600.",
+            Box::new(|c| c.spectrum_slot_seconds = 601),
+        ),
+        (
+            "soak_duration_seconds",
+            "Must be between 60 and 14400.",
+            Box::new(|c| c.soak_duration_seconds = 59),
+        ),
+        (
+            "max_unattributed_crash_hunts",
+            "Must be between 1 and 10.",
             Box::new(|c| c.max_unattributed_crash_hunts = 11),
         ),
         (
-            "apparatus_failure_streak must be 0-100",
+            "apparatus_failure_streak",
+            "Must be between 0 and 100 (0 switches it off).",
             Box::new(|c| c.apparatus_failure_streak = 101),
         ),
         (
-            "exceed max_confirm_retries",
+            "apparatus_failure_streak",
+            "Must be larger than the number of confirmation retries (2), or ordinary retries would trip it; \
+             0 switches it off.",
             Box::new(|c| c.apparatus_failure_streak = 2),
         ),
         (
-            "max_core_time",
+            "max_core_time_seconds",
+            "Must be between 1800 and 14400.",
             Box::new(|c| c.max_core_time_seconds = 1799),
         ),
-        ("max_temperature", Box::new(|c| c.max_temperature_c = 111.0)),
         (
-            "max_temperature",
+            "max_temperature_c",
+            "Must be between 60 and 110, not 111.",
+            Box::new(|c| c.max_temperature_c = 111.0),
+        ),
+        (
+            "max_temperature_c",
+            "Must be between 60 and 110, not NaN.",
             Box::new(|c| c.max_temperature_c = f64::NAN),
         ),
         (
-            "over_temp_grace",
+            "over_temp_grace_seconds",
+            NOT_NEGATIVE,
             Box::new(|c| c.over_temp_grace_seconds = -1.0),
         ),
         (
-            "over_temp_hard_margin",
+            "over_temp_hard_margin_c",
+            NOT_NEGATIVE,
             Box::new(|c| c.over_temp_hard_margin_c = -1.0),
         ),
         (
-            "thermal_cooldown",
+            "thermal_cooldown_seconds",
+            NOT_NEGATIVE,
             Box::new(|c| c.thermal_cooldown_seconds = f64::INFINITY),
         ),
         (
-            "validate_duration",
-            Box::new(|c| c.validate_duration_seconds = 0),
+            "stretch_threshold_pct",
+            NOT_NEGATIVE,
+            Box::new(|c| c.stretch_threshold_pct = -0.1),
         ),
-        ("midpoint", Box::new(|c| c.midpoint_jump_threshold = 0)),
         (
-            "multiplier",
+            "backoff_preconfirm_multiplier",
+            "Must be greater than 0.",
             Box::new(|c| c.backoff_preconfirm_multiplier = 0.0),
         ),
-        ("stretch", Box::new(|c| c.stretch_threshold_pct = -0.1)),
+        (
+            "start_offset",
+            "Must be between -100 and 100, not -101.",
+            Box::new(|c| c.start_offset = -101),
+        ),
+        (
+            "max_offset",
+            "Must be between -100 and 100, not 101.",
+            Box::new(|c| c.max_offset = 101),
+        ),
+        (
+            "hardening_tiers.3.points_pct",
+            "Must be a list of at least one value, each between 1 and 100.",
+            Box::new(|c| c.hardening_tiers[3].points_pct = vec![55, 101]),
+        ),
+        (
+            "hardening_tiers.3.curve_point_seconds",
+            AT_LEAST_1,
+            Box::new(|c| c.hardening_tiers[3].curve_point_seconds = 0),
+        ),
     ];
-    for (needle, f) in cases {
-        let errors = cfg_with(|c| f(c)).validate();
+    let mut keys_in_cases = BTreeSet::new();
+    for (field, message, f) in cases {
+        let cfg = cfg_with(|c| f(c));
+        let errors = cfg.validate();
         assert!(
-            errors
-                .iter()
-                .any(|e| e.contains(needle.split(' ').next().unwrap_or(needle))),
-            "{needle}: {errors:?}"
+            errors.contains(&ConfigIssue::new(field, message)),
+            "{field}: {errors:?}"
         );
+        // The key (path) names a value of the config as the API serializes it: a renamed
+        // field cannot keep its old name here. (NaN and infinity serialize as null.)
+        let document = serde_json::to_value(&cfg).unwrap();
+        for e in &errors {
+            let path = e.field.as_deref().expect("every rule names a key");
+            assert!(
+                document
+                    .pointer(&format!("/{}", path.replace('.', "/")))
+                    .is_some(),
+                "{path} is not a key of the config"
+            );
+        }
+        keys_in_cases.insert(field.split('.').next().unwrap().to_owned());
     }
+
+    // The other way round: pushing every number of the config far out of range, one at a
+    // time, reports no key that the cases above do not cover.
+    let defaults = serde_json::to_value(cfg_with(|c| c.preflight = true)).unwrap();
+    let mut keys_with_a_rule =
+        BTreeSet::from(["cores_to_test".to_owned(), "hardening_tiers".to_owned()]);
+    for (key, value) in defaults.as_object().unwrap() {
+        if !value.is_number() {
+            continue;
+        }
+        for extreme in [0, -1_000_000, 1_000_000] {
+            let mut document = defaults.clone();
+            document[key] = extreme.into();
+            // A value the type cannot hold (a negative count) never reaches validation.
+            let Ok(cfg) = serde_json::from_value::<TunerConfig>(document) else {
+                continue;
+            };
+            keys_with_a_rule.extend(cfg.validate().into_iter().filter_map(|e| e.field));
+        }
+    }
+    assert_eq!(keys_with_a_rule, keys_in_cases);
+
     assert!(
         cfg_with(|c| c.apparatus_failure_streak = 0)
             .validate()
@@ -182,7 +327,28 @@ fn new_refuses_an_invalid_config_or_unknown_core() {
         BTreeMap::new(),
     )
     .unwrap_err();
-    assert!(err.to_string().contains("core 9"));
+    assert_eq!(
+        err,
+        ConfigError::Invalid(vec![ConfigIssue::new(
+            "cores_to_test",
+            "Core 9 does not exist on this CPU (cores 0 to 3)."
+        )])
+    );
+    // A start beyond the limit is one finding at the key to change, not one per core.
+    let err = Tuner::new(
+        cfg_with(|c| {
+            c.start_offset = -40;
+            c.max_offset = -30;
+        }),
+        &topo,
+        CO_RANGE,
+        BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "invalid tuner config: start_offset: Must not be beyond the offset limit (-30), not -40."
+    );
 }
 
 // --- requests ------------------------------------------------------------------------------
@@ -281,7 +447,10 @@ fn repeated_thermal_stops_stop_with_a_reason() {
     let req = run(&mut t);
     t.record(&report(req.id, Verdict::Thermal { max_c: 97.0 }));
     match t.next() {
-        Command::Paused { reason } => assert!(reason.contains("thermal")),
+        Command::Paused { reason } => assert!(
+            reason.contains("temperature limit was hit 4 times"),
+            "{reason}"
+        ),
         other => panic!("{other:?}"),
     }
 }
@@ -423,7 +592,10 @@ fn abort_on_consecutive_start_failures() {
             other => panic!("{other:?}"),
         }
     };
-    assert!(reason.contains("2 consecutive cores failed"), "{reason}");
+    assert!(
+        reason.contains("2 cores in a row failed at the starting offset"),
+        "{reason}"
+    );
     assert_eq!(tested, BTreeSet::from([c(0), c(1)]));
 }
 
@@ -692,6 +864,129 @@ fn owner_actions_keep_engine_decisions() {
     assert_eq!(t.status().phase, SessionPhase::Hunting);
     assert_eq!(t.st.resume_crash_streak, 1);
     assert_eq!(run(&mut t).stressed.len(), 1, "the hunt slot runs");
+}
+
+/// Everything the owner reads besides test labels: narrative lines, and the reasons of
+/// waits, pauses, quarantines and provisional completions.
+#[derive(Default)]
+struct Prose(Vec<String>);
+
+impl Prose {
+    fn lines(&mut self, narrative: Vec<Narrative>) {
+        self.0.extend(narrative.into_iter().map(|n| n.message));
+    }
+
+    fn next(&mut self, t: &mut Tuner) -> Command {
+        let command = t.next();
+        self.lines(t.take_narrative());
+        match &command {
+            Command::Wait { reason, .. }
+            | Command::Paused { reason }
+            | Command::Quarantined { reason } => self.0.push(reason.clone()),
+            Command::Run(_) | Command::Complete { .. } => {}
+        }
+        self.0.extend(t.status().reason);
+        command
+    }
+
+    fn has(&self, part: &str) -> bool {
+        self.0.iter().any(|l| l.contains(part))
+    }
+}
+
+/// Reasons and narrative lines are sentences for the owner: a capital letter first, and
+/// never a configuration key or another identifier. Four sessions: one that fails the
+/// preflight, overheats once, backs cores off and completes validated; one that completes
+/// with validation switched off; one that is quarantined and reopened; one that pauses
+/// itself after a crash hunt without a culprit.
+#[test]
+fn every_reason_and_narrative_line_is_a_sentence_for_the_owner() {
+    let mut prose = Prose::default();
+
+    let mut t = tuner(&topo_single_ccd(), cfg_with(|c| c.preflight = true));
+    let limit = |core: CoreId| -12 - 3 * CoOffset::from(core.0);
+    let (mut tests, mut failed_stage, mut overheated) = (0, false, false);
+    loop {
+        let req = match prose.next(&mut t) {
+            Command::Run(req) => req,
+            Command::Paused { .. } => {
+                t.resume();
+                continue;
+            }
+            Command::Wait { .. } => continue,
+            Command::Complete { .. } => break,
+            other @ Command::Quarantined { .. } => panic!("{other:?}"),
+        };
+        tests += 1;
+        assert!(tests < 2000, "no end: {}", req.label);
+        let report = match req.stressed.as_slice() {
+            // The very first test: the machine is not stable at stock.
+            _ if tests == 1 => fail(req.id, c(3)),
+            [core] if req.co[core] < limit(*core) => fail(req.id, *core),
+            [core] if req.label == "core 0: confirming -12" => fail(req.id, *core),
+            [_] if !overheated && req.label.contains("fine search") => {
+                overheated = true;
+                report(req.id, Verdict::Thermal { max_c: 97.0 })
+            }
+            _ if !failed_stage && req.label.contains("validation stage 2") => {
+                failed_stage = true;
+                fail(req.id, c(1))
+            }
+            _ => pass(req.id),
+        };
+        prose.lines(t.record(&report));
+    }
+    assert!(prose.has("The system is unstable at stock Curve Optimizer settings (core 3, "));
+    assert!(prose.has("Cooling down after core 0 hit the temperature limit."));
+    assert!(prose.has("Tuning complete: 4 cores confirmed."));
+    assert_eq!(t.status().reason, None, "validated: nothing to explain");
+
+    let mut t = one_core(|c| c.auto_validate = false);
+    while let Command::Run(req) = prose.next(&mut t) {
+        prose.lines(t.record(&pass(req.id)));
+    }
+    assert_eq!(
+        t.status().reason.as_deref(),
+        Some(
+            "Validation is switched off in the settings, so these values were never tested together."
+        )
+    );
+
+    let mut t = tuner(&topo_dual_ccd(), base());
+    for _ in 0..3 {
+        let req = match prose.next(&mut t) {
+            Command::Run(req) => req,
+            other => panic!("{other:?}"),
+        };
+        prose.lines(t.recover(&crash_evidence(&req, true, Vec::new())).narrative);
+    }
+    assert!(matches!(prose.next(&mut t), Command::Quarantined { .. }));
+    assert!(prose.has("Quarantined: the PC crashed 3 times in a row right after resuming"));
+    t.resume();
+    assert!(matches!(prose.next(&mut t), Command::Run(_)));
+
+    let mut t = tuner(
+        &topo_dual_ccd(),
+        cfg_with(|c| c.max_unattributed_crash_hunts = 1),
+    );
+    seed_validating(&mut t, 2);
+    t.start_hunt();
+    loop {
+        match prose.next(&mut t) {
+            Command::Run(req) => prose.lines(t.record(&pass(req.id))),
+            Command::Paused { .. } => break,
+            other => panic!("{other:?}"),
+        }
+    }
+    assert!(prose.has("The crash hunt found no culprit (1 crash(es) in a row"));
+
+    for line in &prose.0 {
+        assert!(!line.contains('_'), "identifier in {line:?}");
+        assert!(
+            line.starts_with(char::is_uppercase),
+            "no capital letter first: {line:?}"
+        );
+    }
 }
 
 /// Labels are shown verbatim in the UI and kept in the test log: plain language, never a

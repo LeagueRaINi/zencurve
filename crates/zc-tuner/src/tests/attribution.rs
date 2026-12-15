@@ -531,7 +531,11 @@ fn error_at_stock_changes_no_state() {
     assert_eq!(cs(&t, c(4)).best_offset, Some(0));
     assert_eq!(cs(&t, c(4)).phase, Phase::Hardened);
     assert_eq!(cs(&t, c(4)).evidence.mce_rows, 1, "recorded, loudly");
-    assert!(story.iter().any(|n| n.message.contains("STOCK")));
+    assert!(
+        story
+            .iter()
+            .any(|n| n.message.contains("hardware error at stock settings"))
+    );
 }
 
 #[test]
@@ -655,8 +659,8 @@ fn a_daemon_killed_three_times_in_a_row_pauses() {
         assert_eq!(
             reason,
             format!(
-                "the daemon was interrupted 3 times in a row during {} without a reboot: something kills it \
-                 deterministically; see the event log",
+                "The zencurve service was interrupted 3 times in a row during the test \"{}\" without a reboot. \
+                 Something stops it at the same point every time: see the event log, then resume.",
                 req.label
             )
         );
