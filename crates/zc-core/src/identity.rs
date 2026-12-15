@@ -41,6 +41,8 @@ pub enum IdStrength {
 pub enum BoardIdKind {
     Uuid,
     Serial,
+    /// The hardware address of a network adapter that is part of the PC.
+    Nic,
     /// Vendor and board name only.
     Name,
 }
@@ -50,14 +52,15 @@ pub struct BoardIdentity {
     pub vendor: String,
     pub name: String,
     pub id_kind: BoardIdKind,
-    /// `product_uuid` (lowercase) or `board_serial`; `None` for [`BoardIdKind::Name`].
+    /// `product_uuid` (lowercase), `board_serial`, or the adapter's address
+    /// (`aa:bb:cc:dd:ee:ff`); `None` for [`BoardIdKind::Name`].
     pub id: Option<Secret>,
 }
 
 impl BoardIdentity {
     pub fn strength(&self) -> IdStrength {
         match self.id_kind {
-            BoardIdKind::Uuid | BoardIdKind::Serial => IdStrength::Strong,
+            BoardIdKind::Uuid | BoardIdKind::Serial | BoardIdKind::Nic => IdStrength::Strong,
             BoardIdKind::Name => IdStrength::Weak,
         }
     }

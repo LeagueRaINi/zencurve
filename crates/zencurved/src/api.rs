@@ -247,7 +247,7 @@ pub fn status(shared: &Shared) -> StatusJson {
             until_at: *until_at,
         }),
         Activity::PoweringOff { until_at } => Some(WaitJson {
-            reason: "Powering off".into(),
+            reason: "Powering off.".into(),
             until_at: *until_at,
         }),
         Activity::Starting

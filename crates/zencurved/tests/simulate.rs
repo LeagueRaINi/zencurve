@@ -639,7 +639,7 @@ fn a_paired_phone_drives_a_session_to_power_off() {
     let deadline = Instant::now() + Duration::from_secs(60);
     loop {
         let (_, s) = d.call("GET", "/api/status", None, "");
-        if s["wait"]["reason"] == json!("Powering off") {
+        if s["wait"]["reason"] == json!("Powering off.") {
             assert_eq!(s["daemon"]["state"], json!("complete"), "{s}");
             break;
         }
@@ -1177,7 +1177,7 @@ fn each_machine_keeps_its_own_profile() {
             && errors[0]["message"].is_string(),
         "{body}"
     );
-    let cfg = r#"{"cores_to_test":[0],"preflight":false,"no_such_setting":1}"#;
+    let cfg = r#"{"cores_to_test":[0],"preflight":false,"start_offset":-10,"no_such_setting":1}"#;
     let (status, body) = phone.call(&d, "PUT", "/api/config", cfg);
     assert_eq!(status, 200, "{body}");
     let warnings = body["warnings"].as_array().unwrap();
@@ -1256,7 +1256,7 @@ fn each_machine_keeps_its_own_profile() {
     assert_eq!(
         s["session"]["status_reason"],
         json!(
-            "The CPU's per-core ratings differ from when this session was saved: the CPU was replaced or a BIOS update changed them"
+            "The CPU's per-core ratings differ from when this session was saved: the CPU was replaced or a BIOS update changed them."
         ),
         "{s}"
     );
@@ -1309,6 +1309,19 @@ fn each_machine_keeps_its_own_profile() {
     // Ratings changed again, and this time it is a new CPU: a clean profile.
     let (d, _) = on("A", &["--sim-ratings", "180"]);
     assert_eq!(machine(&d)["undecided"], json!(true));
+    // I11: until the owner answers, nothing of the old CPU's session (it rests at -10)
+    // reaches this CPU: not at a daemon restart, not by a core action, not by a stop.
+    d.restart();
+    started(&d);
+    let (status, body) = phone.call(
+        &d,
+        "POST",
+        "/api/session/cores/0",
+        r#"{"action":"retest","from":-12}"#,
+    );
+    assert_eq!(status, 409, "{body}");
+    let (status, body) = phone.call(&d, "POST", "/api/session/stop", "{}");
+    assert_eq!(status, 200, "{body}");
     let (status, body) = phone.call(&d, "POST", "/api/machine", r#"{"cpu":"new"}"#);
     assert_eq!(status, 200, "{body}");
     let n = machine(&d);
@@ -1327,6 +1340,17 @@ fn each_machine_keeps_its_own_profile() {
             .len(),
         3
     );
+    // What the CPU holds now is what a session that inherits its offsets starts from.
+    let inherit =
+        json!({ "config": { "inherit_current": true, "cores_to_test": [0], "preflight": false } });
+    let (status, body) = phone.call(&d, "POST", "/api/session/start", &inherit.to_string());
+    assert_eq!(status, 200, "{body}");
+    let s = get(&d, "/api/status").1;
+    let cores = s["cores"].as_array().unwrap();
+    assert!(
+        !cores.is_empty() && cores.iter().all(|c| c["baseline"] == json!(0)),
+        "the old CPU's offsets were written to the new one: {s}"
+    );
     drop(d);
 
     // CPU serials: another serial on the same board is another CPU, no question asked.
@@ -1337,6 +1361,13 @@ fn each_machine_keeps_its_own_profile() {
     let second = machine(&d);
     assert_ne!(second["id"], first["id"]);
     assert_eq!(second["undecided"], json!(false));
+    // Not silently: the same board model and CPU model are known under another profile.
+    let (_, log) = get(&d, "/api/events?tail=20");
+    assert!(
+        log.to_string()
+            .contains("A new machine profile was created for this PC."),
+        "{log}"
+    );
 }
 
 /// N1: a store that fails on every start must not be a silent restart loop (I8): the third
@@ -1667,7 +1698,7 @@ fn fans_follow_their_settings_and_a_stall_pauses_only_a_running_session() {
     });
     assert_eq!(
         s["daemon"]["reason"],
-        json!("Fan Pump stopped (0 RPM for 10 s at 100 %)"),
+        json!("Fan Pump stopped (0 RPM for 10 s at 100 %)."),
         "{s}"
     );
 
@@ -1745,7 +1776,7 @@ fn power_off_when_done_survives_a_restart_and_fires_once() {
     assert_eq!(status, 200, "{body}");
     eventually("no power-off countdown", 120, || {
         let (_, s) = d.call("GET", "/api/status", None, "");
-        (s["wait"]["reason"] == json!("Powering off"), s)
+        (s["wait"]["reason"] == json!("Powering off."), s)
     });
     d.restart();
     let count = || {

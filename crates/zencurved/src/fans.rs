@@ -19,7 +19,7 @@ use zc_tuner::Level;
 
 use zc_store::SessionStatus;
 
-use crate::shared::{Activity, ApiError, FieldError, Owner, OwnerMsg, Shared, lock};
+use crate::shared::{Activity, ApiError, FieldError, Owner, OwnerMsg, Shared, lock, sentence};
 
 /// A spinning header that reads 0 for this long, commanded to `STALL_MIN_PCT` or more,
 /// has stalled.
@@ -37,7 +37,7 @@ const DUTY_TOLERANCE: u8 = 1;
 /// but said only this often.
 const TAKEN_BACK_LOG_EVERY: Duration = Duration::from_secs(600);
 /// A header's `reason` once its saved BIOS mode was lost (F5).
-const FULL_SPEED_REASON: &str = "The saved BIOS mode of this header was unreadable: it cannot be given back to the BIOS in this boot and runs at full speed whenever zencurve does not drive it";
+const FULL_SPEED_REASON: &str = "The saved BIOS mode of this header was unreadable: it cannot be given back to the BIOS in this boot and runs at full speed whenever zencurve does not drive it.";
 
 /// A header as discovered, nothing written.
 #[derive(Debug, Clone)]
@@ -179,6 +179,8 @@ struct Header {
     full_speed: bool,
     /// When "something else changed it" was last logged (F6).
     taken_back_logged: Option<Instant>,
+    /// Giving it back to the BIOS failed and is tried again every tick (m3).
+    release_failed: Option<String>,
     /// Written by us since the last release.
     taken: bool,
     /// The duty last written.
@@ -210,12 +212,19 @@ impl Header {
 
     /// The api's `reason`: why it is not controllable, and a lost BIOS mode.
     fn reason(&self) -> Option<String> {
-        match (self.controllable().err(), self.full_speed) {
-            (Some(e), true) => Some(format!("{e}. {FULL_SPEED_REASON}")),
-            (Some(e), false) => Some(e),
-            (None, true) => Some(FULL_SPEED_REASON.to_owned()),
-            (None, false) => None,
-        }
+        let parts: Vec<String> = [
+            self.controllable().err().map(sentence),
+            self.release_failed.as_ref().map(|e| {
+                sentence(format!(
+                    "It could not be given back to the BIOS and still runs as zencurve last set it: {e}"
+                ))
+            }),
+            self.full_speed.then(|| FULL_SPEED_REASON.to_owned()),
+        ]
+        .into_iter()
+        .flatten()
+        .collect();
+        (!parts.is_empty()).then(|| parts.join(" "))
     }
 
     fn display_name(&self) -> String {
@@ -402,6 +411,7 @@ impl Fans {
                 setting: saved.remove(&info.id).unwrap_or_default(),
                 full_speed: full_speed.contains(&info.id),
                 taken_back_logged: None,
+                release_failed: None,
                 info,
                 write_failed: None,
                 taken: false,
@@ -599,6 +609,7 @@ impl Fans {
             (ids, releases)
         };
         let mut full_speed: Vec<&str> = Vec::new();
+        let mut stuck: Vec<(&str, String)> = Vec::new();
         for id in &releases {
             match self.hw.release(id) {
                 Ok(None) => {}
@@ -607,7 +618,7 @@ impl Fans {
                         .push((Level::Warn, crate::shared::capitalized(&notice)));
                     full_speed.push(id);
                 }
-                Err(e) => tracing::error!("fan {id}: cannot return it to its BIOS mode: {e}"),
+                Err(e) => stuck.push((id.as_str(), e)),
             }
         }
         let sensors = self.sensor_list();
@@ -625,6 +636,28 @@ impl Fans {
             for (i, (h, reading)) in st.headers.iter_mut().zip(readings).enumerate() {
                 h.last = reading;
                 h.full_speed |= full_speed.contains(&h.info.id.as_str());
+                if releases.contains(&h.info.id) {
+                    match stuck.iter().find(|(id, _)| *id == h.info.id) {
+                        None => h.release_failed = None,
+                        Some((_, e)) => {
+                            // Said once; shown as the header's `reason` until it is back.
+                            if h.release_failed.is_none() {
+                                out.lines.push((
+                                    Level::Error,
+                                    format!(
+                                        "Fan {}: it could not be given back to the BIOS ({e}); trying again every second",
+                                        h.display_name()
+                                    ),
+                                ));
+                            }
+                            h.release_failed = Some(e.clone());
+                            // Not when it was set meanwhile: a write takes it over then.
+                            if !halted && h.setting.mode == Mode::Bios && !h.identifying {
+                                h.release_pending = true;
+                            }
+                        }
+                    }
+                }
                 if h.identifying && !halted && !h.identify_sent {
                     h.identify_sent = true;
                     writes.push((i, 100));
@@ -745,6 +778,7 @@ impl Fans {
                         h.taken = true;
                     }
                     h.written = Some(duty);
+                    h.release_failed = None;
                     // The write was read back by the chip layer.
                     h.last.duty_pct = Some(duty);
                     h.last.manual = Some(true);
@@ -757,22 +791,23 @@ impl Fans {
                             format!(
                                 "Fan {name}: {duty} % did not read back ({e}); left to the BIOS"
                             ),
-                            format!("A write did not read back: {e}"),
+                            sentence(format!("A write did not read back: {e}")),
                         ),
                         Ok(Some(notice)) => {
                             h.full_speed = true;
                             (
                                 format!("Fan {name}: {duty} % could not be set ({e}); {notice}"),
-                                format!("A write failed: {e}"),
+                                sentence(format!("A write failed: {e}")),
                             )
                         }
                         Err(stuck) => (
                             format!(
                                 "Fan {name}: {duty} % could not be set ({e}), and the header could not be given back to the BIOS ({stuck})"
                             ),
-                            format!(
-                                "A write failed: {e}. The header could not be given back to the BIOS: {stuck}"
-                            ),
+                            sentence(format!(
+                                "{} The header could not be given back to the BIOS: {stuck}",
+                                sentence(format!("A write failed: {e}"))
+                            )),
                         ),
                     };
                     out.lines.push((Level::Error, line));
@@ -927,6 +962,11 @@ impl Fans {
             }
             if let Some(curve) = &c.curve {
                 s.curve = Some(curve.clone());
+            }
+            // Back to the BIOS: whatever is on the header next (it may have no tach
+            // signal) has not spun under zencurve's control yet (m2).
+            if s.mode == Mode::Bios {
+                s.spun = false;
             }
             if let Some(name) = &c.name {
                 match name.as_deref().map(str::trim) {
@@ -1144,10 +1184,10 @@ pub fn reconcile_kernel_option(
         (true, false) => {
             let note = match option(Some(false)) {
                 Ok(_) => {
-                    "The fan kernel option was another machine's: it was removed from the stick, and the fan driver is not loaded in this boot"
+                    "The fan kernel option was another machine's: it was removed from the stick, and the fan driver is not loaded in this boot."
                 }
                 Err(_) => {
-                    "The fan kernel option is another machine's and could not be removed: the fan driver is not loaded in this boot"
+                    "The fan kernel option is another machine's and could not be removed: the fan driver is not loaded in this boot."
                 }
             };
             tracing::warn!("{note}");
@@ -1197,7 +1237,7 @@ fn stall(h: &mut Header, now: Instant) -> Option<String> {
     }
     h.stalled = true;
     h.stall_reason = format!(
-        "Fan {} stopped (0 RPM for {} s at {} %)",
+        "Fan {} stopped (0 RPM for {} s at {} %).",
         h.display_name(),
         STALL_AFTER.as_secs(),
         commanded.unwrap_or(0)
@@ -1303,7 +1343,7 @@ pub struct SimFans {
     access: BootAccess,
 }
 
-const SIM_BLOCKED: &str = "nct6775: Found NCT6799D-R or compatible chip at 0x2e:0x290, but the firmware (ACPI) reserves its I/O ports: allow firmware access to the fan controller (kernel option acpi_enforce_resources=lax) and reboot";
+const SIM_BLOCKED: &str = "A fan controller was found (NCT6799D-R at 0x2e:0x290), but the firmware (ACPI) reserves its I/O ports: allow firmware access to the fan controller and reboot.";
 /// What the chip layer says when a saved record is unreadable (as `zc_hw` does).
 const SIM_CORRUPT_RECORD: &str = "malformed saved fan state";
 
@@ -1421,7 +1461,7 @@ impl FanHw for SimFans {
                 control: if *controllable {
                     Ok(())
                 } else {
-                    Err("The driver exposes no writable control for this header".into())
+                    Err("The driver exposes no writable control for this header.".into())
                 },
             })
             .collect()

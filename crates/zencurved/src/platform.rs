@@ -16,6 +16,7 @@ use zc_smu::mailbox::is_mailbox_wedged;
 use zc_stress::{ContainHelper, RunnerConfig, StressRunner, Tools};
 
 use crate::isolation::{CGROUP_MOUNT, Isolation};
+use crate::shared::sentence;
 use crate::sysinfo;
 
 /// Hidden subcommand: the containment helper (zc-stress `helper_main`).
@@ -407,10 +408,10 @@ pub fn simulated(dir: &Path, seed: u64, pace: std::time::Duration) -> Platform {
         }
         Err(e) => (
             empty_topology(),
-            Err(format!(
+            Err(sentence(format!(
                 "The simulated machine in {} cannot be opened: {e}",
                 dir.display()
-            )),
+            ))),
             None,
         ),
     };
@@ -450,9 +451,9 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
         Ok(hw) => (hw.topology.clone(), Ok(hw)),
         Err(e) => (
             empty_topology(),
-            Err(format!(
+            Err(sentence(format!(
                 "The CPU's cores cannot be read from the kernel: {e}"
-            )),
+            ))),
         ),
     };
     let sys_tel = SysTelemetry::new(root, &topo);
@@ -469,15 +470,20 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
         }
         if hw.codename.and_then(|c| c.generation()).is_none() {
             return Err(format!(
-                "Unsupported CPU: {} (family {:#x}, model {:#x}) has no supported per-core Curve Optimizer",
+                "Unsupported CPU: {} (family {:#x}, model {:#x}) has no supported per-core Curve Optimizer.",
                 topo.cpu_model, topo.family, topo.model
             ));
         }
         let smn = DebugfsSmn::open(root).map_err(|e| {
-            format!("The kernel gives no access to the CPU's power management: {e}")
+            sentence(format!(
+                "The kernel gives no access to the CPU's power management: {e}"
+            ))
         })?;
-        let co = SmuCo::new(smn, &hw)
-            .map_err(|e| format!("The CPU's power management (SMU) cannot be used: {e}"))?;
+        let co = SmuCo::new(smn, &hw).map_err(|e| {
+            sentence(format!(
+                "The CPU's power management (SMU) cannot be used: {e}"
+            ))
+        })?;
         smu_version = match co.smu_version() {
             Ok(v) => Some(v.to_string()),
             Err(e) if is_mailbox_wedged(&e) => return Err(WEDGED.into()),
@@ -485,16 +491,18 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
         };
         let range = co.range();
         co_range = Some((*range.start(), *range.end()));
-        read_all(&co, &topo).map_err(|f| f.to_string())?;
+        read_all(&co, &topo).map_err(|f| sentence(f.to_string()))?;
         let co: Arc<dyn CoControl> = Arc::new(co);
         usable_co = Some(co.clone());
         let kernel = JournalKernelEvents::new(Box::new(Journalctl::default()), topo.clone(), root)
-            .map_err(|e| format!("The kernel log cannot be read: {e}"))?;
-        let iso = isolation
-            .as_ref()
-            .map_err(|e| format!("The daemon cannot be kept off the cores under test: {e}"))?;
+            .map_err(|e| sentence(format!("The kernel log cannot be read: {e}")))?;
+        let iso = isolation.as_ref().map_err(|e| {
+            sentence(format!(
+                "The daemon cannot be kept off the cores under test: {e}"
+            ))
+        })?;
         let exe = std::env::current_exe()
-            .map_err(|e| format!("The daemon cannot find its own program file: {e}"))?;
+            .map_err(|e| sentence(format!("The daemon cannot find its own program file: {e}")))?;
         let helper = ContainHelper::new(exe, vec![OsString::from(HELPER_SUBCOMMAND)]);
         let cgroups = zc_stress::Cgroups::new(CGROUP_MOUNT, iso.test_root());
         let cfg = RunnerConfig::new(data_dir, helper, cgroups);
@@ -521,7 +529,7 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
 
 /// Shown when a process died mid-command and left the SMU mailbox busy: only a reboot
 /// clears it, so the daemon does not retry.
-pub const WEDGED: &str = "The CPU's power management (SMU) no longer takes commands (a previous process died in the middle of one): reboot required";
+pub const WEDGED: &str = "The CPU's power management (SMU) no longer takes commands (a previous process died in the middle of one): reboot required.";
 
 /// A Curve Optimizer access failure.
 #[derive(Debug, Clone, PartialEq, Eq)]

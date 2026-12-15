@@ -28,7 +28,7 @@ use crate::isolation::Isolation;
 use crate::platform::{CoFault, Machine, WEDGED, apply, read_all};
 use crate::shared::{
     Activity, ApiError, BY, Owner, OwnerMsg, PowerAction, Profile, Reply, SessionView, Shared,
-    capitalized, lock,
+    capitalized, lock, sentence,
 };
 use crate::supervisor::SupervisorCtl;
 use crate::{store_failures, tools};
@@ -36,8 +36,8 @@ use crate::{store_failures, tools};
 /// Past `duration` + this without the runner returning, the orchestrator counts as hung
 /// and the systemd watchdog is no longer petted (I6).
 const TEARDOWN_GRACE: Duration = Duration::from_secs(120);
-const OWNER_PAUSE: &str = "Paused by the owner";
-const OWNER_STOP: &str = "Stopped by the owner";
+const OWNER_PAUSE: &str = "Paused by the owner.";
+const OWNER_STOP: &str = "Stopped by the owner.";
 /// Exit status after a store failure: systemd restarts the daemon into the recovery path
 /// (bounded by the tuner's interruption counter) instead of a sticky error.
 const STORE_FAILURE_EXIT: i32 = 70;
@@ -51,7 +51,7 @@ const POWEROFF_MARKER: &str = "poweroff-pending";
 /// must still know that the daemon abandoned that test, the machine did not crash in it.
 const ABANDONED_MARKER: &str = "abandoned-test";
 /// I11 case 5, as the contract words it.
-const UNDECIDED: &str = "The CPU's per-core ratings differ from when this session was saved: the CPU was replaced or a BIOS update changed them";
+const UNDECIDED: &str = "The CPU's per-core ratings differ from when this session was saved: the CPU was replaced or a BIOS update changed them.";
 
 #[derive(Debug, Serialize, Deserialize)]
 struct PoweroffPending {
@@ -266,7 +266,7 @@ pub(crate) fn store_failed(e: impl std::fmt::Display) -> ! {
             write_marker(
                 &f.run_dir,
                 OFFSETS_MARKER,
-                "The data store failed and the cores could not be put at stock: test offsets may still be applied, reboot to clear them",
+                "The data store failed and the cores could not be put at stock: test offsets may still be applied, reboot to clear them.",
             );
         }
         // F3: the row of the test this exit abandons may never be recovered in this boot
@@ -310,9 +310,9 @@ fn internal(e: impl std::fmt::Display) -> ApiError {
 fn rest_error(f: &CoFault) -> String {
     match f {
         CoFault::Wedged => WEDGED.to_owned(),
-        CoFault::Other(m) => {
-            format!("The resting Curve Optimizer offsets could not be restored: {m}")
-        }
+        CoFault::Other(m) => sentence(format!(
+            "The resting Curve Optimizer offsets could not be restored: {m}"
+        )),
     }
 }
 
@@ -468,7 +468,7 @@ impl Orchestrator {
                 self.recover_unreadable(&e)?;
             }
             Err(zc_store::StoreError::Json(e)) => self.shared.amend_fatal(&format!(
-                "An interrupted test's record is unreadable ({e}): its offsets may still be applied, reboot to clear them"
+                "An interrupted test's record is unreadable ({e}): its offsets may still be applied, reboot to clear them."
             )),
             Err(e) => store_failed(e),
         }
@@ -480,7 +480,21 @@ impl Orchestrator {
         self.hold_for_undecided();
         self.offsets_marker();
         self.poweroff_marker();
+        if self.session.as_ref().is_some_and(Loaded::active) {
+            self.warn_weak_board();
+        }
         Ok(())
+    }
+
+    /// A board known by vendor and name only: a session that runs on it (started, resumed
+    /// by the owner or picked up at start) could be another PC's of the same model.
+    fn warn_weak_board(&mut self) {
+        if self.shared.identity.board.id_kind == zc_core::identity::BoardIdKind::Name {
+            self.log(
+                Level::Warn,
+                "This board has no unique identifier; a PC of the same model would look identical to this stick.",
+            );
+        }
     }
 
     /// N6: offsets an earlier start of this boot could not revert are reverted now if the
@@ -490,11 +504,16 @@ impl Orchestrator {
         let Ok(text) = std::fs::read_to_string(&path) else {
             return;
         };
-        // A parked session is put at rest by `settle`, not left as found.
-        self.boot_parked = false;
+        // While the CPU is undecided nothing of the session reaches it (I11): stock, and
+        // the session stays parked as found.
+        let undecided = self.undecided();
+        if !undecided {
+            // A parked session is put at rest by `settle`, not left as found.
+            self.boot_parked = false;
+        }
         let reverted = match (&self.co, &self.session) {
-            (Some(_), Some(_)) => self.rest().is_ok(),
-            (Some(_), None) => self
+            (Some(_), Some(_)) if !undecided => self.rest().is_ok(),
+            (Some(_), Some(_) | None) => self
                 .revert_to_stock(self.topo.cores.iter().map(|c| c.id))
                 .is_ok(),
             (None, _) => false,
@@ -542,7 +561,7 @@ impl Orchestrator {
         };
         result.map_err(|e| {
             format!(
-                "An interrupted test's offsets may still be applied and could not be reverted ({e}): reboot required"
+                "An interrupted test's offsets may still be applied and could not be reverted ({e}): reboot required."
             )
         })
     }
@@ -667,7 +686,7 @@ impl Orchestrator {
             return Ok(());
         }
         let still_applied = format!(
-            "Test {} was interrupted in this boot and its offsets may still be applied: reboot to clear them",
+            "Test {} was interrupted in this boot and its offsets may still be applied: reboot to clear them.",
             p.request.id
         );
         // Without a machine the topology may be missing: an unloadable session proves
@@ -787,7 +806,7 @@ impl Orchestrator {
             Ok(Some(s)) => s,
             Ok(None) => {
                 return Err(format!(
-                    "Session {} is missing from the data store",
+                    "Session {} is missing from the data store.",
                     session.0
                 ));
             }
@@ -805,7 +824,7 @@ impl Orchestrator {
     fn unloadable_reason(&self, session: SessionId, e: &dyn std::fmt::Display) -> String {
         match must_read(self.store.snapshot_version(session)) {
             Some(v) if v != SNAPSHOT_VERSION => format!(
-                "Saved by {} zencurve version, which this version cannot continue; start a new session",
+                "Saved by {} zencurve version, which this version cannot continue; start a new session.",
                 if v < SNAPSHOT_VERSION {
                     "an older"
                 } else {
@@ -813,7 +832,7 @@ impl Orchestrator {
                 }
             ),
             Some(_) | None => {
-                format!("The saved session state cannot be loaded here ({e}); start a new session")
+                format!("The saved session state cannot be loaded here ({e}); start a new session.")
             }
         }
     }
@@ -1014,7 +1033,7 @@ impl Orchestrator {
             SessionPhase::Complete | SessionPhase::Quarantined
         ) {
             let reason = format!(
-                "BIOS changed since this session started ({} -> {now}): offsets may no longer be valid; resume to continue or start a new session",
+                "BIOS changed since this session started ({} -> {now}): offsets may no longer be valid; resume to continue or start a new session.",
                 s.bios_version
             );
             s.tuner.pause(&reason);
@@ -1247,9 +1266,9 @@ impl Orchestrator {
     fn power(&mut self, action: PowerAction, requested: bool) {
         let noun = action.noun();
         let reason = if requested {
-            format!("{noun} requested from {BY}")
+            format!("{noun} requested from {BY}.")
         } else {
-            format!("{noun}: the session completed with power off when done")
+            format!("{noun}: the session completed with power off when done.")
         };
         self.log(Level::Info, &capitalized(&reason));
         // 1. Paused, not stopped: it stays paused after the next boot (no auto-resume).
@@ -1356,10 +1375,10 @@ impl Orchestrator {
             // Nothing gets through the SMU any more: stop here, reboot required.
             Err(CoFault::Wedged) => self.shared.set_fatal(WEDGED.to_owned()),
             Err(CoFault::Other(m)) => {
-                s.tuner.pause(&format!(
+                s.tuner.pause(&sentence(format!(
                     "Could not restore the resting Curve Optimizer offsets after test {}: {m}",
                     req.id
-                ));
+                )));
                 narrative.extend(s.tuner.take_narrative());
             }
         }
@@ -1491,6 +1510,11 @@ impl Orchestrator {
     /// thread runs them): a test on `core` was cancelled by the HTTP side before the
     /// command was sent and recorded as cancelled, so `cancel_outstanding` cannot be set.
     fn core_action(&mut self, core: CoreId, action: &CoreAction) -> Reply {
+        // I11: an action would put the session's resting offsets on a CPU that is not
+        // proven to be its own.
+        if self.undecided() {
+            return Err(undecided_conflict());
+        }
         let Some(s) = self.session.as_mut().filter(|s| !s.stopped()) else {
             return Err(ApiError::new(409, "no session"));
         };
@@ -1639,6 +1663,7 @@ impl Orchestrator {
         });
         self.unloadable = None;
         self.boot_parked = false;
+        self.warn_weak_board();
         self.publish(Activity::Idle, None);
         Ok(json!({ "session_id": id.0 }))
     }
@@ -1691,6 +1716,7 @@ impl Orchestrator {
         self.boot_parked = false;
         self.persist_aside();
         self.set_status(SessionStatus::Running, None);
+        self.warn_weak_board();
         Ok(json!({}))
     }
 
@@ -1709,7 +1735,11 @@ impl Orchestrator {
             message: "Session stopped by the owner".into(),
         });
         let (id, snapshot) = (s.id, s.tuner.snapshot());
-        if let Err(e) = self.rest() {
+        // I11: while the CPU is undecided the session's resting offsets are not its to
+        // get. The cores hold what the BIOS set for this boot, and stay there.
+        if !self.undecided()
+            && let Err(e) = self.rest()
+        {
             narrative.push(Narrative {
                 level: Level::Error,
                 core: None,
@@ -1984,6 +2014,8 @@ mod tests {
         fixed: Mutex<BTreeMap<String, u8>>,
         /// Every write: (header, Some(duty) | None = released).
         writes: Mutex<Vec<(String, Option<u8>)>>,
+        /// No tachometer signal any more: every header reads 0 RPM.
+        tach_gone: AtomicBool,
     }
 
     impl crate::fans::FanHw for RecFans {
@@ -2003,7 +2035,11 @@ mod tests {
         fn read(&self, id: &str) -> crate::fans::Reading {
             let fixed = lock(&self.fixed).get(id).copied();
             crate::fans::Reading {
-                rpm: Some(1000),
+                rpm: Some(if self.tach_gone.load(Ordering::SeqCst) {
+                    0
+                } else {
+                    1000
+                }),
                 duty_pct: Some(fixed.unwrap_or(50)),
                 manual: Some(fixed.is_some()),
             }
@@ -2122,6 +2158,48 @@ mod tests {
             lock(&hw.writes).iter().all(|(id, _)| id == "fixed-pwm1"),
             "a bios header was written: {:?}",
             lock(&hw.writes)
+        );
+    }
+
+    /// m2: "had a speed since zencurve took it over" starts again when a header was given
+    /// back to the BIOS. What is on it afterwards may have no tachometer signal at all
+    /// and must not stall (and pause every session) for what an earlier fan did.
+    #[test]
+    fn a_header_given_back_to_the_bios_forgets_that_it_spun() {
+        let dir = tempfile::tempdir().unwrap();
+        let hw = Arc::new(RecFans::default());
+        let fans = {
+            let hw: Arc<dyn crate::fans::FanHw> = hw.clone();
+            crate::fans::Fans::new(hw, Some(dir.path()), None)
+        };
+        let put = |mode: &str| {
+            let put: crate::fans::Put = serde_json::from_str(&format!(
+                r#"{{"headers":{{"fixed-pwm1":{{"mode":"{mode}","fixed_pct":70}}}}}}"#
+            ))
+            .unwrap();
+            fans.put(&put).unwrap();
+        };
+        // One tick a second from `from`; whether the header is flagged afterwards.
+        let stalled_after = |from: Instant, secs: u64| {
+            for s in 0..=secs {
+                fans.tick(from + Duration::from_secs(s));
+            }
+            fans.view().headers[0].stalled
+        };
+        let t0 = Instant::now();
+        put("fixed");
+        assert!(!stalled_after(t0, 2), "a spinning fan");
+        hw.tach_gone.store(true, Ordering::SeqCst);
+        assert!(
+            stalled_after(t0 + Duration::from_secs(3), 12),
+            "a fan that spun and stopped is a stall"
+        );
+        put("bios");
+        fans.tick(t0 + Duration::from_secs(20));
+        put("fixed");
+        assert!(
+            !stalled_after(t0 + Duration::from_secs(21), 15),
+            "stalled without a speed since it was taken over again"
         );
     }
 

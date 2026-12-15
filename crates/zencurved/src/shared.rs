@@ -316,6 +316,15 @@ pub fn capitalized(s: &str) -> String {
         .unwrap_or_default()
 }
 
+/// `s` ending with a full stop: a reason whose last words are someone else's error text
+/// is still a sentence, and never gets two.
+pub fn sentence(mut s: String) -> String {
+    if !s.ends_with(['.', '!', '?']) {
+        s.push('.');
+    }
+    s
+}
+
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -403,7 +412,7 @@ impl Shared {
             let mut f = lock(&self.fatal);
             // Each part is a sentence of its own.
             *f = Some(match f.take() {
-                Some(r) => format!("{}. {extra}", r.trim_end_matches('.')),
+                Some(r) => format!("{} {extra}", sentence(r)),
                 None => extra.to_owned(),
             });
         }

@@ -309,41 +309,49 @@ pub(crate) fn sim_identity(
     }
 }
 
-/// The profile this boot gets (I11), its settings directory, and the single settings
-/// files of earlier builds moved into it (once).
+/// The warning for a profile that was just created although the stick knows this board
+/// model with this CPU model already (a BIOS update or a changed network card gave the
+/// board another identifier): it must not happen silently.
+const TWIN_PROFILE: &str = "A new machine profile was created for this PC. An earlier profile for the same board model and CPU exists; if this is the same PC, its sessions are under Machines as history.";
+
+/// The profile this boot gets (I11) with its settings directory, and whether
+/// `TWIN_PROFILE` is to be said.
 fn machine_profile(
     store: &mut Store,
     identity: &zc_core::identity::MachineIdentity,
     data_dir: &Path,
-) -> zc_store::Result<shared::Profile> {
-    let (id, undecided) = match store.identify(identity, UnixMillis::now())? {
-        zc_store::MachineMatch::Known(id) | zc_store::MachineMatch::Created(id) => (id, false),
-        zc_store::MachineMatch::Undecided(id) => (id, true),
+) -> zc_store::Result<(shared::Profile, bool)> {
+    let (id, undecided, created) = match store.identify(identity, UnixMillis::now())? {
+        zc_store::MachineMatch::Known(id) => (id, false, false),
+        zc_store::MachineMatch::Created(id) => (id, false, true),
+        zc_store::MachineMatch::Undecided(id) => (id, true, false),
     };
     let key = store
         .machine(id)?
         .map(|m| m.key)
         .ok_or(zc_store::StoreError::UnknownMachine(id.0))?;
-    let dir = data_dir.join("machines").join(key);
-    for name in [fans::FILE, CONFIG_FILE] {
-        let old = data_dir.join(name);
-        if !old.exists() {
-            continue;
-        }
-        let moved = std::fs::create_dir_all(&dir).and_then(|()| {
-            let new = dir.join(name);
-            if new.exists() {
-                std::fs::remove_file(&old)
-            } else {
-                std::fs::rename(&old, &new)
-            }
+    let twin = created
+        && store.machines()?.iter().any(|m| {
+            m.id != id
+                && m.board.vendor == identity.board.vendor
+                && m.board.name == identity.board.name
+                && m.cpu.model == identity.cpu.model_name
         });
-        match moved {
-            Ok(()) => tracing::info!("{name} moved into this machine's profile"),
-            Err(e) => tracing::warn!("moving {} into {}: {e}", old.display(), dir.display()),
-        }
+    // Settings files from before machine profiles existed belong to no known machine
+    // (no released build wrote them): they are not handed to whichever PC boots first.
+    let stale: Vec<&str> = [fans::FILE, CONFIG_FILE]
+        .into_iter()
+        .filter(|name| std::fs::remove_file(data_dir.join(name)).is_ok())
+        .collect();
+    if !stale.is_empty() {
+        tracing::warn!(
+            "removed {} from {}: settings saved before machine profiles belong to no known machine",
+            stale.join(" and "),
+            data_dir.display()
+        );
     }
-    Ok(shared::Profile { id, dir, undecided })
+    let dir = data_dir.join("machines").join(key);
+    Ok((shared::Profile { id, dir, undecided }, twin))
 }
 
 fn load_config(data_dir: &Path) -> TunerConfig {
@@ -485,16 +493,20 @@ fn serve(opts: ServeOpts) -> ExitCode {
     // connection for the orchestrator, one for the HTTP side.
     let stores = std::fs::create_dir_all(&data_dir)
         .map_err(|e| {
-            format!(
+            shared::sentence(format!(
                 "The data directory {} cannot be created: {e}",
                 data_dir.display()
-            )
+            ))
         })
         .and_then(|()| {
             let path = data_dir.join("zencurve.db");
             let open = || {
-                Store::open(&path)
-                    .map_err(|e| format!("The data store {} cannot be opened: {e}", path.display()))
+                Store::open(&path).map_err(|e| {
+                    shared::sentence(format!(
+                        "The data store {} cannot be opened: {e}",
+                        path.display()
+                    ))
+                })
             };
             Ok((open()?, open()?))
         });
@@ -523,7 +535,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
             None,
             Some(b),
             Some(format!(
-                "The data store failed on {n} starts in a row ({reason}); zencurve stays stopped until the next boot"
+                "The data store failed on {n} starts in a row ({reason}); zencurve stays stopped until the next boot."
             )),
         ),
         (Ok((a, b)), _) => (Some(a), Some(b), None),
@@ -555,12 +567,12 @@ fn serve(opts: ServeOpts) -> ExitCode {
         platform.topo.cores.iter().map(|c| c.id).collect(),
     );
     let mut store = store;
-    let profile = match store.as_mut() {
+    let (profile, twin_profile) = match store.as_mut() {
         Some(s) => match machine_profile(s, &identity, &data_dir) {
-            Ok(p) => Some(p),
+            Ok((p, twin)) => (Some(p), twin),
             Err(e) => orchestrator::store_failed(e),
         },
-        None => None,
+        None => (None, false),
     };
     // The fan kernel option on the stick follows this machine's choice.
     let driver_note = profile.as_ref().and_then(|p| {
@@ -679,6 +691,9 @@ fn serve(opts: ServeOpts) -> ExitCode {
     }
     if let Some(note) = &driver_note {
         shared.log_event(zc_tuner::Level::Warn, note);
+    }
+    if twin_profile {
+        shared.log_event(zc_tuner::Level::Warn, TWIN_PROFILE);
     }
 
     // No store: no orchestrator (owner commands answer 412 with the reason).

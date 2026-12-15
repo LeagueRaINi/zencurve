@@ -378,7 +378,11 @@ The stick keeps a profile for every machine it has run on (DESIGN.md I11). A mac
 board plus a CPU:
 
 - **Board:** the firmware's system UUID; if that is missing or a known placeholder, the
-  board serial; if that is a placeholder too, vendor and board name only (`"weak"`).
+  board serial; if that is a placeholder too, the hardware address of a network adapter
+  that is part of the PC (on the PCI bus with a permanent address; USB adapters do not
+  count, they move between PCs); only then vendor and board name alone (`"weak"`). Two
+  PCs of the same model with a weak identity cannot be told apart: the log says so
+  whenever a session is resumed on one.
 - **CPU:** model, family/model/stepping and, where the processor and BIOS expose one, its
   serial number (PPIN). Without a serial number the CPU's per-core performance ratings
   (the fused preferred-core values) serve as a fingerprint: different ratings mean a
@@ -420,6 +424,8 @@ Which profile a boot gets:
 4. Board and model match but the serial number differs: a new profile (the CPU was
    replaced).
 5. Board and model match, no serial number, ratings differ: `machine.undecided` true.
+   Until the owner answers, nothing of that profile's session reaches the CPU: `stop`
+   ends the session without writing its resting offsets, core actions answer 409.
    The daemon uses the existing profile's fan settings and kernel option (same board), but
    a session of that profile is paused with the reason `The CPU's per-core ratings differ
    from when this session was saved: the CPU was replaced or a BIOS update changed them.`

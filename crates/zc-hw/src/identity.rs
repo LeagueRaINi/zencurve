@@ -1,6 +1,7 @@
 //! Machine identity (DESIGN.md I11): which board and which CPU this boot runs on.
 //!
-//! - **Board:** DMI `product_uuid`, else `board_serial`, else vendor + board name only
+//! - **Board:** DMI `product_uuid`, else `board_serial`, else the hardware address of a
+//!   network adapter on the PCI bus ([`pci_nic_address`]), else vendor + board name only
 //!   (weak). Placeholder values ([`PLACEHOLDERS`]) count as absent.
 //! - **CPU:** model, family/model/stepping and an instance id:
 //!   - `ppin`: `/sys/devices/system/cpu/cpu0/topology/ppin`. The kernel (arch/x86/kernel/cpu/
@@ -16,14 +17,14 @@
 //!
 //! The types and the profile choice live in `zc_core::identity`; this module only reads.
 
-use std::path::Path;
+use std::path::{Component, Path};
 
 use zc_core::Topology;
 use zc_core::identity::{
     BoardIdKind, BoardIdentity, CpuIdKind, CpuIdentity, MachineIdentity, Secret,
 };
 
-use crate::fsutil::{read_trim, under};
+use crate::fsutil::{read_trim, sorted_entries, under};
 use crate::topology::parse_cpuinfo;
 
 /// Values firmware ships instead of a real UUID or serial (compared trimmed and
@@ -61,6 +62,69 @@ fn dmi(root: &Path, file: &str) -> Option<String> {
     read_trim(&under(root, &format!("/sys/class/dmi/id/{file}")))
 }
 
+/// `aa:bb:cc:dd:ee:ff` as its six octets.
+fn parse_mac(text: &str) -> Option<[u8; 6]> {
+    let mut mac = [0u8; 6];
+    let mut parts = text.split(':');
+    for octet in &mut mac {
+        let part = parts.next().filter(|p| p.len() == 2)?;
+        *octet = u8::from_str_radix(part, 16).ok()?;
+    }
+    parts.next().is_none().then_some(mac)
+}
+
+/// Whether `/sys/class/net/<iface>` is an adapter that is part of the PC: its device sits
+/// on the PCI bus (wired or wireless) and nothing above it is USB. USB adapters move
+/// between PCs; virtual interfaces (loopback, bridges, bonds) have no device at all.
+fn on_pci_bus(root: &Path, iface: &Path) -> bool {
+    let device = iface.join("device");
+    let bus = std::fs::canonicalize(device.join("subsystem")).ok();
+    if bus.as_deref().and_then(Path::file_name) != Some("pci".as_ref()) {
+        return false;
+    }
+    // `…/0000:00:14.0/usb1/1-2/…`: a PCI function behind a USB port (never seen, but the
+    // rule is "USB never").
+    let (Ok(device), Ok(root)) = (std::fs::canonicalize(device), std::fs::canonicalize(root))
+    else {
+        return false;
+    };
+    !device
+        .strip_prefix(&root)
+        .unwrap_or(&device)
+        .components()
+        .any(|c| match c {
+            Component::Normal(name) => name.to_str().is_some_and(|n| {
+                n.strip_prefix("usb")
+                    .is_some_and(|rest| rest.bytes().all(|b| b.is_ascii_digit()))
+            }),
+            Component::Prefix(_)
+            | Component::RootDir
+            | Component::CurDir
+            | Component::ParentDir => false,
+        })
+}
+
+/// The hardware address that identifies the board when its firmware has no real UUID or
+/// serial: of the PCI network adapters with a permanent address (`addr_assign_type` 0, so
+/// neither random nor set by software) that is not zero and not locally administered, the
+/// lowest, so the choice is the same on every boot.
+fn pci_nic_address(root: &Path) -> Option<String> {
+    sorted_entries(&under(root, "/sys/class/net"))
+        .into_iter()
+        .filter(|iface| read_trim(&iface.join("addr_assign_type")).as_deref() == Some("0"))
+        .filter_map(|iface| {
+            let mac = parse_mac(&read_trim(&iface.join("address"))?)?;
+            (mac != [0; 6] && mac[0] & 0x02 == 0 && on_pci_bus(root, &iface)).then_some(mac)
+        })
+        .min()
+        .map(|m| {
+            format!(
+                "{:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                m[0], m[1], m[2], m[3], m[4], m[5]
+            )
+        })
+}
+
 fn read_board(root: &Path) -> BoardIdentity {
     let vendor = dmi(root, "board_vendor").unwrap_or_default();
     let name = dmi(root, "board_name").unwrap_or_default();
@@ -72,6 +136,8 @@ fn read_board(root: &Path) -> BoardIdentity {
         )
     } else if let Some(serial) = real("board_serial") {
         (BoardIdKind::Serial, Some(Secret::new(serial)))
+    } else if let Some(mac) = pci_nic_address(root) {
+        (BoardIdKind::Nic, Some(Secret::new(mac)))
     } else {
         (BoardIdKind::Name, None)
     };
@@ -215,6 +281,103 @@ mod tests {
             !format!("{b:?}").contains("a1b2"),
             "Debug must not show the id"
         );
+        Ok(())
+    }
+
+    /// `sys/class/net/<name>` with its `device` on `bus` at `device` (below `sys/devices`).
+    fn nic(
+        root: &Path,
+        name: &str,
+        bus: &str,
+        device: &str,
+        assign_type: &str,
+        address: &str,
+    ) -> std::io::Result<()> {
+        let dev = root.join("sys/devices").join(device);
+        let bus_dir = root.join("sys/bus").join(bus);
+        std::fs::create_dir_all(&dev)?;
+        std::fs::create_dir_all(&bus_dir)?;
+        if !dev.join("subsystem").exists() {
+            std::os::unix::fs::symlink(&bus_dir, dev.join("subsystem"))?;
+        }
+        let iface = format!("sys/class/net/{name}");
+        put(
+            root,
+            &format!("{iface}/addr_assign_type"),
+            &format!("{assign_type}\n"),
+        )?;
+        put(root, &format!("{iface}/address"), &format!("{address}\n"))?;
+        std::os::unix::fs::symlink(&dev, root.join(&iface).join("device"))
+    }
+
+    /// Two PCs of one model whose firmware ships placeholders are told apart by a network
+    /// adapter that is part of the PC, and by nothing that can move or change.
+    #[test]
+    fn a_pci_network_adapter_identifies_a_board_without_uuid_or_serial() -> std::io::Result<()> {
+        let root = tempfile::tempdir()?;
+        let r = root.path();
+        put(
+            r,
+            "sys/class/dmi/id/board_vendor",
+            "ASUSTeK COMPUTER INC.\n",
+        )?;
+        put(r, "sys/class/dmi/id/board_name", "PRIME B650M-K\n")?;
+        put(
+            r,
+            "sys/class/dmi/id/product_uuid",
+            "03000200-0400-0500-0006-000700080009\n",
+        )?;
+        put(r, "sys/class/dmi/id/board_serial", "Default string\n")?;
+        let board = |r: &Path| {
+            let b = read_board(r);
+            (
+                b.id_kind,
+                b.strength(),
+                b.id.as_ref().map(|id| id.expose().to_owned()),
+            )
+        };
+        let weak = (BoardIdKind::Name, IdStrength::Weak, None);
+
+        // Nothing that may identify the board: loopback (no device), a USB adapter with the
+        // lowest address of all, and PCI adapters whose address is random, locally
+        // administered or zero.
+        put(r, "sys/class/net/lo/addr_assign_type", "0\n")?;
+        put(r, "sys/class/net/lo/address", "00:00:00:00:00:00\n")?;
+        let usb = "pci0000:00/0000:00:14.0/usb1/1-2/1-2:1.0";
+        nic(r, "enx0", "usb", usb, "0", "00:05:1b:00:00:01")?;
+        let pci = |n: u8| format!("pci0000:00/0000:0{n}:00.0");
+        nic(r, "wlan0", "pci", &pci(1), "1", "04:42:1a:00:00:01")?;
+        nic(r, "eth1", "pci", &pci(2), "0", "06:42:1a:00:00:02")?;
+        nic(r, "eth2", "pci", &pci(3), "0", "00:00:00:00:00:00")?;
+        assert_eq!(board(r), weak);
+
+        // Wired and wireless on the PCI bus both count; the lowest address wins whatever
+        // the interfaces are called.
+        nic(r, "eth0", "pci", &pci(4), "0", "A8:A1:59:10:20:30")?;
+        nic(r, "wlp5s0", "pci", &pci(5), "0", "a8:a1:59:10:20:2f")?;
+        let b = read_board(r);
+        assert_eq!(
+            board(r),
+            (
+                BoardIdKind::Nic,
+                IdStrength::Strong,
+                Some("a8:a1:59:10:20:2f".to_owned())
+            )
+        );
+        assert!(
+            !format!("{b:?}").contains("a8:a1"),
+            "Debug must not show the address"
+        );
+
+        // Order: uuid, then serial, then the adapter, then the name alone.
+        put(r, "sys/class/dmi/id/board_serial", "230912345678901\n")?;
+        assert_eq!(board(r).0, BoardIdKind::Serial);
+        put(
+            r,
+            "sys/class/dmi/id/product_uuid",
+            "A1B2C3D4-0000-4E5F-9A0B-123456789ABC\n",
+        )?;
+        assert_eq!(board(r).0, BoardIdKind::Uuid);
         Ok(())
     }
 
