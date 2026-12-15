@@ -91,7 +91,7 @@ DEFAULT_CONFIG = {
     "search_duration_seconds": 60, "confirm_duration_seconds": 300,
     "validate_duration_seconds": 300, "max_offset": -50, "max_confirm_retries": 2,
     "cores_to_test": None, "test_order": "sequential", "backend": "mprime",
-    "stress_mode": "sse", "fft_preset": "small", "stretch_threshold_pct": 3.0,
+    "stress_mode": "avx2", "fft_preset": "small", "stretch_threshold_pct": 3.0,
     "midpoint_jump_threshold": 3, "abort_on_consecutive_failures": 0,
     "apparatus_failure_streak": 12, "resume_crash_quarantine_threshold": 3,
     "hunt_slot_seconds": 60, "max_unattributed_crash_hunts": 2,
@@ -100,14 +100,18 @@ DEFAULT_CONFIG = {
     "max_thermal_retries": 3, "thermal_cooldown_seconds": 5.0, "max_apparatus_retries": 3,
     "inherit_current": False, "auto_validate": True, "backoff_preconfirm_multiplier": 2.0,
     "hardening_tiers": [
-        tier("mprime", "avx2", "small", "sustained"),
+        tier("mprime", "sse", "small", "sustained"),
         tier("mprime", "sse", "large", "sustained"),
+        tier("y_cruncher", "avx2", "small", "sustained"),
         tier("mprime", "sse", "small", "spectrum"),
         tier("mprime", "sse", "small", "curve"),
     ],
     "max_core_time_seconds": 7200, "crash_penalty_steps": 3, "validate_transitions": True,
     "validate_spectrum": True, "spectrum_slot_seconds": 60, "validate_memory": True,
     "validate_soak": True, "soak_duration_seconds": 1800,
+    # the stock check (once per machine) and the benchmark stages, stock and tuned
+    "preflight": True, "preflight_memory_seconds": 900, "preflight_cpu_seconds": 300,
+    "benchmark": True, "bench_all_core_seconds": 60, "bench_single_core_seconds": 20, "bench_margin_steps": 2,
 }
 ENUMS = {
     "test_order": ["sequential", "round_robin", "weakest_first", "ccd_alternating", "ccd_round_robin"],
@@ -204,9 +208,12 @@ def validate(c):
         err("fine_step", f"Must not be larger than the coarse step ({c['coarse_step']}).")
     if c["cores_to_test"] is not None and not c["cores_to_test"]:
         err("cores_to_test", "Must name at least one core; leave it unset to test every core.")
-    for k in ("search_duration_seconds", "confirm_duration_seconds", "validate_duration_seconds", "midpoint_jump_threshold"):
+    for k in ("search_duration_seconds", "confirm_duration_seconds", "validate_duration_seconds", "midpoint_jump_threshold",
+              "preflight_memory_seconds", "preflight_cpu_seconds", "bench_all_core_seconds", "bench_single_core_seconds"):
         if c[k] < 1:
             err(k, "Must be at least 1.")
+    if c["bench_margin_steps"] > 10:
+        err("bench_margin_steps", f"Must be between 0 and 10, not {c['bench_margin_steps']}.")
     for k, lo, hi in (("crash_penalty_steps", 1, 10), ("resume_crash_quarantine_threshold", 1, 20),
                       ("hunt_slot_seconds", 30, 600), ("spectrum_slot_seconds", 30, 600),
                       ("soak_duration_seconds", 60, 14400), ("max_unattributed_crash_hunts", 1, 10),
@@ -498,6 +505,9 @@ class Sim:
         self.power_boot = False
         self.epoch, self.mono0 = secrets.token_hex(4), time.monotonic() - 86400.0
         self.streams, self.max_streams = 0, 32
+        self.net_down = False  # no default route yet: the tool fetcher waits
+        self.stock_checks = {}  # machine id -> {passed_at, bench}: the stock check that passed there
+        self.diag_running, self.diag_next = False, None  # GET /api/diagnostics; POST /dev/diag?next=500|503
         self.fans = Fans(self, a)
         self.new_console_code(a.pair_code)
         self._seed_history()
@@ -505,6 +515,17 @@ class Sim:
 
     def clock(self):
         return {"epoch": self.epoch, "ms": int((time.monotonic() - self.mono0) * 1000)}
+
+    @property
+    def stock_check(self):
+        return self.stock_checks.get(self.machine_id)
+
+    @stock_check.setter
+    def stock_check(self, value):
+        if value is None:
+            self.stock_checks.pop(self.machine_id, None)
+        else:
+            self.stock_checks[self.machine_id] = value
 
     # ----------------------------------------------------------------- pairing and devices
     def new_console_code(self, code=None):
@@ -629,6 +650,9 @@ class Sim:
         ]
         self.machine_id, self.undecided = 2, bool(self.a.undecided)
         rng = random.Random(self.a.seed + 7)
+        # This machine passed its stock check with its last completed session (docs/api.md, `machine.stock_check`).
+        if not self.a.no_stock_check:
+            self.stock_check = {"passed_at": t - 2 * day, "bench": self.bench_summary({c: 0 for c in range(self.n)}, list(range(self.n)))}
         for machine, cpu, n, bios, status, reason, age, done, tests, hours, crashes in (
                 (1, CPU_MODELS[16], 16, "1.74", "stopped", "Stopped from a paired device", 40, 5, 310, 6.5, 2),
                 (1, CPU_MODELS[16], 16, "1.74", "completed", None, 21, 16, 1490, 31.0, 5),
@@ -640,10 +664,52 @@ class Sim:
                      "best": rng.randint(-44, -12) if c < done else None, "baseline": 0,
                      "provisional": status != "completed", "in_test": False, "crash_count": 0, "thermal_aborts": 0,
                      "tested_s": int(hours * 3600 / n), "hardening_tier": None} for c in range(n)]
+            # this machine's sessions were benchmarked (the stopped one only at stock); the other machine's predate it
+            bench = None
+            if machine == 2:
+                tuned = {r["core"]: min(0, r["best"] + 2) for r in rows if r["best"] is not None}
+                bench = {"stock": self.stock_check["bench"] if self.stock_check else self.bench_summary({c: 0 for c in range(n)}, list(range(n))),
+                         "tuned": self.bench_summary(tuned, list(range(n))) if status == "completed" else None, "margin_steps": 2}
             self.sessions.append({"id": sid, "machine": machine, "created_at": t - age * day, "updated_at": t - age * day + int(hours * 3600000),
                                   "status": status, "status_reason": reason, "cpu_model": cpu, "bios_version": bios,
                                   "cores_done": done, "cores_total": n, "rows": rows, "order": list(range(n)), "tests": [],
-                                  "_tests": tests, "_tested_s": int(hours * 3600), "_crashes": crashes})
+                                  "bench": bench, "_tests": tests, "_tested_s": int(hours * 3600), "_crashes": crashes})
+
+    # ----------------------------------------------------------------- benchmark (Workload::Bench)
+    def bench_result(self, cores, co):
+        """A BenchResult as zc-sim gives it: clocks and score rise slightly with more negative CO on the loaded cores."""
+        rng = random.Random(f"{self.a.seed}|{sorted(cores)}|{sorted(co.items())}")
+        gain = -sum(co.get(c, 0) for c in cores) / len(cores)  # average counts of undervolt
+        if len(cores) == 1:
+            mhz = self.max_mhz[cores[0]] - 60 + gain * 2.6 + rng.uniform(-4, 4)
+            watts, temp = 46.0 - gain * 0.09, 67.5 - gain * 0.06
+        else:
+            mhz = 4980 - 0.6 * len(cores) + gain * 4.2 + rng.uniform(-4, 4)
+            watts, temp = 96.0 + 5.6 * len(cores) - gain * 0.42, 90.5 - gain * 0.11
+        return {"score": round(mhz * 0.842 * len(cores) * (1 + rng.uniform(-0.002, 0.002)), 1),
+                "effective_mhz": round(mhz, 1), "package_w": None if self.a.null_sensors else round(watts + rng.uniform(-0.5, 0.5), 1),
+                "max_temp_c": round(temp + rng.uniform(-0.4, 0.4), 1)}
+
+    def bench_summary(self, co, order):
+        return {"all_core": self.bench_result(order, co), "single_core": {str(c): self.bench_result([c], co) for c in order}}
+
+    def bench_stage(self, which, co):
+        """The benchmark as tests: every tuned core at once, then each alone, the others idle (docs/api.md, `session.bench`)."""
+        s = self.s
+        cfg, order = s["cfg"], s["order"]
+        at = "at stock settings" if which == "stock" else "at tuned values"  # the tuner's labels
+        summary = {"all_core": None, "single_core": {}}
+        self.log("info", None, f"Benchmark {at}: all {len(order)} cores for {cfg['bench_all_core_seconds']} s, then each core alone for {cfg['bench_single_core_seconds']} s.")
+        res = yield self.T(f"benchmark {at}: all cores together", {"kind": "bench"}, order, co, cfg["bench_all_core_seconds"])
+        self._replan_if(res)
+        summary["all_core"] = self.bench_result(order, co)
+        s["bench"][which] = summary
+        for c in order:
+            alone = f"core {c} alone" if which == "stock" else f"core {c} alone at {co[c]}"
+            res = yield self.T(f"benchmark {at}: {alone}, the others idle", {"kind": "bench"}, [c], co, cfg["bench_single_core_seconds"])
+            self._replan_if(res)
+            summary["single_core"][str(c)] = self.bench_result([c], co)
+        self.log("info", None, f"Benchmark {at} finished: all-core score {summary['all_core']['score']:.0f}.")
 
     def machine_rows(self):
         out = []
@@ -753,6 +819,8 @@ class Sim:
                                            "status_reason": s["status_reason"], "phase": s["phase"],
                                            "reason": s["reason"], "validation_dirty": s["validation_dirty"],
                                            "poweroff_when_done": s["poweroff_when_done"],
+                                           # stock and tuned benchmark; null for a session whose state cannot be loaded
+                                           "bench": copy.deepcopy(s.get("bench")),
                                            # the session's own search limit and direction (its config, not the saved one)
                                            "max_offset": s["cfg"]["max_offset"] if "cfg" in s else None,
                                            "direction": ("negative" if s["cfg"]["direction"] < 0 else "positive") if "cfg" in s else None},
@@ -763,8 +831,11 @@ class Sim:
             "tools": [{k: v for k, v in tl.items() if not k.startswith("_")} for tl in self.tools],
             "supervisor": sup,
             "watchdog": {"device": "sp5100-tco", "timeout_s": 20},
-            "machine": {"id": self.machine_id, "undecided": self.undecided},
+            "machine": self.machine_part(),
         }
+
+    def machine_part(self):
+        return {"id": self.machine_id, "undecided": self.undecided, "stock_check": copy.deepcopy(self.stock_check)}
 
     def system(self):
         per_ccd = 6 if self.n in (6, 12) else 8
@@ -779,8 +850,53 @@ class Sim:
             "kernel": "6.17.0-zencurve",
             "boot_id": self.boot_id,
             "network": {"hostname": "zencurve", "addresses": ["192.168.1.50", "fe80::1c2b:3ff:fe4d:5e6f"]},
-            "machine": {"id": self.machine_id, "undecided": self.undecided},
+            "machine": self.machine_part(),
         }
+
+    def diagnostics(self):
+        """GET /api/diagnostics: the probe report, tool status and journal tails as one text (docs/api.md)."""
+        up = time.monotonic() - self.mono0
+        lines = [
+            "zencurve diagnostics", f"zencurved 0.1.0 (mock)   boot {self.boot_id}", "",
+            "== probe ==",
+            f"cpu           {CPU_MODELS.get(self.n)} (zen4), {self.n} cores, family 25 model 97 stepping 2",
+            "cpu serial    PPIN not exposed; fingerprint 9c41e07a (per-core ratings)",
+            "smu           84.79.204 via ryzen_smu 0.1.5, CO range -50..30, per-core CO readable and writable",
+            "board         ASUSTeK COMPUTER INC. ROG STRIX X670E-E GAMING WIFI, UUID 4c4c4544-0042-3510-8052-b7c04f4d5332",
+            "bios          American Megatrends Inc. 3854 (04/03/2026), Secure Boot off",
+            "memory        2 x 16 GB DDR5, configured 6000 MT/s (EXPO), rated 6000 MT/s",
+            "kernel        6.17.0-zencurve  cmdline: quiet mitigations=off acpi_enforce_resources=lax",
+            "sensors       k10temp (Tctl), nct6799 (6 temperatures, 7 fans, 4 controllable headers), nvme (Composite)",
+            "power         powercap intel-rapl:0 (package) readable",
+            "watchdog      sp5100-tco, 20 s timeout, armed",
+            f"supervisor    {'ESP32 on /dev/ttyACM0, firmware 0.3' if self.a.supervisor else 'none'}",
+            "network       enp6s0 192.168.1.50/24, default route via 192.168.1.1, DNS ok", "",
+            "== per-core ==",
+            "core  cpus    ccd  max MHz  rating  CO now",
+        ]
+        rows = self.s["rows"] if self.s else []
+        for c in range(self.n):
+            now = next((r["current"] for r in rows if r["core"] == c), 0)
+            lines.append(f"{c:>4}  {c:>2},{c + self.n:<3}  {c // 8:>3}  {self.max_mhz[c]:>7}  {236 - 4 * ((c * 5) % 7):>6}  {now:>6}")
+        lines += ["", "== tools =="]
+        lines += [f"{tl['name']:<14}{tl['version']:<14}{tl['state']}" + (f"  {tl['error']}" if tl["error"] else "") for tl in self.tools]
+        lines += ["", "== journal, this boot (last 400 lines, short-monotonic) =="]
+        ev = self.events[-400:]
+        for e in ev:
+            mono = max(0.0, up - (ev[-1]["at"] - e["at"]) / 1000)
+            core = f" core={e['core']}" if e["core"] is not None else ""
+            lines.append(f"[{mono:12.6f}] zencurve zencurved[412]: {e['level'].upper():<5} zencurved::orchestrator:{core} {e['message']}")
+        lines += ["", "== journal, previous boot (last 400 lines, short-monotonic) =="]
+        lines += [f"[{4000 + i * 7.31:12.6f}] zencurve zencurved[398]: INFO  zencurved::orchestrator: Testing core {i % self.n}: fine search at -{20 + i % 9}."
+                  for i in range(60)]
+        lines += [f"[{4441.902114:12.6f}] zencurve kernel: mce: [Hardware Error]: Machine check events logged",
+                  f"[{4441.902871:12.6f}] zencurve kernel: mce: [Hardware Error]: CPU 3: Machine Check: 0 Bank 5: bea0000000000108",
+                  f"[{4442.117203:12.6f}] zencurve systemd[1]: zencurved.service: watchdog timeout, the supervisor power-cycles the machine", "",
+                  "== kernel warnings and errors, this boot ==",
+                  "[    0.412208] zencurve kernel: ACPI Warning: SystemIO range 0x0000000000000B00-0x0000000000000B08 conflicts with OpRegion 0x0000000000000B00-0x0000000000000B0F (\\GSA1.SMBI) (20250404/utaddress-204)",
+                  "[    4.880114] zencurve kernel: nct6775: Enabling hardware monitor logical device mappings.",
+                  "[   11.204418] zencurve kernel: ryzen_smu: loading out-of-tree module taints kernel.", ""]
+        return "\n".join(lines)
 
     # ----------------------------------------------------------------- time
     def tick(self):
@@ -836,7 +952,7 @@ class Sim:
             self.bump()
 
     def _tools(self, t):
-        if self.tools_ok() or t < self.boot_until or t < self.retry_at:
+        if self.tools_ok() or t < self.boot_until or t < self.retry_at or self.net_down:
             return
         for tl in self.tools:
             if tl["state"] in ("missing", "failed"):
@@ -1208,8 +1324,53 @@ class Sim:
         s = self.s
         cfg, order = s["cfg"], s["order"]
         s["phase"] = {"kind": "preflight"}
-        self.log("info", None, "Preflight: checking that the system is stable at stock Curve Optimizer settings before tuning.")
         stock = {c: 0 for c in order}
+        rows = s["rows"]
+        # Once per machine: with a stock check on record, the preflight and the stock benchmark are skipped.
+        proven = cfg["preflight"] and self.stock_check is not None
+        if proven:
+            self.log("info", None, "Stock check skipped: it passed before on this machine at the same settings. "
+                                   "Settings, Session & power can force it again.")
+            s["bench"]["stock"] = copy.deepcopy(self.stock_check["bench"]) if cfg["benchmark"] else None
+        else:
+            yield from self.stock_stage(stock)
+        while True:
+            s["replan"] = False
+            try:
+                s["phase"] = {"kind": "searching"}
+                while True:
+                    c = next((c for c in order if rows[c]["phase"] not in ("hardened", "excluded")), None)
+                    if c is None:
+                        break
+                    yield from self.tune_core(c)
+                if not cfg["auto_validate"]:
+                    self.log("warn", None, "Validation is switched off in the settings: tuning completes, but every value stays provisional "
+                                           "until it has passed the validation stages.")
+                    s["unvalidated"] = "Validation is switched off in the settings, so these values were never tested together."
+                    return
+                s["validated_once"] = True
+                yield from self.validation()
+                if cfg["benchmark"]:
+                    # the values the results page recommends by default: each validated best, `bench_margin_steps` fine steps toward baseline
+                    back = cfg["bench_margin_steps"] * cfg["fine_step"]
+                    tuned = {}
+                    for c in order:
+                        best, base = rows[c]["best"], rows[c]["baseline"]
+                        tuned[c] = base if best is None or rows[c]["phase"] == "excluded" else (min(base, best + back) if best < base else max(base, best - back))
+                    yield from self.bench_stage("tuned", tuned)
+                return
+            except Replan:
+                self.log("info", None, "The plan was rebuilt after a change to a core.")
+
+    def stock_stage(self, stock):
+        """Preflight, then the stock benchmark: what `machine.stock_check` remembers once it passed."""
+        s = self.s
+        cfg, order = s["cfg"], s["order"]
+        if not cfg["preflight"]:
+            if cfg["benchmark"]:
+                yield from self.bench_stage("stock", stock)
+            return
+        self.log("info", None, "Preflight: checking that the system is stable at stock Curve Optimizer settings before tuning.")
         while True:
             fail = self.preflight_fail
             self.log("info", None, f"Preflight 1 of 2: memory stress on all {len(order)} cores at their baseline offsets.")
@@ -1227,27 +1388,10 @@ class Sim:
         self.log("info", None, "Preflight 1 of 2 passed: memory is stable at stock settings.")
         yield self.T(f"preflight 2 of 2: CPU stress, {spec_label(s['base_spec'])}, all cores at baseline offsets",
                      {"kind": "parallel", "spec": s["base_spec"]}, order, stock, 120)
-        self.log("info", None, "Preflight passed: the system is stable at stock settings. Starting the search.")
-        rows = s["rows"]
-        while True:
-            s["replan"] = False
-            try:
-                s["phase"] = {"kind": "searching"}
-                while True:
-                    c = next((c for c in order if rows[c]["phase"] not in ("hardened", "excluded")), None)
-                    if c is None:
-                        break
-                    yield from self.tune_core(c)
-                if not cfg["auto_validate"]:
-                    self.log("warn", None, "Validation is switched off in the settings: tuning completes, but every value stays provisional "
-                                           "until it has passed the validation stages.")
-                    s["unvalidated"] = "Validation is switched off in the settings, so these values were never tested together."
-                    return
-                s["validated_once"] = True
-                yield from self.validation()
-                return
-            except Replan:
-                self.log("info", None, "The plan was rebuilt after a change to a core.")
+        self.log("info", None, "Preflight passed: the system is stable at stock settings.")
+        if cfg["benchmark"]:
+            yield from self.bench_stage("stock", stock)
+        self.stock_check = {"passed_at": now_ms(), "bench": copy.deepcopy(s["bench"]["stock"])}
 
     def new_session(self, cfg):
         sid = self.next_session
@@ -1263,6 +1407,7 @@ class Sim:
                "cpu_model": CPU_MODELS.get(self.n), "bios_version": "3854", "cores_done": 0, "cores_total": len(order),
                "cfg": cfg, "phase": {"kind": "preflight"}, "reason": None, "validation_dirty": False,
                "poweroff_when_done": False, "retest": {}, "replan": False, "val_attempts": 0,
+               "bench": {"stock": None, "tuned": None, "margin_steps": cfg["bench_margin_steps"]},
                "rows": rows, "tests": [], "order": order, "validated_once": False,
                "base_spec": {"backend": cfg["backend"], "mode": cfg["stress_mode"], "fft": cfg["fft_preset"]},
                "thermal_done": False, "crash_done": False, "confirm_fail_done": False,
@@ -1456,6 +1601,7 @@ class Sim:
 
         rows = lambda: self.s["rows"] if self.s else []
         phase = lambda: (self.s or {}).get("phase", {}).get("kind")
+        self.net_down = False
         if to == "boot":
             reset(True)
             self.boot(fresh=True)
@@ -1463,6 +1609,14 @@ class Sim:
             reset(True)
             self.boot(fresh=True)
             self.boot_until = 0.0
+        elif to == "no_network":  # no default route yet: the tools wait, nothing fails, nothing warns
+            reset(True)
+            self.boot(fresh=True)
+            self.boot_until = 0.0
+            self.net_down = True
+            for tl in self.tools:
+                if tl["state"] != "verified":
+                    tl.update(state="waiting_for_network", progress=None, error=None)
         elif to == "idle":
             reset()
         elif to == "error":
@@ -1473,6 +1627,7 @@ class Sim:
         elif to == "paused":
             reset()
             self.preflight_fail = True
+            self.stock_check = None  # a failed stock check: it has to run
             self.new_session(copy.deepcopy(self.config))
             ff(lambda: self.act["kind"] == "pause")
         elif to == "foreign":  # a session this machine cannot load: stopped, phase null, no cores
@@ -1488,6 +1643,11 @@ class Sim:
         else:
             preds = {
                 "preflight": lambda: True,
+                "bench_stock": lambda: self.act["kind"] == "test" and self.act["req"]["workload"]["kind"] == "bench"
+                and len(self.act["req"]["stressed"]) == 1 and self.act["req"]["stressed"][0] >= min(2, self.n - 1),
+                "bench_tuned": lambda: phase() == "validating" and self.act["kind"] == "test" and self.act["req"]["workload"]["kind"] == "bench"
+                and len(self.act["req"]["stressed"]) == 1 and self.act["req"]["stressed"][0] >= min(2, self.n - 1),
+                "complete_nobench": lambda: False,
                 "search": lambda: sum(r["phase"] == "hardened" for r in rows()) >= min(2, self.n - 1)
                 and any(r["phase"] == "fine_search" for r in rows()),
                 "backoff": lambda: any(r["phase"].startswith("backoff") for r in rows()),
@@ -1512,12 +1672,16 @@ class Sim:
                 self._finish("crash")
                 return {"jumped": to}
             if to not in preds:
-                raise ApiError(400, f"unknown jump target {to!r}; one of: boot, fetching_tools, idle, error, paused, foreign, crash, "
+                raise ApiError(400, f"unknown jump target {to!r}; one of: boot, fetching_tools, no_network, idle, error, paused, foreign, crash, "
                                     + ", ".join(preds))
             reset()
             cfg = copy.deepcopy(self.config)
             if to == "complete_unvalidated":
                 cfg["auto_validate"] = False
+            if to == "complete_nobench":
+                cfg["benchmark"] = False
+            if to in ("preflight", "bench_stock", "paused"):  # these show the stock check itself: it has to run
+                self.stock_check = None
             self.new_session(cfg)
             ff(preds[to])
             if to == "paused_owner":
@@ -1682,6 +1846,8 @@ class Handler(BaseHTTPRequestHandler):
             if method == "GET" and path in ("/dev/tty", "/dev/tty.html", "/dev/tty.js", "/dev/tty.css"):
                 # the stand-in for the machine's own screen: the console code as QR and text
                 return self.static("/dev/tty.html" if path == "/dev/tty" else path)
+            if path == "/api/diagnostics" and method == "GET":
+                return self.diagnostics()
             if path.startswith("/api/") or path.startswith("/dev/"):
                 with SIM.cond:
                     result = self.api(method, path, q)
@@ -1735,8 +1901,8 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/dev/console":
                 host = self.headers.get("Host") or f"127.0.0.1:{SIM.a.port}"
                 return {"code": SIM.console_code, "url": f"http://{host}/#pair={SIM.console_code}"}
-            if path == "/api/results":
-                return self.results(qint("margin", 2, 0, 10), qint("session", None, 0, 2**53))
+            if path == "/api/results":  # without ?margin=: the margin the session's benchmark ran at
+                return self.results(qint("margin", None, 0, 10), qint("session", None, 0, 2**53))
             if path == "/api/machines":
                 return SIM.machine_rows()
             if path == "/api/sessions":
@@ -1755,11 +1921,18 @@ class Handler(BaseHTTPRequestHandler):
                         keys = ("id", "machine", "created_at", "updated_at", "status", "status_reason", "cpu_model", "bios_version", "cores_done", "cores_total")
                         tests = s["tests"] if core is None else [t for t in s["tests"] if core in t["cores"]]
                         return {**{k: s[k] for k in keys}, "cores": [dict(r) for r in s.get("rows", [])],
-                                "tests": list(reversed(tests[-200:]))}
+                                "bench": copy.deepcopy(s.get("bench")), "tests": list(reversed(tests[-200:]))}
                 raise ApiError(404, f"session {sid} not found")
         if method == "POST" and path == "/api/machine":
             self.signed(method)
             return SIM.answer_machine(self.body())
+        if method == "DELETE" and path == "/api/machine/stock-check":  # the next session runs the stock check again
+            self.signed(method)
+            if SIM.stock_check is not None:
+                SIM.stock_check = None
+                SIM.log("info", None, "The stock check of this machine was forgotten from a paired device: the next session runs it again.")
+            SIM.bump()
+            return {}
         if method == "PATCH" and path.startswith("/api/machines/"):
             self.signed(method)
             m = next((x for x in SIM.machines if str(x["id"]) == path.rsplit("/", 1)[1]), None)
@@ -1882,15 +2055,43 @@ class Handler(BaseHTTPRequestHandler):
                             x["_blind"] = time.time() - 10
             SIM.bump()
             return SIM.fans.body()
+        if path == "/dev/diag" and method == "POST":  # ?next=500|503: what the next GET /api/diagnostics answers
+            SIM.diag_next = q.get("next", [None])[0]
+            return {"next": SIM.diag_next}
         if path == "/dev/streams" and method == "POST":  # ?max=N event streams (0 refuses every new one)
             SIM.max_streams = int(q.get("max", ["32"])[0])
             return {"max": SIM.max_streams, "open": SIM.streams}
         raise ApiError(404, "not found")
 
+    def diagnostics(self):
+        """GET /api/diagnostics (signed): text/plain after a while; 503 while another run is in progress."""
+        with SIM.cond:
+            self.signed("GET")
+            forced, SIM.diag_next = SIM.diag_next, None
+            if SIM.diag_running or forced == "503":
+                raise ApiError(503, "a diagnostics run is already in progress", headers={"Retry-After": "5"})
+            if forced == "500":
+                raise ApiError(500, "the diagnostics did not finish in time")
+            SIM.diag_running = True
+        try:
+            time.sleep(SIM.a.diag_seconds)
+            with SIM.cond:
+                body = SIM.diagnostics().encode()
+        finally:
+            SIM.diag_running = False
+        self.send_response(200)
+        self.send_header("Content-Type", "text/plain; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
     def results(self, margin, sid=None):
         s = SIM.s if sid is None else next((x for x in SIM.sessions if x["id"] == sid), None)
         if not s:
             raise ApiError(404, "no session")
+        if margin is None:
+            margin = (s.get("bench") or {}).get("margin_steps", 2)
         complete = s["status"] == "completed" and not any(r["provisional"] for r in s["rows"] if r["core"] in s["order"])
         rows, lines = [], []
         for r in s["rows"]:
@@ -1990,6 +2191,8 @@ def main():
                    help="the firmware reserves the fan controller: /api/fans is unavailable until access is allowed and the mock rebooted")
     p.add_argument("--efi-readonly", action="store_true", help="POST /api/fans/access answers 412")
     p.add_argument("--supervisor-lost", action="store_true", help="report supervisor.lost = true")
+    p.add_argument("--no-stock-check", action="store_true", help="this machine has no stock check on record: the first session runs it")
+    p.add_argument("--diag-seconds", type=float, default=2.5, help="how long GET /api/diagnostics takes")
     p.add_argument("--undecided", action="store_true",
                    help="start with machine.undecided: same board and CPU model, other per-core ratings")
     p.add_argument("--verbose", action="store_true", help="log every request")

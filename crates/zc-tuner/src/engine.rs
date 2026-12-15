@@ -8,25 +8,29 @@
 //! Upstream's SQLite queries (test log, CO journal, session row) become running summaries in
 //! the snapshot ([`crate::CoreEvidence`], `co_survived`, the validation cursor).
 
-use crate::config::{ConfigIssue, HardeningTier, TierProfile, TunerConfig};
-use crate::machine::Rules;
+use crate::config::{
+    ConfigIssue, DEFAULT_BENCH_MARGIN_STEPS, HardeningTier, TierProfile, TunerConfig,
+};
+use crate::machine::{Rules, TierStep};
 use crate::order::{self, Cursors};
 use crate::state::{CoreState, Phase};
 use crate::{
     ActionError, ActionOutcome, Command, ConfigError, CoreAction, CoreResult, CoreStatus, Level,
-    Narrative, RecoverOutcome, ResultSummary, SessionPhase, SnapshotError, TunerStatus,
+    Narrative, RecoverOutcome, ResultSummary, SessionBench, SessionPhase, SnapshotError,
+    StockCheck, TunerStatus,
 };
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::time::Duration;
 use zc_core::{
-    Backend, CoOffset, CoreId, CrashEvidence, FailClass, FftPreset, MceEvent, StressMode,
-    StressSpec, TestReport, TestRequest, ThermalLimits, Topology, Verdict, Workload,
+    Backend, BenchResult, BenchSummary, CoOffset, CoreId, CrashEvidence, FailClass, FftPreset,
+    MceEvent, StressMode, StressSpec, TestReport, TestRequest, ThermalLimits, Topology, Verdict,
+    Workload,
 };
 
 /// Bump on any incompatible change of [`TunerSnapshot`]'s shape.
-pub const SNAPSHOT_VERSION: u32 = 5;
+pub const SNAPSHOT_VERSION: u32 = 6;
 
 /// Consecutive recoveries without a reboot (the daemon died, the box lived) that pause the
 /// session instead of re-running the step once more.
@@ -56,6 +60,8 @@ pub(crate) enum Cont {
     ValidationNext,
     Requeue,
     HuntSlot,
+    /// The next step of the benchmark under way ([`BenchState::run`]).
+    Bench,
 }
 
 /// Which flow issued a test.
@@ -78,15 +84,32 @@ pub(crate) enum TestCtx {
     Hunt {
         core: CoreId,
     },
+    /// A benchmark step: at stock (every core at its baseline) or at the tuned values;
+    /// `core` None = all cores together, else that core alone.
+    Bench {
+        tuned: bool,
+        core: Option<CoreId>,
+    },
 }
 
 impl TestCtx {
-    /// All offsets live (validation, soak): a crash here is never attributed by policy.
+    /// All offsets live (validation, soak, tuned benchmark): a crash here is never attributed
+    /// by policy.
     fn all_offsets_live(&self) -> bool {
         match self {
             TestCtx::Validation { .. } | TestCtx::Soak => true,
+            TestCtx::Bench { tuned, .. } => *tuned,
             TestCtx::Preflight { .. } | TestCtx::Search { .. } | TestCtx::Hunt { .. } => false,
         }
+    }
+
+    /// Every core at its baseline: the preflight and the stock benchmark. A failure or crash
+    /// here indicts the system, never an offset.
+    fn at_stock(&self) -> bool {
+        matches!(
+            self,
+            TestCtx::Preflight { .. } | TestCtx::Bench { tuned: false, .. }
+        )
     }
 }
 
@@ -119,6 +142,42 @@ pub(crate) struct ValState {
     pub(crate) order: Vec<CoreId>,
     pub(crate) halves: Vec<Vec<CoreId>>,
     pub(crate) under_stress: Vec<CoreId>,
+}
+
+/// The session's benchmarks.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub(crate) struct BenchState {
+    pub(crate) stock: Option<BenchSummary>,
+    pub(crate) tuned: Option<BenchSummary>,
+    /// The benchmark under way.
+    pub(crate) run: Option<BenchRun>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct BenchRun {
+    pub(crate) tuned: bool,
+    /// Every core's offset throughout the run: the baselines, or each validated value backed
+    /// off by the margin.
+    pub(crate) co: BTreeMap<CoreId, CoOffset>,
+    /// The cores measured alone, in order (cores excluded meanwhile are skipped).
+    pub(crate) cores: Vec<CoreId>,
+    /// The step under way: 0 all cores together, `i` = `cores[i - 1]` alone; past the last
+    /// step the run is finished (or was cut short).
+    pub(crate) step: usize,
+    /// A tuned run: the validated profile it measures. A resume continues the run only
+    /// while the profile is still exactly this.
+    pub(crate) validated: BTreeMap<CoreId, CoOffset>,
+    pub(crate) summary: BenchSummary,
+}
+
+impl BenchRun {
+    fn set_words(&self) -> &'static str {
+        if self.tuned {
+            "tuned values"
+        } else {
+            "stock settings"
+        }
+    }
 }
 
 /// The persisted validation cursor (upstream `tuner_sessions.validation_*`).
@@ -173,6 +232,24 @@ pub(crate) struct State {
     /// Narrative produced by `next()`/owner actions, handed out by the next
     /// `record`/`recover`/`take_narrative`.
     pub(crate) narrative: Vec<Narrative>,
+    /// This session's stock check, once it passed or was taken over.
+    #[serde(default)]
+    pub(crate) stock_check: Option<StockCheck>,
+    #[serde(default)]
+    pub(crate) bench: BenchState,
+    /// Per hardening tier (index): the cores it settled at their baseline ("fails ... even
+    /// near stock") although they had passed the search below it. A second such core points
+    /// at the test program and pauses the session once.
+    #[serde(default)]
+    pub(crate) tier_failed_near_stock: BTreeMap<usize, BTreeSet<CoreId>>,
+}
+
+fn session_bench(st: &State) -> SessionBench {
+    SessionBench {
+        stock: st.bench.stock.clone(),
+        tuned: st.bench.tuned.clone(),
+        margin_steps: st.cfg.bench_margin_steps,
+    }
 }
 
 fn result_summary(
@@ -180,6 +257,7 @@ fn result_summary(
     completed: bool,
     validated: bool,
     reason: Option<String>,
+    bench: SessionBench,
 ) -> ResultSummary {
     ResultSummary {
         completed,
@@ -192,6 +270,7 @@ fn result_summary(
                 provisional: !validated && phase != Phase::Excluded,
             })
             .collect(),
+        bench,
     }
 }
 
@@ -211,12 +290,42 @@ struct LooseState {
     validated: bool,
     #[serde(default)]
     provisional_reason: Option<String>,
+    #[serde(default)]
+    cfg: LooseConfig,
+    #[serde(default)]
+    bench: LooseBench,
 }
 
 #[derive(Deserialize)]
 struct LooseCore {
     phase: Phase,
     best_offset: Option<CoOffset>,
+}
+
+#[derive(Deserialize)]
+struct LooseConfig {
+    #[serde(default = "default_margin_steps")]
+    bench_margin_steps: u32,
+}
+
+impl Default for LooseConfig {
+    fn default() -> Self {
+        Self {
+            bench_margin_steps: DEFAULT_BENCH_MARGIN_STEPS,
+        }
+    }
+}
+
+fn default_margin_steps() -> u32 {
+    DEFAULT_BENCH_MARGIN_STEPS
+}
+
+#[derive(Default, Deserialize)]
+struct LooseBench {
+    #[serde(default)]
+    stock: Option<BenchSummary>,
+    #[serde(default)]
+    tuned: Option<BenchSummary>,
 }
 
 impl ResultSummary {
@@ -232,6 +341,11 @@ impl ResultSummary {
             st.completed.is_some(),
             st.validated,
             st.provisional_reason,
+            SessionBench {
+                stock: st.bench.stock,
+                tuned: st.bench.tuned,
+                margin_steps: st.cfg.bench_margin_steps,
+            },
         ))
     }
 }
@@ -254,6 +368,7 @@ impl TunerSnapshot {
             st.completed.is_some(),
             st.validated,
             st.provisional_reason.clone(),
+            session_bench(st),
         )
     }
 
@@ -319,6 +434,8 @@ impl TunerSnapshot {
                 cs.coarse_fail_offset,
                 cs.backoff_fail_bound,
                 cs.backoff_pass_bound,
+                cs.tier_fail_bound,
+                cs.tier_pass_bound,
             ];
             if offsets.into_iter().flatten().any(|v| !in_range(v)) {
                 return corrupt(format!(
@@ -354,12 +471,50 @@ impl TunerSnapshot {
             .chain(&st.saved.requeue)
             .chain(&st.hunt_queue)
             .chain(st.hunting_core.as_ref())
-            .chain(st.co_survived.keys());
+            .chain(st.co_survived.keys())
+            .chain(st.tier_failed_near_stock.values().flatten());
         if let Some(c) = ids.into_iter().find(|c| !known(c)) {
             return corrupt(format!("unknown {c} in the validation/hunt/survival state"));
         }
         if st.co_survived.values().any(|v| !in_range(*v)) {
             return corrupt("a survived offset outside the CO range".into());
+        }
+        // The stock check and the benchmarks: this session's cores, sane values.
+        let summaries = st
+            .bench
+            .stock
+            .iter()
+            .chain(&st.bench.tuned)
+            .chain(st.bench.run.as_ref().map(|r| &r.summary))
+            .chain(st.stock_check.as_ref().and_then(|s| s.bench.as_ref()));
+        for summary in summaries {
+            let results = summary.all_core.iter().chain(summary.single_core.values());
+            if summary.single_core.keys().any(|c| !known(c))
+                || results.into_iter().any(|r| !r.score.is_finite())
+            {
+                return corrupt(
+                    "a benchmark result names an unknown core or is not a number".into(),
+                );
+            }
+        }
+        if let Some(stock) = &st.stock_check
+            && stock
+                .baselines
+                .iter()
+                .any(|(c, v)| !known(c) || !in_range(*v))
+        {
+            return corrupt(
+                "the stock check names an unknown core or an offset outside the CO range".into(),
+            );
+        }
+        if let Some(run) = &st.bench.run {
+            let offsets = run.co.iter().chain(&run.validated);
+            if run.cores.iter().any(|c| !known(c))
+                || offsets.into_iter().any(|(c, v)| !known(c) || !in_range(*v))
+                || run.step > run.cores.len() + 1
+            {
+                return corrupt("the benchmark under way names an unknown core, an offset outside the CO range or a step past its end".into());
+            }
         }
         if let Some(out) = &st.outstanding {
             if out
@@ -455,7 +610,7 @@ pub struct Tuner {
 }
 
 /// The workload in words for test labels, which the UI shows verbatim and the test log
-/// keeps: `AVX2 small FFT`, `y-cruncher AVX2 heavy`. Labels never carry identifiers
+/// keeps: `AVX2 small FFT`, `y-cruncher all tests`. Labels never carry identifiers
 /// (phase names, tier numbers).
 fn spec_label(spec: &StressSpec) -> String {
     let mode = match spec.mode {
@@ -477,9 +632,42 @@ fn spec_label(spec: &StressSpec) -> String {
     match (spec.backend, spec.fft) {
         (Backend::Mprime, FftPreset::All) => format!("{mode} all FFT sizes"),
         (Backend::Mprime, _) => format!("{mode} {fft} FFT"),
-        (Backend::YCruncher, _) => format!("y-cruncher {mode} {fft}"),
+        // y-cruncher has no FFT sizes; the mode picks its component tests (zc-stress).
+        (Backend::YCruncher, _) => match spec.mode {
+            StressMode::Sse => "y-cruncher BKT".to_owned(),
+            StressMode::Avx => "y-cruncher five tests".to_owned(),
+            StressMode::Avx2 | StressMode::Avx512 => "y-cruncher all tests".to_owned(),
+        },
         (Backend::Stressapptest, _) => format!("stressapptest {mode} {fft}"),
         (Backend::Zencurve, _) => "zencurve load transitions".to_owned(),
+    }
+}
+
+/// A hardening tier in words, for narrative lines: `SSE large FFT`, `SSE small FFT with
+/// varying load`, `SSE small FFT at points down the frequency curve`.
+fn tier_words(tier: &HardeningTier) -> String {
+    let load = spec_label(&tier.spec());
+    match tier.profile {
+        TierProfile::Sustained => load,
+        TierProfile::Spectrum => format!("{load} with varying load"),
+        TierProfile::Curve => format!("{load} at points down the frequency curve"),
+    }
+}
+
+/// `12345.6 (5120 MHz, 142.0 W, 88.5 °C)`: a benchmark result for narrative lines.
+fn bench_words(r: &BenchResult) -> String {
+    let extras: Vec<String> = [
+        r.effective_mhz.map(|m| format!("{m:.0} MHz")),
+        r.package_w.map(|w| format!("{w:.1} W")),
+        r.max_temp_c.map(|t| format!("{t:.1} °C")),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if extras.is_empty() {
+        format!("{:.1}", r.score)
+    } else {
+        format!("{:.1} ({})", r.score, extras.join(", "))
     }
 }
 
@@ -556,11 +744,16 @@ impl Tuner {
 
     /// New session. `baselines`: each core's offset at session start (stock = 0); used as the
     /// starting point only with `inherit_current` (upstream reads them from the SMU).
+    /// `stock`: the stock check this machine passed before, if any. With the preflight on and
+    /// its baselines exactly this session's (same cores, same values), the preflight is
+    /// skipped and its benchmark becomes this session's stock benchmark (which still runs
+    /// when it has none and the benchmark is on).
     pub fn new(
         mut cfg: TunerConfig,
         topo: &Topology,
         co_range: RangeInclusive<CoOffset>,
         baselines: BTreeMap<CoreId, CoOffset>,
+        stock: Option<StockCheck>,
     ) -> Result<Tuner, ConfigError> {
         cfg.clamp_max_offset(&co_range);
         let mut errors = cfg.validate();
@@ -667,6 +860,12 @@ impl Tuner {
             )
         });
         let preflight = cfg.preflight;
+        let session_baselines: BTreeMap<CoreId, CoOffset> = cores
+            .values()
+            .map(|cs| (cs.core, cs.baseline_offset))
+            .collect();
+        let taken = stock.filter(|s| preflight && s.baselines == session_baselines);
+        let preflight_runs = preflight && taken.is_none();
         let st = State {
             cfg,
             co_range: (*co_range.start(), *co_range.end()),
@@ -674,12 +873,12 @@ impl Tuner {
             next_id: 1,
             outstanding: None,
             wait: None,
-            cont: if preflight {
+            cont: if preflight_runs {
                 Cont::Preflight
             } else {
                 Cont::SearchNext
             },
-            flow: if preflight {
+            flow: if preflight_runs {
                 Flow::Preflight
             } else {
                 Flow::Running
@@ -687,7 +886,7 @@ impl Tuner {
             paused: None,
             quarantined: None,
             completed: None,
-            preflight_step: preflight.then_some(0),
+            preflight_step: preflight_runs.then_some(0),
             validated: false,
             memory_skipped: None,
             provisional_reason: None,
@@ -704,6 +903,9 @@ impl Tuner {
             interrupted_streak: 0,
             co_survived: BTreeMap::new(),
             narrative: Vec::new(),
+            stock_check: None,
+            bench: BenchState::default(),
+            tier_failed_near_stock: BTreeMap::new(),
         };
         let mut t = Tuner {
             st,
@@ -714,13 +916,74 @@ impl Tuner {
             t.info(None, m);
         }
         t.info(None, msg);
-        if preflight {
+        if let Some(stock) = taken {
+            t.st.bench.stock = stock.bench.map(|mut b| {
+                b.single_core.retain(|c, _| t.st.cores.contains_key(c));
+                b
+            });
+            let bench_runs = t.st.cfg.benchmark && t.st.bench.stock.is_none();
+            t.info(
+                None,
+                format!(
+                    "Stock check skipped: it passed before on this machine at the same settings{}. To run it \
+                     again, choose \"Run it again on next start\" for the stock check in Settings.",
+                    if bench_runs {
+                        ", without a stock benchmark, which runs now"
+                    } else {
+                        ""
+                    }
+                ),
+            );
+        } else if preflight {
             t.info(
                 None,
                 "Preflight: checking that the system is stable at stock Curve Optimizer settings before tuning.",
             );
         }
+        if !preflight_runs {
+            t.begin_after_preflight();
+        }
         Ok(t)
+    }
+
+    /// This session's stock check once its preflight and stock benchmark finished (or were
+    /// taken over from an earlier session): the daemon keeps it for the next session. None
+    /// with the preflight switched off (nothing was proven), and again after anything failed
+    /// at stock settings.
+    pub fn stock_check(&self) -> Option<StockCheck> {
+        self.st.stock_check.clone()
+    }
+
+    /// Every tuned core's baseline offset.
+    fn baselines(&self) -> BTreeMap<CoreId, CoOffset> {
+        self.st
+            .cores
+            .values()
+            .map(|cs| (cs.core, cs.baseline_offset))
+            .collect()
+    }
+
+    /// The preflight passed (or there is none): the stock benchmark when it is owed, else
+    /// the stock check is done and the search starts.
+    fn begin_after_preflight(&mut self) {
+        if self.st.cfg.benchmark && self.st.bench.stock.is_none() {
+            self.start_bench(false);
+            return;
+        }
+        self.stock_check_done();
+    }
+
+    /// The stock check is complete: remember it (when the preflight proved stability), and
+    /// start the search.
+    fn stock_check_done(&mut self) {
+        if self.st.cfg.preflight {
+            self.st.stock_check = Some(StockCheck {
+                baselines: self.baselines(),
+                bench: self.st.bench.stock.clone(),
+            });
+        }
+        self.st.flow = Flow::Running;
+        self.st.cont = Cont::SearchNext;
     }
 
     /// Restore a persisted session. Validates the snapshot at the boundary (read direction).
@@ -986,6 +1249,11 @@ impl Tuner {
         self.st.validated = false;
         self.st.memory_skipped = None;
         self.st.provisional_reason = None;
+        // The tuned values change: their benchmark is owed again after validation.
+        self.st.bench.tuned = None;
+        if self.st.bench.run.as_ref().is_some_and(|r| r.tuned) {
+            self.st.bench.run = None;
+        }
         if matches!(self.st.flow, Flow::Validating | Flow::Hunting) {
             self.reenter();
         }
@@ -1002,13 +1270,15 @@ impl Tuner {
     }
 
     /// An owner action on `core` would cancel the outstanding test: it is that core's search
-    /// test, or any all-core validation/soak/hunt test. A preflight (every core at stock), a
-    /// test already cancelled by an action, or no test: false.
+    /// test, or any validation/soak/hunt test or tuned benchmark step. A stock-settings test
+    /// (preflight, stock benchmark: every core at its baseline), a test already cancelled by
+    /// an action, or no test: false.
     pub fn involves(&self, core: CoreId) -> bool {
         match &self.st.outstanding {
             Some(o) if !o.stale => match o.ctx {
                 TestCtx::Search { core: c } => c == core,
                 TestCtx::Validation { .. } | TestCtx::Soak | TestCtx::Hunt { .. } => true,
+                TestCtx::Bench { tuned, .. } => tuned,
                 TestCtx::Preflight { .. } => false,
             },
             Some(_) | None => false,
@@ -1033,7 +1303,7 @@ impl Tuner {
     /// Upstream `resume()` tail: in-memory flows restart from the persisted state; an
     /// interrupted hunt is abandoned (validation re-exposes the instability); validation
     /// continues from its persisted cursor once every core is terminal again. A preflight
-    /// that has not passed runs first.
+    /// that has not passed runs first, then a stock benchmark under way.
     fn reenter(&mut self) {
         self.st.val.stage = 0;
         self.st.val.in_requeue = false;
@@ -1045,6 +1315,9 @@ impl Tuner {
         if self.st.preflight_step.is_some() {
             self.st.flow = Flow::Preflight;
             self.st.cont = Cont::Preflight;
+        } else if self.st.bench.run.as_ref().is_some_and(|r| !r.tuned) {
+            self.st.flow = Flow::Preflight;
+            self.st.cont = Cont::Bench;
         } else {
             self.st.flow = Flow::Running;
             self.st.cont = Cont::SearchNext;
@@ -1115,6 +1388,7 @@ impl Tuner {
                 Cont::ValidationNext => self.run_validation_next(),
                 Cont::Requeue => self.run_validation_requeue(),
                 Cont::HuntSlot => self.run_next_hunt_slot(),
+                Cont::Bench => self.run_bench(),
             };
             match step {
                 Step::Issue(req, ctx) => {
@@ -1232,11 +1506,12 @@ impl Tuner {
                 && tier.profile == TierProfile::Curve
                 && self.curve_cap(core, 100).is_none()
             {
-                let (step, steps) = (
+                let (step, steps, at) = (
                     cs.hardening_tier_index + 1,
                     self.st.cfg.hardening_tiers.len(),
+                    cs.current_offset,
                 );
-                self.with_core(core, |rules, cs| rules.advance(cs, true));
+                self.with_core(core, |rules, cs| rules.next_tier(cs, at));
                 self.warn(
                     Some(core),
                     format!(
@@ -1447,6 +1722,337 @@ impl Tuner {
         self.issue(TestCtx::Preflight { step }, plan)
     }
 
+    // ----------------------------------------------------------------------------------
+    // Benchmark (not upstream)
+    // ----------------------------------------------------------------------------------
+
+    /// The tuned benchmark's offsets: each validated value backed off by the margin toward
+    /// its baseline (never past it); excluded cores and cores without a value at baseline.
+    fn tuned_bench_co(&self) -> BTreeMap<CoreId, CoOffset> {
+        let cfg = &self.st.cfg;
+        let rules = self.rules();
+        let margin = i32::try_from(cfg.bench_margin_steps)
+            .unwrap_or(i32::MAX)
+            .saturating_mul(cfg.fine_step);
+        self.st
+            .cores
+            .values()
+            .map(|cs| {
+                let value = match cs.best_offset {
+                    Some(best) if cs.phase != Phase::Excluded => {
+                        let v = best.saturating_sub(cfg.direction.saturating_mul(margin));
+                        if rules.at_or_past_baseline(v, cs) {
+                            cs.baseline_offset
+                        } else {
+                            v
+                        }
+                    }
+                    Some(_) | None => cs.baseline_offset,
+                };
+                (cs.core, value)
+            })
+            .collect()
+    }
+
+    /// Start a benchmark: at stock settings before the search, or at the tuned values once
+    /// validation passed.
+    fn start_bench(&mut self, tuned: bool) {
+        let co = if tuned {
+            self.tuned_bench_co()
+        } else {
+            self.baselines()
+        };
+        let cores: Vec<CoreId> = self
+            .st
+            .cores
+            .values()
+            .filter(|cs| cs.phase != Phase::Excluded)
+            .map(|cs| cs.core)
+            .collect();
+        let run = BenchRun {
+            tuned,
+            co,
+            cores,
+            step: 0,
+            validated: if tuned {
+                self.profile()
+            } else {
+                BTreeMap::new()
+            },
+            summary: BenchSummary::default(),
+        };
+        let line = if tuned {
+            format!(
+                "Benchmark at the tuned values: every core at its validated offset backed off by {} toward its \
+                 baseline, all cores together, then each core alone ({}).",
+                count(
+                    usize::try_from(self.st.cfg.bench_margin_steps).unwrap_or(usize::MAX),
+                    "step",
+                    "steps"
+                ),
+                count(run.cores.len() + 1, "test", "tests")
+            )
+        } else {
+            format!(
+                "Benchmark at stock settings: every core at its baseline offset, all cores together, then each \
+                 core alone ({}).",
+                count(run.cores.len() + 1, "test", "tests")
+            )
+        };
+        self.info(None, line);
+        self.st.bench.run = Some(run);
+        self.st.flow = if tuned {
+            Flow::Validating
+        } else {
+            Flow::Preflight
+        };
+        self.st.cont = Cont::Bench;
+    }
+
+    /// The next step of the benchmark under way (cores excluded meanwhile are skipped).
+    fn run_bench(&mut self) -> Step {
+        let excluded: Vec<CoreId> = self
+            .st
+            .cores
+            .values()
+            .filter(|cs| cs.phase == Phase::Excluded)
+            .map(|cs| cs.core)
+            .collect();
+        let Some(run) = self.st.bench.run.as_mut() else {
+            // Defensive: the continuation outlived its benchmark.
+            self.st.cont = if self.st.flow == Flow::Validating {
+                Cont::ValidationNext
+            } else {
+                Cont::SearchNext
+            };
+            return Step::Continue;
+        };
+        while run
+            .step
+            .checked_sub(1)
+            .and_then(|i| run.cores.get(i))
+            .is_some_and(|c| excluded.contains(c))
+        {
+            run.step += 1;
+        }
+        let total = run.cores.len() + 1;
+        if run.step >= total {
+            return self.finish_bench();
+        }
+        let (tuned, step, co) = (run.tuned, run.step, run.co.clone());
+        let single = step.checked_sub(1).and_then(|i| run.cores.get(i)).copied();
+        let set = run.set_words();
+        let cfg = &self.st.cfg;
+        let (stressed, secs, what) = match single {
+            None => (
+                self.st.cores.keys().copied().collect::<Vec<_>>(),
+                cfg.bench_all_core_seconds,
+                "all cores together".to_string(),
+            ),
+            Some(core) => {
+                let at = if tuned {
+                    format!(" at {}", co.get(&core).copied().unwrap_or(0))
+                } else {
+                    String::new()
+                };
+                (
+                    vec![core],
+                    cfg.bench_single_core_seconds,
+                    format!("{core} alone{at}, the others idle"),
+                )
+            }
+        };
+        self.info(
+            single,
+            format!(
+                "Benchmark at {set}, {} of {total}: {what} for {secs} s.",
+                step + 1
+            ),
+        );
+        for c in &stressed {
+            if let Some(cs) = self.st.cores.get_mut(c) {
+                cs.in_test = true;
+            }
+        }
+        let plan = Planned {
+            label: format!("Benchmark at {set}: {what}"),
+            co,
+            stressed,
+            workload: Workload::Bench,
+            secs: u64::from(secs),
+            freq_cap_mhz: None,
+        };
+        self.issue(
+            TestCtx::Bench {
+                tuned,
+                core: single,
+            },
+            plan,
+        )
+    }
+
+    /// A benchmark step passed: keep its measurement and go on; a pass without one skips
+    /// the rest of the benchmark.
+    fn record_bench_step(&mut self, result: Option<BenchResult>) {
+        self.st.val.thermal_aborts = 0;
+        // A score that is not a number is no measurement (and would not survive the
+        // snapshot's JSON); the optional readings simply drop out.
+        let finite = |v: Option<f32>| v.filter(|v| v.is_finite());
+        let Some(r) = result
+            .filter(|r| r.score.is_finite() && r.score >= 0.0)
+            .map(|r| BenchResult {
+                effective_mhz: finite(r.effective_mhz),
+                package_w: finite(r.package_w),
+                max_temp_c: finite(r.max_temp_c),
+                ..r
+            })
+        else {
+            self.skip_bench("the test reported no measurement");
+            return;
+        };
+        let Some(run) = self.st.bench.run.as_mut() else {
+            return;
+        };
+        let single = run
+            .step
+            .checked_sub(1)
+            .and_then(|i| run.cores.get(i))
+            .copied();
+        match single {
+            None => run.summary.all_core = Some(r),
+            Some(core) => {
+                run.summary.single_core.insert(core, r);
+            }
+        }
+        run.step += 1;
+        let set = run.set_words();
+        let what = single.map_or_else(
+            || "all cores together".to_string(),
+            |c| format!("{c} alone"),
+        );
+        self.info(
+            single,
+            format!("Benchmark at {set}: {what} scored {}.", bench_words(&r)),
+        );
+        self.st.cont = Cont::Bench;
+    }
+
+    /// The benchmark cannot run (tool missing, unsupported) or measured nothing: tuning goes
+    /// on without the rest of it; what was measured is kept.
+    fn skip_bench(&mut self, why: &str) {
+        let Some(run) = self.st.bench.run.as_mut() else {
+            return;
+        };
+        run.step = run.cores.len() + 1;
+        let set = run.set_words();
+        self.warn(
+            None,
+            format!("Benchmark at {set} skipped: {why}. Tuning goes on without it."),
+        );
+        self.st.val.thermal_aborts = 0;
+        self.st.cont = Cont::Bench;
+    }
+
+    /// Every step ran (or the run was cut short): keep the summary, then the search starts
+    /// (stock) or the session finishes (tuned).
+    fn finish_bench(&mut self) -> Step {
+        let Some(run) = self.st.bench.run.take() else {
+            return Step::Continue;
+        };
+        let summary = &run.summary;
+        let measured = summary.all_core.is_some() || !summary.single_core.is_empty();
+        if measured {
+            let mut parts: Vec<String> = Vec::new();
+            if let Some(all) = &summary.all_core {
+                parts.push(format!("all cores {}", bench_words(all)));
+            }
+            if let Some((core, best)) = summary
+                .single_core
+                .iter()
+                .max_by(|a, b| a.1.score.total_cmp(&b.1.score))
+            {
+                parts.push(format!("fastest single core {core}, {}", bench_words(best)));
+            }
+            self.info(
+                None,
+                format!(
+                    "Benchmark at {} done: {}.",
+                    run.set_words(),
+                    parts.join("; ")
+                ),
+            );
+        }
+        let summary = measured.then_some(run.summary);
+        if run.tuned {
+            self.st.bench.tuned = summary;
+            let profile = self.profile();
+            return self.finalize_session(profile, true);
+        }
+        self.st.bench.stock = summary;
+        self.stock_check_done();
+        self.info(None, "Starting the search.");
+        Step::Continue
+    }
+
+    /// A stock benchmark step failed: the system is unstable at stock settings, handled like
+    /// a failed preflight.
+    fn on_stock_bench_failed(&mut self, core: CoreId, single: bool, message: &str) {
+        let what = if single {
+            format!("{core} alone, benchmark at stock settings")
+        } else {
+            "benchmark at stock settings, all cores".to_string()
+        };
+        let detail = if message.is_empty() {
+            what
+        } else {
+            format!("{what}: {message}")
+        };
+        self.fail_preflight(&detail);
+    }
+
+    /// A tuned benchmark step failed: a validation failure of that core. Validation's back-off
+    /// applied to the value that failed (so the profile never keeps it or anything more
+    /// aggressive), then one final clean validation pass and the benchmark again.
+    fn on_tuned_bench_failed(&mut self, core: CoreId, failed: CoOffset, message: &str) {
+        self.st.bench.run = None;
+        let Some((ok, old, new)) = self.with_core(core, |rules, cs| {
+            let old = cs.best_offset;
+            if cs
+                .best_offset
+                .is_some_and(|b| rules.is_more_aggressive(b, failed))
+            {
+                cs.best_offset = Some(failed);
+            }
+            (rules.backoff_core(cs), old, cs.best_offset)
+        }) else {
+            self.finalize_exhausted();
+            return;
+        };
+        if !ok {
+            self.finalize_exhausted();
+            return;
+        }
+        let detail = if message.is_empty() {
+            String::new()
+        } else {
+            format!(" ({message})")
+        };
+        self.warn(
+            Some(core),
+            format!(
+                "Benchmark at the tuned values: {core} failed at {failed}{detail}. Backed off to {} (was {}); \
+                 one final clean validation pass runs, then the benchmark again.",
+                fmt_opt(new),
+                fmt_opt(old)
+            ),
+        );
+        self.st.val.dirty = true;
+        self.st.val.stage = 8;
+        self.st.val.in_requeue = false;
+        self.save_validation_pos();
+        self.st.cont = Cont::ValidationNext;
+    }
+
     /// `_complete_session`: promote confirmed cores into hardening, then validate or finish.
     fn complete_session(&mut self) -> Step {
         if !self.st.cfg.hardening_tiers.is_empty() {
@@ -1635,6 +2241,32 @@ impl Tuner {
         self.st.val.thermal_aborts = 0;
         self.st.val.in_requeue = false;
         let saved = self.st.saved.clone();
+        // Interrupted during the tuned benchmark: validation passed clean and the profile is
+        // still the one it measures, so the benchmark goes on.
+        if resume
+            && saved.stage == 8
+            && !saved.dirty
+            && self
+                .st
+                .bench
+                .run
+                .as_ref()
+                .is_some_and(|r| r.tuned && r.validated == self.profile())
+        {
+            self.st.val.stage = 8;
+            self.st.val.dirty = false;
+            self.st.val.requeue.clear();
+            self.info(
+                None,
+                "Continuing the benchmark at the tuned values: validation passed and the values did not \
+                 change since.",
+            );
+            self.st.cont = Cont::Bench;
+            return;
+        }
+        if self.st.bench.run.as_ref().is_some_and(|r| r.tuned) {
+            self.st.bench.run = None;
+        }
         if resume && saved.stage > 0 {
             // Clamp below the soak (7) and the finalize sentinel (8): a resume re-runs
             // synthetic stages, never lands straight in the soak.
@@ -1993,6 +2625,11 @@ impl Tuner {
                 self.info(None, "All validation stages passed in one clean pass.");
                 self.st.val.index = 0;
                 self.st.val.half = 0;
+                if self.st.cfg.benchmark {
+                    // The session finishes after the benchmark at the tuned values.
+                    self.start_bench(true);
+                    return Step::Continue;
+                }
                 let profile = self.profile();
                 self.finalize_session(profile, true)
             }
@@ -2382,6 +3019,8 @@ impl Tuner {
     }
 
     /// Record a real test row's evidence for one core (upstream's test-log insert).
+    /// `tier`: a hardening tier's verdict. Its failures belong to the tier search, which ends
+    /// on its own, and never count toward the apparatus breaker's streak.
     fn log_evidence(
         &mut self,
         core: CoreId,
@@ -2389,6 +3028,7 @@ impl Tuner {
         passed: bool,
         mce: bool,
         stage1: bool,
+        tier: bool,
     ) {
         self.with_core(core, |rules, cs| {
             let ev = &mut cs.evidence;
@@ -2404,7 +3044,9 @@ impl Tuner {
                     ev.stage1_passes.insert(offset);
                 }
             } else {
-                ev.fail_streak += 1;
+                if !tier {
+                    ev.fail_streak += 1;
+                }
                 if mce {
                     ev.mce_rows += 1;
                 }
@@ -2421,6 +3063,7 @@ impl Tuner {
             cs.phase = Phase::Confirming;
             cs.confirm_attempts = 0;
             cs.curve_point = 0;
+            Rules::clear_tier_bounds(cs);
             cs.backoff_mode = false;
             cs.consecutive_backoff_fails = 0;
             cs.backoff_fail_bound = None;
@@ -2530,8 +3173,11 @@ impl Tuner {
         let primary = match ctx {
             TestCtx::Search { core }
             | TestCtx::Hunt { core }
-            | TestCtx::Validation { core, .. } => *core,
-            TestCtx::Soak | TestCtx::Preflight { .. } => {
+            | TestCtx::Validation { core, .. }
+            | TestCtx::Bench {
+                core: Some(core), ..
+            } => *core,
+            TestCtx::Soak | TestCtx::Preflight { .. } | TestCtx::Bench { core: None, .. } => {
                 req.stressed.first().copied().unwrap_or(CoreId(0))
             }
         };
@@ -2649,13 +3295,13 @@ impl Tuner {
             return;
         }
         let soaking = ctx == TestCtx::Soak;
-        let preflight = matches!(ctx, TestCtx::Preflight { .. });
+        let at_stock = ctx.at_stock();
         let (core, mut outcome) = self.classify(&req, &ctx, report);
         let (foreign, unattributed_mce) = self.foreign_evidence(&req, soaking, report);
         // Upstream's soak reports any kernel event as an MCE failure: an unattributable one
         // is the soak's unattributed-incident path, not an apparatus retry. At stock settings
-        // (preflight) a machine check is exactly what the check looks for.
-        if (soaking || preflight)
+        // (preflight, stock benchmark) a machine check is exactly what the check looks for.
+        if (soaking || at_stock)
             && unattributed_mce
             && let Outcome::Apparatus(message) = &outcome
         {
@@ -2697,6 +3343,11 @@ impl Tuner {
                     // The slot never ran: it is owed again after the pause.
                     self.st.hunt_queue.insert(0, core);
                     self.st.hunting_core = None;
+                }
+                TestCtx::Bench { .. } => {
+                    // The benchmark never blocks tuning.
+                    self.skip_bench(&format!("it could not run ({msg})"));
+                    return;
                 }
                 TestCtx::Validation { .. }
                 | TestCtx::Preflight { .. }
@@ -2740,13 +3391,28 @@ impl Tuner {
             self.st.resume_crash_streak = 0;
         }
 
+        // At stock settings a machine check on any core is the system's: the stock check fails.
+        if at_stock && let Some((&named, _)) = foreign.iter().next() {
+            let what = if ctx
+                == (TestCtx::Bench {
+                    tuned: false,
+                    core: Some(core),
+                }) {
+                format!("{core} alone, benchmark at stock settings")
+            } else {
+                "benchmark at stock settings".to_string()
+            };
+            self.fail_preflight(&format!("{what}: a machine check on {named}"));
+            return;
+        }
+
         match &outcome {
             Outcome::Thermal { max_c } => {
-                self.on_thermal(core, *max_c, report.elapsed.as_secs_f64());
+                self.on_thermal(&ctx, core, *max_c, report.elapsed.as_secs_f64());
                 return;
             }
             Outcome::Apparatus(msg) => {
-                self.handle_apparatus_fault(core, msg, &foreign, &req.co);
+                self.handle_apparatus_fault(&ctx, core, msg, &foreign, &req.co);
                 return;
             }
             Outcome::Pass | Outcome::Fail { .. } | Outcome::Startup(_) | Outcome::Cancelled => {}
@@ -2785,6 +3451,23 @@ impl Tuner {
             );
             return;
         }
+        if let TestCtx::Bench {
+            tuned: false,
+            core: single,
+        } = ctx
+        {
+            if passed && !unattributed_mce {
+                self.record_bench_step(report.bench);
+            } else {
+                let message = if unattributed_mce {
+                    "a machine check naming no core"
+                } else {
+                    &message
+                };
+                self.on_stock_bench_failed(core, single.is_some(), message);
+            }
+            return;
+        }
 
         let resident = req
             .co
@@ -2794,12 +3477,26 @@ impl Tuner {
         let stage = match ctx {
             TestCtx::Validation { stage, .. } => stage,
             TestCtx::Soak => 7,
+            TestCtx::Bench { .. } => 8,
             TestCtx::Preflight { .. } | TestCtx::Search { .. } | TestCtx::Hunt { .. } => 0,
         };
+        let bench = matches!(ctx, TestCtx::Bench { .. });
+        let tier_test = matches!(ctx, TestCtx::Search { .. })
+            && self
+                .st
+                .cores
+                .get(&core)
+                .is_some_and(|cs| cs.phase.is_hardening());
         if !soaking {
             let mce = matches!(class, Some(FailClass::Mce { .. }));
-            self.log_evidence(core, resident, passed, mce, stage == 1);
-            if matches!(stage, 2 | 3 | 6) {
+            self.log_evidence(core, resident, passed, mce, stage == 1, tier_test);
+            if matches!(stage, 2 | 3 | 6)
+                || ctx
+                    == (TestCtx::Bench {
+                        tuned: true,
+                        core: None,
+                    })
+            {
                 // Every other lane's stability verdict is evidence too.
                 for (&lane, v) in &report.per_core {
                     if lane == core || !req.stressed.contains(&lane) {
@@ -2811,13 +3508,14 @@ impl Tuner {
                         .copied()
                         .unwrap_or_else(|| self.best_or_baseline(lane));
                     match v {
-                        Verdict::Pass => self.log_evidence(lane, offset, true, false, false),
+                        Verdict::Pass => self.log_evidence(lane, offset, true, false, false, false),
                         Verdict::Fail { class, .. } => {
                             self.log_evidence(
                                 lane,
                                 offset,
                                 false,
                                 matches!(class, FailClass::Mce { .. }),
+                                false,
                                 false,
                             );
                         }
@@ -2840,7 +3538,8 @@ impl Tuner {
         } else {
             format!(" ({message})")
         };
-        if !soaking {
+        // A benchmark step narrates its score, or its failure where it is handled.
+        if !soaking && !bench {
             self.say(
                 if passed { Level::Info } else { Level::Warn },
                 Some(core),
@@ -2851,8 +3550,14 @@ impl Tuner {
             self.st.consecutive_start_failures = 0;
         }
 
-        // Apparatus breaker: search flow only.
-        if !passed && self.st.val.stage == 0 && !self.st.hunting && self.apparatus_suspect(core) {
+        // Apparatus breaker: search flow only, never the hardening tier search (its own signal
+        // of a broken test program is `tier_failed_near_stock`).
+        if !passed
+            && !tier_test
+            && self.st.val.stage == 0
+            && !self.st.hunting
+            && self.apparatus_suspect(core)
+        {
             return;
         }
 
@@ -2876,6 +3581,15 @@ impl Tuner {
             }
         }
 
+        if bench {
+            if passed {
+                self.record_bench_step(report.bench);
+            } else {
+                self.on_tuned_bench_failed(core, resident, &message);
+            }
+            return;
+        }
+
         if self.st.val.stage > 0 {
             self.on_validation_test_finished(core, passed);
             return;
@@ -2894,16 +3608,30 @@ impl Tuner {
         }
 
         let elapsed = report.elapsed.as_secs_f64();
-        let start_failure = self
+        // The hardening tier before the verdict, for its narrative.
+        let tier = self.st.cores.get(&core).and_then(|cs| {
+            self.tier_of(cs).map(|t| {
+                (
+                    cs.hardening_tier_index + 1,
+                    tier_words(t),
+                    cs.tier_fail_bound.is_some() || !passed,
+                )
+            })
+        });
+        let verdict = self
             .with_core(core, |rules, cs| {
                 Rules::accumulate_test_time(cs, elapsed);
                 if rules.check_time_budget(cs) {
                     return Err(cs.current_offset);
                 }
-                Ok(rules.advance(cs, passed))
+                if cs.phase.is_hardening() {
+                    return Ok((false, Some(rules.advance_tier(cs, passed))));
+                }
+                Ok((rules.advance(cs, passed), None))
             })
-            .unwrap_or(Ok(false));
-        match start_failure {
+            .unwrap_or(Ok((false, None)));
+        let steps = self.st.cfg.hardening_tiers.len();
+        match verdict {
             Err(settled) => self.warn(
                 Some(core),
                 format!(
@@ -2911,10 +3639,76 @@ impl Tuner {
                     self.st.cfg.max_core_time_seconds
                 ),
             ),
-            Ok(true) => self.st.consecutive_start_failures += 1,
-            Ok(false) => {}
+            Ok((true, _)) => self.st.consecutive_start_failures += 1,
+            Ok((false, Some(TierStep::AtBaseline))) => {
+                if let Some((step, words, _)) = tier {
+                    let baseline = self.st.cores.get(&core).map_or(0, |cs| cs.baseline_offset);
+                    self.warn(
+                        Some(core),
+                        format!(
+                            "{core} fails hardening step {step} of {steps} ({words}) even near stock: it \
+                             settles at its baseline offset {baseline}, and its hardening ends there."
+                        ),
+                    );
+                    self.tier_failed_near_stock(core, step, &words);
+                }
+            }
+            Ok((false, Some(TierStep::Done(at)))) => {
+                // A tier that needed a search: say where it ended.
+                if let Some((step, words, true)) = tier {
+                    self.info(
+                        Some(core),
+                        format!(
+                            "{core} passes hardening step {step} of {steps} ({words}) at {at}."
+                        ),
+                    );
+                }
+            }
+            Ok((false, Some(TierStep::Probe) | None)) => {}
         }
         self.st.cont = Cont::SearchNext;
+    }
+
+    /// Hardening step `step` (1-based) settled `core` at its baseline. When the same step
+    /// already did so on another core, and both had passed the search workload below their
+    /// baselines, the test program is the likelier culprit than two cores: pause once per
+    /// step for the owner. Resuming accepts stock settings for the core.
+    fn tier_failed_near_stock(&mut self, core: CoreId, step: usize, words: &str) {
+        let rules = Rules::new(&self.st.cfg);
+        let passed_below = |c: &CoreId| {
+            self.st.cores.get(c).and_then(|cs| {
+                cs.evidence
+                    .best_pass
+                    .filter(|&p| rules.is_more_aggressive(p, cs.baseline_offset))
+            })
+        };
+        let Some(below) = passed_below(&core) else {
+            return;
+        };
+        let cores = self
+            .st
+            .tier_failed_near_stock
+            .entry(step.saturating_sub(1))
+            .or_default();
+        if !cores.insert(core) || cores.len() != 2 {
+            return;
+        }
+        let Some(other) = cores.iter().copied().find(|&c| c != core) else {
+            return;
+        };
+        let other_below = passed_below(&other).map_or_else(|| "?".to_string(), |v| v.to_string());
+        let steps = self.st.cfg.hardening_tiers.len();
+        self.pause_internal(
+            Level::Error,
+            Some(core),
+            format!(
+                "Hardening step {step} of {steps} ({words}) failed even near stock settings on {other} and on \
+                 {core}, although both passed the search workload at more aggressive offsets ({other} at \
+                 {other_below}, {core} at {below}). That points at the test program, not at the cores. Remove \
+                 this hardening step in Settings (it applies to the next session), or resume to accept stock \
+                 settings for {core}."
+            ),
+        );
     }
 
     /// A preflight step's verdict. A failure is the system's, not any core's offset: nobody
@@ -2952,21 +3746,36 @@ impl Tuner {
             );
         } else {
             self.st.preflight_step = None;
-            self.st.flow = Flow::Running;
-            self.st.cont = Cont::SearchNext;
+            let bench = self.st.cfg.benchmark && self.st.bench.stock.is_none();
             self.info(
                 None,
-                "Preflight passed: the system is stable at stock settings. Starting the search.",
+                if bench {
+                    "Preflight passed: the system is stable at stock settings."
+                } else {
+                    "Preflight passed: the system is stable at stock settings. Starting the search."
+                },
             );
+            self.begin_after_preflight();
         }
     }
 
-    /// Pause on an unstable-at-stock system; the whole check is owed again on resume.
+    /// Pause on an unstable-at-stock system (preflight or stock benchmark); the whole check
+    /// is owed again on resume, and no stock check of this session stands.
     fn fail_preflight(&mut self, detail: &str) {
-        self.st.preflight_step = Some(0);
+        self.st.stock_check = None;
+        self.st.bench.stock = None;
+        if self.st.cfg.preflight {
+            self.st.preflight_step = Some(0);
+            self.st.bench.run = None;
+            self.st.cont = Cont::Preflight;
+        } else if let Some(run) = self.st.bench.run.as_mut() {
+            // No preflight configured: the stock benchmark itself is the check.
+            run.step = 0;
+            run.summary = BenchSummary::default();
+            self.st.cont = Cont::Bench;
+        }
         self.st.val.thermal_aborts = 0;
         self.st.flow = Flow::Preflight;
-        self.st.cont = Cont::Preflight;
         let reason = format!(
             "The system is unstable at stock Curve Optimizer settings ({detail}). Fix the memory profile \
              (EXPO/XMP) or other overclocks first, then resume; the check runs again."
@@ -2986,6 +3795,9 @@ impl Tuner {
         self.st.saved.dirty = true;
         self.st.val.stage = 0;
         self.st.val.in_requeue = false;
+        if self.st.bench.run.as_ref().is_some_and(|r| r.tuned) {
+            self.st.bench.run = None;
+        }
         self.st.flow = Flow::Running;
         self.st.cont = Cont::SearchNext;
     }
@@ -3056,9 +3868,26 @@ impl Tuner {
     }
 
     /// Thermal stop: never a stability verdict. Cool down, retry the same step, bounded.
-    fn on_thermal(&mut self, core: CoreId, max_c: f32, elapsed: f64) {
+    fn on_thermal(&mut self, ctx: &TestCtx, core: CoreId, max_c: f32, elapsed: f64) {
         let max_retries = self.st.cfg.max_thermal_retries;
-        if self.st.flow == Flow::Preflight {
+        if matches!(ctx, TestCtx::Bench { .. }) {
+            self.st.val.thermal_aborts += 1;
+            let n = self.st.val.thermal_aborts;
+            if n > max_retries {
+                self.abort(
+                    "The temperature limit was hit repeatedly during the benchmark, so the cooling cannot \
+                     sustain it. Improve the cooling, then resume."
+                        .into(),
+                );
+                return;
+            }
+            self.warn(
+                None,
+                format!("Benchmark: stopped at the temperature limit ({max_c:.1} °C, {n} of {max_retries}). Cooling down, then the same step runs again."),
+            );
+            self.set_wait("Cooling down before the benchmark step runs again.".into());
+            self.st.cont = Cont::Bench;
+        } else if self.st.flow == Flow::Preflight {
             self.st.val.thermal_aborts += 1;
             let n = self.st.val.thermal_aborts;
             if n > max_retries {
@@ -3153,6 +3982,7 @@ impl Tuner {
     /// other cores still applies.
     fn handle_apparatus_fault(
         &mut self,
+        ctx: &TestCtx,
         core: CoreId,
         msg: &str,
         foreign: &BTreeMap<CoreId, Foreign>,
@@ -3180,7 +4010,9 @@ impl Tuner {
             Some(core),
             format!("{core}: the stress test did not run properly ({msg}). Repeating the same step without a verdict ({streak} of {limit})."),
         );
-        if self.st.flow == Flow::Preflight {
+        if matches!(ctx, TestCtx::Bench { .. }) {
+            self.st.cont = Cont::Bench;
+        } else if self.st.flow == Flow::Preflight {
             self.st.cont = Cont::Preflight;
         } else if self.st.hunting {
             self.st.hunt_queue.insert(0, core);
@@ -3287,7 +4119,7 @@ impl Tuner {
         }
 
         let preflight_ctx = match &ctx {
-            Some(c) => matches!(c, TestCtx::Preflight { .. }),
+            Some(c) => c.at_stock(),
             None => self.st.flow == Flow::Preflight,
         };
         if preflight_ctx && (rebooted || !forensic.is_empty()) {
@@ -3296,6 +4128,7 @@ impl Tuner {
             let what = match &ctx {
                 Some(TestCtx::Preflight { step: 0 }) => "memory stress",
                 Some(TestCtx::Preflight { .. }) => "all-core CPU stress",
+                Some(TestCtx::Bench { .. }) => "benchmark at stock settings",
                 Some(_) | None => "preflight",
             };
             let named: Vec<String> = forensic.keys().map(|c| c.to_string()).collect();
@@ -3693,6 +4526,8 @@ impl Tuner {
                 changed = true;
             }
             if changed {
+                // A hardening tier starts its search again from the pulled value.
+                Rules::clear_tier_bounds(cs);
                 pulled.push(cs.core);
             }
         }
@@ -3765,6 +4600,7 @@ impl Tuner {
             outstanding: st.outstanding.as_ref().map(|o| o.req.clone()),
             cores,
             validation_dirty: st.val.dirty || st.saved.dirty,
+            bench: session_bench(st),
         }
     }
 }

@@ -423,6 +423,7 @@ mod tests {
                 poweroff_when_done: false,
                 max_offset: None,
                 direction: None,
+                bench: None,
             }),
             test: None,
             wait: Some(WaitJson {
@@ -437,6 +438,7 @@ mod tests {
             machine: crate::api::MachineJson {
                 id: Some(1),
                 undecided: false,
+                stock_check: None,
             },
             clock: crate::auth::Clock {
                 epoch: "9f3a1c20".into(),

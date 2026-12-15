@@ -240,14 +240,35 @@ fn each_invalid_field_is_reported_with_its_key() {
             Box::new(|c| c.max_offset = 101),
         ),
         (
-            "hardening_tiers.3.points_pct",
-            "Must be a list of at least one value, each between 1 and 100.",
-            Box::new(|c| c.hardening_tiers[3].points_pct = vec![55, 101]),
+            "bench_all_core_seconds",
+            "Must be between 10 and 600.",
+            Box::new(|c| {
+                c.benchmark = true;
+                c.bench_all_core_seconds = 5;
+            }),
         ),
         (
-            "hardening_tiers.3.curve_point_seconds",
+            "bench_single_core_seconds",
+            "Must be between 5 and 300.",
+            Box::new(|c| {
+                c.benchmark = true;
+                c.bench_single_core_seconds = 301;
+            }),
+        ),
+        (
+            "bench_margin_steps",
+            "Must be between 0 and 10.",
+            Box::new(|c| c.bench_margin_steps = 11),
+        ),
+        (
+            "hardening_tiers.4.points_pct",
+            "Must be a list of at least one value, each between 1 and 100.",
+            Box::new(|c| c.hardening_tiers[4].points_pct = vec![55, 101]),
+        ),
+        (
+            "hardening_tiers.4.curve_point_seconds",
             AT_LEAST_1,
-            Box::new(|c| c.hardening_tiers[3].curve_point_seconds = 0),
+            Box::new(|c| c.hardening_tiers[4].curve_point_seconds = 0),
         ),
     ];
     let mut keys_in_cases = BTreeSet::new();
@@ -275,7 +296,11 @@ fn each_invalid_field_is_reported_with_its_key() {
 
     // The other way round: pushing every number of the config far out of range, one at a
     // time, reports no key that the cases above do not cover.
-    let defaults = serde_json::to_value(cfg_with(|c| c.preflight = true)).unwrap();
+    let defaults = serde_json::to_value(cfg_with(|c| {
+        c.preflight = true;
+        c.benchmark = true;
+    }))
+    .unwrap();
     let mut keys_with_a_rule =
         BTreeSet::from(["cores_to_test".to_owned(), "hardening_tiers".to_owned()]);
     for (key, value) in defaults.as_object().unwrap() {
@@ -316,7 +341,8 @@ fn new_refuses_an_invalid_config_or_unknown_core() {
             cfg_with(|c| c.coarse_step = 0),
             &topo,
             CO_RANGE,
-            BTreeMap::new()
+            BTreeMap::new(),
+            None,
         )
         .is_err()
     );
@@ -325,6 +351,7 @@ fn new_refuses_an_invalid_config_or_unknown_core() {
         &topo,
         CO_RANGE,
         BTreeMap::new(),
+        None,
     )
     .unwrap_err();
     assert_eq!(
@@ -343,6 +370,7 @@ fn new_refuses_an_invalid_config_or_unknown_core() {
         &topo,
         CO_RANGE,
         BTreeMap::new(),
+        None,
     )
     .unwrap_err();
     assert_eq!(
@@ -372,6 +400,7 @@ fn search_isolates_the_tested_core() {
         &topo_dual_ccd(),
         CO_RANGE,
         BTreeMap::from([(c(3), -7)]),
+        None,
     )
     .unwrap();
     let req = run(&mut t);
@@ -695,7 +724,7 @@ fn complete_session_promotes_confirmed_cores_into_hardening() {
         } => {
             assert_eq!(
                 (spec.backend, spec.mode, spec.fft),
-                (Backend::Mprime, StressMode::Avx2, FftPreset::Small)
+                (Backend::Mprime, StressMode::Sse, FftPreset::Small)
             );
         }
         other => panic!("{other:?}"),
@@ -1014,7 +1043,13 @@ fn every_reason_and_narrative_line_is_a_sentence_for_the_owner() {
 #[test]
 fn every_label_of_a_session_is_plain_language() {
     let topo = topo_single_ccd();
-    let mut t = tuner(&topo, cfg_with(|c| c.preflight = true));
+    let mut t = tuner(
+        &topo,
+        cfg_with(|c| {
+            c.preflight = true;
+            c.benchmark = true;
+        }),
+    );
     let limit = |core: CoreId| -12 - 3 * CoOffset::from(core.0);
     let (mut labels, mut failed_stage) = (Vec::new(), false);
     loop {
@@ -1033,6 +1068,7 @@ fn every_label_of_a_session_is_plain_language() {
                 failed_stage = true;
                 fail(req.id, c(1))
             }
+            _ if req.workload == Workload::Bench => bench_pass(req.id),
             _ => pass(req.id),
         };
         t.record(&report);
@@ -1058,7 +1094,11 @@ fn every_label_of_a_session_is_plain_language() {
         ": fine search at ",
         ": confirming ",
         ": backing off, ",
-        ": hardening, AVX2 small FFT, at ",
+        ": hardening, SSE small FFT, at ",
+        ": hardening, y-cruncher all tests, at ",
+        "Benchmark at stock settings: all cores together",
+        "Benchmark at stock settings: core 1 alone, the others idle",
+        "Benchmark at tuned values: core 0 alone at ",
         " with varying load, at ",
         ": curve point 4860 MHz at ",
         "Validation stage 1: core ",

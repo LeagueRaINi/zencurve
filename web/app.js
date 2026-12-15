@@ -15,6 +15,8 @@ import { isPaired, isRefused, onAuthChange, setClock } from './auth.js';
 import { initScope, scopeKick, scopeWindow } from './scope.js';
 import { initLanes, renderLanes, watchHistory, openCore, closeCore, phaseLabel } from './lanes.js';
 import { initConfig } from './config.js';
+import { renderPerformance, benchLine } from './perf.js';
+import { initDiagnostics, renderDiagnostics, tickDiagnostics } from './diag.js';
 import { initDevices, renderDevices, renderPairView, takePairFragment, loadDevices, leaveDevices, tickAdd } from './devices.js';
 import { loadFans, watchFans, renderCooling, renderFanReadouts, tickCooling, fanAlerts } from './cooling.js';
 import {
@@ -34,7 +36,7 @@ const STREAM_SILENT_MS = 15000; // an open stream without a byte for this long i
 const MAX_LOG = 5000; // log lines kept in memory
 const LOG_PAGE = 400; // log lines rendered per "page"
 const TABS = ['status', 'cores', 'results', 'log', 'settings'];
-const SUBS = ['devices', 'power', 'cooling', 'machines', 'config', 'system'];
+const SUBS = ['devices', 'power', 'cooling', 'machines', 'config', 'system', 'diagnostics'];
 const TITLES = { status: 'Status', cores: 'Status', results: 'Results', log: 'Log', settings: 'Settings', pair: 'Pair this device' };
 const desktop = matchMedia('(min-width: 1024px)');
 
@@ -44,7 +46,8 @@ const L = { // event log
 };
 const R = {
   err: '', key: null, margin: 2, seq: 0, timer: 0, entered: new Set(), enteredKey: '', tickNote: '',
-  session: null, hist: null, // history: the results of a past session, by route
+  marginOwn: false, // the owner chose a margin: until then the sheet has the margin the tuner's benchmark ran at
+  session: null, hist: null, histBench: null, // history: the results of a past session, by route
   saved: null, // { at, results } from SHEET_KEY
 };
 let busy = false, cfg = null, restartedAt = 0;
@@ -61,9 +64,16 @@ const STATES = {
 function stateInfo() {
   if (!S.status) return S.stale ? ['Offline', 'bad'] : ['Connecting', 'wait'];
   const st = daemonState();
+  if (st === 'fetching_tools' && waitingForNetwork()) return ['Waiting for network', 'wait'];
   if (powerOffGrace()) return ['Powering off', 'warn'];
   if (st === 'complete' && !valuesFinal()) return ['Finished, not validated', 'warn'];
   return STATES[st] ?? [st.replace(/_/g, ' ') || 'Unknown', ''];
+}
+
+/** The tool fetcher has nothing to do but wait: the tuner PC has no network yet (docs/api.md, `tools[].state`). */
+function waitingForNetwork() {
+  const open = arr(S.status?.tools).filter((t) => isObj(t) && t.state !== 'verified');
+  return open.length > 0 && open.every((t) => t.state === 'waiting_for_network');
 }
 
 const STEPS = { preflight: 'Preflight', searching: 'Search', validating: 'Validation', hunting: 'Crash hunt',
@@ -79,7 +89,11 @@ function sessionLine() {
   const sess = session();
   if (!sess || sessionStopped()) return '';
   const p = obj(sess.phase), kind = str(p.kind);
-  if (kind === 'preflight') return 'Step 1 of 3: preflight, every core at its baseline';
+  // The benchmark has no phase of its own: its tests say what they are (`workload.kind`).
+  if (str(obj(obj(S.status?.test).workload).kind) === 'bench') {
+    return kind === 'preflight' || kind === 'searching' ? 'Benchmark at stock, before the search' : 'Benchmark at the tuned values, before the session finishes';
+  }
+  if (kind === 'preflight') return 'Step 1 of 3: stock check, every core at its baseline';
   if (kind === 'searching') {
     const rows = coreRows().filter((r) => str(r.phase) !== 'excluded');
     const done = rows.filter((r) => ['confirmed', 'hardened'].includes(str(r.phase))).length;
@@ -101,7 +115,7 @@ function specText(sp) {
     sp.fft ? `${str(sp.fft).replace(/_/g, ' ')} FFT` : ''].filter(Boolean).join(' ');
 }
 const WORKLOADS = { single: 'single core', parallel: 'parallel, one process per core', transitions: 'load/idle transitions',
-  memory: 'memory stress', soak: 'soak: kernel error watch, no load' };
+  memory: 'memory stress', soak: 'soak: kernel error watch, no load', bench: 'benchmark: continuous load, every result verified' };
 function workloadText(w) {
   if (!isObj(w)) return '';
   const k = str(w.kind);
@@ -519,7 +533,7 @@ function scheduleRender() {
   renderQueued = true;
   requestAnimationFrame(() => {
     renderQueued = false;
-    for (const fn of [renderTop, renderNotices, renderHero, renderControls, renderLanes, renderTelemetry, renderFanReadouts, renderTools, renderSystem, renderCoreFilter, renderPower, renderCooling, renderMachines]) {
+    for (const fn of [renderTop, renderNotices, renderHero, renderControls, renderLanes, renderTelemetry, renderFanReadouts, renderTools, renderSystem, renderCoreFilter, renderPower, renderStockCheck, renderCooling, renderMachines, renderDiagnostics]) {
       try { fn(); } catch (e) { console.warn(`zencurve: ${fn.name} skipped`, e); }
     }
   });
@@ -722,6 +736,9 @@ function renderHero() {
     kicker = st === 'waiting' ? 'Cooling down' : 'Waiting';
   } else {
     [title, sub] = IDLE_TEXT[st] ?? [stateInfo()[0], ''];
+    if (st === 'fetching_tools' && waitingForNetwork()) {
+      [title, sub] = ['Waiting for the network', 'The tuner PC has no network connection yet, so the stress tools cannot be downloaded. Check its network cable; the download starts by itself.'];
+    }
     heroTone = tone === 'wait' || tone === 'ok' ? '' : tone;
     if (st === 'complete' && !valuesFinal()) {
       title = 'Finished, not validated';
@@ -766,7 +783,8 @@ function renderHero() {
     const stressed = arr(t.stressed).map(num).filter((c) => c != null);
     const co = obj(t.co);
     const single = stressed.length === 1;
-    setText($('#stat-a-label'), single ? 'Offset under test' : 'Cores under load');
+    // a benchmark measures, it does not probe an offset
+    setText($('#stat-a-label'), !single ? 'Cores under load' : str(obj(t.workload).kind) === 'bench' ? 'Offset of this core' : 'Offset under test');
     setText($('#stat-a-num'), single ? fmtOff(co[String(stressed[0])]) : String(stressed.length || '—'));
     setText($('#stat-a-sub'), single ? `Core ${stressed[0]}` : stressed.length ? `Cores ${coreRanges(stressed)}` : '');
     setText($('#stat-b-label'), 'This test ends in');
@@ -829,7 +847,9 @@ function controlsModel() {
         hint: valuesFinal() ? 'A new session replaces these values on the BIOS entry sheet; they stay in the history.'
           : 'This session’s values stay provisional. A new session replaces them on the BIOS entry sheet; they stay in the history.' };
     case 'starting': return { main: { label: 'Start', action: 'start', off: 'The tuner is starting.' } };
-    case 'fetching_tools': return { main: { label: 'Start', action: 'start', off: 'Start is available once every stress tool is downloaded and verified.' } };
+    case 'fetching_tools': return { main: { label: 'Start', action: 'start', off: waitingForNetwork()
+      ? 'Start is available once the tuner PC has a network connection and every stress tool is downloaded.'
+      : 'Start is available once every stress tool is downloaded and verified.' } };
     case 'error': return { main: { label: 'Start', action: 'start', off: 'The tuner cannot operate until the reason above is fixed.' } };
     default: return { main: { label: 'Start', action: 'start', off: S.status ? 'The tuner reports a state this page does not know.' : 'Waiting for the tuner…' } };
   }
@@ -943,6 +963,34 @@ async function runPower(action) {
   refreshStatus();
 }
 
+// ---- the stock check: once per machine, until the owner asks for it again
+
+let stockBusy = false;
+function renderStockCheck() {
+  const sc = obj(S.status?.machine).stock_check, passed = isObj(sc);
+  const c = obj(obj(S.cfg).config);
+  const secs = (num(c.preflight_memory_seconds) ?? 0) + (num(c.preflight_cpu_seconds) ?? 0);
+  const long = secs >= 90 ? ` (about ${Math.round(secs / 60)} min)` : secs > 0 ? ` (about ${Math.round(secs)} s)` : '';
+  setText($('#stock-desc'), !S.status ? '' : passed
+    ? `Passed ${fmtDateTime(sc.passed_at)}: this PC is stable at its stock settings. A new session skips the check${long} and the stock benchmark, and starts with the search. A BIOS update or another memory speed makes it run again by itself.`
+    : `Not passed on this machine with its present BIOS and memory settings, so the next session starts with it${long}: memory and all-core load at stock, then the stock benchmark.`);
+  const gate = generalGate();
+  const btn = $('#stock-forget');
+  show(btn, passed);
+  btn.disabled = !!gate || stockBusy;
+  setWhy($('#stock-why'), passed ? gate : '');
+}
+
+async function forgetStockCheck() {
+  if (stockBusy) return;
+  stockBusy = true;
+  renderStockCheck();
+  await command('DELETE', '/api/machine/stock-check', undefined, 'The stock check runs again when the next session starts.');
+  stockBusy = false;
+  await refreshStatus();
+  renderStockCheck();
+}
+
 // ---- telemetry numerals (the traces are scope.js)
 
 function renderTelemetry() {
@@ -978,9 +1026,9 @@ function renderTelemetry() {
 }
 
 function toolItem(t) {
-  const state = str(t.state) || 'unknown', p = num(t.progress);
+  const state = str(t.state).replace(/_/g, ' ') || 'unknown', p = num(t.progress);
   const name = str(t.name) || 'tool';
-  const tone = state === 'verified' ? 'ok' : state === 'failed' ? 'bad' : state === 'downloading' ? 'wait' : null;
+  const tone = state === 'verified' ? 'ok' : state === 'failed' ? 'bad' : state === 'downloading' || state === 'waiting for network' ? 'wait' : null;
   const bar = h('div', { class: 'progress', role: 'progressbar', 'aria-label': `${name} download`, 'aria-valuenow': p == null ? null : Math.round(p * 100) }, h('i'));
   if (p != null) bar.firstElementChild.style.setProperty('--p', p.toFixed(3));
   else bar.dataset.indeterminate = 'true';
@@ -1047,6 +1095,29 @@ function renderSystem() {
   setText($('#idx-system'), [str(cpu.model).replace(/^AMD /, ''), str(bios.version) && `BIOS ${str(bios.version)}`].filter(Boolean).join(' · ') || 'CPU, BIOS, stress tools, watchdog');
 }
 
+// ---- this device: how the page is shown here. On an iPhone the installed app and the
+// Safari tab are laid out differently; these numbers say which one this is and whether the
+// page reaches the whole screen.
+function renderDevice() {
+  const mode = ['fullscreen', 'standalone', 'minimal-ui'].find((m) => matchMedia(`(display-mode: ${m})`).matches);
+  const installed = !!mode || navigator.standalone === true;
+  const probe = h('div', { class: 'offscreen' });
+  probe.style.padding = 'env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px)';
+  document.body.append(probe);
+  const cs = getComputedStyle(probe);
+  const inset = ['Top', 'Right', 'Bottom', 'Left'].map((side) => Math.round(parseFloat(cs[`padding${side}`]) || 0));
+  probe.remove();
+  const page = document.body.getBoundingClientRect();
+  const rows = [
+    ['Opened as', installed ? `App on the home screen${mode ? ` (${mode})` : ''}` : 'Browser tab'],
+    ['Page', `${Math.round(page.width)} × ${Math.round(page.height)}`],
+    ['Window', `${window.innerWidth} × ${window.innerHeight}`],
+    ['Screen', `${screen.width} × ${screen.height}`],
+    ['Safe areas', inset.some(Boolean) ? `top ${inset[0]}, bottom ${inset[2]}${inset[1] || inset[3] ? `, left ${inset[3]}, right ${inset[1]}` : ''}` : 'none'],
+  ];
+  $('#device-kv').replaceChildren(...rows.flatMap(([k, v]) => [h('dt', {}, k), h('dd', {}, v)]));
+}
+
 async function loadSystem() {
   try {
     const d = await getJSON('/api/system');
@@ -1063,7 +1134,7 @@ async function loadSystem() {
 function resultsKey(s) {
   if (!isObj(s.session)) return 'none';
   // (the sheet is fetched again whenever anything it is made of changes)
-  return JSON.stringify([s.session.id, s.session.status, obj(s.session.phase).kind, str(obj(s.daemon).state),
+  return JSON.stringify([s.session.id, s.session.status, obj(s.session.phase).kind, str(obj(s.daemon).state), s.session.bench ?? null,
     arr(s.cores).map((r) => (isObj(r) ? [r.core, r.best, r.phase, r.provisional] : 0))]);
 }
 
@@ -1087,12 +1158,21 @@ function saveTicks() {
 
 async function refreshResults() {
   const seq = ++R.seq;
+  // Until the owner picks a margin, the tuner's own applies: the one its benchmark ran at.
+  const margin = R.marginOwn ? `margin=${R.margin}` : '';
+  const took = (d) => {
+    const m = num(obj(d).margin);
+    if (!R.marginOwn && m != null && m !== R.margin) { R.margin = clampMargin(m, R.margin); showMargin(); }
+  };
   if (R.session != null) { // history: a past session's sheet, possibly another machine's
     try {
-      const d = await getJSON(`/api/results?margin=${R.margin}&session=${R.session}`);
+      // its benchmark is in the session's record
+      const [d, rec] = await Promise.all([getJSON(`/api/results?${margin}${margin ? '&' : ''}session=${R.session}`), getJSON(`/api/sessions/${R.session}`).catch(() => null)]);
       if (seq !== R.seq) return;
       R.hist = isObj(d) ? d : null;
+      R.histBench = obj(rec).bench ?? null;
       R.err = '';
+      took(d);
     } catch (e) {
       if (seq !== R.seq) return;
       R.hist = null;
@@ -1107,10 +1187,11 @@ async function refreshResults() {
     return renderResults();
   }
   try {
-    const d = await getJSON(`/api/results?margin=${R.margin}`);
+    const d = await getJSON(`/api/results${margin ? `?${margin}` : ''}`);
     if (seq !== R.seq) return;
     S.results = isObj(d) ? d : null;
     R.err = '';
+    took(d);
   } catch (e) {
     if (seq !== R.seq) return;
     // unreachable: what was received for this session stays on the sheet
@@ -1149,7 +1230,7 @@ function renderResults() {
     body.replaceChildren();
     R.text = '';
     $('#copy-results').disabled = true;
-    for (const id of ['#results-entered', '#results-keep', '#results-text-box']) show($(id), false);
+    for (const id of ['#results-entered', '#results-keep', '#results-text-box', '#results-perf']) show($(id), false);
     return;
   }
   // History and the kept copy: `complete` of that sheet decides; another machine's values are never "for this BIOS".
@@ -1192,10 +1273,16 @@ function renderResults() {
       : S.stale ? 'The tuner is unreachable, as it is while the PC is in its BIOS. This is the sheet as it was received; it and your ticks stay here while this page stays open.'
         : 'Before you reboot into the BIOS: copy this sheet or keep this page open. The tuner is off while you are in the BIOS, and a page that is reloaded then shows nothing. An open page keeps the sheet and your ticks.');
     if (!copy && !S.stale) {
-      R.saved = { at: Date.now(), results: r, ...sheetMachine() };
+      R.saved = { at: Date.now(), results: r, bench: sess?.bench ?? null, ...sheetMachine() };
       store.set(SHEET_KEY, JSON.stringify(R.saved));
     }
   }
+  // Performance: the benchmark of the session this sheet belongs to.
+  const bench = hist ? R.histBench : copy ? copy.bench : sess?.bench;
+  const sheetMargin = num(r.margin) ?? R.margin;
+  renderPerformance($('#results-perf'), rows.length ? bench : null, { sheetMargin, final, running: !hist && !copy && sessionLive() && !finished });
+  const tunedAt = num(obj(bench).margin_steps);
+  setText($('#margin-desc'), `Counts taken off each validated offset, toward 0.${isObj(obj(bench).tuned) && tunedAt != null ? ` The tuned benchmark ran at ${tunedAt}.` : ''}`);
   // The text that is copied says what it is in its first line; the tuner marks each provisional value in its own.
   const sid = str(r.session_id);
   // the current session's sheet names its CPU and BIOS (the stored copy: as they were stored with it)
@@ -1209,7 +1296,8 @@ function renderResults() {
           // a session that finished without validation says why in the tuner's words (e.g. validation switched off)
           : finished ? `${mine}: NOT VALIDATED. ${typo(sess?.reason) || 'The session finished without a complete validation.'} Do not enter these values in the BIOS as final.`
             : `${mine}: PROVISIONAL, validation is not finished. Do not enter these values in the BIOS as final.`;
-  R.text = rows.length ? `${head}\n${str(r.text)}` : '';
+  const perf = hist && foreign ? '' : benchLine(bench);
+  R.text = rows.length ? `${head}\n${str(r.text)}${perf ? `\n${perf}` : ''}` : '';
   setText($('#results-text'), R.text);
   $('#copy-results').disabled = !R.text;
   show($('#results-text-box'), !!R.text);
@@ -1264,14 +1352,19 @@ function clampMargin(v, fallback) {
   return v === '' || v == null || !Number.isFinite(n) ? fallback : Math.min(10, Math.max(0, n));
 }
 
+function showMargin() {
+  setText($('#margin'), String(R.margin));
+  $('#margin-dec').disabled = R.margin <= 0;
+  $('#margin-inc').disabled = R.margin >= 10;
+}
+
 function setMargin(v) {
   const m = clampMargin(v, R.margin);
-  setText($('#margin'), String(m));
-  $('#margin-dec').disabled = m <= 0;
-  $('#margin-inc').disabled = m >= 10;
   if (m === R.margin) return;
   R.margin = m;
+  R.marginOwn = true;
   store.set(MARGIN_KEY, String(m));
+  showMargin();
   queueResults(150);
 }
 
@@ -1399,7 +1492,7 @@ function route() {
   $('#tabbar').style.setProperty('--tab', String(Math.max(0, TABS.indexOf(view))));
   $('#nav').style.setProperty('--tab', String(Math.max(0, ['status', 'results', 'log', 'settings'].indexOf(tab))));
   setText($('#page-title'), TITLES[view]);
-  setText($('#set-title'), { devices: 'Devices', power: 'Session & power', cooling: 'Cooling', machines: 'Machines', config: 'Tuner config', system: 'System' }[sub] ?? 'Settings');
+  setText($('#set-title'), { devices: 'Devices', power: 'Session & power', cooling: 'Cooling', machines: 'Machines', config: 'Tuner config', system: 'System', diagnostics: 'Diagnostics' }[sub] ?? 'Settings');
 
   if (core != null) openCore(core); else closeCore();
   if (was === 'settings/devices' && `${view}/${sub}` !== was) leaveDevices();
@@ -1407,6 +1500,8 @@ function route() {
   if (view === 'pair') renderPairView();
   if (view === 'settings' && sub === 'cooling') loadFans();
   if (view === 'settings' && sub === 'machines') loadMachines();
+  if (view === 'settings' && sub === 'system') renderDevice();
+  if (view === 'settings' && sub === 'diagnostics') renderDiagnostics();
   if (view === 'log') {
     L.flag = null;
     renderLogFlag();
@@ -1431,7 +1526,7 @@ function tick() {
     renderResults(); // the sheet says whether it is live or what was last received
   }
   renderStale();
-  try { renderClock(); tickAdd(); tickCooling(); } catch (e) { console.warn('zencurve: clock skipped', e); }
+  try { renderClock(); tickAdd(); tickCooling(); tickDiagnostics(); } catch (e) { console.warn('zencurve: clock skipped', e); }
   if (stale) try { renderTelemetry(); } catch { /* next tick */ }
 }
 
@@ -1458,14 +1553,17 @@ function init() {
   for (const id of ['#poweroff', '#poweroff2']) $(id).addEventListener('change', (e) => setPowerOff(e.target.checked));
   for (const b of $$('[data-power]')) b.addEventListener('hold', () => runPower(b.dataset.power));
 
+  R.marginOwn = store.get(MARGIN_KEY) != null;
   R.margin = clampMargin(store.get(MARGIN_KEY), 2);
   const kept = readStored(SHEET_KEY);
   R.saved = isObj(kept?.results) && num(kept.at) != null ? kept : null;
-  setText($('#margin'), String(R.margin));
+  if (!R.marginOwn && num(R.saved?.results.margin) != null) R.margin = clampMargin(R.saved.results.margin, 2); // the stored copy's
+  showMargin();
   $('#margin-dec').addEventListener('click', () => setMargin(R.margin - 1));
   $('#margin-inc').addEventListener('click', () => setMargin(R.margin + 1));
-  $('#margin-dec').disabled = R.margin <= 0;
-  $('#margin-inc').disabled = R.margin >= 10;
+  $('#stock-forget').addEventListener('click', forgetStockCheck);
+  initDiagnostics();
+  window.addEventListener('resize', () => { if (S.view === 'settings' && S.sub === 'system') renderDevice(); });
   $('#copy-results').addEventListener('click', () => {
     const text = str(R.text);
     if (!text) return;

@@ -26,7 +26,7 @@ const INTERVAL: Duration = Duration::from_secs(5);
 /// A window counts only under sustained load.
 const MIN_BUSY: f64 = 0.9;
 
-fn read_msr(file: &File, register: u64) -> io::Result<u64> {
+pub(crate) fn read_msr(file: &File, register: u64) -> io::Result<u64> {
     let mut buf = [0u8; 8];
     file.read_exact_at(&mut buf, register)?;
     Ok(u64::from_le_bytes(buf))

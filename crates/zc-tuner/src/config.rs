@@ -41,6 +41,9 @@ fn default_curve_point_seconds() -> u32 {
     60
 }
 
+/// `TunerConfig::bench_margin_steps` default (also for results stored before it existed).
+pub(crate) const DEFAULT_BENCH_MARGIN_STEPS: u32 = 2;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardeningTier {
     pub backend: Backend,
@@ -157,6 +160,18 @@ pub struct TunerConfig {
     pub validate_memory: bool,
     pub validate_soak: bool,
     pub soak_duration_seconds: u32,
+
+    // Benchmark
+    /// Measure throughput (`Workload::Bench`) with every core at its baseline after the
+    /// preflight, and at the tuned values after validation: all cores together, then each
+    /// core alone. Never blocks tuning when it cannot run.
+    pub benchmark: bool,
+    pub bench_all_core_seconds: u32,
+    pub bench_single_core_seconds: u32,
+    /// The tuned benchmark runs every core at its validated value backed off by this many
+    /// fine steps toward its baseline (never past it): the values the results page
+    /// recommends by default.
+    pub bench_margin_steps: u32,
 }
 
 impl Default for TunerConfig {
@@ -173,8 +188,11 @@ impl Default for TunerConfig {
             max_confirm_retries: 2,
             cores_to_test: None,
             test_order: TestOrder::Sequential,
+            // AVX2 small FFTs: the harshest load seen on real hardware (a 7700X passed SSE
+            // small FFTs down to -50 and failed AVX2 within a second there). The zencurve
+            // backend is opt-in until it is evaluated.
             backend: Backend::Mprime,
-            stress_mode: StressMode::Sse,
+            stress_mode: StressMode::Avx2,
             fft_preset: FftPreset::Small,
             stretch_threshold_pct: 3.0,
             midpoint_jump_threshold: 3,
@@ -194,9 +212,10 @@ impl Default for TunerConfig {
             auto_validate: true,
             backoff_preconfirm_multiplier: 2.0,
             hardening_tiers: vec![
+                // SSE small FFTs hold the top boost clocks.
                 HardeningTier::new(
                     Backend::Mprime,
-                    StressMode::Avx2,
+                    StressMode::Sse,
                     FftPreset::Small,
                     TierProfile::Sustained,
                 ),
@@ -204,6 +223,13 @@ impl Default for TunerConfig {
                     Backend::Mprime,
                     StressMode::Sse,
                     FftPreset::Large,
+                    TierProfile::Sustained,
+                ),
+                // y-cruncher has no FFT presets; mode AVX2 runs all of its component tests.
+                HardeningTier::new(
+                    Backend::YCruncher,
+                    StressMode::Avx2,
+                    FftPreset::Small,
                     TierProfile::Sustained,
                 ),
                 HardeningTier::new(
@@ -230,6 +256,10 @@ impl Default for TunerConfig {
             validate_memory: true,
             validate_soak: true,
             soak_duration_seconds: 1800,
+            benchmark: true,
+            bench_all_core_seconds: 60,
+            bench_single_core_seconds: 20,
+            bench_margin_steps: DEFAULT_BENCH_MARGIN_STEPS,
         }
     }
 }
@@ -372,6 +402,15 @@ impl TunerConfig {
         }
         if !(60..=14400).contains(&self.soak_duration_seconds) {
             err("soak_duration_seconds", between(60, 14400));
+        }
+        if self.benchmark && !(10..=600).contains(&self.bench_all_core_seconds) {
+            err("bench_all_core_seconds", between(10, 600));
+        }
+        if self.benchmark && !(5..=300).contains(&self.bench_single_core_seconds) {
+            err("bench_single_core_seconds", between(5, 300));
+        }
+        if self.bench_margin_steps > 10 {
+            err("bench_margin_steps", between(0, 10));
         }
         if !(1..=10).contains(&self.max_unattributed_crash_hunts) {
             err("max_unattributed_crash_hunts", between(1, 10));

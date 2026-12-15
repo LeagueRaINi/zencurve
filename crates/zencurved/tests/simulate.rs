@@ -201,7 +201,9 @@ impl Daemon {
         s.read_to_string(&mut resp).ok()?;
         let (head, body) = resp.split_once("\r\n\r\n")?;
         let code = head.split_whitespace().nth(1)?.parse().ok()?;
-        Some((code, serde_json::from_str(body).unwrap_or(Value::Null)))
+        // (A body that is not JSON, the diagnostics text: as a string.)
+        let body = serde_json::from_str(body).unwrap_or_else(|_| Value::String(body.to_owned()));
+        Some((code, body))
     }
 
     fn call(&self, method: &str, path: &str, auth: Option<&str>, body: &str) -> (u16, Value) {
@@ -447,7 +449,14 @@ fn interrupted_session(
         cores_to_test: Some(cores.iter().map(|c| CoreId(*c)).collect()),
         ..TunerConfig::default()
     };
-    let mut tuner = Tuner::new(cfg.clone(), sim.topology(), sim.range(), BTreeMap::new()).unwrap();
+    let mut tuner = Tuner::new(
+        cfg.clone(),
+        sim.topology(),
+        sim.range(),
+        BTreeMap::new(),
+        None,
+    )
+    .unwrap();
     let mut store = zc_store::Store::open(dir.join("zencurve.db")).unwrap();
     // What the --simulate daemon records for itself.
     let machine = zc_store::MachineInfo {
@@ -482,9 +491,11 @@ fn started(d: &Daemon) -> Value {
 }
 
 /// Every control endpoint, with what an attacker on the LAN can send.
-const CONTROL: [(&str, &str); 17] = [
+const CONTROL: [(&str, &str); 19] = [
     ("PATCH", "/api/machines/1"),
     ("POST", "/api/machine"),
+    ("DELETE", "/api/machine/stock-check"),
+    ("GET", "/api/diagnostics"),
     ("PUT", "/api/fans"),
     ("POST", "/api/fans/sim-pwm1/identify"),
     ("POST", "/api/fans/access"),
@@ -582,6 +593,14 @@ fn control_needs_a_paired_device() {
     );
     // The font's licence text ships with the UI.
     assert_eq!(d.call("GET", "/fonts/GeistMono-OFL.txt", None, "").0, 200);
+    // The diagnostics text (refused unsigned above) for a paired device.
+    let (status, text) = phone.call(&d, "GET", "/api/diagnostics", "");
+    assert_eq!(status, 200, "{text}");
+    let text = text.as_str().unwrap();
+    assert!(
+        text.contains("== Hardware probe ==") && text.contains("Core 7"),
+        "{text}"
+    );
     let (status, body) = phone.call(&d, "GET", "/api/devices", "");
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["devices"][0]["name"], json!("Pixel 8"));
@@ -1260,7 +1279,10 @@ fn each_machine_keeps_its_own_profile() {
     // Same board and model, other ratings, no serial: the owner decides.
     let (d, s) = on("A", &["--sim-ratings", "170"]);
     let m = machine(&d);
-    assert_eq!(m, json!({ "id": a["id"], "undecided": true }));
+    assert_eq!(
+        m,
+        json!({ "id": a["id"], "undecided": true, "stock_check": null })
+    );
     assert_eq!(s["session"]["status"], json!("paused"), "{s}");
     assert_eq!(
         s["session"]["status_reason"],
@@ -1297,7 +1319,7 @@ fn each_machine_keeps_its_own_profile() {
     };
     assert_eq!(
         next_status()["machine"],
-        json!({ "id": a["id"], "undecided": true })
+        json!({ "id": a["id"], "undecided": true, "stock_check": null })
     );
     let (status, body) = phone.call(&d, "POST", "/api/machine", r#"{"cpu":"same"}"#);
     assert_eq!(status, 200, "{body}");
@@ -1305,10 +1327,13 @@ fn each_machine_keeps_its_own_profile() {
     let told: Vec<Value> = (0..2).map(|_| next_status()["machine"].clone()).collect();
     assert_eq!(
         told.last(),
-        Some(&json!({ "id": a["id"], "undecided": false })),
+        Some(&json!({ "id": a["id"], "undecided": false, "stock_check": null })),
         "{told:?}"
     );
-    assert_eq!(machine(&d), json!({ "id": a["id"], "undecided": false }));
+    assert_eq!(
+        machine(&d),
+        json!({ "id": a["id"], "undecided": false, "stock_check": null })
+    );
     let (status, body) = phone.call(&d, "POST", "/api/session/resume", "{}");
     assert_eq!(status, 200, "{body}");
     let (status, body) = phone.call(&d, "POST", "/api/machine", r#"{"cpu":"same"}"#);
@@ -1439,7 +1464,10 @@ fn a_store_that_fails_before_the_machine_is_known_ends_in_error() {
         reason.contains("data store failed on 2 starts") && reason.contains("disk I/O error"),
         "{s}"
     );
-    assert_eq!(s["machine"], json!({ "id": null, "undecided": false }));
+    assert_eq!(
+        s["machine"],
+        json!({ "id": null, "undecided": false, "stock_check": null })
+    );
     std::thread::sleep(Duration::from_millis(500));
     assert_eq!(
         d.store_exits.load(Ordering::SeqCst),
@@ -1505,6 +1533,67 @@ fn a_test_abandoned_over_a_store_failure_is_no_crash_after_the_reboot() {
             .all(|c| c["crash_count"] == json!(0)),
         "a crash was charged: {detail}"
     );
+}
+
+/// The first real session's complaint: every Stop and Start ran the 20-minute stock check
+/// again. A machine passes it once; the next session takes it over (with its stock
+/// benchmark) until the owner asks for it again.
+#[test]
+fn the_stock_check_runs_once_per_machine_until_it_is_forgotten() {
+    let (_t, dir) = tmp();
+    let d = Daemon::start_with(&dir, &["--pace-ms", "150"]);
+    let phone = d.pair("Pixel 8");
+    let status = || d.call("GET", "/api/status", None, "").1;
+    let preflights = || {
+        let (_, log) = d.call("GET", "/api/events?tail=1000", None, "");
+        let text = log.to_string();
+        // (The line a session with a preflight opens with; the one of a session without.)
+        (
+            text.matches("Preflight: checking that the system is stable")
+                .count(),
+            text.contains("Stock check skipped"),
+        )
+    };
+    let start = || {
+        let cfg = json!({ "config": { "cores_to_test": [0] } });
+        let (status, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
+        assert_eq!(status, 200, "{body}");
+    };
+    let stop = || {
+        let (status, body) = phone.call(&d, "POST", "/api/session/stop", "{}");
+        assert_eq!(status, 200, "{body}");
+    };
+    assert_eq!(status()["machine"]["stock_check"], Value::Null);
+
+    start();
+    let s = eventually("the stock check is not kept", 30, || {
+        let s = status();
+        (s["machine"]["stock_check"]["passed_at"].is_u64(), s)
+    });
+    let stock = s["machine"]["stock_check"]["bench"].clone();
+    assert!(stock["all_core"]["score"].is_number(), "{s}");
+    assert_eq!(s["session"]["bench"]["stock"], stock, "{s}");
+    stop();
+    assert_eq!(preflights(), (1, false));
+
+    // The next session: no preflight, and the stock benchmark of the first.
+    start();
+    let s = eventually("the session did not take the stock check over", 10, || {
+        let s = status();
+        (s["session"]["bench"]["stock"] == stock, s)
+    });
+    assert_ne!(s["session"]["phase"]["kind"], json!("preflight"), "{s}");
+    assert_eq!(preflights(), (1, true));
+    stop();
+
+    // "Run it again on next start."
+    let (code, body) = phone.call(&d, "DELETE", "/api/machine/stock-check", "");
+    assert_eq!((code, body), (200, json!({})));
+    assert_eq!(status()["machine"]["stock_check"], Value::Null);
+    start();
+    eventually("the stock check did not run again", 10, || {
+        (preflights().0 == 2, status())
+    });
 }
 
 /// Polls `f` until it holds (`what` names it in the failure).

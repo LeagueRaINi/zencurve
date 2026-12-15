@@ -13,7 +13,7 @@ const TOLERANCE: CoOffset = 6;
 const MAX_STEPS: usize = 20_000;
 
 fn new_tuner(sim: &SimMachine, cfg: TunerConfig) -> Tuner {
-    Tuner::new(cfg, sim.topology(), sim.range(), BTreeMap::new()).unwrap()
+    Tuner::new(cfg, sim.topology(), sim.range(), BTreeMap::new(), None).unwrap()
 }
 
 /// One driver step: what the daemon loop does. Returns Some(result) when the session ends.
@@ -202,11 +202,13 @@ fn simulated_crash_persists_a_rebooted_machine() {
     let dir = tempfile::tempdir().unwrap();
     let machine = Arc::new(SimMachine::open(dir.path(), SimConfig::seeded(3)).unwrap());
     let topo = machine.topology().clone();
+    // no stock check and no stock benchmark: the first test is a search step on one core
     let cfg = TunerConfig {
         preflight: false,
+        benchmark: false,
         ..TunerConfig::default()
     };
-    let mut t = Tuner::new(cfg, &topo, machine.range(), BTreeMap::new()).unwrap();
+    let mut t = Tuner::new(cfg, &topo, machine.range(), BTreeMap::new(), None).unwrap();
     let Command::Run(req) = t.next() else {
         panic!("expected a test")
     };

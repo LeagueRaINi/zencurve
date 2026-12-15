@@ -13,6 +13,8 @@
 //! | instant exit with stability evidence (error file, computation, crash, MCE) | `Fail` |
 //! | instant exit without evidence; tool says "verdict unavailable" | `Startup` |
 //! | missing binary, bad config, no cgroup/cpuset, no temperature sensor | `Startup` |
+//! | `zencurve` backend or benchmark without a passed self-test of zc-torture in this process | `Startup` |
+//! | benchmark that passed without a usable measurement, or with one core far behind | `Apparatus` |
 //! | temperature over the limit (grace / hard ceiling) | `Thermal` |
 //! | stall, external SIGKILL/SIGTERM, containment escape, unattributed MCE, sensor lost | `Apparatus` |
 //! | `zencurve`: unparsable output, a stalled worker, an end without its clean summary | `Apparatus` |
@@ -23,11 +25,12 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::Instant;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use zc_core::{
-    Backend, CancelFlag, CoreId, CoreInfo, FftPreset, KernelEvents, StressMode, StressSpec,
-    TelemetrySource, TestReport, TestRequest, Topology, UnixMillis, Verdict, Workload,
+    Backend, BenchResult, CancelFlag, CoreId, CoreInfo, FftPreset, KernelEvents, StressMode,
+    StressSpec, TelemetrySource, TestReport, TestRequest, Topology, UnixMillis, Verdict, Workload,
     WorkloadRunner,
 };
 
@@ -35,7 +38,9 @@ use crate::backend::StressBackend;
 use crate::backend::mprime::Mprime;
 use crate::backend::stressapptest::{self, Stressapptest};
 use crate::backend::ycruncher::YCruncher;
-use crate::backend::zencurve::Zencurve;
+use crate::backend::zencurve::{self, Zencurve};
+use crate::backend::{LaunchSpec, is_killed_by_us};
+use crate::bench::{self, Meter};
 use crate::containment::{Cgroups, ContainHelper};
 use crate::execution::{CpuTimes, Env, LaneVerdict, ProcStat, TestCtx, Timings, WatchEnd, watch};
 use crate::freq::{self, FreqCap};
@@ -87,6 +92,8 @@ pub struct RunnerConfig {
     pub cpu_sysfs: PathBuf,
     /// `/dev/cpu`: APERF/MPERF for clock stretch (needs the `msr` module).
     pub msr_root: PathBuf,
+    /// `/sys/class/powercap`: package energy counters for the benchmark.
+    pub powercap_root: PathBuf,
 }
 
 impl RunnerConfig {
@@ -102,9 +109,21 @@ impl RunnerConfig {
             proc_root: "/proc".into(),
             cpu_sysfs: freq::DEFAULT_CPU_ROOT.into(),
             msr_root: stretch::DEFAULT_MSR_ROOT.into(),
+            powercap_root: bench::DEFAULT_POWERCAP_ROOT.into(),
         }
     }
 }
+
+/// Whether zc-torture reproduced its embedded answers on this machine, in this process.
+#[derive(Debug)]
+enum SelfTest {
+    NotRun,
+    Passed,
+    Failed(String),
+}
+
+/// A self-test that takes longer hangs: it is 5,632 blocks of microseconds each.
+const SELF_TEST_TIMEOUT: Duration = Duration::from_secs(20);
 
 #[derive(Debug)]
 pub struct StressRunner {
@@ -113,8 +132,10 @@ pub struct StressRunner {
     binaries: Binaries,
     cpu_sysfs: PathBuf,
     msr_root: PathBuf,
+    powercap_root: PathBuf,
     /// The missing msr device was reported once.
     stretch_warned: AtomicBool,
+    self_test: Mutex<SelfTest>,
 }
 
 impl StressRunner {
@@ -139,8 +160,143 @@ impl StressRunner {
             binaries: cfg.binaries,
             cpu_sysfs: cfg.cpu_sysfs,
             msr_root: cfg.msr_root,
+            powercap_root: cfg.powercap_root,
             stretch_warned: AtomicBool::new(false),
+            self_test: Mutex::new(SelfTest::NotRun),
         }
+    }
+
+    /// Run `zc-torture --self-test` (every kernel path this CPU has against the embedded
+    /// answers) contained on `topo`'s CPUs, and remember the result: until one self-test
+    /// has passed in this process the runner refuses every test that uses zc-torture (the
+    /// `zencurve` backend and the benchmark) with a `Startup` verdict.
+    ///
+    /// To be called at stock settings, before any Curve Optimizer write: a wrong answer
+    /// then is the tool's fault or the machine's at stock, never the tuning's, and nothing
+    /// zc-torture says later could be told from instability. A later call may turn a
+    /// failure into a pass; a pass stays.
+    ///
+    /// `Err` says why it did not pass (binary missing, no containment, wrong answers,
+    /// crash, timeout).
+    pub fn self_test_zencurve(&self, topo: &Topology) -> Result<(), String> {
+        let mut state = self
+            .self_test
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if matches!(*state, SelfTest::Passed) {
+            return Ok(());
+        }
+        let result = self.run_self_test(topo);
+        *state = match &result {
+            Ok(()) => SelfTest::Passed,
+            Err(why) => SelfTest::Failed(why.clone()),
+        };
+        result
+    }
+
+    fn run_self_test(&self, topo: &Topology) -> Result<(), String> {
+        let binary = &self.binaries.zc_torture;
+        if !binary.is_file() {
+            return Err(format!("zc-torture not found at {}", binary.display()));
+        }
+        let work = self.work_dir.join("selftest");
+        std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+        let cgroups = &self.env.cgroups;
+        cgroups.prepare().map_err(|e| e.to_string())?;
+        let lane = cgroups
+            .lane("selftest", &topo.all_cpus())
+            .map_err(|e| e.to_string())?;
+        let spec = LaunchSpec {
+            program: binary.clone(),
+            args: vec!["--self-test".into()],
+            env: Vec::new(),
+        };
+        let spawned = lane.spawn(&self.env.helper, &spec, &work);
+        let outcome = spawned.map(|mut payload| {
+            let rc = payload.wait_for(SELF_TEST_TIMEOUT);
+            if let Err(e) = lane.kill() {
+                tracing::warn!("cgroup.kill in {}: {e}", lane.dir().display());
+            }
+            let rc = rc.or_else(|| payload.wait_for(self.env.timings.kill_wait));
+            let (stdout, stderr) = payload.take_output(self.env.timings.kill_wait);
+            (rc, stdout, stderr)
+        });
+        lane.wait_empty(self.env.timings.kill_wait);
+        if let Err(e) = lane.remove() {
+            tracing::warn!("removing {}: {e}", lane.dir().display());
+        }
+        let (rc, stdout, stderr) = outcome.map_err(|e| format!("cannot start zc-torture: {e}"))?;
+        let wrong = stdout.lines().find(|line| line.contains("WRONG"));
+        match rc {
+            Some(0) if wrong.is_none() && stdout.contains("blocks match") => Ok(()),
+            Some(rc) if is_killed_by_us(rc) => Err(format!(
+                "it did not finish within {} s",
+                SELF_TEST_TIMEOUT.as_secs()
+            )),
+            Some(rc) => {
+                let said = wrong.or_else(|| stderr.lines().rev().find(|l| !l.trim().is_empty()));
+                Err(format!(
+                    "it ended with code {rc}: {}",
+                    said.unwrap_or("no word why").trim()
+                ))
+            }
+            None => Err("it could not be stopped".into()),
+        }
+    }
+
+    /// Why a test that uses zc-torture must not run, if it must not.
+    fn torture_untested(&self, workload: &Workload) -> Option<String> {
+        let uses_it = match workload {
+            Workload::Single { spec, .. }
+            | Workload::Parallel { spec }
+            | Workload::Transitions { spec } => spec.backend == Backend::Zencurve,
+            Workload::Bench => true,
+            Workload::Memory { .. } | Workload::Soak => false,
+        };
+        if !uses_it {
+            return None;
+        }
+        match &*self
+            .self_test
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+        {
+            SelfTest::Passed => None,
+            SelfTest::NotRun => Some(
+                "zencurve's workload has not passed its self-test on this CPU at stock settings"
+                    .into(),
+            ),
+            SelfTest::Failed(why) => Some(format!(
+                "zencurve's workload failed its self-test on this CPU at stock settings ({why})"
+            )),
+        }
+    }
+
+    /// The score of a benchmark whose lanes all passed, or why it has none: every core
+    /// needs a measurement, and none may lie far behind the best.
+    fn bench_score(backend: &Zencurve, cores: &[&CoreInfo], work: &Path) -> Result<f64, String> {
+        let mut rates = Vec::with_capacity(cores.len());
+        for core in cores {
+            let rate = backend
+                .rate(&parallel::lane_dir(work, core.id))
+                .ok_or_else(|| format!("the benchmark of {} left no measurement", core.id))?;
+            rates.push((core.id, rate / core.cpus.len() as f64));
+        }
+        let best = rates.iter().map(|(_, rate)| *rate).fold(0.0, f64::max);
+        if let Some((core, _)) = rates
+            .iter()
+            .find(|(_, rate)| *rate < zencurve::MIN_RATE_SHARE * best)
+        {
+            return Err(format!(
+                "{core} ran the benchmark at less than half the pace of the fastest core: \
+                 something else held it back, the measurement is not usable"
+            ));
+        }
+        Ok(cores
+            .iter()
+            .zip(rates)
+            .map(|(core, (_, rate))| rate * core.cpus.len() as f64)
+            .sum())
     }
 
     /// Clock stretch is sampled during sustained single-core load, as upstream, and never
@@ -234,9 +390,13 @@ impl StressRunner {
             Workload::Single { .. }
             | Workload::Parallel { .. }
             | Workload::Transitions { .. }
-            | Workload::Memory { .. } => true,
+            | Workload::Memory { .. }
+            | Workload::Bench => true,
         };
         if loaded && let Some(why) = self.refuse_stress(req, ctx) {
+            return Outcome::refused(why);
+        }
+        if let Some(why) = self.torture_untested(&req.workload) {
             return Outcome::refused(why);
         }
         // Held until the workload is torn down; dropping it restores the previous caps.
@@ -257,6 +417,37 @@ impl StressRunner {
         let work = &self.work_dir;
         match &req.workload {
             Workload::Soak => soak(ctx, req),
+            Workload::Bench => {
+                let warmup = bench::warmup(req.duration);
+                let backend = Zencurve::bench(&self.binaries.zc_torture, warmup);
+                let bench_work = work.join("bench");
+                let ids: Vec<CoreId> = cores.iter().map(|c| c.id).collect();
+                ctx.meter = Some(Meter::open(
+                    &self.msr_root,
+                    &self.powercap_root,
+                    &topo.cpus_of(&ids),
+                    Instant::now(),
+                    warmup,
+                ));
+                let mut out = parallel::run(
+                    ctx,
+                    &backend,
+                    &cores,
+                    (StressMode::Sse, FftPreset::Small),
+                    None,
+                    req.duration,
+                    &bench_work,
+                    "benchmark",
+                );
+                let all_passed = out.is_clean() && out.per_core.len() == cores.len();
+                if all_passed {
+                    match Self::bench_score(&backend, &cores, &bench_work) {
+                        Ok(score) => out.score = Some(score),
+                        Err(why) => out.test_level = Some(LaneVerdict::Apparatus(why)),
+                    }
+                }
+                out
+            }
             Workload::Single { spec, spectrum } => {
                 let [core] = cores.as_slice() else {
                     return Outcome::refused(format!(
@@ -341,13 +532,15 @@ fn soak(ctx: &mut TestCtx<'_>, req: &TestRequest) -> Outcome {
 pub(crate) struct Outcome {
     pub per_core: BTreeMap<CoreId, LaneVerdict>,
     pub test_level: Option<LaneVerdict>,
+    /// A benchmark's score; only ever set when every lane passed.
+    pub score: Option<f64>,
 }
 
 impl Outcome {
     pub(crate) fn refused(why: String) -> Self {
         Self {
-            per_core: BTreeMap::new(),
             test_level: Some(LaneVerdict::Startup(why)),
+            ..Self::default()
         }
     }
 
@@ -436,6 +629,15 @@ impl WorkloadRunner for StressRunner {
         );
         let outcome = self.execute(req, topo, &mut ctx);
         let verdict = overall(&outcome, &stressed, cancel.is_cancelled());
+        let bench = outcome
+            .score
+            .filter(|_| verdict == Verdict::Pass)
+            .map(|score| BenchResult {
+                score,
+                effective_mhz: ctx.meter.as_ref().and_then(Meter::effective_mhz),
+                package_w: ctx.meter.as_ref().and_then(Meter::package_w),
+                max_temp_c: ctx.max_temp,
+            });
         let mut per_core: BTreeMap<CoreId, Verdict> = outcome
             .per_core
             .into_iter()
@@ -446,7 +648,8 @@ impl WorkloadRunner for StressRunner {
             Workload::Parallel { .. }
             | Workload::Transitions { .. }
             | Workload::Memory { .. }
-            | Workload::Soak => false,
+            | Workload::Soak
+            | Workload::Bench => false,
         };
         if single {
             for core in &stressed {
@@ -463,6 +666,7 @@ impl WorkloadRunner for StressRunner {
             max_temp_c: ctx.max_temp,
             clock_stretch_pct: ctx.stretch.as_ref().and_then(StretchSampler::peak),
             unattributed_mce: ctx.unattributed,
+            bench,
         }
     }
 }

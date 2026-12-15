@@ -17,6 +17,10 @@
 //! A frequency-capped test (`TestRequest::freq_cap_mhz`, the curve hardening tier) is held to
 //! the same limits as an uncapped one: the model has no per-frequency limits.
 //!
+//! A benchmark (`Workload::Bench`) is held to the sustained limits (combined with several
+//! cores) and, when it passes, reports clocks and a score that rise slightly with every
+//! count of negative offset on the loaded cores, so a session shows stock against tuned.
+//!
 //! An offset `beyond` counts past the relevant limit fails with a per-minute probability of
 //! 0.5 % one count inside the limit, 2 % at the limit, 80 % one count past, certainty from two
 //! counts past; test duration compounds it. A failure `crash_depth` or more counts past the
@@ -43,8 +47,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use zc_core::{
-    BootId, CancelFlag, CoControl, CoOffset, CoreId, CoreInfo, CpuId, CrashEvidence, FailClass,
-    Generation, HwError, KernelEvents, MceEvent, StressMode, Telemetry, TelemetrySource,
+    BenchResult, BootId, CancelFlag, CoControl, CoOffset, CoreId, CoreInfo, CpuId, CrashEvidence,
+    FailClass, Generation, HwError, KernelEvents, MceEvent, StressMode, Telemetry, TelemetrySource,
     TestReport, TestRequest, Topology, UnixMillis, Verdict, Workload, WorkloadRunner,
 };
 
@@ -375,8 +379,49 @@ impl SimMachine {
             }
             Workload::Parallel { spec } => combined(l.sustained + mode_penalty(spec.mode)),
             Workload::Transitions { .. } => combined(l.spectrum),
-            Workload::Memory { .. } => combined(l.sustained),
+            Workload::Memory { .. } | Workload::Bench => combined(l.sustained),
             Workload::Soak => l.spectrum,
+        }
+    }
+
+    /// What a benchmark of `stressed` measures at the offsets in `co`. A boosting CPU
+    /// clocks higher the less voltage margin it is made to keep: about 0.1 % per count of
+    /// negative offset with several cores loaded, half of that for a core alone (it is
+    /// near its top clock already). The score follows the clocks; an SMT pair does a
+    /// quarter more than one thread. No noise: the same offsets give the same result.
+    fn bench_result(
+        &self,
+        co: &BTreeMap<CoreId, CoOffset>,
+        stressed: &BTreeSet<CoreId>,
+        max_temp_c: f32,
+    ) -> BenchResult {
+        const BLOCKS_PER_MHZ: f64 = 54.0;
+        let n = stressed.len() as f64;
+        let per_count = if stressed.len() > 1 { 0.001 } else { 0.0005 };
+        // every further loaded core costs the others a little clock
+        let sag = (1.0 - 0.012 * (n - 1.0)).max(0.7);
+        let (mut score, mut mhz_sum, mut depth) = (0.0, 0.0, 0.0);
+        for core in stressed {
+            let info = self.cfg.topology.core(*core);
+            let top = f64::from(info.and_then(|c| c.max_mhz).unwrap_or(5000));
+            let offset = f64::from(co.get(core).copied().unwrap_or(0));
+            let mhz = top * sag * (1.0 - per_count * offset);
+            let smt = if info.is_some_and(|c| c.cpus.len() > 1) {
+                1.25
+            } else {
+                1.0
+            };
+            score += mhz * BLOCKS_PER_MHZ * smt;
+            mhz_sum += mhz;
+            depth -= offset;
+        }
+        // the package is at its power limit with a few cores loaded; less voltage, less heat
+        let watts = (38.0 + 15.0 * n).min(142.0) * (1.0 - 0.0015 * depth / n.max(1.0));
+        BenchResult {
+            score: score.round(),
+            effective_mhz: (n > 0.0).then(|| (mhz_sum / n) as f32),
+            package_w: Some(watts as f32),
+            max_temp_c: Some(max_temp_c),
         }
     }
 
@@ -438,6 +483,7 @@ impl SimMachine {
                 max_temp_c: Some(heat),
                 clock_stretch_pct: None,
                 unattributed_mce: false,
+                bench: None,
             }
         };
 
@@ -572,7 +618,12 @@ impl SimMachine {
                 st.mce_log.push(e);
             }
         }
-        SimOutcome::Report(report(verdict, per_core, foreign, elapsed_ms))
+        let bench = (req.workload == Workload::Bench && verdict == Verdict::Pass)
+            .then(|| self.bench_result(&st.co, &stressed, heat));
+        SimOutcome::Report(TestReport {
+            bench,
+            ..report(verdict, per_core, foreign, elapsed_ms)
+        })
     }
 
     /// Hard crash: keep the dying boot's evidence, reboot (new boot id, CO back to 0).
@@ -730,6 +781,7 @@ impl SimRunner {
                 max_temp_c: None,
                 clock_stretch_pct: None,
                 unattributed_mce: false,
+                bench: None,
             });
         }
         let outcome = self.machine.step(req);
@@ -760,5 +812,64 @@ impl WorkloadRunner for SimRunner {
                 std::process::exit(SIM_CRASH_EXIT_CODE)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zc_core::ThermalLimits;
+
+    #[test]
+    fn a_benchmark_scores_only_when_it_passes_and_higher_at_more_negative_offsets() {
+        let mut cfg = SimConfig::seeded(5);
+        cfg.thermal_trip_prob = 0.0;
+        for limits in cfg.limits.values_mut() {
+            *limits = CoreLimits::uniform(-40);
+        }
+        let cores: Vec<CoreId> = cfg.topology.cores.iter().map(|c| c.id).collect();
+        let sim = SimMachine::new(cfg);
+        let request = |stressed: &[CoreId], offset: CoOffset| TestRequest {
+            id: 1,
+            label: "Benchmark".into(),
+            co: cores.iter().map(|core| (*core, offset)).collect(),
+            stressed: stressed.to_vec(),
+            workload: Workload::Bench,
+            duration: Duration::from_secs(60),
+            thermal: ThermalLimits {
+                max_c: 95.0,
+                grace: Duration::from_secs(3),
+                hard_margin_c: 8.0,
+                require_sensor: true,
+            },
+            freq_cap_mhz: None,
+        };
+        let measured = |stressed: &[CoreId], offset| {
+            let SimOutcome::Report(report) = sim.step(&request(stressed, offset)) else {
+                panic!("crashed at {offset}");
+            };
+            assert_eq!(report.verdict, Verdict::Pass, "at {offset}");
+            report.bench.expect("a passed benchmark has a result")
+        };
+        let (stock, tuned) = (measured(&cores, 0), measured(&cores, -20));
+        assert!(tuned.score > stock.score * 1.01 && tuned.score < stock.score * 1.05);
+        assert!(tuned.effective_mhz > stock.effective_mhz);
+        // one core alone: a fraction of the score, at a higher clock, gaining less
+        let (alone, alone_tuned) = (measured(&cores[..1], 0), measured(&cores[..1], -20));
+        assert!(alone.score < stock.score / 4.0 && alone.effective_mhz > stock.effective_mhz);
+        assert!(alone_tuned.score > alone.score);
+        assert!(alone_tuned.score / alone.score < tuned.score / stock.score);
+        // past every core's limit the benchmark fails: there is no score to compare
+        let weak = SimMachine::new({
+            let mut cfg = SimConfig::seeded(5);
+            cfg.crash_prob = 0.0;
+            cfg.thermal_trip_prob = 0.0;
+            cfg
+        });
+        let SimOutcome::Report(report) = weak.step(&request(&cores, -50)) else {
+            panic!("crashes are switched off");
+        };
+        assert!(matches!(report.verdict, Verdict::Fail { .. }), "{report:?}");
+        assert_eq!(report.bench, None);
     }
 }

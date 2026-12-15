@@ -147,6 +147,11 @@ struct Loaded {
     /// Completion was already acted on (or the session was loaded complete): "power off
     /// when done" fires once, on the transition to complete.
     completion_seen: bool,
+    /// The session's stock check as last looked at (as taken over from the record, or as
+    /// the session had it when it was loaded). It goes to the record when it changes,
+    /// not whenever it is there, so that "run it again"
+    /// (`DELETE /api/machine/stock-check`) stays forgotten.
+    stock_kept: Option<zc_tuner::StockCheck>,
 }
 
 impl Loaded {
@@ -196,6 +201,8 @@ pub struct Orchestrator {
     grace: bool,
     /// N7: a grace interrupted by a restart in this boot, to finish by this time.
     grace_until: Option<UnixMillis>,
+    /// The runner's self-test has not run in this process yet (`self_test`).
+    self_test_owed: bool,
 }
 
 impl std::fmt::Debug for Orchestrator {
@@ -326,6 +333,7 @@ fn apparatus(req: &TestRequest, message: String) -> TestReport {
         max_temp_c: None,
         clock_stretch_pct: None,
         unattributed_mce: false,
+        bench: None,
     }
 }
 
@@ -420,6 +428,34 @@ impl Orchestrator {
             boot_parked: false,
             grace: false,
             grace_until: None,
+            self_test_owed: true,
+        }
+    }
+
+    /// The runner's self-test (zencurve's own workload must give right answers on this
+    /// CPU before it or the benchmark is used), once per daemon start, and only called
+    /// with every core at its idle offset: a wrong answer then is the workload's fault
+    /// or the machine's at stock, never an offset's. Said once in the log.
+    fn self_test(&mut self) {
+        if !std::mem::take(&mut self.self_test_owed) {
+            return;
+        }
+        let result = self
+            .machine
+            .as_ref()
+            .and_then(|m| m.runner.self_test(&self.topo));
+        match result {
+            None => {}
+            Some(Ok(())) => self.log(
+                Level::Info,
+                "zencurve's own workload passed its self-test on this CPU: it and the benchmark can be used.",
+            ),
+            Some(Err(e)) => self.log(
+                Level::Warn,
+                &format!(
+                    "zencurve's own workload failed its self-test with every core at its idle offset, so it and the benchmark are not used until the daemon starts again: {e}"
+                ),
+            ),
         }
     }
 
@@ -431,6 +467,18 @@ impl Orchestrator {
                 apply(co.as_ref(), &s.tuner.resting_co()).map_err(|f| rest_error(&f))
             }
             (None, _) | (_, None) => Ok(()),
+        }
+    }
+
+    /// Every tuned core reads its resting offset (nothing is written to find out).
+    fn at_rest(&self) -> bool {
+        match (&self.co, &self.session) {
+            (Some(co), Some(s)) => s
+                .tuner
+                .resting_co()
+                .iter()
+                .all(|(core, v)| co.get(*core).is_ok_and(|now| now == *v)),
+            (None, _) | (_, None) => false,
         }
     }
 
@@ -482,6 +530,15 @@ impl Orchestrator {
         self.poweroff_marker();
         if self.session.as_ref().is_some_and(Loaded::active) {
             self.warn_weak_board();
+        }
+        // Every core is at its idle offset now (what the BIOS set, or the session's
+        // resting values after an interrupted test was reverted), unless an earlier
+        // start of this boot could not revert: then before the next test (`step`).
+        if self.machine.is_some()
+            && self.shared.fatal().is_none()
+            && !self.shared.run_dir.join(OFFSETS_MARKER).exists()
+        {
+            self.self_test();
         }
         Ok(())
     }
@@ -861,6 +918,7 @@ impl Orchestrator {
             tuner: None,
             phase: None,
             search: None,
+            default_margin: zc_tuner::SessionBench::default().margin_steps,
             poweroff_when_done: s.poweroff_when_done,
         });
     }
@@ -870,6 +928,7 @@ impl Orchestrator {
         let summary = self.summary(id);
         let completion_seen = tuner.status().phase == SessionPhase::Complete;
         self.session = Some(Loaded {
+            stock_kept: tuner.stock_check(),
             id,
             created_at: summary
                 .as_ref()
@@ -909,6 +968,7 @@ impl Orchestrator {
                 // A session found complete was completed before: no power-off now.
                 let completion_seen = tuner.status().phase == SessionPhase::Complete;
                 self.session = Some(Loaded {
+                    stock_kept: tuner.stock_check(),
                     id: latest.id,
                     created_at: latest.created_at,
                     tuner: *tuner,
@@ -1012,6 +1072,10 @@ impl Orchestrator {
                 self.publish(Activity::Idle, None);
             }
         }
+        // The profile this boot has now, and what it proved as the machine is now.
+        *lock(&self.shared.stock_check) =
+            must_read(self.store.stock_check(id, &self.shared.stock_fingerprint))
+                .map(crate::shared::StockView::from);
         self.shared.bump();
         Ok(json!({ "machine": { "id": id.0, "undecided": false } }))
     }
@@ -1066,6 +1130,9 @@ impl Orchestrator {
                     status_reason: s.status_reason.clone(),
                     phase: Some(phase_json(tuner.phase, cfg)),
                     search: Some((cfg.max_offset, cfg.direction)),
+                    default_margin: cfg
+                        .bench_margin_steps
+                        .saturating_mul(cfg.fine_step.unsigned_abs()),
                     tuner: Some(tuner),
                     poweroff_when_done: s.poweroff_when_done,
                 })
@@ -1131,7 +1198,13 @@ impl Orchestrator {
         let Some(s) = self.session.as_mut() else {
             return;
         };
-        match s.tuner.next() {
+        let command = s.tuner.next();
+        // The self-test that startup could not run: before a test that finds the cores
+        // at rest (every test leaves them so).
+        if self.self_test_owed && matches!(command, Command::Run(_)) && self.at_rest() {
+            self.self_test();
+        }
+        match command {
             Command::Run(req) => self.run_test(req),
             Command::Wait { duration, reason } => {
                 self.persist_aside();
@@ -1319,6 +1392,41 @@ impl Orchestrator {
         if !narrative.is_empty() {
             self.shared.bump_events();
         }
+        self.keep_stock_check();
+    }
+
+    /// The session's stock check (preflight and stock benchmark) finished or changed:
+    /// this machine, as it is now, need not repeat it for its next session.
+    fn keep_stock_check(&mut self) {
+        let Some(s) = self.session.as_mut() else {
+            return;
+        };
+        let now = s.tuner.stock_check();
+        if now == s.stock_kept {
+            return;
+        }
+        let before = std::mem::replace(&mut s.stock_kept, now.clone());
+        // (Gone: something failed at stock. The record stays until a session passes.)
+        let Some(check) = now else {
+            return;
+        };
+        let fingerprint = &self.shared.stock_fingerprint;
+        // A check that was there and only gained its benchmark passed when it passed.
+        let passed_before = before
+            .and(must_read(
+                self.store.stock_check(self.machine_id, fingerprint),
+            ))
+            .map(|proof| proof.passed_at);
+        let at = passed_before.unwrap_or_else(UnixMillis::now);
+        must(
+            self.store
+                .set_stock_check(self.machine_id, &check, fingerprint, at),
+        );
+        *lock(&self.shared.stock_check) = Some(crate::shared::StockView {
+            passed_at: at,
+            bench: check.bench,
+        });
+        self.shared.bump();
     }
 
     fn run_test(&mut self, req: TestRequest) {
@@ -1393,6 +1501,7 @@ impl Orchestrator {
         ));
         failsafe_pending(None);
         self.shared.bump_events();
+        self.keep_stock_check();
     }
 
     /// Blocks until one owner command was handled or shutdown. Parked: a `DISARM` the
@@ -1601,9 +1710,7 @@ impl Orchestrator {
                 "a session is active (running, waiting, paused or quarantined): stop it first",
             ));
         }
-        if let Some(t) = &self.shared.tools {
-            tools::ready(t).map_err(|e| ApiError::new(412, e))?;
-        }
+        tools::ready(&self.shared).map_err(|e| ApiError::new(412, e))?;
         let cfg = cfg.unwrap_or_else(|| lock(&self.shared.next_config).clone());
         if !self.shared.has_temperature && !cfg.allow_missing_thermal_sensor {
             return Err(ApiError::new(
@@ -1624,8 +1731,15 @@ impl Orchestrator {
                 return Err(ApiError::new(412, f.to_string()));
             }
         };
-        let mut tuner =
-            Tuner::new(cfg.clone(), &self.topo, lo..=hi, baselines).map_err(|e| match e {
+        // What this machine proved at stock before, as it is now (same BIOS, memory
+        // speed and CPU): the tuner skips the stock check when the baselines match too.
+        let stock = must_read(
+            self.store
+                .stock_check(self.machine_id, &self.shared.stock_fingerprint),
+        )
+        .map(|proof| proof.check);
+        let mut tuner = Tuner::new(cfg.clone(), &self.topo, lo..=hi, baselines, stock).map_err(
+            |e| match e {
                 ConfigError::Invalid(errors) => ApiError::new(
                     400,
                     format!(
@@ -1637,7 +1751,8 @@ impl Orchestrator {
                             .join("; ")
                     ),
                 ),
-            })?;
+            },
+        )?;
         let now = UnixMillis::now();
         let info = MachineInfo {
             cpu_model: self.topo.cpu_model.clone(),
@@ -1653,6 +1768,8 @@ impl Orchestrator {
             .save_snapshot(id, &tuner.snapshot(), &narrative, now)
             .map_err(internal)?;
         self.shared.bump_events();
+        // (Taken over from the record: nothing new to keep.)
+        let stock_kept = tuner.stock_check();
         self.session = Some(Loaded {
             id,
             created_at: now,
@@ -1662,6 +1779,7 @@ impl Orchestrator {
             bios_version: info.bios_version,
             poweroff_when_done: false,
             completion_seen: false,
+            stock_kept,
         });
         self.unloadable = None;
         self.boot_parked = false;
@@ -1831,6 +1949,8 @@ mod tests {
         verdicts: Mutex<VecDeque<Verdict>>,
         /// (offsets the request wanted, offsets live when the runner ran)
         seen: Mutex<Vec<(Offsets, Offsets)>>,
+        /// The offsets live at each self-test.
+        self_tests: Mutex<Vec<Offsets>>,
     }
 
     impl WorkloadRunner for Script {
@@ -1857,6 +1977,7 @@ mod tests {
                 max_temp_c: Some(60.0),
                 clock_stretch_pct: None,
                 unattributed_mce: false,
+                bench: None,
             }
         }
     }
@@ -1891,6 +2012,7 @@ mod tests {
             simulate: true,
             topo: topo.clone(),
             co_range: Some((-50, 30)),
+            co: None,
             smu_version: None,
             boot: Some(BootId(BOOT.into())),
             auth: crate::auth::Auth::open(db.parent().unwrap()).unwrap(),
@@ -1904,6 +2026,8 @@ mod tests {
             kernel: None,
             identity: crate::sim_identity(topo, "A", None, 166),
             profile: Mutex::new(None),
+            stock_fingerprint: "test".into(),
+            stock_check: Mutex::new(None),
             watchdog: crate::sysinfo::WatchdogDevice::default(),
             port: 0,
             fatal: Mutex::new(None),
@@ -1994,6 +2118,13 @@ mod tests {
     }
 
     struct ScriptRef(Arc<Script>);
+
+    impl crate::platform::Runner for ScriptRef {
+        fn self_test(&self, _: &Topology) -> Option<Result<(), String>> {
+            lock(&self.0.self_tests).push(lock(&self.0.co.now).clone());
+            Some(Ok(()))
+        }
+    }
 
     impl WorkloadRunner for ScriptRef {
         fn run(
@@ -2237,6 +2368,7 @@ mod tests {
             co: co.clone(),
             verdicts: Mutex::new(VecDeque::new()),
             seen: Mutex::new(Vec::new()),
+            self_tests: Mutex::new(Vec::new()),
         });
         let mut o = orchestrator(&db, &co, script.clone());
         let cfg = TunerConfig {
@@ -2332,6 +2464,7 @@ mod tests {
                 },
             ])),
             seen: Mutex::new(Vec::new()),
+            self_tests: Mutex::new(Vec::new()),
         });
         let mut o = orchestrator(&db, &co, script.clone());
         let cfg = TunerConfig {
@@ -2384,10 +2517,24 @@ mod tests {
             .unwrap();
         lock(&co.now).extend(req.co.iter().map(|(c, v)| (*c, *v)));
         drop(o);
+        lock(&script.self_tests).clear();
         let mut o = orchestrator(&db, &co, script.clone());
         o.startup().unwrap();
         assert!(o.store.pending(o.machine_id).unwrap().is_none());
         at_rest(&o, &co);
+        // The runner's self-test of this start ran after the revert, never with the
+        // interrupted test's offsets on the cores (a wrong answer would be blamed on the
+        // workload and switch it and the benchmark off).
+        let resting = o.tuner().unwrap().resting_co();
+        let tested = lock(&script.self_tests).clone();
+        assert_eq!(tested.len(), 1, "one self-test per start");
+        for (core, v) in &resting {
+            assert_eq!(
+                tested[0].get(core).copied().unwrap_or(0),
+                *v,
+                "self-tested with {core} off its idle offset"
+            );
+        }
 
         // Again, but the session cannot be loaded by this build: no resting values are
         // known, so the interrupted test's cores go to stock before the session stops.

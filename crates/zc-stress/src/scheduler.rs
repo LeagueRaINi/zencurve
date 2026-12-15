@@ -123,7 +123,7 @@ fn variable_load(
     let env = ctx.env;
     let timings = &env.timings;
     let deadline = Instant::now() + total;
-    let mut load_on = true;
+    let (mut load_on, mut loaded) = (true, false);
     while !ctx.halted() {
         let segment = timings
             .spectrum_burst
@@ -131,7 +131,9 @@ fn variable_load(
         if segment.is_zero() {
             break;
         }
-        if load_on {
+        // A remainder too short for the tool to start is watched idle instead.
+        if load_on && (!loaded || segment >= timings.min_load) {
+            loaded = true;
             let verdict = one_lane(ctx, backend, lane, cfg, segment, "variable load")?;
             if verdict != LaneVerdict::Pass {
                 return Some(verdict);
@@ -189,16 +191,20 @@ pub(crate) fn transitions(
         }
         cycle += 1;
         let phase = format!("rapid transition cycle {cycle}");
-        let batch = Batch {
-            backend,
-            lanes: &lanes,
-            config: &config,
-            duration: timings.transition_load.min(left),
-            phase: &phase,
-        };
-        for (core, verdict) in supervise(ctx, &batch) {
-            if let Some(failed) = verdict.filter(|v| *v != LaneVerdict::Pass) {
-                out.per_core.insert(core, failed.context(&phase));
+        let load = timings.transition_load.min(left);
+        // A remainder too short for the tool to start stays idle (and is watched below).
+        if cycle == 1 || load >= timings.min_load {
+            let batch = Batch {
+                backend,
+                lanes: &lanes,
+                config: &config,
+                duration: load,
+                phase: &phase,
+            };
+            for (core, verdict) in supervise(ctx, &batch) {
+                if let Some(failed) = verdict.filter(|v| *v != LaneVerdict::Pass) {
+                    out.per_core.insert(core, failed.context(&phase));
+                }
             }
         }
         let left = total.saturating_sub(start.elapsed());

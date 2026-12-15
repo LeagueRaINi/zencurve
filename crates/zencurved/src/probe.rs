@@ -1,7 +1,8 @@
-//! `zencurved probe`: READ-ONLY hardware report for the smoke test. Never writes a
-//! Curve Optimizer value, a cgroup or a cpufreq setting; every check degrades to a line
-//! saying what is missing.
+//! `zencurved probe`: READ-ONLY hardware report for the smoke test, also the first part of
+//! `GET /api/diagnostics`. Never writes a Curve Optimizer value, a cgroup or a cpufreq
+//! setting; every check degrades to a line saying what is missing.
 
+use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
@@ -17,6 +18,27 @@ use crate::isolation::{CGROUP_MOUNT, own_cgroup};
 use crate::platform::WEDGED;
 use crate::shared::VERSION;
 use crate::{DATA_DIR, sysinfo, tools};
+
+/// One line of the report (writing to a `String` cannot fail).
+macro_rules! say {
+    ($out:expr) => {
+        $out.push('\n')
+    };
+    ($out:expr, $($arg:tt)*) => {{
+        let _ = writeln!($out, $($arg)*);
+    }};
+}
+
+/// What a running daemon reports about itself instead of looking again: its Curve
+/// Optimizer handle (one SMU user per process) and the live state of its tools.
+pub struct Held<'a> {
+    pub smu_version: Option<&'a str>,
+    pub co_range: Option<(i32, i32)>,
+    pub co: Option<&'a dyn CoControl>,
+    /// Why the daemon cannot operate, if it cannot.
+    pub fatal: Option<String>,
+    pub tools: Option<&'a Tools>,
+}
 
 fn yes_no(b: bool) -> &'static str {
     if b { "yes" } else { "no" }
@@ -37,18 +59,19 @@ fn delegated(dir: &Path) -> &'static str {
     }
 }
 
-fn cgroup_line(label: &str, dir: &Path) {
+fn cgroup_line(out: &mut String, label: &str, dir: &Path) {
     match read(dir.join("cgroup.controllers")) {
         Some(c) => {
             let subtree = read(dir.join("cgroup.subtree_control")).unwrap_or_default();
-            println!(
+            say!(
+                out,
                 "{label}: {} controllers: {c} (subtree: {subtree}); delegated: {}; cpuset available: {}",
                 dir.display(),
                 delegated(dir),
                 yes_no(c.split_whitespace().any(|x| x == "cpuset"))
             );
         }
-        None => println!("{label}: {} unreadable", dir.display()),
+        None => say!(out, "{label}: {} unreadable", dir.display()),
     }
 }
 
@@ -71,26 +94,37 @@ fn previous_boot_id() -> Result<Option<String>, String> {
 }
 
 pub fn run() -> ExitCode {
+    print!("{}", report(None));
+    ExitCode::SUCCESS
+}
+
+/// The report. `held`: the running daemon's own view (`None`: the CLI, which opens the
+/// SMU itself).
+pub fn report(held: Option<&Held<'_>>) -> String {
+    let mut out = String::new();
     let root = Path::new("/");
-    println!("zencurved {VERSION} probe (read-only)");
-    println!(
+    say!(out, "zencurved {VERSION} probe (read-only)");
+    say!(
+        out,
         "kernel: {}",
         sysinfo::kernel_release().unwrap_or_else(|| "unknown".into())
     );
     match read_boot_id(root) {
-        Ok(b) => println!("boot id: {}", b.0),
-        Err(e) => println!("boot id: unavailable ({e})"),
+        Ok(b) => say!(out, "boot id: {}", b.0),
+        Err(e) => say!(out, "boot id: unavailable ({e})"),
     }
     let b = sysinfo::bios();
     let unknown = |v: Option<String>| v.unwrap_or_else(|| "unknown".into());
-    println!(
+    say!(
+        out,
         "bios: vendor {}, version {}, date {}, board {}",
         unknown(b.vendor),
         unknown(b.version),
         unknown(b.date),
         unknown(b.board)
     );
-    println!(
+    say!(
+        out,
         "secure boot: {}",
         match sysinfo::secure_boot() {
             Some(true) => "ON (zencurve needs it off)",
@@ -102,56 +136,82 @@ pub fn run() -> ExitCode {
     let hw = match discover(root) {
         Ok(hw) => Some(hw),
         Err(e) => {
-            println!("topology: unavailable ({e})");
+            say!(out, "topology: unavailable ({e})");
             None
         }
     };
     if let Some(hw) = &hw {
         let t = &hw.topology;
-        println!(
+        say!(
+            out,
             "cpu: {} (family {:#x}, model {:#x}, stepping {})",
-            t.cpu_model, t.family, t.model, hw.stepping
+            t.cpu_model,
+            t.family,
+            t.model,
+            hw.stepping
         );
-        println!(
+        say!(
+            out,
             "codename: {}",
             hw.codename.map_or_else(
                 || "unknown (unsupported)".to_owned(),
                 |c| format!("{c} ({:?})", c.generation())
             )
         );
-        println!(
+        say!(
+            out,
             "all CPUs online: {}; x3d ccds: {:?}",
             yes_no(hw.all_online),
             t.x3d_ccds
         );
     }
 
-    let smn = DebugfsSmn::open(root);
-    println!(
-        "SMN debugfs: {}",
-        match &smn {
-            Ok(_) => "present".to_owned(),
-            Err(e) => format!("absent ({e})"),
+    let own;
+    let co: Option<&dyn CoControl> = match held {
+        Some(held) => {
+            say!(
+                out,
+                "SMU (as the running daemon holds it): version {}, CO range {}",
+                held.smu_version.unwrap_or("unknown"),
+                held.co_range
+                    .map_or_else(|| "unknown".to_owned(), |(lo, hi)| format!("{lo}..={hi}"))
+            );
+            if let Some(why) = &held.fatal {
+                say!(out, "the daemon cannot operate: {why}");
+            }
+            held.co
         }
-    );
-    let co = match (smn, &hw) {
-        (Ok(smn), Some(hw)) => match SmuCo::new(smn, hw) {
-            Ok(co) => {
-                match co.smu_version() {
-                    Ok(v) => println!("SMU version: {v}"),
-                    Err(e) if is_mailbox_wedged(&e) => println!("SMU version: {WEDGED}"),
-                    Err(e) => println!("SMU version: query failed ({e})"),
+        None => {
+            let smn = DebugfsSmn::open(root);
+            say!(
+                out,
+                "SMN debugfs: {}",
+                match &smn {
+                    Ok(_) => "present".to_owned(),
+                    Err(e) => format!("absent ({e})"),
                 }
-                let r = co.range();
-                println!("CO range: {}..={}", r.start(), r.end());
-                Some(co)
-            }
-            Err(e) => {
-                println!("SMU: unavailable ({e})");
-                None
-            }
-        },
-        (Ok(_) | Err(_), _) => None,
+            );
+            own = match (smn, &hw) {
+                (Ok(smn), Some(hw)) => match SmuCo::new(smn, hw) {
+                    Ok(co) => {
+                        match co.smu_version() {
+                            Ok(v) => say!(out, "SMU version: {v}"),
+                            Err(e) if is_mailbox_wedged(&e) => say!(out, "SMU version: {WEDGED}"),
+                            Err(e) => say!(out, "SMU version: query failed ({e})"),
+                        }
+                        let r = co.range();
+                        say!(out, "CO range: {}..={}", r.start(), r.end());
+                        Some(co)
+                    }
+                    Err(e) => {
+                        say!(out, "SMU: unavailable ({e})");
+                        None
+                    }
+                },
+                (Ok(_) | Err(_), _) => None,
+            };
+            own.as_ref().map(|co| co as &dyn CoControl)
+        }
     };
 
     if let Some(hw) = &hw {
@@ -163,28 +223,36 @@ pub fn run() -> ExitCode {
         let f = |v: Option<f32>, unit: &str| {
             v.map_or_else(|| "n/a".to_owned(), |v| format!("{v:.2} {unit}"))
         };
-        println!(
+        say!(
+            out,
             "telemetry: tctl {}, package {}, vcore {}; temperature sensor: {}",
             f(s.tctl_c, "C"),
             f(s.package_w, "W"),
             f(s.vcore_v, "V"),
             yes_no(tel.has_cpu_temperature())
         );
-        println!();
-        println!(
+        say!(out);
+        say!(
+            out,
             "{:<8} {:<10} {:>4} {:>8} {:>8} {:>6}",
-            "BIOS", "CPUs", "CCD", "max MHz", "MHz", "CO"
+            "BIOS",
+            "CPUs",
+            "CCD",
+            "max MHz",
+            "MHz",
+            "CO"
         );
         for c in &t.cores {
             let cpus: Vec<String> = c.cpus.iter().map(|x| x.0.to_string()).collect();
-            let co_text = co.as_ref().map_or_else(
+            let co_text = co.map_or_else(
                 || "-".to_owned(),
                 |co| {
                     co.get(c.id)
                         .map_or_else(|e| format!("error: {e}"), |v| v.to_string())
                 },
             );
-            println!(
+            say!(
+                out,
                 "{:<8} {:<10} {:>4} {:>8} {:>8} {:>6}",
                 format!("Core {}", c.id.0),
                 cpus.join(","),
@@ -196,23 +264,28 @@ pub fn run() -> ExitCode {
                 co_text
             );
         }
-        println!();
+        say!(out);
     }
 
     let mount = Path::new(CGROUP_MOUNT);
     match read("/proc/self/cgroup").as_deref().and_then(own_cgroup) {
-        Some(rel) => cgroup_line("own cgroup", &mount.join(rel.trim_start_matches('/'))),
-        None => println!("own cgroup: root or not cgroup v2"),
+        Some(rel) => cgroup_line(
+            &mut out,
+            "own cgroup",
+            &mount.join(rel.trim_start_matches('/')),
+        ),
+        None => say!(out, "own cgroup: root or not cgroup v2"),
     }
     let unit = mount.join("zencurve.slice/zencurved.service");
     if unit.is_dir() {
-        cgroup_line("zencurved.service cgroup", &unit);
+        cgroup_line(&mut out, "zencurved.service cgroup", &unit);
     }
 
     let scaling = Path::new("/sys/devices/system/cpu/cpu0/cpufreq/scaling_max_freq");
     // Opening for writing without truncation changes nothing.
     let writable = std::fs::OpenOptions::new().write(true).open(scaling);
-    println!(
+    say!(
+        out,
         "cpufreq scaling_max_freq: {} ({}; driver {})",
         match &writable {
             Ok(_) => "writable".to_owned(),
@@ -231,39 +304,50 @@ pub fn run() -> ExitCode {
         Ok(k) => {
             let hour_ago = UnixMillis(UnixMillis::now().0.saturating_sub(3_600_000));
             match k.mce_since(hour_ago) {
-                Ok(v) => println!(
+                Ok(v) => say!(
+                    out,
                     "journal (this boot): readable, {} machine check / kernel error events in the last hour",
                     v.len()
                 ),
-                Err(e) => println!("journal (this boot): unreadable ({e})"),
+                Err(e) => say!(out, "journal (this boot): unreadable ({e})"),
             }
             match previous_boot_id() {
                 Ok(Some(id)) => match k.previous_boot(&zc_core::BootId(id.clone())) {
-                    Ok((mce, errors)) => println!(
+                    Ok((mce, errors)) => say!(
+                        out,
                         "journal (previous boot {id}): readable, {} machine checks, {} kernel errors",
                         mce.len(),
                         errors.len()
                     ),
-                    Err(e) => println!("journal (previous boot {id}): unreadable ({e})"),
+                    Err(e) => say!(out, "journal (previous boot {id}): unreadable ({e})"),
                 },
-                Ok(None) => println!("journal (previous boot): none recorded"),
-                Err(e) => println!("journal (previous boot): {e}"),
+                Ok(None) => say!(out, "journal (previous boot): none recorded"),
+                Err(e) => say!(out, "journal (previous boot): {e}"),
             }
         }
-        Err(e) => println!("journal: unavailable ({e})"),
+        Err(e) => say!(out, "journal: unavailable ({e})"),
     }
 
     let wd = sysinfo::watchdog_device();
-    println!(
+    say!(
+        out,
         "watchdog: {} (timeout {})",
         wd.device.unwrap_or_else(|| "none".into()),
         wd.timeout_s
             .map_or_else(|| "?".to_owned(), |t| format!("{t} s"))
     );
 
-    let t = Tools::new(Path::new(DATA_DIR));
-    for r in tools::rows(&t) {
-        println!(
+    let own_tools;
+    let t = match held.and_then(|h| h.tools) {
+        Some(t) => t,
+        None => {
+            own_tools = Tools::new(Path::new(DATA_DIR));
+            &own_tools
+        }
+    };
+    for r in tools::rows(t) {
+        say!(
+            out,
             "tool {} {}: {}{}",
             r.name,
             r.version,
@@ -271,5 +355,5 @@ pub fn run() -> ExitCode {
             r.error.map(|e| format!(" ({e})")).unwrap_or_default()
         );
     }
-    ExitCode::SUCCESS
+    out
 }

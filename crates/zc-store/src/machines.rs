@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use zc_core::UnixMillis;
 use zc_core::identity::{CpuIdKind, IdStrength, MachineIdentity, ProfileChoice, choose_profile};
+use zc_tuner::StockCheck;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(transparent)]
@@ -68,7 +69,71 @@ pub struct MachineSummary {
     pub crashes: u64,
 }
 
+/// A machine's proof that it is stable at stock settings: what a session's stock check
+/// found, and when.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StockProof {
+    pub check: StockCheck,
+    pub passed_at: UnixMillis,
+}
+
 impl Store {
+    /// The stock check `machine` passed while it was what `fingerprint` describes (the
+    /// daemon's text of BIOS version, memory speed and CPU). `None` when it passed none,
+    /// when the machine was something else then (a BIOS update, another memory profile:
+    /// the proof says nothing about this machine), or when a newer build wrote a proof
+    /// this one cannot read.
+    pub fn stock_check(&self, machine: MachineId, fingerprint: &str) -> Result<Option<StockProof>> {
+        let row: Option<(Option<String>, Option<i64>, Option<String>)> = self
+            .conn
+            .query_row(
+                "SELECT stock_check_json, stock_passed_at, stock_fingerprint FROM machines
+                 WHERE id = ?1",
+                [machine.0],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((Some(json), Some(at), Some(was))) = row else {
+            return Ok(None);
+        };
+        if was != fingerprint {
+            return Ok(None);
+        }
+        Ok(serde_json::from_str(&json).ok().map(|check| StockProof {
+            check,
+            passed_at: from_millis(at),
+        }))
+    }
+
+    /// `machine` passed `check` at `at`, being what `fingerprint` describes.
+    pub fn set_stock_check(
+        &mut self,
+        machine: MachineId,
+        check: &StockCheck,
+        fingerprint: &str,
+        at: UnixMillis,
+    ) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE machines SET stock_check_json = ?2, stock_passed_at = ?3, stock_fingerprint = ?4
+             WHERE id = ?1",
+            params![machine.0, serde_json::to_string(check)?, millis(at), fingerprint],
+        )?;
+        if n == 0 {
+            return Err(StoreError::UnknownMachine(machine.0));
+        }
+        Ok(())
+    }
+
+    /// Forgets the proof: the next session of `machine` checks it at stock again.
+    pub fn clear_stock_check(&mut self, machine: MachineId) -> Result<()> {
+        self.conn.execute(
+            "UPDATE machines SET stock_check_json = NULL, stock_passed_at = NULL,
+                    stock_fingerprint = NULL WHERE id = ?1",
+            [machine.0],
+        )?;
+        Ok(())
+    }
+
     /// The profile this boot gets, created if needed; a matching profile's `last_seen` is
     /// touched. One transaction.
     pub fn identify(&mut self, identity: &MachineIdentity, at: UnixMillis) -> Result<MachineMatch> {

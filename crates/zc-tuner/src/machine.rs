@@ -6,6 +6,17 @@ use crate::config::TunerConfig;
 use crate::state::{CoreState, Phase};
 use zc_core::CoOffset;
 
+/// What a verdict in a hardening tier did ([`Rules::advance_tier`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TierStep {
+    /// The tier search goes on: the core's current offset is the next probe.
+    Probe,
+    /// The tier is done at this offset: the next tier starts there, or the core is hardened.
+    Done(CoOffset),
+    /// The tier fails even near the baseline: the core settles there, hardened.
+    AtBaseline,
+}
+
 /// Direction-aware offset arithmetic for one configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct Rules<'a> {
@@ -82,7 +93,111 @@ impl<'a> Rules<'a> {
             cs.phase = Phase::HardeningT1;
             cs.hardening_tier_index = 0;
             cs.curve_point = 0;
+            Self::clear_tier_bounds(cs);
         }
+    }
+
+    /// The tier search's bounds belong to one tier.
+    pub fn clear_tier_bounds(cs: &mut CoreState) {
+        cs.tier_fail_bound = None;
+        cs.tier_pass_bound = None;
+    }
+
+    /// The current hardening tier is done at `at`: the next tier starts there, or after the
+    /// last tier the core is hardened at `at`.
+    pub fn next_tier(&self, cs: &mut CoreState, at: CoOffset) {
+        cs.current_offset = at;
+        cs.best_offset = Some(at);
+        cs.curve_point = 0;
+        Self::clear_tier_bounds(cs);
+        let next = cs.hardening_tier_index + 1;
+        if next >= self.cfg.hardening_tiers.len() {
+            cs.phase = Phase::Hardened;
+        } else {
+            cs.hardening_tier_index = next;
+            // Alternate the T1/T2 labels for any number of tiers.
+            cs.phase = if next.is_multiple_of(2) {
+                Phase::HardeningT1
+            } else {
+                Phase::HardeningT2
+            };
+        }
+    }
+
+    /// A hardening tier's verdict at the core's current offset X: a search local to the tier
+    /// (not upstream's one-step walk, which needed a test per step down from the search's
+    /// value and tripped the apparatus breaker on real hardware).
+    /// - Fail: X becomes the fail bound. Without a pass bound the next probe is one coarse
+    ///   step toward the baseline; at or past the baseline the core settles there, hardened.
+    ///   With a pass bound P the next probe is the midpoint of P and X, or, within one fine
+    ///   step, the tier is done at P.
+    /// - Pass: with a fail bound more than a fine step away, X becomes the pass bound and the
+    ///   midpoint toward the fail bound is probed; otherwise the tier is done at X.
+    ///
+    /// Failures outrank passes: a pass at or beyond a failure of this tier counts as that
+    /// failure, and a pass bound at or beyond a failure is dropped.
+    pub fn advance_tier(&self, cs: &mut CoreState, passed: bool) -> TierStep {
+        cs.curve_point = 0;
+        let x = cs.current_offset;
+        let fail = match (passed, cs.tier_fail_bound) {
+            (true, Some(f)) if self.is_more_aggressive(f, x) => {
+                let pass = cs
+                    .tier_pass_bound
+                    .filter(|&p| self.is_more_aggressive(p, x) && self.is_more_aggressive(f, p))
+                    .unwrap_or(x);
+                return self.probe_or_done(cs, pass, f);
+            }
+            (true, None) => {
+                let pass = cs
+                    .tier_pass_bound
+                    .filter(|&p| self.is_more_aggressive(p, x))
+                    .unwrap_or(x);
+                self.next_tier(cs, pass);
+                return TierStep::Done(pass);
+            }
+            (true, Some(f)) => f,
+            // The least aggressive failure of this tier is its bound.
+            (false, Some(f)) if self.is_more_aggressive(x, f) => f,
+            (false, _) => x,
+        };
+        cs.tier_fail_bound = Some(fail);
+        if cs
+            .tier_pass_bound
+            .is_some_and(|p| !self.is_more_aggressive(fail, p))
+        {
+            cs.tier_pass_bound = None;
+        }
+        if let Some(pass) = cs.tier_pass_bound {
+            return self.probe_or_done(cs, pass, fail);
+        }
+        let next = fail - self.dir() * self.cfg.coarse_step;
+        if self.at_or_past_baseline(next, cs) {
+            let b = cs.baseline_offset;
+            cs.current_offset = b;
+            cs.best_offset = Some(b);
+            cs.phase = Phase::Hardened;
+            Self::clear_tier_bounds(cs);
+            return TierStep::AtBaseline;
+        }
+        cs.current_offset = next;
+        cs.best_offset = Some(next);
+        TierStep::Probe
+    }
+
+    /// Between a pass and a failure of the current tier: probe their midpoint (rounded toward
+    /// the pass), or, when they are within one fine step, the tier is done at the pass.
+    fn probe_or_done(&self, cs: &mut CoreState, pass: CoOffset, fail: CoOffset) -> TierStep {
+        let gap = (fail - pass).abs();
+        let probe = self.within_max(pass + self.dir() * (gap / 2));
+        if gap <= self.cfg.fine_step || probe == pass {
+            self.next_tier(cs, pass);
+            return TierStep::Done(pass);
+        }
+        cs.tier_fail_bound = Some(fail);
+        cs.tier_pass_bound = Some(pass);
+        cs.best_offset = Some(pass);
+        cs.current_offset = probe;
+        TierStep::Probe
     }
 
     /// One backoff step from `best` (or the floor / baseline when it would pass them).
@@ -106,36 +221,10 @@ impl<'a> Rules<'a> {
         let cfg = self.cfg;
         let dir = self.dir();
 
-        // Hardening transitions, checked before the main match. A verdict concludes the
-        // tier, so a curve tier starts again from its first point.
+        // Hardening: the tier-local search. A verdict concludes the tier's test, so a curve
+        // tier starts again from its first point.
         if cs.phase.is_hardening() {
-            cs.curve_point = 0;
-            if passed {
-                let next_tier = cs.hardening_tier_index + 1;
-                if next_tier >= cfg.hardening_tiers.len() {
-                    cs.phase = Phase::Hardened;
-                } else {
-                    cs.hardening_tier_index = next_tier;
-                    // Alternate the T1/T2 labels for any number of tiers.
-                    cs.phase = if next_tier.is_multiple_of(2) {
-                        Phase::HardeningT1
-                    } else {
-                        Phase::HardeningT2
-                    };
-                }
-            } else {
-                let new_offset = cs.current_offset - dir * cfg.fine_step;
-                if self.at_or_past_baseline(new_offset, cs) {
-                    let b = cs.baseline_offset;
-                    cs.current_offset = b;
-                    cs.best_offset = Some(b);
-                    cs.phase = Phase::Hardened;
-                } else {
-                    // Stay at the current tier (a T2 fail retries T2, not T1).
-                    cs.current_offset = new_offset;
-                    cs.best_offset = Some(new_offset);
-                }
-            }
+            self.advance_tier(cs, passed);
             return false;
         }
 
@@ -389,6 +478,8 @@ impl<'a> Rules<'a> {
     pub fn apply_crash_penalty(&self, cs: &mut CoreState, steps: Option<u32>, count_crash: bool) {
         let crashed = cs.current_offset;
         cs.curve_point = 0;
+        // Hardening is left (below), and the bounds of its tier search with it.
+        Self::clear_tier_bounds(cs);
         // fail_bound tracks the LEAST aggressive offset known to fail.
         if cs
             .backoff_fail_bound
@@ -474,8 +565,14 @@ impl<'a> Rules<'a> {
     }
 
     /// Time budget for search phases: over budget settles at best (else baseline).
+    /// Hardening is exempt like its test time is: upstream settles a hardening core that used
+    /// up its search budget back to CONFIRMED on every hardening verdict, and the next
+    /// completion check promotes it into the first tier again, forever.
     pub fn check_time_budget(&self, cs: &mut CoreState) -> bool {
-        if cs.cumulative_test_secs <= f64::from(self.cfg.max_core_time_seconds) {
+        if cs.phase.is_hardening()
+            || cs.phase == Phase::Hardened
+            || cs.cumulative_test_secs <= f64::from(self.cfg.max_core_time_seconds)
+        {
             return false;
         }
         cs.current_offset = cs.best_or_baseline();

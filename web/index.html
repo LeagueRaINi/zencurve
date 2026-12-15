@@ -216,7 +216,7 @@
           <div class="margin" id="margin-row">
             <div class="margin__text">
               <span class="switch__label">Safety margin</span>
-              <span class="switch__desc">Counts taken off each validated offset, toward 0. The tuner’s default is 2.</span>
+              <span class="switch__desc" id="margin-desc">Counts taken off each validated offset, toward 0.</span>
             </div>
             <div class="stepper" role="group" aria-label="Safety margin">
               <button type="button" class="btn btn--icon" id="margin-dec" aria-label="Smaller margin">−</button>
@@ -227,6 +227,7 @@
           <div class="sheet-head" id="sheet-head" hidden><span>Core</span><span>BIOS value</span><span></span><span>Proven</span></div>
           <ol class="sheet-rows" id="results-rows"></ol>
           <p class="hint" id="results-entered" role="status" hidden></p>
+          <section class="perf" id="results-perf" aria-label="Performance" hidden></section>
           <details class="raw disc" id="results-text-box" hidden>
             <summary>Plain text, as copied</summary>
             <pre id="results-text"></pre>
@@ -289,6 +290,7 @@
             <a class="set-link" data-sub="machines" href="#/settings/machines"><span class="set-link__text"><span class="set-link__title">Machines</span><span class="set-link__desc" id="idx-machines">Every PC this stick ran on, with its history</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
             <a class="set-link" data-sub="config" href="#/settings/config"><span class="set-link__text"><span class="set-link__title">Tuner config</span><span class="set-link__desc">Search, durations, validation; applies to the next session</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
             <a class="set-link" data-sub="system" href="#/settings/system"><span class="set-link__text"><span class="set-link__title">System</span><span class="set-link__desc" id="idx-system">CPU, BIOS, stress tools, watchdog</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
+            <a class="set-link" data-sub="diagnostics" href="#/settings/diagnostics"><span class="set-link__text"><span class="set-link__title">Diagnostics</span><span class="set-link__desc">A text report for troubleshooting: hardware, tools, logs</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
           </nav>
 
           <div class="set-pane" data-pane="devices">
@@ -353,6 +355,17 @@
               <p class="why" id="poweroff2-why"></p>
             </article>
             <article class="card">
+              <header class="card__header"><h3 class="card__title">Next start</h3></header>
+              <div class="rowline rowline--stack">
+                <div class="switch__text">
+                  <span class="switch__label">Stock check</span>
+                  <span class="switch__desc" id="stock-desc"></span>
+                </div>
+                <div class="rowline__ctl"><button type="button" class="btn" id="stock-forget" disabled>Run it again on next start</button></div>
+              </div>
+              <p class="why" id="stock-why"></p>
+            </article>
+            <article class="card">
               <header class="card__header"><h3 class="card__title">Machine</h3></header>
               <p class="card__lede">A running session is paused first, with the request as its reason, and it stays paused after the next boot: resume it yourself.</p>
               <div class="rowline">
@@ -413,6 +426,19 @@
             </details>
           </div>
 
+          <div class="set-pane" data-pane="diagnostics">
+            <p class="card__lede">One text report for troubleshooting: what the tuner found in this PC (CPU, board, memory, sensors), the state of the stress tools, the tuner’s log of this boot and of the one before, and the kernel’s warnings. It contains serial numbers, so only a paired device can fetch it.</p>
+            <div class="actions">
+              <button type="button" class="btn btn--primary" id="diag-run" disabled>Run diagnostics</button>
+              <button type="button" class="btn" id="diag-copy" hidden>Copy</button>
+              <button type="button" class="btn" id="diag-save" hidden>Download</button>
+              <span class="hint" id="diag-msg" role="status"></span>
+            </div>
+            <p class="why" id="diag-why"></p>
+            <p class="form-msg" id="diag-state" role="status"></p>
+            <pre class="diag num" id="diag-text" tabindex="0" aria-label="Diagnostics report" hidden></pre>
+          </div>
+
           <div class="set-pane" data-pane="system">
             <article class="card">
               <header class="card__header"><h3 class="card__title">Machine</h3></header>
@@ -421,6 +447,10 @@
             <article class="card">
               <header class="card__header"><h3 class="card__title">Stress tools</h3></header>
               <ul class="tools" id="system-tools"></ul>
+            </article>
+            <article class="card">
+              <header class="card__header"><h3 class="card__title">This device</h3></header>
+              <dl class="kv" id="device-kv"></dl>
             </article>
           </div>
         </div>

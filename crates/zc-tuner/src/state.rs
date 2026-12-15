@@ -117,6 +117,13 @@ pub struct CoreState {
     pub hardening_tier_index: usize,
     /// Next point of a `curve` hardening tier (0 when not in one).
     pub curve_point: usize,
+    /// Hardening tier search, local to the current tier (cleared when the core moves to the
+    /// next tier or leaves hardening): the least aggressive offset that failed this tier...
+    #[serde(default)]
+    pub tier_fail_bound: Option<CoOffset>,
+    /// ...and the most aggressive offset that passed it.
+    #[serde(default)]
+    pub tier_pass_bound: Option<CoOffset>,
     pub evidence: CoreEvidence,
 }
 
@@ -141,6 +148,8 @@ impl CoreState {
             cumulative_test_secs: 0.0,
             hardening_tier_index: 0,
             curve_point: 0,
+            tier_fail_bound: None,
+            tier_pass_bound: None,
             evidence: CoreEvidence::default(),
         }
     }
@@ -161,6 +170,8 @@ impl CoreState {
             ("baseline_offset", Some(self.baseline_offset)),
             ("backoff_fail_bound", self.backoff_fail_bound),
             ("backoff_pass_bound", self.backoff_pass_bound),
+            ("tier_fail_bound", self.tier_fail_bound),
+            ("tier_pass_bound", self.tier_pass_bound),
             ("evidence.best_pass", self.evidence.best_pass),
         ];
         for (name, value) in offsets {

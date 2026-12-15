@@ -12,6 +12,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, Thread};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rustix::thread::sched_getcpu;
 use rustix::time::{ClockId, clock_gettime};
 use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
@@ -27,7 +28,12 @@ usage: zc-torture [options]
   --duration <seconds>         end cleanly after this long (default: run until SIGTERM)
   --seed <n>                   schedule seed (default: from the clock; the start line names it)
   --cpus <list>                use only these CPUs of the affinity mask, e.g. 0,2-3
+  --expect-cpus <n>            refuse to run on any other number of CPUs
   --patterns <list>            boot,chatter,ramp (default: all three)
+  --bench                      benchmark: continuous load, one block of every path in turn
+                               (no schedule: --seed and --patterns do not apply); the
+                               bench record gives verified blocks per second per CPU
+  --warmup <ms>                --bench: excluded from the measurement (default 3000)
   --inject-fault <kernel>@<n>  flip one bit in the result of the n-th block of that kernel
   --inject-stall <n>           the worker that completes the n-th burst stops for good
   --heartbeat <ms>             heartbeat interval (default 1000)
@@ -37,11 +43,14 @@ exit codes: 0 clean at the duration, 10 stopped by a signal, 11 fault, 12 stall,
 
 /// Blocks per path at startup; the fastest is the path's calibrated block time.
 const CALIBRATION_BLOCKS: u32 = 4;
-/// Between the last worker's calibration and the first phase.
+/// Between the last worker's calibration and the common start of the workers.
 const START_DELAY: Duration = Duration::from_millis(2);
 /// A burst whose slot is further gone than its own length and this is dropped: running it
 /// now would eat the idle that follows.
 const LATE_LIMIT: Duration = Duration::from_micros(500);
+/// After a long idle a burst may also start late by this fraction of the idle: how long
+/// a core takes to wake from deep idle is part of what is tested, not a reason to skip.
+const LATE_SHARE_OF_IDLE: u32 = 8;
 /// A burst is slow when it took this many times the calibrated time of its blocks and at
 /// least `SLOW_EXCESS` more: the first blocks after a deep idle run at a fraction of the
 /// calibrated speed by design, and that is not what the `slow` record is for.
@@ -60,7 +69,13 @@ pub struct Options {
     pub seed: u64,
     /// `None`: every CPU of the affinity mask.
     pub cpus: Option<Vec<u32>>,
+    /// How many CPUs the caller means the run to cover.
+    pub expect_cpus: Option<usize>,
     pub patterns: Vec<Pattern>,
+    /// Benchmark mode instead of the schedule.
+    pub bench: bool,
+    /// Benchmark mode: how long the workers run before the measurement begins.
+    pub warmup: Duration,
     pub inject_fault: Option<(Kernel, u64)>,
     pub inject_stall: Option<u64>,
     pub heartbeat: Duration,
@@ -76,7 +91,10 @@ impl Options {
             duration: None,
             seed: clock.map_or(0, |since| since.as_nanos() as u64),
             cpus: None,
+            expect_cpus: None,
             patterns: Pattern::ALL.to_vec(),
+            bench: false,
+            warmup: Duration::from_secs(3),
             inject_fault: None,
             inject_stall: None,
             heartbeat: Duration::from_secs(1),
@@ -87,6 +105,10 @@ impl Options {
         while let Some(flag) = args.next() {
             if flag == "--self-test" {
                 options.self_test = true;
+                continue;
+            }
+            if flag == "--bench" {
+                options.bench = true;
                 continue;
             }
             let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
@@ -100,6 +122,9 @@ impl Options {
                 }
                 "--seed" => options.seed = value.parse().map_err(|_| bad())?,
                 "--cpus" => options.cpus = Some(cpus::parse_list(&value).ok_or_else(bad)?),
+                "--expect-cpus" => {
+                    options.expect_cpus = Some(usize::try_from(count()?).map_err(|_| bad())?);
+                }
                 "--patterns" => {
                     options.patterns = value
                         .split(',')
@@ -112,6 +137,10 @@ impl Options {
                     options.inject_fault = Some((Kernel::from_name(kernel).ok_or_else(bad)?, nth));
                 }
                 "--inject-stall" => options.inject_stall = Some(count()?),
+                "--warmup" => {
+                    let millis = value.parse().map_err(|_| bad())?;
+                    options.warmup = Duration::from_millis(millis);
+                }
                 "--heartbeat" => options.heartbeat = Duration::from_millis(count()?),
                 "--stall-timeout" => {
                     // below a second an idle of the schedule would count as a stall
@@ -160,6 +189,7 @@ fn bump(counter: &AtomicU64, by: u64) {
 #[derive(Default)]
 struct PatternTime {
     bursts: AtomicU64,
+    skipped: AtomicU64,
     burst_ns: AtomicU64,
     /// The calibrated time of the blocks the bursts ran.
     expected_ns: AtomicU64,
@@ -180,6 +210,9 @@ struct Counters {
     progress: AtomicU64,
     /// The worker has returned: it answered the stop, or gave up with an event.
     done: AtomicBool,
+    /// Benchmark mode: the measured window so far and the blocks verified in it.
+    window_ns: AtomicU64,
+    window_blocks: AtomicU64,
     patterns: [PatternTime; Pattern::ALL.len()],
 }
 
@@ -195,6 +228,8 @@ enum Event {
 
 struct Shared {
     schedule: Schedule,
+    /// Benchmark mode (its warm-up) instead of the schedule.
+    bench: Option<Duration>,
     paths: Vec<Path>,
     stop: AtomicBool,
     /// When the schedule starts: set once every worker is calibrated.
@@ -296,7 +331,10 @@ fn run_worker(shared: Arc<Shared>, index: usize, slot: Slot, events: Sender<Even
     }
     worker.send(Event::Ready(index));
     if let Some(start) = worker.shared.wait_for_start() {
-        let _ = worker.follow(start);
+        let _ = match worker.shared.bench {
+            Some(warmup) => worker.bench(start, warmup),
+            None => worker.follow(start),
+        };
     }
 }
 
@@ -335,19 +373,86 @@ impl Worker {
         ControlFlow::Continue(())
     }
 
+    /// Benchmark mode: from `start` on, one block of every path in turn without a pause,
+    /// until the run stops. The mix is the same in every run on this machine, so the
+    /// rounds completed after the warm-up measure the CPU and nothing else.
+    fn bench(&mut self, start: Instant, warmup: Duration) -> ControlFlow<()> {
+        thread::sleep(start.saturating_duration_since(Instant::now()));
+        let paths = self.shared.paths.len();
+        let measured_from = start + warmup;
+        // when the window began and the blocks verified before it
+        let mut window: Option<(Instant, u64)> = None;
+        let (mut seed, mut blocks) = (0u32, 0u64);
+        loop {
+            self.bursts += 1;
+            self.in_place()?;
+            for path in 0..paths {
+                self.block(path, seed, path as u64)?;
+            }
+            seed = (seed + 1) % SEEDS;
+            blocks += paths as u64;
+            let now = Instant::now();
+            let counters = self.counters();
+            bump(&counters.bursts, 1);
+            match window {
+                Some((from, before)) => {
+                    counters.window_blocks.store(blocks - before, Relaxed);
+                    counters.window_ns.store(nanos(now - from), Relaxed);
+                }
+                None if now >= measured_from => window = Some((now, blocks)),
+                None => {}
+            }
+            self.stall_if_injected();
+            self.stopped()?;
+        }
+    }
+
+    /// Whether the worker still runs on its CPU. The kernel moves a thread whose CPU
+    /// goes offline or leaves the cpuset; its work would then be credited to a CPU that
+    /// is no longer tested.
+    fn in_place(&self) -> ControlFlow<()> {
+        let on = sched_getcpu();
+        if u32::try_from(on) == Ok(self.slot.cpu) {
+            return ControlFlow::Continue(());
+        }
+        let cpu = self.slot.cpu;
+        self.send(Event::Failed(format!(
+            "the worker pinned to CPU {cpu} runs on CPU {on}: its CPU left the affinity mask"
+        )));
+        ControlFlow::Break(())
+    }
+
+    /// `--inject-stall`: the worker that completes the n-th burst stops for good.
+    fn stall_if_injected(&self) {
+        if let Some(nth) = self.shared.inject_stall
+            && self.shared.stallable_bursts.fetch_add(1, Relaxed) + 1 == nth
+        {
+            loop {
+                thread::park();
+            }
+        }
+    }
+
     /// The schedule from `start` on, until the run stops.
     fn follow(&mut self, start: Instant) -> ControlFlow<()> {
         let shared = Arc::clone(&self.shared);
         for phase in shared.schedule.phases() {
             let begin = start + phase.start;
+            // where the previous step ended, from the start of the phase
+            let mut free_from = Duration::ZERO;
             for step in shared.schedule.steps(&phase, self.slot) {
                 let at = begin + step.at;
+                let idle = step.at.saturating_sub(free_from);
+                free_from = step.at + step.burst;
                 self.idle_until(at, phase.pattern)?;
                 let late = Instant::now().saturating_duration_since(at);
-                if late > step.burst.max(LATE_LIMIT) {
-                    bump(&self.counters().skipped, 1);
+                if late > step.burst.max(LATE_LIMIT).max(idle / LATE_SHARE_OF_IDLE) {
+                    let counters = self.counters();
+                    bump(&counters.skipped, 1);
+                    bump(&counters.patterns[phase.pattern.index()].skipped, 1);
                     continue;
                 }
+                self.in_place()?;
                 self.burst(&step, phase.pattern)?;
             }
             self.idle_until(begin + phase.len, phase.pattern)?;
@@ -440,13 +545,7 @@ impl Worker {
                 }));
             }
         }
-        if let Some(nth) = self.shared.inject_stall
-            && self.shared.stallable_bursts.fetch_add(1, Relaxed) + 1 == nth
-        {
-            loop {
-                thread::park();
-            }
-        }
+        self.stall_if_injected();
         flow
     }
 
@@ -667,6 +766,12 @@ impl Reporter {
         if self.faults > 0 {
             reason = Reason::Fault;
         }
+        if let Some(warmup) = self.shared.bench
+            && matches!(reason, Reason::Duration | Reason::Signal)
+            && let Some(record) = self.measured(warmup)
+        {
+            self.say(&record);
+        }
         for pattern in self.patterns.clone() {
             let sum = |field: fn(&PatternTime) -> &AtomicU64| {
                 let times = self
@@ -679,6 +784,7 @@ impl Reporter {
             let record = Record::Pattern {
                 name: pattern.name().into(),
                 bursts: sum(|t| &t.bursts),
+                skipped: sum(|t| &t.skipped),
                 burst_us: sum(|t| &t.burst_ns) / 1000,
                 expected_us: sum(|t| &t.expected_ns) / 1000,
                 spin_us: sum(|t| &t.spin_ns) / 1000,
@@ -694,12 +800,31 @@ impl Reporter {
             blocks: self.per_cpu(|w| &w.blocks),
             faults: self.faults,
             slow: self.total(|w| &w.slow),
-            skipped: self.total(|w| &w.skipped),
+            skipped: self.per_cpu(|w| &w.skipped),
             cpu_ms: u64::try_from(cpu_time.tv_sec).unwrap_or(0) * 1000
                 + u64::try_from(cpu_time.tv_nsec).unwrap_or(0) / 1_000_000,
         };
         self.say(&end);
         reason.exit_code()
+    }
+}
+
+impl Reporter {
+    /// The `bench` record, once every worker has a measured window.
+    fn measured(&self, warmup: Duration) -> Option<Record> {
+        let (mut window_us, mut rate) = (Vec::new(), Vec::new());
+        for (worker, cpu) in self.shared.workers.iter().zip(&self.cpus) {
+            let ns = worker.window_ns.load(Relaxed);
+            let blocks = u128::from(worker.window_blocks.load(Relaxed));
+            let per_second = (blocks * 1_000_000_000).checked_div(u128::from(ns))?;
+            window_us.push((*cpu, ns / 1000));
+            rate.push((*cpu, u64::try_from(per_second).ok()?));
+        }
+        Some(Record::Bench {
+            warmup_ms: millis(warmup),
+            window_us,
+            rate,
+        })
     }
 }
 
@@ -721,6 +846,18 @@ fn execute(options: &Options) -> Result<i32, String> {
     if chosen.is_empty() || options.patterns.is_empty() {
         return Err("no CPU or no pattern to run".into());
     }
+    if let Some(expected) = options.expect_cpus.filter(|n| *n != chosen.len()) {
+        return Err(format!(
+            "the run would cover {} CPUs, the caller expects {expected}",
+            chosen.len()
+        ));
+    }
+    // benchmark mode follows no schedule
+    let patterns: &[Pattern] = if options.bench {
+        &[]
+    } else {
+        &options.patterns
+    };
     let paths = kernels::paths();
     let mut isa: Vec<String> = Vec::new();
     for name in paths.iter().flat_map(|path| path.isa) {
@@ -734,13 +871,14 @@ fn execute(options: &Options) -> Result<i32, String> {
         cpus: chosen.clone(),
         isa,
         paths: paths.iter().map(Path::label).collect(),
-        patterns: options.patterns.iter().map(|p| p.name().into()).collect(),
+        patterns: patterns.iter().map(|p| p.name().into()).collect(),
         duration_ms: options.duration.map_or(0, millis),
         heartbeat_ms: millis(options.heartbeat),
     };
     // The workers sleep, the process exits under them: they are never joined.
     let shared = Arc::new(Shared {
-        schedule: Schedule::new(options.seed, &options.patterns),
+        schedule: Schedule::new(options.seed, patterns),
+        bench: options.bench.then_some(options.warmup),
         paths,
         stop: AtomicBool::new(false),
         start: Mutex::new(None),
@@ -765,7 +903,7 @@ fn execute(options: &Options) -> Result<i32, String> {
         shared,
         threads,
         cpus: chosen,
-        patterns: options.patterns.clone(),
+        patterns: patterns.to_vec(),
         events,
         origin,
         duration: options.duration,

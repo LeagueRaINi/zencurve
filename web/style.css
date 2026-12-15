@@ -90,6 +90,28 @@
   --safe-b: env(safe-area-inset-bottom, 0px);
   --safe-l: env(safe-area-inset-left, 0px);
   --safe-r: env(safe-area-inset-right, 0px);
+
+  /* The height of the app. In a browser tab: the dynamic viewport, which follows Safari's
+     collapsing toolbar. Everything that reaches the bottom edge is laid out inside this
+     height (body is the containing block of the sheet, the scrim and the toasts), never
+     against the viewport's own bottom edge. */
+  --app-h: 100vh;
+}
+@supports (height: 100dvh) {
+  :root { --app-h: 100dvh; }
+}
+/* Installed to the home screen. iOS lays a standalone web app that covers the status bar
+   (viewport-fit=cover, black-translucent) into a viewport one status bar short of the
+   screen: 100dvh, 100% and a fixed bottom: 0 all end that far above the bottom edge, and
+   the band below shows the page background, as if Safari's toolbar were still there. The
+   large viewport is the one unit that is the whole screen there, and the root has to be
+   sized with it too. An installed app has no toolbar that collapses, so nothing is lost
+   on any platform. */
+@media (display-mode: standalone), (display-mode: fullscreen) {
+  :root { --app-h: 100vh; }
+  @supports (height: 100lvh) {
+    :root { --app-h: 100lvh; }
+  }
 }
 
 @supports (transition-timing-function: linear(0, 1)) {
@@ -105,10 +127,10 @@
 /* ───────────────────────── Reset and base ───────────────────────── */
 *, *::before, *::after { box-sizing: border-box; }
 * { margin: 0; }
-html { height: 100%; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; background: var(--bg); }
+html { height: var(--app-h); overflow: hidden; -webkit-text-size-adjust: 100%; text-size-adjust: 100%; background: var(--bg); }
 body {
-  height: 100vh;
-  height: 100dvh;
+  position: relative; /* the sheet, the scrim and the toasts end at the app's bottom edge, see --app-h */
+  height: var(--app-h);
   overflow: hidden;
   background: var(--bg);
   color: var(--text);
@@ -142,7 +164,7 @@ a:hover { text-decoration: underline; }
 .noscript { padding: var(--s-24); color: var(--text-2); }
 
 /* The small upper-case label: one definition for every place it appears. */
-.card__title, .stat__label, .scope__label, .fanread__name, .axis, .sheet-head, .kv--tiles dt, .cfg-group legend, .curve__which, .co__title {
+.card__title, .stat__label, .scope__label, .fanread__name, .axis, .sheet-head, .kv--tiles dt, .cfg-group legend, .curve__which, .co__title, .perf__table thead th {
   color: var(--text-3);
   font-size: var(--t-caps);
   font-weight: 600;
@@ -155,9 +177,11 @@ a:hover { text-decoration: underline; }
 .ico .dot { fill: var(--bg); }
 
 /* ───────────────────────── Shell ───────────────────────── */
-.shell { display: grid; grid-template-columns: minmax(0, 1fr); height: 100vh; height: 100dvh; }
+.shell { display: grid; grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(0, 1fr); height: 100%; }
 .sidebar { display: none; }
-.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; }
+/* `height: 100%`: WebKit does not take the height a grid item gets by stretching as definite,
+   and without a definite height here no view below would be a scroll container there. */
+.main { display: flex; flex-direction: column; min-width: 0; min-height: 0; height: 100%; }
 
 .topbar {
   flex: none;
@@ -634,15 +658,15 @@ textarea.input { height: auto; padding: var(--s-12); resize: vertical; }
 .lg--therm { width: 2px; height: 6px; border-radius: var(--r-control); background: var(--warning); }
 
 /* ───────────────────────── Core detail sheet ───────────────────────── */
-.scrim { position: fixed; inset: 0; z-index: 40; background: var(--backdrop); animation: fade-in var(--dur-2) var(--ease) both; }
+.scrim { position: absolute; inset: 0; z-index: 40; background: var(--backdrop); animation: fade-in var(--dur-2) var(--ease) both; }
 .sheet {
-  position: fixed;
+  position: absolute;
   z-index: 41;
   inset: auto 0 0 0;
   display: flex;
   flex-direction: column;
-  max-height: calc(100vh - var(--safe-t) - 40px);
-  max-height: min(88dvh, 100dvh - var(--safe-t) - 40px);
+  max-height: calc(100% - var(--safe-t) - 40px);
+  max-height: min(88%, 100% - var(--safe-t) - 40px);
   padding: 0 var(--safe-r) var(--safe-b) var(--safe-l);
   border-top: 1px solid var(--line-strong);
   border-radius: var(--r-dialog) var(--r-dialog) 0 0;
@@ -737,6 +761,22 @@ button.sr { width: calc(100% + var(--s-16)); }
 .sr[data-kind='final']:hover { background: var(--hover); }
 .sr[data-kind='final'][aria-pressed='true'] :is(.sr__num, .sr__core, .sr__side) { opacity: 0.35; }
 
+/* Performance: the benchmark at stock and at the tuned values. The change leads; the table has the numbers. */
+.perf { display: flex; flex-direction: column; gap: var(--s-12); padding-top: var(--s-20); border-top: 1px solid var(--line); }
+.perf__stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.perf__stats .stat__num { height: 40px; font-size: var(--m-34); line-height: 40px; letter-spacing: -0.03em; }
+.perf__stats .stat__num[data-tone='up'], .perf__delta[data-tone='up'] { color: var(--accent); }
+.perf__stats .stat__num[data-tone='down'], .perf__delta[data-tone='down'] { color: var(--warning); }
+.perf__table { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: var(--mono); font-size: var(--m-12); font-variant-numeric: tabular-nums; }
+.perf__table th, .perf__table td { padding: var(--s-8) 0 var(--s-8) var(--s-8); border-top: 1px solid var(--line-faint); text-align: right; font-weight: 400; white-space: nowrap; }
+.perf__table th:first-child, .perf__table td:first-child { width: 34%; padding-left: 0; text-align: left; }
+.perf__table thead th, .perf__table thead td { border-top: 0; padding-bottom: var(--s-4); }
+.perf__table tbody th { color: var(--text-2); font-family: var(--font); font-size: var(--t-small); }
+.perf__table .perf__group th { padding-top: var(--s-16); border-top: 0; color: var(--text); font-weight: 600; white-space: normal; }
+.perf__table--cores th:first-child { width: 16%; }
+.perf__table--cores tbody th { font-family: var(--mono); font-size: var(--m-12); color: var(--text); }
+.perf__cores > summary { color: var(--text-2); font-weight: 500; }
+
 .raw { display: flex; flex-direction: column; border-top: 1px solid var(--line); padding-top: var(--s-12); }
 .raw > summary { color: var(--text-2); font-weight: 500; }
 .raw pre { margin-top: var(--s-12); padding: var(--s-12); border-radius: var(--r-row); background: var(--hover); font: var(--m-12) / var(--lh) var(--mono); white-space: pre-wrap; overflow-wrap: anywhere; user-select: all; -webkit-user-select: all; }
@@ -793,7 +833,10 @@ body[data-sub='power'] .set-pane[data-pane='power'],
 body[data-sub='cooling'] .set-pane[data-pane='cooling'],
 body[data-sub='machines'] .set-pane[data-pane='machines'],
 body[data-sub='config'] .set-pane[data-pane='config'],
-body[data-sub='system'] .set-pane[data-pane='system'] { display: flex; animation: rise var(--dur-3) var(--ease) both; }
+body[data-sub='system'] .set-pane[data-pane='system'],
+body[data-sub='diagnostics'] .set-pane[data-pane='diagnostics'] { display: flex; animation: rise var(--dur-3) var(--ease) both; }
+/* The diagnostics report, as the tuner wrote it: columns stay columns, long lines scroll. */
+.diag { max-height: 60vh; overflow: auto; padding: var(--s-12); border-radius: var(--r-row); background: var(--hover); font-size: var(--m-11); line-height: var(--lh); white-space: pre; tab-size: 8; user-select: text; -webkit-user-select: text; }
 body:not([data-sub='']) .set-index { display: none; }
 body:not([data-sub='']) .back { display: inline-flex; }
 #dev-paired, #dev-unpaired { display: flex; flex-direction: column; gap: var(--s-20); }
@@ -826,6 +869,9 @@ body:not([data-sub='']) .back { display: inline-flex; }
 .cfg-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-12); }
 .cfg-grid .field--wide { grid-column: 1 / -1; }
 .cfg-bools { display: flex; flex-direction: column; gap: var(--s-12); }
+.cfg-advanced { border-top: 1px solid var(--line-faint); padding-top: var(--s-4); }
+.cfg-advanced > summary { color: var(--text-2); font-weight: 500; }
+.cfg-advanced > .cfg-groups { padding-top: var(--s-12); }
 /* A tier: its number and its buttons on one row, its four choices as two by two under it. */
 .tiers { display: flex; flex-direction: column; gap: var(--s-16); }
 .tier { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: var(--s-8); align-items: center; }
@@ -957,7 +1003,7 @@ body:not([data-sub='']) .back { display: inline-flex; }
 
 /* Toasts */
 /* Above the tab bar on phones, bottom right on desktop: never over the controls. */
-.toasts { position: fixed; z-index: 60; left: var(--s-12); right: var(--s-12); bottom: calc(var(--tabbar-h) + var(--safe-b) + var(--s-12)); display: flex; flex-direction: column; gap: var(--s-8); pointer-events: none; }
+.toasts { position: absolute; z-index: 60; left: var(--s-12); right: var(--s-12); bottom: calc(var(--tabbar-h) + var(--safe-b) + var(--s-12)); display: flex; flex-direction: column; gap: var(--s-8); pointer-events: none; }
 .toast { --tone: var(--text-2); pointer-events: auto; cursor: pointer; display: flex; align-items: flex-start; gap: var(--s-12); padding: var(--s-12); border: 1px solid var(--line-strong); border-radius: var(--r-panel); background: var(--layer); animation: rise var(--dur-2) var(--ease) both; }
 .toast::before { content: ''; flex: none; width: 6px; height: 6px; margin-top: var(--s-8); border-radius: 50%; background: var(--tone); }
 .toast[data-tone='ok'] { --tone: var(--accent); }
@@ -1085,7 +1131,7 @@ body[data-stale='true'] .track__pulse { display: none !important; }
   .set-link .ico, .set-link__desc { display: none; }
   .set-link[aria-current='page'] { background-color: var(--press); color: var(--text); }
   .cfg-groups { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-  .cfg-group--wide { grid-column: 1 / -1; }
+  .cfg-group--wide, .cfg-advanced { grid-column: 1 / -1; }
   .tier { grid-template-columns: 48px repeat(4, minmax(0, 1fr)) auto; }
   .tier__n, .tier__btns { grid-column: auto; grid-row: auto; }
 }

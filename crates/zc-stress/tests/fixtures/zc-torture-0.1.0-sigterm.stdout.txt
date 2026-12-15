@@ -1,8 +1,7 @@
-zct start proto=1 version=0.1.0 seed=1797307444013361794 cpus=6,7 isa=sse2,ssse3,sse4.1,sha,fma,avx2,avx512f,aes,vaes,pclmulqdq,vpclmulqdq paths=muldiv/scalar,sha/scalar,sha/shani,fma/scalar,fma/xmm,fma/avx2,fma/avx512,fdiv/scalar,fdiv/sse2,fdiv/avx2,fdiv/avx512,vint/scalar,vint/sse2,vint/avx2,vint/avx512,aes/aesni,aes/vaes256,aes/vaes512,clmul/pclmul,clmul/vpclmul256,clmul/vpclmul512,mem/scalar patterns=boot,chatter,ramp duration_ms=0 heartbeat_ms=1000
-zct hb seq=1 t_ms=1000 bursts=6:11,7:11 blocks=6070 slow=0 skipped=0
-zct hb seq=2 t_ms=2000 bursts=6:18,7:18 blocks=12050 slow=0 skipped=0
-zct hb seq=3 t_ms=3000 bursts=6:145,7:145 blocks=40341 slow=0 skipped=0
-zct pattern name=boot bursts=50 burst_us=42872 expected_us=38420 spin_us=0 sleep_us=5677632
-zct pattern name=chatter bursts=242 burst_us=58918 expected_us=57522 spin_us=607 sleep_us=218892
-zct pattern name=ramp bursts=0 burst_us=0 expected_us=0 spin_us=0 sleep_us=0
-zct end reason=signal t_ms=3002 bursts=6:146,7:146 blocks=6:19467,7:21039 faults=0 slow=0 skipped=0 cpu_ms=107
+zct start proto=2 version=0.1.0 seed=1797314600887255013 cpus=6,7 isa=sse2,ssse3,sse4.1,sha,fma,avx2,avx512f,aes,vaes,pclmulqdq,vpclmulqdq paths=muldiv/scalar,sha/scalar,sha/shani,fma/scalar,fma/xmm,fma/avx2,fma/avx512,fdiv/scalar,fdiv/sse2,fdiv/avx2,fdiv/avx512,vint/scalar,vint/sse2,vint/avx2,vint/avx512,aes/aesni,aes/vaes256,aes/vaes512,clmul/pclmul,clmul/vpclmul256,clmul/vpclmul512,mem/scalar patterns=boot,chatter,ramp duration_ms=0 heartbeat_ms=1000
+zct hb seq=1 t_ms=1000 bursts=6:7,7:7 blocks=2880 slow=0 skipped=0
+zct hb seq=2 t_ms=2000 bursts=6:17,7:17 blocks=6242 slow=0 skipped=0
+zct pattern name=boot bursts=34 skipped=0 burst_us=11822 expected_us=11320 spin_us=0 sleep_us=4146034
+zct pattern name=chatter bursts=0 skipped=0 burst_us=0 expected_us=0 spin_us=0 sleep_us=0
+zct pattern name=ramp bursts=229 skipped=0 burst_us=582349 expected_us=570791 spin_us=0 sleep_us=1257595
+zct end reason=signal t_ms=3002 bursts=6:132,7:131 blocks=6:124612,7:146713 faults=0 slow=0 skipped=6:0,7:0 cpu_ms=599

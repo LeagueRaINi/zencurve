@@ -63,7 +63,8 @@ Every slice upholds these; each is backed by a test where it can be.
 - **I9 Results are final only after validation.** The UI marks per-core values as
   provisional until the session completes all validation stages. The final table lists
   BIOS core numbers, the validated offset, and the recommended BIOS value (default margin
-  2 toward zero, adjustable in the UI).
+  2 toward the offset the core started the session with, which is zero unless the session
+  inherited the BIOS's values; adjustable in the UI).
 - **I10 Fans are the owner's choice, and the BIOS's whenever zencurved is not running.**
   zencurve writes a fan or pump header only when the owner set it to a fixed duty or a
   temperature curve; any other header is never written, not even to probe it. Set headers
@@ -86,7 +87,7 @@ Every slice upholds these; each is backed by a test where it can be.
  USB stick
  ├── ESP (FAT32): EFI/BOOT/BOOTX64.EFI = UKI (kernel + initrd + cmdline), no bootloader
  ├── root (erofs, read-only): Debian minimal + zencurved
- └── data (ext4, created by systemd-repart on first boot, fills the stick)
+ └── data (ext4, created by systemd-repart on first boot, rest of the stick up to 16 GiB)
        /var/lib/zencurve/{zencurve.db, tools/, devices.json}   /var/log/journal (persistent)
 
  zencurved (root, systemd Type=notify, Restart=always)
@@ -122,8 +123,15 @@ pub struct Tuner { /* ... */ }
 
 impl Tuner {
     /// New session. `baselines`: each core's offset at session start (stock = 0).
+    /// `stock`: the stock check this machine passed before, if the daemon holds one for
+    /// the machine as it is now; with the same baselines the session takes it over
+    /// instead of repeating the preflight and the stock benchmark.
     pub fn new(cfg: TunerConfig, topo: &Topology, co_range: RangeInclusive<CoOffset>,
-               baselines: BTreeMap<CoreId, CoOffset>) -> Result<Tuner, ConfigError>;
+               baselines: BTreeMap<CoreId, CoOffset>, stock: Option<StockCheck>)
+               -> Result<Tuner, ConfigError>;
+    /// Some once this session's preflight and stock benchmark finished (or were taken
+    /// over); the daemon keeps it for the machine's next session.
+    pub fn stock_check(&self) -> Option<StockCheck>;
     pub fn from_snapshot(snap: TunerSnapshot, topo: &Topology) -> Result<Tuner, SnapshotError>;
     /// Serializable full state; persisted after every record/recover (I2).
     pub fn snapshot(&self) -> TunerSnapshot;
@@ -154,9 +162,10 @@ pub struct Narrative { pub level: Level, pub core: Option<CoreId>, pub message: 
 ```
 
 `TunerStatus` carries: session phase (searching / validating stage N of M / hunting /
-paused / quarantined / complete) with its reason, the outstanding request, and per core:
-phase, current, best, provisional flag, crash count, thermal aborts, cumulative test time,
-hardening tier.
+paused / quarantined / complete) with its reason, the outstanding request, the benchmark
+results (stock, tuned, the margin between validated and benchmarked values), and per
+core: phase, current, best, provisional flag, crash count, thermal aborts, cumulative test
+time, hardening tier.
 
 ### Daemon loop
 
@@ -165,7 +174,12 @@ startup:
   store.open; topology; smu (refuse on unsupported, I7); revert every core to baseline
   if store.pending() -> evidence (kernel.previous_boot, mce, boot ids) -> tuner.recover
                      -> store.finish_recovery(snapshot)   (one transaction, clears pending)
+start (owner):
+  stock = store.stock_check(machine, fingerprint)   (none after a BIOS update, with
+          another memory speed or CPU: the proof is for the machine as it was)
+  tuner = Tuner::new(cfg, topo, range, baselines, stock)
 loop:
+  after every record: if tuner.stock_check() just appeared -> store.set_stock_check
   match tuner.next():
     Run(req)        -> store.begin_test(req, boot)  [durable]
                     -> apply req.co to every core, read back (mismatch: Apparatus, revert)
@@ -187,7 +201,7 @@ Settings that must work without the database live in files next to it:
 
 | Table | Content |
 |---|---|
-| `machines` | id, key, name, board (vendor, name, id and how strong it is), cpu (model, family/model/stepping, id kind, id), first/last seen |
+| `machines` | id, key, name, board (vendor, name, id and how strong it is), cpu (model, family/model/stepping, id kind, id), first/last seen; the stock check it passed (the tuner's `StockCheck`, when, and the fingerprint of BIOS version, memory speed and CPU it holds for) |
 | `sessions` | id, machine, created/updated, status, status_reason, config_json, cpu_model, bios_version, kernel, snapshot_json (TunerSnapshot) |
 | `pending_test` | at most one row: session, request_json, boot_id, started_at |
 | `test_log` | every finished test: session, request_json, report_json, verdict kind, core(s), offset(s), started/ended |
@@ -219,6 +233,8 @@ home-screen shortcut only.
 | GET | `/api/system` | topology, CPU, BIOS, kernel, tool status, network addresses, this machine's profile |
 | GET/PATCH | `/api/machines`, `/api/machines/{id}` | every machine this stick has run on, with its totals (PATCH signed: name) |
 | POST | `/api/machine` | signed: answer "same CPU or a new one" when it cannot be proven |
+| DELETE | `/api/machine/stock-check` | signed: forget that this machine passed its stock check (the next session runs it again) |
+| GET | `/api/diagnostics` | signed, `text/plain`: the `zencurved probe` report, daemon state, the journal's last lines of this boot and the one before, kernel warnings |
 | GET/PUT | `/api/config` | TunerConfig for the next session (PUT signed) |
 | POST | `/api/session/start` `/pause` `/resume` `/stop` | signed |
 | POST | `/api/session/cores/{core}` | signed: exclude, include, retest from an offset |
@@ -242,9 +258,13 @@ home-screen shortcut only.
   networkd DHCP on every wired NIC; avahi publishes `zencurve.local`.
 - Services: `zencurved.service` (Type=notify, WatchdogSec=60, Restart=always). The daemon
   fetches/verifies missing stress tools itself at startup (progress in the UI; no session
-  starts until they verify). No login on tty1; root shell on tty2 for debugging.
+  starts until they verify). It starts before the network is up: it waits for a default
+  route and for the download hosts to resolve before the first attempt (the tools show
+  "waiting for network" meanwhile), and retries a failed download after 10 s, 20 s, 40 s
+  and then every minute. No login on tty1; root shell on tty2 for debugging.
 - Daemon CLI: `zencurved` (serve), `zencurved --simulate` (zc-sim instead of hardware, state
-  under a given directory), `zencurved probe` (read-only hardware report for smoke tests).
+  under a given directory), `zencurved probe` (read-only hardware report for smoke tests;
+  the same report is the first part of `GET /api/diagnostics`).
 - Packages: minimal: systemd, systemd-resolved, avahi-daemon, kmod, stressapptest,
   ca-certificates, NIC firmware (firmware-realtek, firmware-misc-nonfree), dmidecode.
 

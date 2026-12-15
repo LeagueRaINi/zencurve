@@ -22,11 +22,27 @@ use crate::sysinfo;
 /// Hidden subcommand: the containment helper (zc-stress `helper_main`).
 pub const HELPER_SUBCOMMAND: &str = "__contain";
 
+/// A workload runner, with the self-test some of its workloads need first.
+pub trait Runner: WorkloadRunner {
+    /// zencurve's own workload must give right answers on this CPU before its verdicts
+    /// and its benchmark count for anything (the stress runner refuses both until it
+    /// has). To be called with every core at its idle offset. `None`: nothing to test.
+    fn self_test(&self, _topo: &Topology) -> Option<Result<(), String>> {
+        None
+    }
+}
+
+impl Runner for StressRunner {
+    fn self_test(&self, topo: &Topology) -> Option<Result<(), String>> {
+        Some(self.self_test_zencurve(topo))
+    }
+}
+
 /// What the orchestrator needs to tune.
 pub struct Machine {
     pub co: Arc<dyn CoControl>,
     pub kernel: Arc<dyn KernelEvents>,
-    pub runner: Box<dyn WorkloadRunner>,
+    pub runner: Box<dyn Runner>,
     pub telemetry: Arc<dyn TelemetrySource>,
 }
 
@@ -251,7 +267,7 @@ fn kernel_option_tool(tool: &Path, arg: &str, limits: HelperLimits) -> Result<bo
 /// SIGTERM to the whole process group of `child` (the tool's traps unmount the EFI
 /// partition and release its lock), then SIGKILL to whatever of the group is left after
 /// `kill_after`, and the leader is reaped.
-fn stop_group(child: &mut std::process::Child, kill_after: std::time::Duration) {
+pub(crate) fn stop_group(child: &mut std::process::Child, kill_after: std::time::Duration) {
     use rustix::process::{Pid, Signal, kill_process_group};
     let group = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
     let signal = |signal: Signal| {
@@ -386,6 +402,8 @@ impl zc_core::WorkloadRunner for Paced {
     }
 }
 
+impl Runner for Paced {}
+
 /// `zencurved --simulate <dir>`: zc-sim as CO control, telemetry, kernel and runner.
 /// `pace`: how long each simulated test takes.
 pub fn simulated(dir: &Path, seed: u64, pace: std::time::Duration) -> Platform {
@@ -506,6 +524,7 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
         let helper = ContainHelper::new(exe, vec![OsString::from(HELPER_SUBCOMMAND)]);
         let cgroups = zc_stress::Cgroups::new(CGROUP_MOUNT, iso.test_root());
         let cfg = RunnerConfig::new(data_dir, helper, cgroups);
+        // (Its self-test is the orchestrator's to run, once the cores are at rest.)
         Ok(Machine {
             co,
             kernel: Arc::new(kernel),

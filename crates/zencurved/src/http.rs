@@ -17,7 +17,7 @@ use axum::http::header::{
 use axum::http::{HeaderMap, HeaderValue, StatusCode, Uri};
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Json, Response};
-use axum::routing::{get, patch, post};
+use axum::routing::{delete, get, patch, post};
 use futures_util::Stream;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -322,6 +322,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/machines", get(machines))
         .route("/api/machines/{id}", patch(rename_machine))
         .route("/api/machine", post(answer_machine))
+        .route("/api/machine/stock-check", delete(forget_stock_check))
         .route("/api/config", get(get_config).put(put_config))
         .route("/api/session/start", post(start))
         .route("/api/session/pause", post(pause))
@@ -340,6 +341,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/fans", get(get_fans).put(put_fans))
         .route("/api/fans/{id}/identify", post(identify_fan))
         .route("/api/fans/access", post(fan_access))
+        .route("/api/diagnostics", get(diagnostics))
         .fallback(static_file)
         .layer(axum::middleware::from_fn_with_state(
             shared.clone(),
@@ -468,8 +470,13 @@ fn parse_query<T: std::str::FromStr>(
 }
 
 async fn results(State(shared): AppState, Query(q): Query<HashMap<String, String>>) -> ApiResult {
-    let margin: u32 = parse_query(&q, "margin", 2)?;
-    if margin > 10 {
+    // Without the parameter: the session's own benchmark margin, so that what is
+    // recommended by default is what the tuned benchmark was measured at.
+    let asked: Option<u32> = match q.contains_key("margin") {
+        true => Some(parse_query(&q, "margin", 0)?),
+        false => None,
+    };
+    if asked.is_some_and(|m| m > 10) {
         return Err(ApiError::new(400, "margin must be 0-10"));
     }
     if q.contains_key("session") {
@@ -486,14 +493,15 @@ async fn results(State(shared): AppState, Query(q): Query<HashMap<String, String
             id,
             stored.summary.machine,
             results,
-            margin,
+            &stored.baselines,
+            asked.unwrap_or(stored.default_margin),
         ));
     }
     // This machine's latest: the loaded session.
     let view = lock(&shared.view).clone();
     let results = view
         .session
-        .and_then(|s| api::results(&s, margin))
+        .and_then(|s| api::results(&s, asked.unwrap_or(s.default_margin)))
         .ok_or_else(|| ApiError::new(404, "no session"))?;
     json_ok(results)
 }
@@ -646,6 +654,32 @@ async fn answer_machine(State(shared): AppState, req: Request) -> ApiResult {
     command(&shared, Owner::Machine(body.cpu)).await
 }
 
+/// `DELETE /api/machine/stock-check`: the next session checks this machine at stock
+/// again. On the HTTP side's store connection: the orchestrator may be in a test.
+async fn forget_stock_check(State(shared): AppState, req: Request) -> ApiResult {
+    signed(&shared, req).await?;
+    let profile = shared.profile().ok_or_else(|| {
+        ApiError::new(
+            412,
+            shared
+                .fatal()
+                .unwrap_or_else(|| "no machine profile".into()),
+        )
+    })?;
+    store(&shared)?
+        .clear_stock_check(profile.id)
+        .map_err(internal)?;
+    let had = lock(&shared.stock_check).take().is_some();
+    if had {
+        note(
+            &shared,
+            &format!("The stock check will run again with the next session (asked by {BY})."),
+        );
+    }
+    shared.bump();
+    json_ok(json!({}))
+}
+
 async fn get_config(State(shared): AppState) -> ApiResult {
     let config = lock(&shared.next_config).clone();
     json_ok(json!({ "config": config, "defaults": TunerConfig::default() }))
@@ -655,7 +689,7 @@ async fn get_config(State(shared): AppState) -> ApiResult {
 fn config_errors(shared: &Shared, cfg: &TunerConfig) -> Vec<ConfigIssue> {
     match shared.co_range {
         Some((lo, hi)) if !shared.topo.cores.is_empty() => {
-            match Tuner::new(cfg.clone(), &shared.topo, lo..=hi, BTreeMap::new()) {
+            match Tuner::new(cfg.clone(), &shared.topo, lo..=hi, BTreeMap::new(), None) {
                 Ok(_) => Vec::new(),
                 Err(ConfigError::Invalid(errors)) => errors,
             }
@@ -1015,6 +1049,39 @@ async fn fan_access(State(shared): AppState, req: Request) -> ApiResult {
         ),
     );
     json_ok(access)
+}
+
+/// The diagnostics text must be there within this; its parts have deadlines of their own.
+const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// `GET /api/diagnostics`: signed, because the journal and the probe name hardware and
+/// what happened on this PC. Built on a blocking worker, one at a time.
+async fn diagnostics(State(shared): AppState, req: Request) -> ApiResult {
+    signed(&shared, req).await?;
+    let Some(turn) = crate::diagnostics::Turn::take() else {
+        return Err(
+            ApiError::new(503, "Diagnostics are already being collected.")
+                .with_retry_after(STREAM_RETRY_S),
+        );
+    };
+    let s = Arc::clone(&shared);
+    // (A worker that outlives the deadline keeps its turn until it ends.)
+    let job = tokio::task::spawn_blocking(move || crate::diagnostics::build(&s, &turn));
+    match tokio::time::timeout(DIAGNOSTICS_TIMEOUT, job).await {
+        Ok(Ok(text)) => Ok((
+            [
+                (CONTENT_TYPE, "text/plain; charset=utf-8"),
+                (CACHE_CONTROL, "no-store"),
+            ],
+            text,
+        )
+            .into_response()),
+        Ok(Err(e)) => Err(internal(e)),
+        Err(_) => Err(ApiError::new(
+            500,
+            "Diagnostics were not collected in time; try again in a minute.",
+        )),
+    }
 }
 
 #[derive(Deserialize)]

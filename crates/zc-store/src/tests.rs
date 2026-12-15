@@ -84,11 +84,13 @@ fn topo() -> Topology {
 }
 
 fn tuner() -> Tuner {
+    // (No stock benchmark: the first test is the search's, on one core.)
     let cfg = TunerConfig {
         preflight: false,
+        benchmark: false,
         ..TunerConfig::default()
     };
-    Tuner::new(cfg, &topo(), -50..=30, BTreeMap::new()).unwrap()
+    Tuner::new(cfg, &topo(), -50..=30, BTreeMap::new(), None).unwrap()
 }
 
 fn request(t: &mut Tuner) -> TestRequest {
@@ -183,6 +185,7 @@ fn finish_test_is_atomic() {
         max_temp_c: Some(81.0),
         clock_stretch_pct: None,
         unattributed_mce: false,
+        bench: None,
     };
     let story = t.record(&report);
     assert!(!story.is_empty());
@@ -369,7 +372,7 @@ fn migrations_are_idempotent() {
     };
     for _ in 0..2 {
         let mut store = open(&dir);
-        assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4, 5]);
         assert_eq!(store.latest_session().unwrap().unwrap().id, sid);
         store
             .set_status(sid, SessionStatus::Paused, Some("owner"), UnixMillis(7))

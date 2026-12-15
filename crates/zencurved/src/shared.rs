@@ -59,6 +59,9 @@ pub struct SessionView {
     pub phase: Option<PhaseJson>,
     /// The session's own `max_offset` and `direction` (its config); `None` like `tuner`.
     pub search: Option<(zc_core::CoOffset, i32)>,
+    /// Counts between a validated value and the one the tuned benchmark ran at (the
+    /// config's `bench_margin_steps` fine steps): the default margin of its results.
+    pub default_margin: u32,
     pub poweroff_when_done: bool,
 }
 
@@ -197,6 +200,45 @@ impl PowerAction {
     }
 }
 
+/// The stock check this machine passed, as the API shows it (`machine.stock_check`).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct StockView {
+    pub passed_at: UnixMillis,
+    pub bench: Option<zc_core::BenchSummary>,
+}
+
+impl From<zc_store::StockProof> for StockView {
+    fn from(p: zc_store::StockProof) -> Self {
+        Self {
+            passed_at: p.passed_at,
+            bench: p.check.bench,
+        }
+    }
+}
+
+/// What the machine is as far as its stability at stock settings goes: BIOS version,
+/// memory speed (when the firmware tables are readable) and CPU. A stock check passed
+/// under another text proves nothing about this boot. Kept in the store, never served.
+pub fn stock_fingerprint(
+    bios_version: Option<&str>,
+    memory_mhz: Option<&[u32]>,
+    cpu: &zc_core::identity::CpuIdentity,
+) -> String {
+    let memory = memory_mhz.map_or_else(
+        || "unknown".to_owned(),
+        |m| m.iter().map(u32::to_string).collect::<Vec<_>>().join(","),
+    );
+    format!(
+        "bios={};memory_mhz={memory};cpu={} {:x}-{:x}-{:x} {}",
+        bios_version.unwrap_or("unknown"),
+        cpu.model_name,
+        cpu.family,
+        cpu.model,
+        cpu.stepping,
+        cpu.id.as_ref().map_or("", |id| id.expose())
+    )
+}
+
 /// This boot's machine profile (I11).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Profile {
@@ -246,12 +288,25 @@ pub struct CancelSlot {
     pub requested: bool,
 }
 
+/// The Curve Optimizer control for reading only (the diagnostics report). Writing is the
+/// orchestrator's alone.
+#[derive(Clone)]
+pub struct CoReader(pub Arc<dyn zc_core::CoControl>);
+
+impl std::fmt::Debug for CoReader {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("CoReader")
+    }
+}
+
 /// Static facts plus live state.
 #[derive(Debug)]
 pub struct Shared {
     pub simulate: bool,
     pub topo: Topology,
     pub co_range: Option<(i32, i32)>,
+    /// `None`: the Curve Optimizer is not usable.
+    pub co: Option<CoReader>,
     pub smu_version: Option<String>,
     pub boot: Option<BootId>,
     pub auth: Auth,
@@ -269,6 +324,11 @@ pub struct Shared {
     pub identity: zc_core::identity::MachineIdentity,
     /// The machine profile this boot uses; `None` without a store.
     pub profile: Mutex<Option<Profile>>,
+    /// `stock_fingerprint` of this boot.
+    pub stock_fingerprint: String,
+    /// The stock check this machine passed as it is now, if any (the store's, mirrored
+    /// for the status).
+    pub stock_check: Mutex<Option<StockView>>,
     pub watchdog: WatchdogDevice,
     /// Port the HTTP server listens on (console URLs).
     pub port: u16,

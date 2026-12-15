@@ -78,6 +78,8 @@ pub struct SessionJson {
     /// The session's own search limit and direction; null when it cannot be loaded here.
     pub max_offset: Option<CoOffset>,
     pub direction: Option<&'static str>,
+    /// Stock and tuned benchmark; null when the session cannot be loaded here.
+    pub bench: Option<zc_tuner::SessionBench>,
 }
 
 #[derive(Debug, Serialize)]
@@ -151,11 +153,14 @@ pub struct StatusJson {
 }
 
 /// `machine` of `/api/status` and `/api/system`: this boot's profile.
-#[derive(Debug, Clone, Copy, Serialize)]
+#[derive(Debug, Clone, Serialize)]
 pub struct MachineJson {
     /// Null without a store.
     pub id: Option<i64>,
     pub undecided: bool,
+    /// The stock check this machine passed as it is now (same BIOS, memory speed and
+    /// CPU): a new session does not repeat it.
+    pub stock_check: Option<crate::shared::StockView>,
 }
 
 pub fn machine(shared: &Shared) -> MachineJson {
@@ -163,6 +168,7 @@ pub fn machine(shared: &Shared) -> MachineJson {
     MachineJson {
         id: profile.as_ref().map(|p| p.id.0),
         undecided: profile.is_some_and(|p| p.undecided),
+        stock_check: lock(&shared.stock_check).clone(),
     }
 }
 
@@ -212,7 +218,7 @@ fn test_json(req: &TestRequest, started_at: UnixMillis, now: UnixMillis) -> Test
 pub fn status(shared: &Shared) -> StatusJson {
     let view: View = lock(&shared.view).clone();
     let fatal = shared.fatal();
-    let tool_rows = shared.tools.as_deref().map(tools::rows).unwrap_or_default();
+    let tool_rows = tools::status_rows(shared);
     let (state, reason) = daemon_state(
         fatal.as_deref(),
         &view.activity,
@@ -232,6 +238,7 @@ pub fn status(shared: &Shared) -> StatusJson {
         direction: s
             .search
             .map(|(_, d)| if d < 0 { "negative" } else { "positive" }),
+        bench: s.tuner.as_ref().map(|t| t.bench.clone()),
     });
     let tuner = view.session.as_ref().and_then(|s| s.tuner.as_ref());
     let test = match (&view.activity, tuner, view.test_started_at) {
@@ -285,13 +292,15 @@ pub fn status(shared: &Shared) -> StatusJson {
     }
 }
 
-/// `validated` moved `margin` counts toward 0, never crossing it.
-pub fn recommended_bios(validated: CoOffset, margin: u32) -> CoOffset {
+/// `validated` moved `margin` counts toward the core's `baseline` (its offset when the
+/// session started, 0 unless the session inherited the BIOS's values), never crossing
+/// it: the tuner's rule for the values its tuned benchmark runs at.
+pub fn recommended_bios(validated: CoOffset, margin: u32, baseline: CoOffset) -> CoOffset {
     let m = i32::try_from(margin).unwrap_or(i32::MAX);
-    if validated < 0 {
-        validated.saturating_add(m).min(0)
+    if validated < baseline {
+        validated.saturating_add(m).min(baseline)
     } else {
-        validated.saturating_sub(m).max(0)
+        validated.saturating_sub(m).max(baseline)
     }
 }
 
@@ -321,11 +330,16 @@ pub fn results(session: &SessionView, margin: u32) -> Option<ResultsJson> {
     let cores = tuner
         .cores
         .iter()
-        .map(|c| zc_tuner::CoreResult {
-            core: c.core,
-            phase: c.phase,
-            best: c.best,
-            provisional: c.provisional,
+        .map(|c| {
+            (
+                zc_tuner::CoreResult {
+                    core: c.core,
+                    phase: c.phase,
+                    best: c.best,
+                    provisional: c.provisional,
+                },
+                c.baseline,
+            )
         })
         .collect();
     Some(results_json(
@@ -342,26 +356,37 @@ pub fn stored_results(
     id: i64,
     machine: zc_store::MachineId,
     r: zc_tuner::ResultSummary,
+    baselines: &BTreeMap<CoreId, CoOffset>,
     margin: u32,
 ) -> ResultsJson {
-    results_json(id, machine, r.completed, r.cores, margin)
+    // (A stored state that does not name a baseline: stock.)
+    let cores = r
+        .cores
+        .into_iter()
+        .map(|c| {
+            let baseline = baselines.get(&c.core).copied().unwrap_or(0);
+            (c, baseline)
+        })
+        .collect();
+    results_json(id, machine, r.completed, cores, margin)
 }
 
+/// `cores`: each with its baseline.
 fn results_json(
     session_id: i64,
     machine: zc_store::MachineId,
     completed: bool,
-    cores: Vec<zc_tuner::CoreResult>,
+    cores: Vec<(zc_tuner::CoreResult, CoOffset)>,
     margin: u32,
 ) -> ResultsJson {
     let cores: Vec<ResultCore> = cores
         .into_iter()
-        .map(|c| ResultCore {
+        .map(|(c, baseline)| ResultCore {
             core: c.core,
             phase: c.phase,
             validated: c.best,
             provisional: c.provisional,
-            recommended_bios: c.best.map(|v| recommended_bios(v, margin)),
+            recommended_bios: c.best.map(|v| recommended_bios(v, margin, baseline)),
         })
         .collect();
     let text = cores
@@ -473,6 +498,9 @@ fn test_row(t: &TestLogRow) -> TestRowJson {
 pub struct SessionDetailJson {
     #[serde(flatten)]
     pub item: SessionListItem,
+    /// As `session.bench` of the status (from the results kept as history when the
+    /// saved state does not load here).
+    pub bench: Option<zc_tuner::SessionBench>,
     pub cores: Vec<CoreJson>,
     pub tests: Vec<TestRowJson>,
 }
@@ -486,6 +514,10 @@ pub fn session_detail(
     let status = d.snapshot.and_then(|snap| snapshot_status(shared, snap));
     SessionDetailJson {
         item: session_item(&d.summary, status.as_ref()),
+        bench: status
+            .as_ref()
+            .map(|s| s.bench.clone())
+            .or(d.results.map(|r| r.bench)),
         cores: status
             .as_ref()
             .map(|s| s.cores.iter().map(CoreJson::from).collect())
@@ -606,6 +638,7 @@ mod tests {
             id: zc_store::SessionId(1),
             machine: zc_store::MachineId(1),
             search: None,
+            default_margin: 2,
             created_at: UnixMillis(0),
             status: zc_store::SessionStatus::Completed,
             status_reason: None,
@@ -615,6 +648,7 @@ mod tests {
                 outstanding: None,
                 cores: vec![core(provisional)],
                 validation_dirty: false,
+                bench: zc_tuner::SessionBench::default(),
             }),
             phase: Some(PhaseJson::Complete),
             poweroff_when_done: false,
@@ -631,11 +665,15 @@ mod tests {
 
     #[test]
     fn recommended_value_moves_toward_zero_and_never_crosses_it() {
-        assert_eq!(recommended_bios(-39, 2), -37);
-        assert_eq!(recommended_bios(-39, 0), -39);
-        assert_eq!(recommended_bios(-1, 2), 0);
-        assert_eq!(recommended_bios(0, 2), 0);
-        assert_eq!(recommended_bios(5, 2), 3);
-        assert_eq!(recommended_bios(1, 10), 0);
+        assert_eq!(recommended_bios(-39, 2, 0), -37);
+        assert_eq!(recommended_bios(-39, 0, 0), -39);
+        assert_eq!(recommended_bios(-1, 2, 0), 0);
+        assert_eq!(recommended_bios(0, 2, 0), 0);
+        assert_eq!(recommended_bios(5, 2, 0), 3);
+        assert_eq!(recommended_bios(1, 10, 0), 0);
+        // A session that started from the BIOS's own -10: toward that, never past it.
+        assert_eq!(recommended_bios(-30, 2, -10), -28);
+        assert_eq!(recommended_bios(-11, 2, -10), -10);
+        assert_eq!(recommended_bios(-4, 2, -10), -6);
     }
 }

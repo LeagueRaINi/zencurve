@@ -30,6 +30,50 @@ pub fn bios() -> Bios {
     }
 }
 
+/// The configured speed in MHz of one SMBIOS memory device (type 17) structure; `None`
+/// for an empty slot or a structure too short to say. 0: installed, speed unknown.
+fn configured_memory_speed(raw: &[u8]) -> Option<u32> {
+    let word = |at: usize| Some(u16::from_le_bytes([*raw.get(at)?, *raw.get(at + 1)?]));
+    let len = usize::from(*raw.get(1)?).min(raw.len());
+    // Size 0: no module in this slot.
+    if len < 0x0E || word(0x0C)? == 0 {
+        return None;
+    }
+    // Configured speed (SMBIOS 2.7); 0xFFFF: in the extended field (3.3). Older tables
+    // only have the module's own speed.
+    let speed = match len {
+        0x22.. => word(0x20)?,
+        0x17.. => word(0x15)?,
+        _ => 0,
+    };
+    if speed == u16::MAX && len >= 0x5C {
+        let bytes = raw.get(0x58..0x5C)?;
+        return Some(u32::from_le_bytes(bytes.try_into().ok()?));
+    }
+    Some(u32::from(speed))
+}
+
+/// What the memory modules run at (MHz, one entry per installed module, in slot order),
+/// from the firmware's SMBIOS tables; `None` when they cannot be read. A change of the
+/// memory profile (EXPO on or off, another speed) shows here.
+pub fn memory_speeds() -> Option<Vec<u32>> {
+    let mut slots: Vec<(u32, u32)> = fs::read_dir("/sys/firmware/dmi/entries")
+        .ok()?
+        .filter_map(Result::ok)
+        .filter_map(|e| {
+            let name = e.file_name();
+            let instance: u32 = name.to_str()?.strip_prefix("17-")?.parse().ok()?;
+            let raw = fs::read(e.path().join("raw")).ok()?;
+            Some((instance, configured_memory_speed(&raw)?))
+        })
+        .collect();
+    if slots.is_empty() {
+        return None;
+    }
+    slots.sort_unstable();
+    Some(slots.into_iter().map(|(_, mhz)| mhz).collect())
+}
+
 pub fn kernel_release() -> Option<String> {
     read_trim("/proc/sys/kernel/osrelease")
 }

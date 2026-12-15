@@ -52,6 +52,7 @@ fn small_cfg() -> TunerConfig {
         c.validate_soak = true;
         c.resume_crash_quarantine_threshold = 5;
         c.preflight = true;
+        c.benchmark = true;
     })
 }
 
@@ -76,6 +77,7 @@ proptest! {
                     }
                     let first = req.stressed[0];
                     let r = match a {
+                        Act::Pass if req.workload == Workload::Bench => bench_pass(req.id),
                         Act::Pass => pass(req.id),
                         Act::Fail => fail(req.id, first),
                         Act::FailMce(corrected) => fail_class(req.id, first, FailClass::Mce { corrected }),

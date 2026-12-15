@@ -8,6 +8,7 @@
 
 mod actions;
 mod attribution;
+mod bench;
 mod features;
 mod flow;
 mod props;
@@ -62,10 +63,12 @@ pub(super) fn topo_single_ccd() -> Topology {
     }
 }
 
-/// Defaults without the preflight, so a test starts at the search (preflight tests opt in).
+/// Defaults without the preflight and the benchmark, so a test starts at the search
+/// (preflight and benchmark tests opt in).
 pub(super) fn cfg_with(f: impl FnOnce(&mut TunerConfig)) -> TunerConfig {
     let mut c = TunerConfig {
         preflight: false,
+        benchmark: false,
         ..TunerConfig::default()
     };
     f(&mut c);
@@ -77,7 +80,7 @@ pub(super) fn base() -> TunerConfig {
 }
 
 pub(super) fn tuner(topo: &Topology, cfg: TunerConfig) -> Tuner {
-    Tuner::new(cfg, topo, CO_RANGE, BTreeMap::new()).unwrap()
+    Tuner::new(cfg, topo, CO_RANGE, BTreeMap::new(), None).unwrap()
 }
 
 pub(super) fn c(i: u16) -> CoreId {
@@ -94,11 +97,30 @@ pub(super) fn report(id: u64, verdict: Verdict) -> TestReport {
         max_temp_c: Some(70.0),
         clock_stretch_pct: None,
         unattributed_mce: false,
+        bench: None,
     }
 }
 
 pub(super) fn pass(id: u64) -> TestReport {
     report(id, Verdict::Pass)
+}
+
+/// A measured benchmark step; `score` tells the steps apart.
+pub(super) fn bench_result(score: f64) -> BenchResult {
+    BenchResult {
+        score,
+        effective_mhz: Some(5200.0),
+        package_w: Some(90.0),
+        max_temp_c: Some(80.0),
+    }
+}
+
+/// A passed benchmark step with its measurement.
+pub(super) fn bench_pass(id: u64) -> TestReport {
+    TestReport {
+        bench: Some(bench_result(1000.0 + id as f64)),
+        ..pass(id)
+    }
 }
 
 pub(super) fn fail(id: u64, core: CoreId) -> TestReport {
@@ -223,9 +245,42 @@ pub(super) fn check_invariants(t: &Tuner, label: &str) {
                 "{label}: pass bound beyond fail bound"
             );
         }
+        check_tier_bounds(&rules, cs, label);
         cs.check_sane().unwrap();
     }
     t.snapshot().validate().unwrap();
+}
+
+/// The hardening tier search: bounds only inside hardening, the pass strictly below the
+/// failure, and the probe strictly between them.
+pub(super) fn check_tier_bounds(rules: &Rules<'_>, cs: &CoreState, label: &str) {
+    let (fail, pass) = (cs.tier_fail_bound, cs.tier_pass_bound);
+    if !cs.phase.is_hardening() {
+        assert_eq!(
+            (fail, pass),
+            (None, None),
+            "{label}: tier bounds outside hardening"
+        );
+        return;
+    }
+    assert!(
+        pass.is_none() || fail.is_some(),
+        "{label}: a tier pass without a failure"
+    );
+    if let Some(f) = fail {
+        assert!(
+            rules.is_more_aggressive(f, cs.current_offset),
+            "{label}: probing {} at or beyond the tier failure {f}",
+            cs.current_offset
+        );
+    }
+    if let Some(p) = pass {
+        assert!(
+            rules.is_more_aggressive(cs.current_offset, p),
+            "{label}: probing {} at or below the tier pass {p}",
+            cs.current_offset
+        );
+    }
 }
 
 pub(super) fn cs(t: &Tuner, core: CoreId) -> &CoreState {

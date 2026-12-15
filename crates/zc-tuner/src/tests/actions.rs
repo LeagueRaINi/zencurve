@@ -169,6 +169,7 @@ fn retest_bounds_follow_the_search_direction() {
             &topo_dual_ccd(),
             CO_RANGE,
             BTreeMap::from([(c0(), baseline)]),
+            None,
         )
         .unwrap();
         let got = t.core_action(c0(), &CoreAction::Retest { from }, "phone");

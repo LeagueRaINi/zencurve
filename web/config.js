@@ -53,7 +53,16 @@ const GROUPS = [
     ['inherit_current', 'Start from the offsets the CPU already holds', 'bool'],
   ]],
 ];
-const LABELS = Object.fromEntries(GROUPS.flatMap(([, fields]) => fields.map(([key, label]) => [key, label])));
+// Folded away under "Advanced": rarely changed, and the defaults are right for almost everyone.
+const ADVANCED = [
+  ['Benchmark', [
+    ['benchmark', 'Benchmark at stock and at the tuned values', 'bool', 'Measures the performance before the search and again after validation, for the Performance section of the BIOS entry sheet. Off: no such section.'],
+    ['bench_all_core_seconds', 'All cores together', 'int', '', 's'],
+    ['bench_single_core_seconds', 'Each core alone', 'int', '', 's'],
+    ['bench_margin_steps', 'Margin of the tuned run', 'int', 'Fine steps taken off each validated offset for the tuned run. The BIOS entry sheet starts at this margin.'],
+  ]],
+];
+const LABELS = Object.fromEntries([...GROUPS, ...ADVANCED].flatMap(([, fields]) => fields.map(([key, label]) => [key, label])));
 const TIER_FIELDS = [['backend', 'backend'], ['stress_mode', 'instruction set'], ['fft_preset', 'FFT preset'], ['profile', 'profile']];
 
 const NEW_TIER = { backend: 'mprime', stress_mode: 'sse', fft_preset: 'small', profile: 'sustained' };
@@ -104,6 +113,7 @@ export function initConfig() {
   let local = new Map(); // key -> what is wrong with what was typed (never sent)
   let marks = new Map(); // key or `hardening_tiers.<n>` -> { input, err }
   let bar = { tone: '', text: '', list: [] };
+  let advancedOpen = false; // the Advanced fold keeps its state across redraws
 
   /** The result of a save or a reset: in the bar that holds the buttons, so it is seen where it was asked for. */
   function say(tone, text, list) {
@@ -124,6 +134,7 @@ export function initConfig() {
     if (!m) return false;
     setAttr(m.input, 'aria-invalid', message ? 'true' : null);
     setText(m.err, message || '');
+    if (message) { const fold = m.input.closest('details'); if (fold) fold.open = true; } // a marked field is never folded away
     return true;
   }
   function clearMarks() {
@@ -220,13 +231,20 @@ export function initConfig() {
         h('button', { type: 'button', class: 'btn', onclick: load }, 'Try again'));
       return;
     }
-    const groups = GROUPS.map(([title, fields]) => h('fieldset', { class: 'cfg-group' },
-      h('legend', {}, title),
-      h('div', { class: fields[0][2] === 'bool' ? 'cfg-bools' : 'cfg-grid' }, fields.map((f) => field(...f)))));
+    // switches in one column, values in the grid; a group may hold both
+    const group = ([title, fields]) => {
+      const bools = fields.filter((f) => f[2] === 'bool'), values = fields.filter((f) => f[2] !== 'bool');
+      return h('fieldset', { class: 'cfg-group' }, h('legend', {}, title),
+        bools.length ? h('div', { class: 'cfg-bools' }, bools.map((f) => field(...f))) : '',
+        values.length ? h('div', { class: 'cfg-grid' }, values.map((f) => field(...f))) : '');
+    };
+    const groups = GROUPS.map(group);
+    const advanced = h('details', { class: 'cfg-advanced disc', open: advancedOpen, ontoggle: (e) => { advancedOpen = e.currentTarget.open; } },
+      h('summary', {}, 'Advanced'), h('div', { class: 'cfg-groups' }, ADVANCED.map(group)));
     groups.push(h('fieldset', { class: 'cfg-group cfg-group--wide' }, h('legend', {}, 'Hardening tiers'),
       h('p', { class: 'hint' }, 'Run in order on every confirmed core. Each tier names a backend, an instruction set, an FFT preset and a profile. Spectrum is light load (bursts, idle watch); curve runs frequency-capped tests below the top of the voltage/frequency curve.'),
       tiers()));
-    form.replaceChildren(h('div', { class: 'cfg-groups' }, groups),
+    form.replaceChildren(h('div', { class: 'cfg-groups' }, groups, advanced),
       h('div', { class: 'cfg-bar' },
         h('div', { class: 'form-msg cfg-bar__msg', id: 'config-bar-msg', role: 'status' }),
         h('button', { type: 'submit', class: 'btn btn--primary', id: 'config-save' }, 'Save config'),

@@ -20,7 +20,9 @@ use zc_tuner::{
 };
 
 mod machines;
-pub use machines::{BoardSummary, CpuAnswer, CpuSummary, MachineId, MachineMatch, MachineSummary};
+pub use machines::{
+    BoardSummary, CpuAnswer, CpuSummary, MachineId, MachineMatch, MachineSummary, StockProof,
+};
 
 /// Ordered schema migrations; `schema_migrations` records the applied versions.
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -156,6 +158,15 @@ const MIGRATIONS: &[(i64, &str)] = &[
         DROP TABLE pending_test;
         ALTER TABLE pending_v4 RENAME TO pending_test;",
     ),
+    (
+        5,
+        // The stock check a machine passed (preflight and stock benchmark), so that a new
+        // session does not repeat it: the tuner's `StockCheck`, when it passed, and what
+        // the machine was then (BIOS, memory speed, CPU). Another fingerprint: no proof.
+        "ALTER TABLE machines ADD COLUMN stock_check_json TEXT;
+        ALTER TABLE machines ADD COLUMN stock_passed_at INTEGER;
+        ALTER TABLE machines ADD COLUMN stock_fingerprint TEXT;",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -275,11 +286,38 @@ pub struct SessionSummary {
 }
 
 /// A session's results by id, whatever machine or build wrote it (history).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionResults {
     pub summary: SessionSummary,
     /// None only when the stored state is unreadable even as history.
     pub results: Option<ResultSummary>,
+    /// How many counts toward its baseline the session's tuned benchmark backed each
+    /// validated value off (its config's `bench_margin_steps` fine steps): the margin its
+    /// results are recommended with by default.
+    pub default_margin: u32,
+    /// Each core's offset when the session started (a recommended value backs off toward
+    /// it); empty when the stored state does not say.
+    pub baselines: BTreeMap<CoreId, CoOffset>,
+}
+
+/// Each core's baseline offset in a stored snapshot of any version
+/// (`state.cores.<core>.baseline_offset`); what does not read that way is left out.
+fn snapshot_baselines(snapshot_json: &str) -> BTreeMap<CoreId, CoOffset> {
+    let Ok(snapshot) = serde_json::from_str::<serde_json::Value>(snapshot_json) else {
+        return BTreeMap::new();
+    };
+    snapshot["state"]["cores"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(core, state)| {
+            let baseline = state["baseline_offset"].as_i64()?;
+            Some((
+                CoreId(core.parse().ok()?),
+                CoOffset::try_from(baseline).ok()?,
+            ))
+        })
+        .collect()
 }
 
 /// How a logged test ended.
@@ -778,14 +816,20 @@ impl Store {
         else {
             return Ok(None);
         };
-        let json: Option<String> = self.conn.query_row(
-            "SELECT results_json FROM sessions WHERE id = ?1",
+        let (json, config, snapshot): (Option<String>, String, String) = self.conn.query_row(
+            "SELECT results_json, config_json, snapshot_json FROM sessions WHERE id = ?1",
             [session.0],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
+        // (Tolerant: a config of another build keeps what it has and defaults the rest.)
+        let (config, _) = TunerConfig::from_json(&config);
         Ok(Some(SessionResults {
             summary: raw.into_summary()?,
             results: json.map(|j| serde_json::from_str(&j)).transpose()?,
+            default_margin: config
+                .bench_margin_steps
+                .saturating_mul(config.fine_step.unsigned_abs()),
+            baselines: snapshot_baselines(&snapshot),
         }))
     }
 

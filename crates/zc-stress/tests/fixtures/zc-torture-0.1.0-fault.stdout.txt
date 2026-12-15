@@ -1,6 +1,6 @@
-zct start proto=1 version=0.1.0 seed=7 cpus=6 isa=sse2,ssse3,sse4.1,sha,fma,avx2,avx512f,aes,vaes,pclmulqdq,vpclmulqdq paths=muldiv/scalar,sha/scalar,sha/shani,fma/scalar,fma/xmm,fma/avx2,fma/avx512,fdiv/scalar,fdiv/sse2,fdiv/avx2,fdiv/avx512,vint/scalar,vint/sse2,vint/avx2,vint/avx512,aes/aesni,aes/vaes256,aes/vaes512,clmul/pclmul,clmul/vpclmul256,clmul/vpclmul512,mem/scalar patterns=boot,chatter,ramp duration_ms=0 heartbeat_ms=1000
-zct fault cpu=6 kernel=aes path=vaes512 seed=99 burst=796 block=46 expected=953d4f1d9acd24af actual=953d4f1d9acd24ae recheck=953d4f1d9acd24af
-zct pattern name=boot bursts=0 burst_us=0 expected_us=0 spin_us=0 sleep_us=0
-zct pattern name=chatter bursts=796 burst_us=62598 expected_us=58114 spin_us=7320 sleep_us=385106
-zct pattern name=ramp bursts=0 burst_us=0 expected_us=0 spin_us=0 sleep_us=0
-zct end reason=fault t_ms=457 bursts=6:796 blocks=6:26189 faults=1 slow=0 skipped=0 cpu_ms=74
+zct start proto=2 version=0.1.0 seed=7 cpus=6 isa=sse2,ssse3,sse4.1,sha,fma,avx2,avx512f,aes,vaes,pclmulqdq,vpclmulqdq paths=muldiv/scalar,sha/scalar,sha/shani,fma/scalar,fma/xmm,fma/avx2,fma/avx512,fdiv/scalar,fdiv/sse2,fdiv/avx2,fdiv/avx512,vint/scalar,vint/sse2,vint/avx2,vint/avx512,aes/aesni,aes/vaes256,aes/vaes512,clmul/pclmul,clmul/vpclmul256,clmul/vpclmul512,mem/scalar patterns=boot,chatter,ramp duration_ms=0 heartbeat_ms=1000
+zct fault cpu=6 kernel=aes path=aesni seed=151 burst=330 block=36 expected=5657142c5f07ed75 actual=5657142c5f07ed74 recheck=5657142c5f07ed75
+zct pattern name=boot bursts=0 skipped=0 burst_us=0 expected_us=0 spin_us=0 sleep_us=0
+zct pattern name=chatter bursts=330 skipped=0 burst_us=68379 expected_us=65334 spin_us=271 sleep_us=299707
+zct pattern name=ramp bursts=0 skipped=0 burst_us=0 expected_us=0 spin_us=0 sleep_us=0
+zct end reason=fault t_ms=370 bursts=6:330 blocks=6:30627 faults=1 slow=0 skipped=6:0 cpu_ms=73

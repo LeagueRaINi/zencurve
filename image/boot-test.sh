@@ -3,15 +3,17 @@
 # TCG, no KVM needed). Run as root in the WSL builder after build.sh:
 #   wsl.exe -d co-builder -u root -e bash /mnt/c/Users/RaINi/zencurve/image/boot-test.sh [image]
 #
-# Scenarios (ZC_SCENARIOS="main stale min nvme second machines" selects; default all):
+# Scenarios (ZC_SCENARIOS="main stale min nvme big second machines sizes" selects; default all):
 #   main    a 4 GiB USB stick booted twice (grown to 5 GiB in between), the full probe;
 #           then mprime in a chroot of the image's root; then a boot with the data
 #           partition wiped
 #   stale   an 8 GiB stick with an old GPT and file systems, the image written over it
 #   min     the minimum stick size, and a stick with no room for the data partition
 #   nvme    the image on an NVMe disk, booted twice
+#   big     a 40 GiB NVMe disk: the data partition stops at 16 GiB; first-boot timing
 #   second  the stick plus a second SATA disk that must stay byte-identical
 #   machines  the stick booted as PC A, PC B (other SMBIOS UUID and board), PC A again
+#   sizes   sticks of 1 GB to 2 GiB: the stress tool install and the space it leaves
 # Test-only additions come in through SMBIOS (io.systemd.stub.kernel-cmdline-extra,
 # honoured by systemd-stub with Secure Boot off): the serial console on ttyS0 and a debug
 # shell on ttyS1, which the probes drive. The image itself is unchanged.
@@ -60,6 +62,11 @@ done
 echo "## disk"; lsblk -n -o NAME,SIZE,PARTLABEL,FSTYPE,MOUNTPOINTS
 df -B1M --output=target,size /var/lib/zencurve | tail -n 1
 echo "## repart"; journalctl -b -u systemd-repart --no-pager -o cat
+# How repart ran (the image's drop-in adds --discard=no) and whether anything was discarded:
+# with discards on, repart logs them (or that the storage cannot) and mkfs.ext4 prints
+# "Discarding device blocks".
+echo "repart ExecStart: $(systemctl show systemd-repart -p ExecStart --value)"
+echo "repart lines mentioning discard: $(journalctl -b -u systemd-repart -o cat | grep -ci discard)"
 echo "## boots"; journalctl --list-boots --no-pager
 echo "## sysctl"; sysctl kernel.panic_on_oops kernel.panic kernel.softlockup_panic
 echo "## watchdog"; systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec -p WatchdogDevice
@@ -88,6 +95,14 @@ in_ctl() { echo "$1 cgroup $(sed -n 's/^0:://p' "/proc/$(main_pid)/cgroup")"; }
 for i in $(seq 120); do [ "$(systemctl is-active zencurved)" = active ] && break; sleep 1; done
 echo "zencurved $(systemctl is-active zencurved), NRestarts=$(systemctl show zencurved -p NRestarts --value) before the kill"
 api_status boot
+echo "## zc-torture"
+ls -l /usr/bin/zc-torture
+st_rc=0; zc-torture --self-test >/run/zc-torture-selftest.log 2>&1 || st_rc=$?
+tail -n 5 /run/zc-torture-selftest.log
+echo "zc-torture self-test exit $st_rc"
+run_rc=0; zc-torture --duration 10 >/run/zc-torture-run.log 2>&1 || run_rc=$?
+grep -E '^zct (start|end)' /run/zc-torture-run.log | cut -c1-300
+echo "zc-torture run exit $run_rc"
 help_rc=0; help=$(zencurved --help 2>&1) || help_rc=$?
 echo "help: $(printf '%s\n' "$help" | head -n 1) (exit $help_rc)"
 # Per-boot state the daemon keeps in /run/zencurve must survive its restarts (no
@@ -240,7 +255,17 @@ lsblk -n -o NAME,SIZE,PARTLABEL,FSTYPE,SERIAL,MOUNTPOINTS
 df -B1M --output=target,size /var/lib/zencurve | tail -n 1
 echo "## repart"
 journalctl -b -u systemd-repart -o cat --no-pager |
-    grep -E 'wiped|Adding new partition|Growing|Writing new partition table|formatted as|Finished'
+    grep -E 'wiped|discard|Adding new partition|Growing|Writing new partition table|formatted as|Finished'
+echo "repart ExecStart: $(systemctl show systemd-repart -p ExecStart --value)"
+echo "repart lines mentioning discard: $(journalctl -b -u systemd-repart -o cat | grep -ci discard)"
+# How long the data partition takes on this boot: repart (create or grow, mkfs), fsck,
+# mount. Monotonic journal timestamps of PID 1's unit messages. No _PID=1 match: repart
+# starts before journald, so PID 1's "Starting" line reaches the journal through kmsg.
+journalctl -b -o short-monotonic --no-pager |
+    sed -nE 's/^\[ *([0-9.]+)\] [^ ]+ systemd\[1\]: (Starting systemd-repart\.service|Finished systemd-repart\.service|Mounted var-lib-zencurve\.mount).*/\1 \2/p' |
+    awk '/^[0-9.]+ Starting/ { s = $1 } /^[0-9.]+ Finished/ { f = $1 } /^[0-9.]+ Mounted/ { m = $1 }
+         END { if (s != "" && m != "") printf "data partition timing: repart started %.3f s, finished %.3f s, mounted %.3f s: %.3f s from repart start to the mount\n", s, f, m, m - s
+               else print "data partition timing: not found" }'
 others=""
 for src in $(findmnt -rn -o SOURCE | grep '^/dev/' | sed 's/\[.*//' | sort -u); do
     d=$(lsblk -n -o PKNAME "$src" 2>/dev/null || true)
@@ -430,7 +455,7 @@ store_check() {
 }
 
 # ZC_SCENARIOS selects scenarios (default: all); checks of skipped ones print SKIP.
-scenarios=" ${ZC_SCENARIOS:-main stale min nvme second machines sizes} "
+scenarios=" ${ZC_SCENARIOS:-main stale min nvme big second machines sizes} "
 want() { [[ $scenarios == *" $1 "* ]]; }
 
 if want main; then
@@ -457,10 +482,13 @@ fi
 # What firmware sees before the first boot: the primary GPT header and entries are valid,
 # and so is the backup header its AlternateLBA points to (UEFI 2.x §5.3.2: firmware reads
 # the backup from there, not from the last LBA of the disk).
-gpt_check() { # disk file -> one line
-    python3 - "$1" <<'EOF'
-import struct, sys, zlib
+# The data partition is created up to this size (SizeMaxBytes= in 50-zencurve-data.conf).
+data_cap=$((16 * 1024 * 1024 * 1024))
+gpt_check() { # disk file -> lines: GPT validity, where the disk ends, the data partition
+    python3 - "$1" "$data_cap" <<'EOF'
+import os, struct, sys, zlib
 f = open(sys.argv[1], "rb")
+cap = int(sys.argv[2])
 def header(lba):
     f.seek(lba * 512)
     h = f.read(512)
@@ -470,12 +498,13 @@ def header(lba):
     crc, = struct.unpack("<I", h[16:20])
     if zlib.crc32(h[:16] + b"\0\0\0\0" + h[20:size]) != crc:
         return None
-    my, alt, = struct.unpack("<QQ", h[24:40])
+    my, alt, first, last = struct.unpack("<QQQQ", h[24:56])
     entries, count, esize, ecrc = struct.unpack("<QIII", h[72:92])
     f.seek(entries * 512)
-    if zlib.crc32(f.read(count * esize)) != ecrc:
+    table = f.read(count * esize)
+    if zlib.crc32(table) != ecrc:
         return None
-    return my, alt, h[56:72], ecrc
+    return my, alt, h[56:72], ecrc, last, [table[i:i + esize] for i in range(0, len(table), esize)]
 p = header(1)
 if not p:
     sys.exit("primary GPT invalid")
@@ -483,6 +512,13 @@ b = header(p[1])
 if not b or b[1] != 1 or b[2] != p[2] or b[3] != p[3]:
     sys.exit(f"backup GPT at LBA {p[1]} invalid or not matching")
 print(f"primary GPT valid, backup at LBA {p[1]} valid")
+print(f"disk ends at LBA {os.path.getsize(sys.argv[1]) // 512 - 1}")
+for e in p[5]:
+    if e[56:128].decode("utf-16-le").rstrip("\0") == "zencurve-data":
+        start, end = struct.unpack("<QQ", e[32:48])
+        size, free = (end - start + 1) * 512, (p[4] + 1 - start) * 512
+        print(f"zencurve-data: {size} bytes, free from its start {free} bytes, "
+              f"expected min(free, {cap}) = {min(free, cap)} bytes")
 EOF
 }
 gpt_audit() { # name, disk file: the tools' view, for the evidence
@@ -494,6 +530,8 @@ gpt_audit() { # name, disk file: the tools' view, for the evidence
 }
 img_bytes=$(stat -c %s "$img")
 gpt_audit image "$img"
+# The main stick after its boots (5 GiB; the data partition grown in boot 2).
+if want main; then gpt_audit main "$work/disk.img"; fi
 
 # A stick that carried another GPT (backup header at its end) and file systems: an old
 # FAT32 partition where the image goes and an old ext4 file system exactly where the data
@@ -542,6 +580,20 @@ truncate -s 4G "$work/nvme.img"
 nvme=(-drive "if=none,id=nvm,format=raw,file=$work/nvme.img" -device nvme,serial=ZCNVME,drive=nvm,bootindex=1)
 boot nvme1 "$work/probe-nvme.sh" 5 "${nvme[@]}"
 boot nvme2 "$work/probe-nvme.sh" 5 "${nvme[@]}"
+gpt_audit nvme "$work/nvme.img"
+fi
+
+# A disk much larger than the cap (a 40 GiB NVMe SSD, sparse): the data partition stops at
+# exactly 16 GiB, the backup GPT still goes to the disk's end, and the first boot's time
+# from repart's start to the data mount is printed. The drive passes discards through, as
+# a real SSD does, so repart's and mkfs's discards run.
+if want big; then
+log "scenario: a 40 GiB NVMe disk (data partition capped at 16 GiB)"
+cp "$img" "$work/big.img"
+truncate -s 40G "$work/big.img"
+big=(-drive "if=none,id=big,format=raw,discard=unmap,file=$work/big.img" -device nvme,serial=ZCBIG,drive=big,bootindex=1)
+boot big "$work/probe-light.sh" 5 "${big[@]}"
+gpt_audit big "$work/big.img"
 fi
 
 # A second disk in the PC (SATA): GPT with an ESP, an NTFS partition and a partition that
@@ -571,6 +623,7 @@ second=($(usb_stick "$work/stick2.img") -device ahci,id=ahci
     -drive "if=none,id=other,format=raw,file=$other" -device ide-hd,bus=ahci.0,drive=other,serial=OTHERDISK)
 boot second1 "$work/probe-light.sh" 5 "${second[@]}"
 boot second2 "$work/probe-light.sh" 5 "${second[@]}"
+gpt_audit second "$work/stick2.img"
 after=$(sha256sum <"$other" | cut -d' ' -f1)
 {
     echo "before: $before"
@@ -661,6 +714,7 @@ for s in 1GB:1000000000 1GiB:1073741824 1.5GiB:1610612736 2GiB:2147483648; do
     truncate -s "$bytes" "$work/size.img"
     cat "$work/size.sh" "$work/end.sh" >"$work/probe-size$label.sh"
     boot "size$label" "$work/probe-size$label.sh" 5 $(usb_stick "$work/size.img")
+    gpt_audit "size$label" "$work/size.img"
 done
 fi
 
@@ -675,6 +729,7 @@ for b in A1:7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00:ZC-BOARD-A B:3b9d47a2-61c8-4e0f
     { echo "label=$label"; cat "$work/machine.sh" "$work/end.sh"; } >"$work/probe-m$label.sh"
     boot "m$label" "$work/probe-m$label.sh" 5 $(usb_stick "$work/machines.img")
 done
+gpt_audit machines "$work/machines.img"
 vm_uuid=7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00
 vm_smbios=()
 fi
@@ -780,8 +835,12 @@ check "clean stop: exit status 0"                         probe-1.txt '^stop too
 check "clean stop: no SIGKILL"                            probe-1.txt '^SIGKILL lines since stop: 0$'
 check "started again after the stop"                      probe-1.txt '^started again: active$'
 check_py "started daemon answers /api/status"              probe-1.txt "$(status_error probe-1.txt start)"
-check "one binary: zencurved, no separate helper"         probe-1.txt '^zencurve binaries: zencurved $'
+check "zencurved and zc-torture, no separate helper"      probe-1.txt '^zencurve binaries: zc-torture zencurved $'
 check "zencurved --help runs"                             probe-1.txt '^help: usage: zencurved .*\(exit 0\)$'
+check "zc-torture installed in /usr/bin"                  probe-1.txt '^-rwxr-xr-x .* /usr/bin/zc-torture$'
+check "zc-torture --self-test exits 0"                    probe-1.txt '^zc-torture self-test exit 0$'
+check "zc-torture 10 s run ends at its duration"          probe-1.txt '^zct end reason=duration '
+check "zc-torture 10 s run exits 0"                       probe-1.txt '^zc-torture run exit 0$'
 check "release-fans exits 0 after a SIGKILL"              probe-1.txt '^release-fans after SIGKILL: code=exited ; status=0'
 check "release-fans exits 0 after a clean stop"           probe-1.txt '^release-fans after stop: code=exited ; status=0'
 check "unit has no RuntimeDirectory="                     probe-1.txt '^unit RuntimeDirectory: \[\]$'
@@ -800,7 +859,43 @@ db = [l for l in open(d + '/store-integrity.txt') if l.startswith('$s: ')][0].sp
 print(f'api: {events} events, {machines} machines; fresh sqlite: {db[1]}, {db[2]} events, {db[3]} machines')
 sys.exit(not (db[1] == 'ok' and int(db[2]) >= events and int(db[3]) == machines))"
 done
+# Every disk a scenario booted: the data partition is min(free space behind the root,
+# 16 GiB) (within 1 MiB of alignment), and the backup GPT sits at the disk's last LBA.
+data_size_check() { # label, gpt evidence name
+    check_py "$1: data partition = min(free, 16 GiB), backup GPT at the end" "gpt-$2.txt" "
+import re, sys
+t = open(sys.argv[1] + '/gpt-$2.txt').read()
+z, f, e = map(int, re.search(r'^zencurve-data: (\d+) bytes, free from its start (\d+) bytes, expected min\(free, \d+\) = (\d+) bytes$', t, re.M).groups())
+b = int(re.search(r'^primary GPT valid, backup at LBA (\d+) valid$', t, re.M).group(1))
+d = int(re.search(r'^disk ends at LBA (\d+)$', t, re.M).group(1))
+print(f'{z / 2**30:.3f} GiB of {f / 2**30:.3f} GiB free; backup GPT LBA {b}, last LBA {d}')
+sys.exit(not (abs(z - e) <= 2**20 and b == d))"
+}
+data_size_check "main stick (5 GiB)" main
+data_size_check "stale stick (8 GiB)" stale-after
+data_size_check "minimum stick" min-after
+data_size_check "NVMe (4 GiB)" nvme
+data_size_check "second-disk stick (4 GiB)" second
+data_size_check "machines stick (4 GiB)" machines
+data_size_check "big NVMe (40 GiB)" big
+check "repart ran with --discard=no (boot 1)"             probe-1.txt '^repart ExecStart: .*argv\[\]=systemd-repart --dry-run=no --discard=no ;.*code=exited ; status=0'
+check "repart discarded nothing (boot 1)"                 probe-1.txt '^repart lines mentioning discard: 0$'
+check "big NVMe: repart ran with --discard=no"            probe-big.txt '^repart ExecStart: .*argv\[\]=systemd-repart --dry-run=no --discard=no ;.*code=exited ; status=0'
+check "big NVMe: data partition created"                  probe-big.txt '^Adding new partition [0-9]+ to partition table\.$'
+check "big NVMe: no discard although the disk supports it" probe-big.txt '^repart lines mentioning discard: 0$'
+check "big NVMe: data partition exactly 16 GiB"           gpt-big.txt '^zencurve-data: 17179869184 bytes,'
+check "big NVMe: sgdisk finds no problems"                gpt-big.txt '^No problems found'
+check "big NVMe: data mounted from the NVMe disk"         probe-big.txt '^data: /dev/nvme0n1p3 ext4$'
+check "big NVMe: zencurved active"                        probe-big.txt '^zencurved: active$'
+check "big NVMe: no failed units"                         probe-big.txt '^failed units: \[\]$'
+check_py "big NVMe: first boot, repart start to data mount" probe-big.txt "
+import re, sys
+t = open(sys.argv[1] + '/probe-big.txt').read()
+m = re.search(r'^data partition timing: repart started ([0-9.]+) s, finished ([0-9.]+) s, mounted ([0-9.]+) s', t, re.M)
+s, f, mo = map(float, m.groups())
+print(f'{mo - s:.1f} s from repart start to the mount (repart itself {f - s:.1f} s)')"
 for label in 1GB 1GiB 1.5GiB 2GiB; do
+    data_size_check "$label stick" "size$label"
     check "$label stick: all three tools verified"        "probe-size$label.txt" '^tools verified: 3 '
     check_py "$label stick: 200 MB left after the tools" "probe-size$label.txt" "
 import sys

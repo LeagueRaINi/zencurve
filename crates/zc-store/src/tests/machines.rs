@@ -260,6 +260,7 @@ fn results_survive_a_snapshot_version_bump() {
         &topo(),
         -50..=30,
         BTreeMap::new(),
+        None,
     )
     .unwrap();
     let sid = session(&mut store, &t);
@@ -401,7 +402,7 @@ fn schema_3_databases_upgrade_to_machine_profiles() {
         );
     }
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4]);
+    assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4, 5]);
     assert_eq!(
         dump(
             &store.conn,
@@ -473,6 +474,75 @@ fn schema_3_databases_upgrade_to_machine_profiles() {
     );
 }
 
+/// A stick from before the stock check was kept (schema 4) keeps its machine and has no
+/// proof. A proof then holds for that machine as it was when it passed: after a BIOS
+/// update or with another memory profile (another fingerprint) there is none, and another
+/// machine never sees it.
+#[test]
+fn a_stock_check_holds_for_one_machine_and_one_fingerprint() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("zencurve.db");
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE schema_migrations (version INTEGER PRIMARY KEY, applied_at INTEGER NOT NULL);",
+        )
+        .unwrap();
+        for (v, sql) in &MIGRATIONS[..4] {
+            conn.execute_batch(sql).unwrap();
+            conn.execute("INSERT INTO schema_migrations VALUES (?1, 0)", [v])
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO machines (key, board_vendor, board_name, board_strength, cpu_model,
+                                   cpu_id_kind, identity_json, first_seen_at, last_seen_at)
+             VALUES ('k1', 'ASUSTeK COMPUTER INC.', 'PRIME B650M-K', 'strong', ?1, 'ppin', ?2, 1, 1)",
+            params![
+                CPU,
+                serde_json::to_string(&identity("uuid-a", "ppin:0xa")).unwrap()
+            ],
+        )
+        .unwrap();
+    }
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4, 5]);
+    let a = store
+        .identify(&identity("uuid-a", "ppin:0xa"), UnixMillis(5))
+        .unwrap();
+    assert_eq!(
+        a,
+        MachineMatch::Known(A),
+        "the old machine is still this one"
+    );
+    assert_eq!(store.stock_check(A, "bios 3854").unwrap(), None);
+
+    let check = zc_tuner::StockCheck {
+        baselines: [(CoreId(0), -10), (CoreId(1), 0)].into(),
+        bench: None,
+    };
+    store
+        .set_stock_check(A, &check, "bios 3854", UnixMillis(7))
+        .unwrap();
+    drop(store);
+    let mut store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.stock_check(A, "bios 3854").unwrap(),
+        Some(StockProof {
+            check,
+            passed_at: UnixMillis(7)
+        })
+    );
+    assert_eq!(
+        store.stock_check(A, "bios 3901").unwrap(),
+        None,
+        "a proof from before the BIOS update was accepted"
+    );
+    let b = machine(&mut store, &identity("uuid-b", "ppin:0xb"));
+    assert_eq!(store.stock_check(b, "bios 3854").unwrap(), None);
+    store.clear_stock_check(A).unwrap();
+    assert_eq!(store.stock_check(A, "bios 3854").unwrap(), None);
+}
+
 fn dump(conn: &Connection, sql: &str) -> Vec<String> {
     let mut stmt = conn.prepare(sql).unwrap();
     let n = stmt.column_count();
@@ -504,5 +574,6 @@ fn pass_report(id: u64) -> TestReport {
         unattributed_mce: false,
         clock_stretch_pct: None,
         max_temp_c: None,
+        bench: None,
     }
 }

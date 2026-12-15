@@ -10,6 +10,7 @@
 mod api;
 mod auth;
 mod console;
+mod diagnostics;
 mod fans;
 mod http;
 mod isolation;
@@ -91,6 +92,8 @@ usage: zencurved [--listen ADDR]              serve (default 0.0.0.0:80)
   --sim-ratings N          per-core ratings, the fingerprint without a serial (default 166)
 
 --simulate trigger files in DIR (read while the daemon runs unless noted):
+  sim-no-network           while it exists the machine has no network: the stress tools
+                           show \"waiting for network\" and no session starts
   sim-fans-stalled         header ids, one per line (sim-pwm1, sim-pwm2): they read 0 RPM
   sim-fans-hang            while it exists every fan chip read blocks (a hung chip)
   sim-fans-access-needed   read at start: the firmware reserves the fan controller, so
@@ -574,6 +577,30 @@ fn serve(opts: ServeOpts) -> ExitCode {
         },
         None => (None, false),
     };
+    let bios = if simulate {
+        sysinfo::Bios {
+            vendor: Some("zc-sim".into()),
+            version: Some("simulated".into()),
+            date: None,
+            board: Some("simulated".into()),
+        }
+    } else {
+        sysinfo::bios()
+    };
+    let memory = if simulate {
+        None
+    } else {
+        sysinfo::memory_speeds()
+    };
+    let stock_fingerprint =
+        shared::stock_fingerprint(bios.version.as_deref(), memory.as_deref(), &identity.cpu);
+    let stock_check = match store.as_ref().zip(profile.as_ref()) {
+        Some((s, p)) => match s.stock_check(p.id, &stock_fingerprint) {
+            Ok(proof) => proof.map(shared::StockView::from),
+            Err(e) => orchestrator::store_failed(e),
+        },
+        None => None,
+    };
     // The fan kernel option on the stick follows this machine's choice.
     let driver_note = profile.as_ref().and_then(|p| {
         fans::reconcile_kernel_option(
@@ -638,6 +665,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
         simulate,
         topo: platform.topo,
         co_range: platform.co_range,
+        co: platform.co.clone().map(shared::CoReader),
         smu_version: platform.smu_version,
         boot,
         auth,
@@ -646,19 +674,12 @@ fn serve(opts: ServeOpts) -> ExitCode {
         run_dir,
         tools: platform.tools.clone(),
         has_temperature: platform.has_temperature,
-        bios: if simulate {
-            sysinfo::Bios {
-                vendor: Some("zc-sim".into()),
-                version: Some("simulated".into()),
-                date: None,
-                board: Some("simulated".into()),
-            }
-        } else {
-            sysinfo::bios()
-        },
+        bios,
         kernel: sysinfo::kernel_release(),
         identity,
         profile: Mutex::new(profile.clone()),
+        stock_fingerprint,
+        stock_check: Mutex::new(stock_check),
         watchdog: if simulate {
             sysinfo::WatchdogDevice::default()
         } else {

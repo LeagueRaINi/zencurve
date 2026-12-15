@@ -23,7 +23,40 @@ pub use state::Phase;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::time::Duration;
-use zc_core::{CoOffset, CoreId, TestRequest};
+use zc_core::{BenchSummary, CoOffset, CoreId, TestRequest};
+
+/// A stock check this machine passed: the preflight (stable at the baselines) and the stock
+/// benchmark. A later session whose baselines are exactly these takes it over instead of
+/// repeating it ([`Tuner::new`], [`Tuner::stock_check`]).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StockCheck {
+    /// Every tuned core's baseline offset the check ran at.
+    pub baselines: BTreeMap<CoreId, CoOffset>,
+    /// None when the benchmark was switched off or could not run.
+    pub bench: Option<BenchSummary>,
+}
+
+/// A session's benchmark results.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct SessionBench {
+    /// Every core at its baseline, before the search.
+    pub stock: Option<BenchSummary>,
+    /// Every core at its validated value backed off by `margin_steps`, after validation.
+    pub tuned: Option<BenchSummary>,
+    /// Fine steps toward the baseline between a validated value and its benchmarked one
+    /// (`TunerConfig::bench_margin_steps`, the results page's default margin).
+    pub margin_steps: u32,
+}
+
+impl Default for SessionBench {
+    fn default() -> Self {
+        Self {
+            stock: None,
+            tuned: None,
+            margin_steps: config::DEFAULT_BENCH_MARGIN_STEPS,
+        }
+    }
+}
 
 /// What the daemon does next.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -84,13 +117,16 @@ pub struct RecoverOutcome {
 /// A session's results as history keeps them: readable for any session, also one whose
 /// snapshot this build can no longer load (`TunerSnapshot::results`,
 /// `ResultSummary::from_snapshot_json`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResultSummary {
     /// The session reached `Complete` (possibly with provisional values).
     pub completed: bool,
     /// Why completed values are still provisional.
     pub reason: Option<String>,
     pub cores: Vec<CoreResult>,
+    /// Absent in summaries stored before the benchmark existed.
+    #[serde(default)]
+    pub bench: SessionBench,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -185,6 +221,7 @@ pub struct TunerStatus {
     pub cores: Vec<CoreStatus>,
     /// A back-off happened since the last clean validation pass: one clean pass is owed.
     pub validation_dirty: bool,
+    pub bench: SessionBench,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]

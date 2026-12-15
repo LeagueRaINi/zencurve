@@ -32,6 +32,7 @@ fn preflight_gates_a_new_session_once() {
         &topo_dual_ccd(),
         CO_RANGE,
         BTreeMap::from([(c(3), -7)]),
+        None,
     )
     .unwrap();
     assert_eq!(t.status().phase, SessionPhase::Preflight);
@@ -213,8 +214,8 @@ fn hardening_at(topo: &Topology, tiers: Vec<HardeningTier>, offset: CoOffset) ->
     t
 }
 
-/// One capped test per curve point; any failing point fails the tier (one step back, the
-/// tier restarts at its first point); all points passing passes the tier.
+/// One capped test per curve point; any failing point fails the tier (the tier search steps
+/// back, the tier restarts at its first point); all points passing passes the tier.
 #[test]
 fn curve_tier_tests_each_point_and_fails_as_a_unit() {
     let mut t = hardening_at(&topo_single_ccd(), vec![curve_tier()], -20);
@@ -243,17 +244,22 @@ fn curve_tier_tests_each_point_and_fails_as_a_unit() {
     );
     assert_eq!(
         (cs(&t, c(0)).phase, cs(&t, c(0)).current_offset),
-        (Phase::HardeningT1, -19)
+        (Phase::HardeningT1, -15)
     );
     let mut caps = Vec::new();
     for _ in 0..4 {
         let req = run(&mut t);
-        assert_eq!(req.co[&c(0)], -19);
+        assert_eq!(req.co[&c(0)], -15);
         caps.push(req.freq_cap_mhz);
         t.record(&pass(req.id));
     }
     assert_eq!(caps, vec![Some(2970), Some(3780), Some(4320), Some(4860)]);
-    assert_eq!(cs(&t, c(0)).phase, Phase::Hardened);
+    // The whole curve passed at -15: the search probes toward the failure at -20.
+    let s = cs(&t, c(0));
+    assert_eq!(
+        (s.phase, s.current_offset, s.curve_point),
+        (Phase::HardeningT1, -17, 0)
+    );
 }
 
 /// Without a known maximum frequency the curve tier is skipped for that core, never silently.
@@ -294,6 +300,7 @@ fn an_inherited_offset_beyond_max_offset_is_refused() {
         &topo_dual_ccd(),
         CO_RANGE,
         BTreeMap::from([(c(2), -35)]),
+        None,
     )
     .unwrap_err();
     assert_eq!(
@@ -371,4 +378,127 @@ fn a_skipped_memory_stage_leaves_the_values_provisional() {
              never tested under memory load."
         )
     );
+}
+
+/// The first real session: the search workload passed down to the limit, the first
+/// hardening tier failed there and was walked back one step per 300 s test until the
+/// apparatus breaker paused it. The tier search finds that tier's own limit in a few tests
+/// and hardens the core there.
+#[test]
+fn a_tier_that_fails_at_the_search_value_finds_its_own_limit() {
+    let mut t = tuner(
+        &topo_single_ccd(),
+        cfg_with(|c| {
+            c.cores_to_test = Some(vec![CoreId(0)]);
+            c.auto_validate = false;
+        }),
+    );
+    // The first tier (SSE small FFTs, sustained) holds only down to -38; all else passes.
+    let tier1 = ", SSE small FFT, at ";
+    let mut tier1_offsets = Vec::new();
+    let profile = loop {
+        match t.next() {
+            Command::Run(req) => {
+                let offset = req.co[&c(0)];
+                let report = if req.label.contains(tier1) {
+                    tier1_offsets.push(offset);
+                    if offset < -38 {
+                        fail(req.id, c(0))
+                    } else {
+                        pass(req.id)
+                    }
+                } else {
+                    pass(req.id)
+                };
+                t.record(&report);
+                check_invariants(&t, "tier search");
+            }
+            Command::Complete { profile } => break profile,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert_eq!(tier1_offsets, [-50, -45, -40, -35, -37, -38, -39]);
+    assert_eq!(profile, BTreeMap::from([(c(0), -38)]));
+}
+
+/// A core that used up its search budget still finishes hardening: upstream settled it back
+/// to CONFIRMED on every hardening verdict and promoted it into the first tier again, forever.
+#[test]
+fn a_core_over_its_search_budget_still_finishes_hardening() {
+    let tiers = TunerConfig::default().hardening_tiers;
+    let n = tiers.len();
+    let mut t = hardening_at(&topo_single_ccd(), tiers, -20);
+    cs_mut(&mut t, c(0)).cumulative_test_secs = 1e6;
+    for _ in 0..n + 4 {
+        if cs(&t, c(0)).phase == Phase::Hardened {
+            break;
+        }
+        let req = run(&mut t);
+        t.record(&pass(req.id));
+        assert_ne!(cs(&t, c(0)).phase, Phase::Confirmed);
+    }
+    assert_eq!(cs(&t, c(0)).phase, Phase::Hardened);
+}
+
+/// A hardening step that fails near stock on a second core, both of which passed the search
+/// below their baselines, points at the test program: the session pauses once for the owner
+/// (not for one core, not again for a third), and resuming accepts stock for the core. The
+/// tier search's failures never trip the apparatus breaker (here set to 3, below the 4
+/// failures of each walk).
+#[test]
+fn a_tier_failing_near_stock_on_two_cores_pauses_once() {
+    for (broken, pauses) in [(1usize, 0usize), (2, 1), (3, 1)] {
+        let mut t = tuner(
+            &topo_dual_ccd(),
+            cfg_with(|cfg| {
+                cfg.cores_to_test = Some(vec![c(0), c(1), c(2)]);
+                cfg.hardening_tiers.truncate(2);
+                cfg.apparatus_failure_streak = 3;
+                cfg.auto_validate = false;
+            }),
+        );
+        for core in [c(0), c(1), c(2)] {
+            let s = cs_mut(&mut t, core);
+            s.phase = Phase::HardeningT1;
+            s.current_offset = -20;
+            s.best_offset = Some(-20);
+            s.evidence.best_pass = Some(-20);
+        }
+        let mut reasons = Vec::new();
+        let profile = loop {
+            match t.next() {
+                Command::Run(req) => {
+                    let core = req.stressed[0];
+                    let broken_here =
+                        req.label.contains(", SSE small FFT, at ") && usize::from(core.0) < broken;
+                    t.record(&if broken_here {
+                        fail(req.id, core)
+                    } else {
+                        pass(req.id)
+                    });
+                }
+                Command::Paused { reason } => {
+                    reasons.push(reason);
+                    t.resume();
+                }
+                Command::Complete { profile } => break profile,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(reasons.len(), pauses, "{broken} broken: {reasons:?}");
+        if let Some(reason) = reasons.first() {
+            assert!(
+                reason.starts_with(
+                    "Hardening step 1 of 2 (SSE small FFT) failed even near stock settings on core 0 and on \
+                     core 1"
+                ) && reason.ends_with("resume to accept stock settings for core 1."),
+                "{reason}"
+            );
+        }
+        for i in 0..3u16 {
+            let want = if usize::from(i) < broken { 0 } else { -20 };
+            assert_eq!(profile[&c(i)], want, "{broken} broken: core {i}");
+        }
+        assert!(t.st.cores.values().all(|s| s.evidence.fail_streak == 0));
+    }
 }

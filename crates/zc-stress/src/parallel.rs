@@ -3,14 +3,19 @@
 //! core. A failure on any lane stops the batch and is charged to exactly that core; lanes
 //! without a verdict when the batch stops stay absent instead of being invented.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use zc_core::{CoreInfo, FftPreset, StressMode};
+use zc_core::{CoreId, CoreInfo, FftPreset, StressMode};
 
 use crate::backend::{StressBackend, StressConfig};
 use crate::execution::{Batch, Lane, LaneVerdict, TestCtx, supervise};
 use crate::runner::Outcome;
+
+/// The work directory of `core`'s lane under `work_root`.
+pub(crate) fn lane_dir(work_root: &Path, core: CoreId) -> PathBuf {
+    work_root.join(format!("core{}", core.0))
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
@@ -28,7 +33,7 @@ pub(crate) fn run(
         .map(|c| Lane {
             core: c.id,
             cpus: c.cpus.clone(),
-            work_dir: work_root.join(format!("core{}", c.id.0)),
+            work_dir: lane_dir(work_root, c.id),
         })
         .collect();
     let config = |lane: &Lane| StressConfig {

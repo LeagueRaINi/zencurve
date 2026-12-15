@@ -252,6 +252,7 @@ fn unflagged_crash_is_penalized_via_journal() {
         &topo_dual_ccd(),
         CO_RANGE,
         BTreeMap::from([(c(1), -10)]),
+        None,
     )
     .unwrap();
     let req = run(&mut t);
@@ -274,6 +275,7 @@ fn a_survived_value_is_not_a_suspect() {
         &topo_dual_ccd(),
         CO_RANGE,
         BTreeMap::from([(c(1), -10)]),
+        None,
     )
     .unwrap();
     let first = run(&mut t);
@@ -546,6 +548,7 @@ fn survival_marking_excludes_named_cores() {
         &topo_dual_ccd(),
         CO_RANGE,
         BTreeMap::from([(c(1), -10)]),
+        None,
     )
     .unwrap();
     let req = run(&mut t);

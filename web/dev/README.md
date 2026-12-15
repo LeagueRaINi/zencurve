@@ -68,7 +68,11 @@ for one entry).
 From boot: `starting`, then `fetching_tools` (mprime and y-cruncher download with progress;
 y-cruncher fails its checksum once and retries), then `idle`. **Start** runs a session:
 
-1. **Preflight** at stock offsets (all-core memory, then all-core CPU stress).
+1. **Stock check**, once per machine: the preflight at stock offsets (all-core memory, then
+   all-core CPU stress) and the stock benchmark (`workload.kind` `bench`: every core at
+   once, then each alone). The mock starts with one on record (`machine.stock_check`), so a
+   session skips it and takes over its benchmark; `DELETE /api/machine/stock-check`,
+   `--no-stock-check` or the `preflight` jump make it run.
 2. **Search**, core by core: coarse and fine search, a thermal stop with a cooldown
    (`waiting`) on the first core, a system crash on the second core (the API goes dark for
    `--downtime` seconds like a reboot, then the daemon comes back `starting` with a new
@@ -77,7 +81,9 @@ y-cruncher fails its checksum once and retries), then `idle`. **Start** runs a s
    (`test.freq_cap_mhz` set).
 3. **Validation** stages 1-7; stage 2 fails without attribution once, a **crash hunt**
    finds the core, backs it off and validation restarts (`validation_dirty`).
-4. **Complete**: results are final (`provisional: false`). With `auto_validate` off the
+4. **Tuned benchmark** at each validated offset less `bench_margin_steps` (config
+   `benchmark` off: none, and `session.bench` stays empty).
+5. **Complete**: results are final (`provisional: false`). With `auto_validate` off the
    session finishes after the search without validation: `complete` state, every core
    still `provisional`, `/api/results` `complete: false`, the reason in `session.reason`.
 
@@ -93,7 +99,9 @@ limit, as in the contract.
 sensors), one fixed header and one that is not controllable. Curves, ramp limit, failsafe,
 identify (8 s) and the stall detection work; PUT validates like the contract and answers
 400 with `errors`. **Machines:** two profiles with sessions (another PC as history, and
-this one); `POST /api/machine` answers the undecided question.
+this one); `POST /api/machine` answers the undecided question. **Diagnostics:**
+`GET /api/diagnostics` (signed) answers `text/plain` after `--diag-seconds`, 503 with
+`Retry-After` while another run is in progress.
 
 ## Options
 
@@ -114,6 +122,8 @@ this one); `POST /api/machine` answers the undecided question.
 | `--fans-access` | off | The firmware reserves the fan controller: `/api/fans` is unavailable with `access.needed` until access is allowed and the mock rebooted |
 | `--efi-readonly` | off | `POST /api/fans/access` answers 412 |
 | `--undecided` | off | Start with `machine.undecided` (same board and CPU model, other per-core ratings) |
+| `--no-stock-check` | off | This machine has no stock check on record: the first session runs it |
+| `--diag-seconds S` | 2.5 | How long `GET /api/diagnostics` takes |
 | `--chaos P` | 0 | Replace each field of status, log, results, system and session JSON with `null` or a wrong type with probability P; the UI must keep rendering without errors |
 | `--verbose` | off | Log every request |
 
@@ -127,8 +137,11 @@ Mock only, unsigned. All answer JSON.
 |---|---|
 | `boot` | Fresh boot: starting, then tool download |
 | `fetching_tools` | Tools downloading |
+| `no_network` | No network yet: the tools are `waiting_for_network`, nothing fails |
 | `idle` | Tools verified, no session |
-| `preflight` | New session, preflight test running |
+| `preflight` | New session, the stock check runs (it is forgotten first): preflight test running |
+| `bench_stock` | The stock benchmark, a core alone |
+| `bench_tuned` | The tuned benchmark after validation, a core alone |
 | `search` | Searching; two cores hardened, one in fine search |
 | `backoff` | A core in back-off after a failed confirm |
 | `waiting` | Thermal cooldown countdown |
@@ -144,6 +157,7 @@ Mock only, unsigned. All answer JSON.
 | `foreign` | A session this machine cannot load: stopped, `phase` null, no cores |
 | `complete` | Session complete, results final |
 | `complete_unvalidated` | Session finished without validation (switched off in the settings): values stay provisional |
+| `complete_nobench` | Session complete with `benchmark` off: no `session.bench` runs |
 | `grace` | Complete with power off when finished: the grace countdown |
 | `error` | Daemon cannot operate (Secure Boot on) |
 | `crash` | Crash the running test now (API dark for `--downtime` seconds) |
@@ -159,6 +173,7 @@ Mock only, unsigned. All answer JSON.
 | `POST /dev/fan?blind=<sensor ids>` | Those sensors cannot be read (a curve on only them goes to failsafe after 10 s; `&now=1` at the next tick); `blind=` clears |
 | `POST /dev/fan?id=<header>&reject=curve.points.1,curve.sources.0` | The next PUT of that header is refused with errors at those fields (the UI cannot send an invalid curve itself: this shows where a refusal lands) |
 | `POST /dev/fan?id=<header>&fallback=1` | The header carries a `reason` while it stays controllable (its BIOS mode was lost, it runs at full speed when not driven); `fallback=0` clears |
+| `POST /dev/diag?next=503` | The next `GET /api/diagnostics` answers 503 (a run in progress); `next=500`: it did not finish in time |
 | `POST /dev/streams?max=N` | At most N event streams; more get 503 with `Retry-After: 5` |
 
 ```sh

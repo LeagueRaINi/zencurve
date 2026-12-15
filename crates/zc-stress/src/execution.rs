@@ -17,6 +17,7 @@ use zc_core::{
 };
 
 use crate::backend::{Parsed, ReturnCode, StressBackend, StressConfig, is_killed_by_us};
+use crate::bench::Meter;
 use crate::containment::{
     Cgroups, ContainHelper, HELPER_CONTAINMENT_FAILED, HELPER_NOT_FOUND, HELPER_TAG, LaneCgroup,
     Payload, cpu_list,
@@ -54,6 +55,10 @@ pub struct Timings {
     /// Rapid transitions: load and idle segment lengths.
     pub transition_load: Duration,
     pub transition_idle: Duration,
+    /// What is left of a test after its last full load segment is loaded only when it is
+    /// at least this long: a tool stopped before it has started has nothing to show, and
+    /// a backend that asks for proof of a clean run would call that an apparatus fault.
+    pub min_load: Duration,
 }
 
 impl Default for Timings {
@@ -75,6 +80,7 @@ impl Default for Timings {
             spectrum_idle: s(15),
             transition_load: s(10),
             transition_idle: s(5),
+            min_load: s(1),
         }
     }
 }
@@ -277,6 +283,8 @@ pub(crate) struct TestCtx<'a> {
     pub unattributed: bool,
     /// Clock-stretch sampling (sustained single-core workloads, when the msr device exists).
     pub stretch: Option<StretchSampler>,
+    /// Clock and power of a benchmark.
+    pub meter: Option<Meter>,
     seen: Vec<MceEvent>,
     /// A verdict ended the test (upstream's stop event, minus the owner's cancel).
     pub stopped: bool,
@@ -307,6 +315,7 @@ impl<'a> TestCtx<'a> {
             foreign: Vec::new(),
             unattributed: false,
             stretch: None,
+            meter: None,
             seen: Vec::new(),
             stopped: false,
         }
@@ -316,10 +325,15 @@ impl<'a> TestCtx<'a> {
         self.stopped || self.cancel.is_cancelled()
     }
 
-    pub(crate) fn tick_stretch(&mut self) {
+    /// Let the samplers of the test (clock stretch, benchmark meter) take their readings.
+    pub(crate) fn tick_samplers(&mut self) {
         let env = self.env;
+        let now = Instant::now();
         if let Some(sampler) = self.stretch.as_mut() {
-            sampler.tick(Instant::now(), env.cpu_times.as_ref());
+            sampler.tick(now, env.cpu_times.as_ref());
+        }
+        if let Some(meter) = self.meter.as_mut() {
+            meter.tick(now);
         }
     }
 
@@ -625,7 +639,7 @@ fn poll_until_done(
         if apply_mce(ctx, runs, batch.phase) {
             break;
         }
-        ctx.tick_stretch();
+        ctx.tick_samplers();
         let now = Instant::now();
         if now.duration_since(last_error_poll) >= timings.error_poll {
             last_error_poll = now;
@@ -1033,7 +1047,7 @@ pub(crate) fn watch(
         if thermal && let Some(verdict) = ctx.thermal_check(phase) {
             end.test_level = Some(verdict);
         }
-        ctx.tick_stretch();
+        ctx.tick_samplers();
         for hit in ctx.new_mce() {
             let stop = match hit {
                 MceHit::Own(core, event) => {

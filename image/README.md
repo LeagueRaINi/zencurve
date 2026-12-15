@@ -50,6 +50,8 @@ PASS/FAIL per check (about 25 minutes). Scenarios:
   file systems, with the image written over its start as imaging tools do;
 - a stick of the minimum size, and one with no room for the data partition;
 - an internal NVMe disk instead of USB (booted twice, add-on round trip on its ESP);
+- a 40 GiB NVMe disk: the data partition stops at 16 GiB, the backup GPT still moves to the
+  disk's end, and the time from repart's start to the data mount is printed;
 - the USB stick plus a second SATA disk with an ESP, an NTFS partition and a partition even
   named `zencurve-data`: hashed before and after two boots;
 - the stick booted as one PC, as another (different SMBIOS system UUID and board), and as
@@ -110,9 +112,13 @@ only basic data partitions, and the image has none (ESP, Linux root, Linux data)
 "You need to format the disk" prompt appears anyway, click **Cancel**: formatting destroys
 the stick.
 
-The first boot adds the data partition in the free space behind the image, filling the
-disk, and moves the backup GPT to the disk's end. If a used stick is cloned onto a bigger
-one, the next boot grows the partition and its filesystem to the new size.
+The first boot adds the data partition in the free space behind the image (up to 16 GiB;
+the rest of a larger disk stays unused) and moves the backup GPT to the disk's end. If a
+used stick is cloned onto a bigger one, the next boot grows the partition and its
+filesystem, up to 16 GiB. `systemd-repart` runs with `--discard=no` (drop-in
+`systemd-repart.service.d/50-zencurve.conf`): by default it discards the new partition and
+all free space behind it and formats with `mkfs.ext4 -E discard`, which kept the first
+boot from a 500 GB SSD busy for minutes.
 
 ### Internal or USB-attached SSD
 
@@ -148,7 +154,7 @@ named `zencurve-data`) before and after two boots.
 |---|---|---|---|---|
 | 1 | `esp` | FAT32 | 260 MiB | `EFI/BOOT/BOOTX64.EFI`: unified kernel image (kernel, initrd, command line). No boot loader. |
 | 2 | `zencurve-root` | erofs (lz4hc), read-only | ~200 MiB | Debian trixie minimal + `zencurved`. Never written to. |
-| 3 | `zencurve-data` | ext4 | rest of the stick | Created by systemd-repart on first boot. Mounted at `/var/lib/zencurve` (database with sessions, results and paired devices; downloaded stress tools); its `journal/` directory is bind-mounted at `/var/log/journal` (persistent journal). |
+| 3 | `zencurve-data` | ext4 | rest of the stick, at most 16 GiB | Created by systemd-repart on first boot. Mounted at `/var/lib/zencurve` (database with sessions, results and paired devices; downloaded stress tools); its `journal/` directory is bind-mounted at `/var/log/journal` (persistent journal). |
 
 If partition 3 cannot be mounted (damaged stick, wiped filesystem), zencurved cannot start;
 `zencurve-data-check.service` then prints the reason on tty1 and in the journal.

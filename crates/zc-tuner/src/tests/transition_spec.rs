@@ -59,10 +59,24 @@ fn advance_relation() -> BTreeMap<(Phase, bool), BTreeSet<Phase>> {
         ((P::Confirmed, false), set(&[P::Confirmed])),
         ((P::Hardened, true), set(&[P::Hardened])),
         ((P::Hardened, false), set(&[P::Hardened])),
-        ((P::HardeningT1, true), set(&[P::HardeningT2, P::Hardened])),
-        ((P::HardeningT1, false), set(&[P::HardeningT1, P::Hardened])),
-        ((P::HardeningT2, true), set(&[P::HardeningT1, P::Hardened])),
-        ((P::HardeningT2, false), set(&[P::HardeningT2, P::Hardened])),
+        // The tier search: probe within the tier, the next tier, or hardened (after the last
+        // tier, or at the baseline).
+        (
+            (P::HardeningT1, true),
+            set(&[P::HardeningT1, P::HardeningT2, P::Hardened]),
+        ),
+        (
+            (P::HardeningT1, false),
+            set(&[P::HardeningT1, P::HardeningT2, P::Hardened]),
+        ),
+        (
+            (P::HardeningT2, true),
+            set(&[P::HardeningT2, P::HardeningT1, P::Hardened]),
+        ),
+        (
+            (P::HardeningT2, false),
+            set(&[P::HardeningT2, P::HardeningT1, P::Hardened]),
+        ),
     ])
 }
 
@@ -152,6 +166,11 @@ fn core_state(s: &Scenario, backoff_mode: bool) -> CoreState {
     cs.best_offset = s.best;
     cs.backoff_fail_bound = s.fail_bound;
     cs.backoff_mode = backoff_mode;
+    if s.phase.is_hardening() {
+        // The tier search's bounds, consistent or not with the current offset.
+        cs.tier_fail_bound = s.fail_bound;
+        cs.tier_pass_bound = s.best.filter(|&b| s.fail_bound.is_some_and(|f| f < b));
+    }
     cs
 }
 
@@ -169,6 +188,7 @@ fn check(rules: &Rules<'_>, cs: &CoreState, label: &str) {
             "{label}: pass bound more aggressive than fail bound"
         );
     }
+    check_tier_bounds(rules, cs, label);
     cs.check_sane().unwrap_or_else(|e| panic!("{label}: {e}"));
 }
 
@@ -547,15 +567,15 @@ fn specific_transitions() {
         Row {
             tier: 1,
             ..row(
-                "a hardening fail backs off and retries the same tier",
+                "a hardening fail without a pass steps one coarse step back in the same tier",
                 (P::HardeningT2, 0, -20, Some(-20)),
                 (None, None),
                 Act::Advance(false),
-                (P::HardeningT2, -19, Some(-19), None, None, 0, 0, false),
+                (P::HardeningT2, -15, Some(-15), None, None, 0, 0, false),
             )
         },
         Row {
-            tier: 3,
+            tier: 4,
             ..row(
                 "passing the last tier hardens the core",
                 (P::HardeningT1, 0, -20, Some(-20)),
@@ -598,5 +618,162 @@ fn specific_transitions() {
             start_failure,
         );
         assert_eq!(got, r.want, "{}", r.name);
+    }
+}
+
+/// The hardening tier search (not upstream's one-step walk), exact outcomes: a failure
+/// steps one coarse step toward the baseline until a pass, then the midpoint between the
+/// tier's pass and failure is probed until they are within one fine step; near stock the
+/// core settles at its baseline. Two sustained tiers, coarse step 5, fine step 1.
+#[test]
+fn hardening_tier_search() {
+    use crate::machine::TierStep as S;
+    // phase, tier index, baseline, current, best, tier fail bound, tier pass bound
+    type Before = (
+        Phase,
+        usize,
+        CoOffset,
+        CoOffset,
+        Option<CoOffset>,
+        Option<CoOffset>,
+        Option<CoOffset>,
+    );
+    // phase, tier index, current, best, tier fail bound, tier pass bound, step
+    type After = (
+        Phase,
+        usize,
+        CoOffset,
+        Option<CoOffset>,
+        Option<CoOffset>,
+        Option<CoOffset>,
+        S,
+    );
+    let rows: [(&str, Before, bool, After); 11] = [
+        (
+            "a failure at the limit steps one coarse step back",
+            (P::HardeningT1, 0, 0, -50, Some(-50), None, None),
+            false,
+            (P::HardeningT1, 0, -45, Some(-45), Some(-50), None, S::Probe),
+        ),
+        (
+            "further failures keep stepping coarse",
+            (P::HardeningT1, 0, 0, -45, Some(-45), Some(-50), None),
+            false,
+            (P::HardeningT1, 0, -40, Some(-40), Some(-45), None, S::Probe),
+        ),
+        (
+            "the first pass below a failure probes the midpoint toward it",
+            (P::HardeningT1, 0, 0, -35, Some(-35), Some(-40), None),
+            true,
+            (
+                P::HardeningT1,
+                0,
+                -37,
+                Some(-35),
+                Some(-40),
+                Some(-35),
+                S::Probe,
+            ),
+        ),
+        (
+            "a pass at the probe raises the pass bound and probes on",
+            (P::HardeningT1, 0, 0, -37, Some(-35), Some(-40), Some(-35)),
+            true,
+            (
+                P::HardeningT1,
+                0,
+                -38,
+                Some(-37),
+                Some(-40),
+                Some(-37),
+                S::Probe,
+            ),
+        ),
+        (
+            "a failure at the probe lowers the fail bound and probes the new midpoint",
+            (P::HardeningT1, 0, 0, -38, Some(-35), Some(-40), Some(-35)),
+            false,
+            (
+                P::HardeningT1,
+                0,
+                -36,
+                Some(-35),
+                Some(-38),
+                Some(-35),
+                S::Probe,
+            ),
+        ),
+        (
+            "a failure one fine step above the pass ends the tier at the pass",
+            (P::HardeningT1, 0, 0, -39, Some(-38), Some(-40), Some(-38)),
+            false,
+            (P::HardeningT2, 1, -38, Some(-38), None, None, S::Done(-38)),
+        ),
+        (
+            "a pass one fine step below the failure ends the tier there",
+            (P::HardeningT1, 0, 0, -39, Some(-38), Some(-40), Some(-38)),
+            true,
+            (P::HardeningT2, 1, -39, Some(-39), None, None, S::Done(-39)),
+        ),
+        (
+            "a pass without a failure moves on at once; the last tier hardens the core",
+            (P::HardeningT2, 1, 0, -30, Some(-30), None, None),
+            true,
+            (P::Hardened, 1, -30, Some(-30), None, None, S::Done(-30)),
+        ),
+        (
+            "a failure near stock settles at the baseline, hardened",
+            (P::HardeningT1, 0, 0, -4, Some(-4), None, None),
+            false,
+            (P::Hardened, 0, 0, Some(0), None, None, S::AtBaseline),
+        ),
+        (
+            "an inherited baseline stops the coarse step there",
+            (P::HardeningT1, 0, -10, -12, Some(-12), None, None),
+            false,
+            (P::Hardened, 0, -10, Some(-10), None, None, S::AtBaseline),
+        ),
+        (
+            "failures outrank passes: a pass at a failed offset counts as that failure",
+            (P::HardeningT1, 0, 0, -40, Some(-35), Some(-40), Some(-35)),
+            true,
+            (
+                P::HardeningT1,
+                0,
+                -37,
+                Some(-35),
+                Some(-40),
+                Some(-35),
+                S::Probe,
+            ),
+        ),
+    ];
+    let cfg = cfg_with(|c| {
+        c.coarse_step = 5;
+        c.fine_step = 1;
+        c.max_offset = -50;
+        c.hardening_tiers.truncate(2);
+    });
+    let rules = Rules::new(&cfg);
+    for (name, from, passed, want) in rows {
+        let (phase, tier, baseline, current, best, fail, pass) = from;
+        let mut cs = CoreState::new(CoreId(0), baseline);
+        cs.phase = phase;
+        cs.hardening_tier_index = tier;
+        cs.current_offset = current;
+        cs.best_offset = best;
+        (cs.tier_fail_bound, cs.tier_pass_bound) = (fail, pass);
+        let step = rules.advance_tier(&mut cs, passed);
+        let got = (
+            cs.phase,
+            cs.hardening_tier_index,
+            cs.current_offset,
+            cs.best_offset,
+            cs.tier_fail_bound,
+            cs.tier_pass_bound,
+            step,
+        );
+        assert_eq!(got, want, "{name}");
+        check(&rules, &cs, name);
     }
 }

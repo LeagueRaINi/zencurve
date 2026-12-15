@@ -200,6 +200,30 @@ pub enum Workload {
     Memory { mb_per_core: Option<u32> },
     /// No synthetic load: watch the kernel error stream for the whole duration.
     Soak,
+    /// Continuous compute load with verified results and no idle phases (zc-torture's
+    /// benchmark mode), one worker per CPU of the stressed cores; measures throughput. A
+    /// wrong result is a Fail like any other workload.
+    Bench,
+}
+
+/// What a [`Workload::Bench`] test measured.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct BenchResult {
+    /// Verified work per second over the measured window, all stressed CPUs together.
+    /// Comparable only between runs on the same machine.
+    pub score: f64,
+    /// Average effective clock of the stressed CPUs while measured (APERF/MPERF), MHz.
+    pub effective_mhz: Option<f32>,
+    /// Average CPU package power while measured (powercap/RAPL), watts.
+    pub package_w: Option<f32>,
+    pub max_temp_c: Option<f32>,
+}
+
+/// The benchmark of one set of offsets: every tuned core at once, and each core alone.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct BenchSummary {
+    pub all_core: Option<BenchResult>,
+    pub single_core: BTreeMap<CoreId, BenchResult>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -312,6 +336,9 @@ pub struct TestReport {
     /// A machine check during the test that names no core or CPU. Evidence of instability
     /// somewhere, charged to nobody; the tuner decides what it means.
     pub unattributed_mce: bool,
+    /// Some only for a [`Workload::Bench`] test that passed.
+    #[serde(default)]
+    pub bench: Option<BenchResult>,
 }
 
 /// Collected at startup when the store holds a test that began but never finished: the box

@@ -12,8 +12,9 @@
 //! zct fault cpu=1 kernel=aes path=vaes512 seed=17 burst=1523 block=3 expected=0123456789abcdef actual=0123456789abcdee recheck=0123456789abcdef
 //! zct stall cpu=1 silent_ms=10004
 //! zct error msg=cannot pin a worker to CPU 5: Invalid argument
-//! zct pattern name=boot bursts=30 burst_us=1200 expected_us=1100 spin_us=0 sleep_us=4000000
-//! zct end reason=signal t_ms=4012 bursts=0:1523,1:1498 blocks=0:9000,1:8900 faults=0 slow=3 skipped=1 cpu_ms=1234
+//! zct pattern name=boot bursts=30 skipped=0 burst_us=1200 expected_us=1100 spin_us=0 sleep_us=4000000
+//! zct bench warmup_ms=3000 window_us=0:16999912,1:16999873 rate=0:268113,1:267911
+//! zct end reason=signal t_ms=4012 bursts=0:1523,1:1498 blocks=0:9000,1:8900 faults=0 slow=3 skipped=0:1,1:0 cpu_ms=1234
 //! ```
 
 use std::fmt;
@@ -22,7 +23,7 @@ use std::str::FromStr;
 /// First word of every line.
 pub const TAG: &str = "zct";
 /// Version of this protocol, in the `start` record.
-pub const PROTO: u32 = 1;
+pub const PROTO: u32 = 2;
 
 /// The requested duration was reached and no block was wrong.
 pub const EXIT_CLEAN: i32 = 0;
@@ -116,7 +117,7 @@ pub enum Record {
     Heartbeat {
         seq: u64,
         t_ms: u64,
-        /// Bursts completed per CPU.
+        /// Bursts completed per CPU (`--bench`: rounds of the mix).
         bursts: Vec<(u32, u64)>,
         /// Blocks verified, all CPUs.
         blocks: u64,
@@ -147,11 +148,24 @@ pub enum Record {
     Pattern {
         name: String,
         bursts: u64,
+        /// Steps of this pattern dropped because their slot had passed.
+        skipped: u64,
         burst_us: u64,
         /// The calibrated time of the blocks those bursts ran.
         expected_us: u64,
         spin_us: u64,
         sleep_us: u64,
+    },
+    /// The measurement of a `--bench` run, just before `end`. Printed only when the run
+    /// ended clean (at its duration or by a signal) and every CPU got past the warm-up.
+    Bench {
+        /// Excluded from the measurement, from the common start of the workers.
+        warmup_ms: u64,
+        /// Per CPU, the measured window: from the first round that ended after the
+        /// warm-up to the last round that ended before the stop.
+        window_us: Vec<(u32, u64)>,
+        /// Per CPU, verified blocks per second over its window.
+        rate: Vec<(u32, u64)>,
     },
     /// Always the last line of a run that was not killed.
     End {
@@ -162,7 +176,8 @@ pub enum Record {
         blocks: Vec<(u32, u64)>,
         faults: u64,
         slow: u64,
-        skipped: u64,
+        /// Steps dropped per CPU because their slot had passed.
+        skipped: Vec<(u32, u64)>,
         /// CPU time of the whole process, from the kernel's clock.
         cpu_ms: u64,
     },
@@ -250,14 +265,25 @@ impl fmt::Display for Record {
             Self::Pattern {
                 name,
                 bursts,
+                skipped,
                 burst_us,
                 expected_us,
                 spin_us,
                 sleep_us,
             } => write!(
                 f,
-                "pattern name={name} bursts={bursts} burst_us={burst_us} \
+                "pattern name={name} bursts={bursts} skipped={skipped} burst_us={burst_us} \
                  expected_us={expected_us} spin_us={spin_us} sleep_us={sleep_us}"
+            ),
+            Self::Bench {
+                warmup_ms,
+                window_us,
+                rate,
+            } => write!(
+                f,
+                "bench warmup_ms={warmup_ms} window_us={} rate={}",
+                per_cpu(window_us),
+                per_cpu(rate),
             ),
             Self::End {
                 reason,
@@ -271,10 +297,11 @@ impl fmt::Display for Record {
             } => write!(
                 f,
                 "end reason={} t_ms={t_ms} bursts={} blocks={} faults={faults} slow={slow} \
-                 skipped={skipped} cpu_ms={cpu_ms}",
+                 skipped={} cpu_ms={cpu_ms}",
                 reason.name(),
                 per_cpu(bursts),
                 per_cpu(blocks),
+                per_cpu(skipped),
             ),
         }
     }
@@ -396,10 +423,16 @@ impl FromStr for Record {
             "pattern" => Ok(Self::Pattern {
                 name: f.text("name")?.to_owned(),
                 bursts: f.number("bursts")?,
+                skipped: f.number("skipped")?,
                 burst_us: f.number("burst_us")?,
                 expected_us: f.number("expected_us")?,
                 spin_us: f.number("spin_us")?,
                 sleep_us: f.number("sleep_us")?,
+            }),
+            "bench" => Ok(Self::Bench {
+                warmup_ms: f.number("warmup_ms")?,
+                window_us: f.per_cpu("window_us")?,
+                rate: f.per_cpu("rate")?,
             }),
             "end" => {
                 let reason = f.text("reason")?;
@@ -413,7 +446,7 @@ impl FromStr for Record {
                     blocks: f.per_cpu("blocks")?,
                     faults: f.number("faults")?,
                     slow: f.number("slow")?,
-                    skipped: f.number("skipped")?,
+                    skipped: f.per_cpu("skipped")?,
                     cpu_ms: f.number("cpu_ms")?,
                 })
             }
@@ -486,19 +519,25 @@ mod tests {
             Record::Pattern {
                 name: "boot".into(),
                 bursts: 30,
+                skipped: 2,
                 burst_us: 1200,
                 expected_us: 1100,
                 spin_us: 0,
                 sleep_us: 4_000_000,
             },
+            Record::Bench {
+                warmup_ms: 3000,
+                window_us: per_cpu.clone(),
+                rate: per_cpu.clone(),
+            },
             Record::End {
                 reason: Reason::Signal,
                 t_ms: 4012,
                 bursts: per_cpu.clone(),
-                blocks: per_cpu,
+                blocks: per_cpu.clone(),
                 faults: 0,
                 slow: 3,
-                skipped: 1,
+                skipped: per_cpu,
                 cpu_ms: 1234,
             },
         ];
@@ -510,8 +549,9 @@ mod tests {
             "zct end",
             "zct end reason=signal",
             "zct hb seq=1 t_ms=1 bursts=0;1 blocks=1 slow=0 skipped=0",
-            "zct start proto=2 version=0.1.0 seed=1 cpus=0 isa= paths= patterns= duration_ms=0 heartbeat_ms=1",
+            "zct start proto=1 version=0.1.0 seed=1 cpus=0 isa= paths= patterns= duration_ms=0 heartbeat_ms=1",
             "zct fault cpu=1",
+            "zct bench warmup_ms=3000 window_us=0:17000000 rate=0:268113.5",
             "zct party",
             "[Worker #1] Worker starting",
         ] {

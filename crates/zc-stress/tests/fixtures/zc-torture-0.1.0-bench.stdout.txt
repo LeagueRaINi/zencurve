@@ -1,0 +1,7 @@
+zct start proto=2 version=0.1.0 seed=1797314604267223233 cpus=6,7 isa=sse2,ssse3,sse4.1,sha,fma,avx2,avx512f,aes,vaes,pclmulqdq,vpclmulqdq paths=muldiv/scalar,sha/scalar,sha/shani,fma/scalar,fma/xmm,fma/avx2,fma/avx512,fdiv/scalar,fdiv/sse2,fdiv/avx2,fdiv/avx512,vint/scalar,vint/sse2,vint/avx2,vint/avx512,aes/aesni,aes/vaes256,aes/vaes512,clmul/pclmul,clmul/vpclmul256,clmul/vpclmul512,mem/scalar patterns= duration_ms=0 heartbeat_ms=1000
+zct hb seq=1 t_ms=1000 bursts=6:11704,7:11685 blocks=514750 slow=0 skipped=0
+zct hb seq=2 t_ms=2000 bursts=6:23455,7:23404 blocks=1031095 slow=0 skipped=0
+zct hb seq=3 t_ms=3000 bursts=6:35412,7:35353 blocks=1557041 slow=0 skipped=0
+zct hb seq=4 t_ms=4000 bursts=6:46839,7:46785 blocks=2059919 slow=0 skipped=0
+zct bench warmup_ms=1000 window_us=6:2997564,7:2997708 rate=6:257653,7:257391
+zct end reason=signal t_ms=4001 bursts=6:46846,7:46792 blocks=6:1030700,7:1029512 faults=0 slow=0 skipped=6:0,7:0 cpu_ms=7991

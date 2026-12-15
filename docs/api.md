@@ -187,7 +187,15 @@ fine) and loads nothing from other origins.
     "validation_dirty": false,
     "poweroff_when_done": false,
     "max_offset": -50,
-    "direction": "negative"
+    "direction": "negative",
+    "bench": {
+      "stock": {
+        "all_core": { "score": 18250.4, "effective_mhz": 5120.0, "package_w": 141.2, "max_temp_c": 88.5 },
+        "single_core": { "0": { "score": 1420.9, "effective_mhz": 5540.0, "package_w": 52.0, "max_temp_c": 71.0 } }
+      },
+      "tuned": null,
+      "margin_steps": 2
+    }
   },
   "test": {
     "id": 120,
@@ -232,7 +240,7 @@ fine) and loads nothing from other origins.
   "supervisor": { "present": false, "armed": false, "lost": false, "last": null },
   "watchdog": { "device": "sp5100-tco", "timeout_s": 20 },
   "clock": { "epoch": "9f3a1c20", "ms": 86400000 },
-  "machine": { "id": 2, "undecided": false }
+  "machine": { "id": 2, "undecided": false, "stock_check": { "passed_at": 1765741300000, "bench": null } }
 }
 ```
 
@@ -242,7 +250,8 @@ fine) and loads nothing from other origins.
 - `daemon.state`: `starting` | `fetching_tools` | `idle` (no session) | `running` (a test
   runs) | `waiting` (cooldown, see `wait`) | `paused` | `quarantined` | `complete` |
   `error` (cannot operate; `reason` says why, e.g. unsupported CPU, Secure Boot on).
-  `reason` is non-null for `paused`, `quarantined`, `error`.
+  `reason` is non-null for `paused`, `quarantined`, `error`. `fetching_tools`: no session
+  yet and a tool is downloading or waits for the network.
 - `session`: null when no session exists. It stays set after `stop` and after completion,
   until the next `start`. `status` / `status_reason`: as in `/api/sessions` (the stop or
   pause reason stays visible, I8). A session this build or machine cannot load (another
@@ -255,11 +264,24 @@ fine) and loads nothing from other origins.
   disabled; `index` is the 1-based position among the enabled stages.
 - `session.max_offset`, `session.direction`: the running session's own search limit and
   direction (its config; the saved config under `/api/config` is the next session's).
+- `session.bench`: the session's benchmark results, null when its saved state cannot be
+  loaded here. `stock`: measured at the baseline offsets after the stock check (or taken
+  over from the machine's stock check when that was skipped); `tuned`: measured once
+  validation passed, with every core at its validated offset moved `margin_steps` fine
+  steps toward its baseline (what `/api/results` recommends by default). Either is null
+  until measured, and stays null when the benchmark is switched off or could not run.
+  A summary is `{ "all_core": <result> | null, "single_core": { "<core>": <result> } }`
+  (all tuned cores loaded at once; each core alone, the others idle). A result:
+  `score` (verified work per second, comparable only between runs on the same machine),
+  `effective_mhz` (average effective clock of the loaded CPUs), `package_w` (average CPU
+  package power), `max_temp_c`; the last three null when the machine does not report
+  them. While a benchmark test runs, `test.workload` is `{ "kind": "bench" }`.
 - `test.label` is written for people and used as a heading: it starts with a capital
   letter, has no full stop and no internal identifiers, e.g. `Core 2: fine search at -22`
   or `Validation stage 4: load/idle transitions, all cores`.
 - `test`: null unless a test runs. `workload.kind`: `single` (+ `spectrum` bool) |
-  `parallel` | `transitions` | `memory` (+ `mb_per_core`) | `soak`; `spec` as shown
+  `parallel` | `transitions` | `memory` (+ `mb_per_core`) | `soak` | `bench` (no `spec`:
+  continuous verified compute load that measures throughput); `spec` as shown
   (`backend`: `mprime` | `y_cruncher` | `stressapptest` | `zencurve`; `mode`: `sse` | `avx` |
   `avx2` | `avx512`; `fft`: `smallest` | `small` | `large` | `huge` | `all` | `moderate` |
   `heavy` | `heavy_short`). `zencurve` is zencurve's own load-transition workload
@@ -278,10 +300,14 @@ fine) and loads nothing from other origins.
   `provisional` stays true until the session completes all validation (I9).
 - `telemetry` fields may be null (sensor missing). `telemetry.fans`: every header that
   reports a speed above 0 or is set to `fixed`; empty when fan control is unavailable.
-- `tools[].state`: `missing` | `downloading` (`progress` 0..1) | `verified` | `failed`
-  (`error`).
+- `tools[].state`: `missing` | `waiting_for_network` | `downloading` (`progress` 0..1) |
+  `verified` | `failed` (`error`). The daemon starts before the network is up: until
+  there is a default route and the download hosts resolve, a tool that has to be fetched
+  is `waiting_for_network` and nothing is tried. With the network up, a failed download
+  is tried again after 10 s, then 20 s, 40 s, and every 60 s from then on.
 - `machine`: the same object as in `/api/system`, repeated here so an open page learns
   about an undecided CPU, or its answer, from the stream. `id` null without a store.
+  `stock_check`: see "Stock check" below.
 - Every `reason` and `status_reason` is one or more sentences for the owner: capital
   letter, full stop, no configuration key or internal identifier, and no state name as a
   prefix (`Quarantined: …`): the state is its own field.
@@ -320,7 +346,12 @@ last `log` id and the server replays the newer lines.
 (history; `session_id` in the answer says which). Without it: this machine's latest.
 
 `validated` = best proven offset (null if none yet). `recommended_bios` = `validated` moved
-`margin` counts toward 0, never crossing 0. `margin` 0-10, default 2. 404 if no session.
+`margin` counts toward the core's baseline (its offset when the session started: 0, or
+the BIOS's own value in a session with `inherit_current`), never crossing it. `margin`
+0-10; without the parameter it is the session's benchmark margin (its config's
+`bench_margin_steps` fine steps, 2 counts by default). The tuned benchmark backs off by
+the same rule, so the values recommended by default are the ones it was measured at.
+404 if no session.
 `text` marks provisional values (`Core 0: -37 (provisional)`) and excluded cores
 (`Core 3: (excluded)`; `validated` and `recommended_bios` null).
 `complete` is true only when the session completed AND no core is provisional. A session
@@ -351,7 +382,8 @@ null|"..." } ]` (newest 200). `crash`: the machine died mid-test (recovered afte
 reboot); `interrupted`: the daemon restarted mid-test without a reboot. Both have
 `ended_at: null`. `cores_done`/`cores_total` are null when the session's saved state does
 not fit this machine. `GET /api/sessions/{id}?core=<n>` limits `tests` to the newest 200
-that stressed that core (the per-core offset history).
+that stressed that core (the per-core offset history). Detail also carries `"bench"`, as
+`session.bench` in `/api/status`.
 
 ## GET /api/system
 
@@ -368,13 +400,52 @@ that stressed that core (the per-core offset history).
   "kernel": "6.17.0-zencurve",
   "boot_id": "7b79c162-a27d-4441-b7c9-a7465da34c5b",
   "network": { "hostname": "zencurve", "addresses": ["192.168.1.50"] },
-  "machine": { "id": 2, "undecided": false }
+  "machine": { "id": 2, "undecided": false, "stock_check": null }
 }
 ```
 
 Any field the daemon cannot determine is null. `machine.id` is this machine's row in
 `/api/machines` (null when the daemon runs without its store); `undecided` is explained
-there.
+there, `stock_check` below.
+
+## Stock check: DELETE /api/machine/stock-check (signed)
+
+Before a session tunes anything it checks that the machine is stable at stock settings
+(the preflight: memory and all-core CPU stress at the baseline offsets) and measures the
+stock benchmark. A machine does that once: when it passed, the daemon keeps the result in
+the machine's profile, and the next session on this machine skips both, with one log line
+that says so, and takes over the stock benchmark.
+
+The result counts only for the machine as it was: the same BIOS version, the same memory
+speed (as the firmware reports it; a changed memory profile shows there) and the same CPU.
+It also counts only for a session that starts from the same baseline offsets. Anything
+else, and the session checks again.
+
+- `machine.stock_check` (in `/api/status` and `/api/system`): `{ "passed_at": ms, "bench":
+  <benchmark summary> | null }` when this machine, as it is now, has passed; else null.
+- `DELETE /api/machine/stock-check` → 200 `{}`: forgets it, so the next session runs the
+  stock check again ("run it again on next start"). Also 200 when there was none. A
+  session that is running keeps going; 412 when the daemon runs without its store.
+
+## Diagnostics: GET /api/diagnostics (signed)
+
+One text for the owner to read or send along when something is wrong. Signed, because it
+names the hardware and shows the system journal.
+
+200 `text/plain; charset=utf-8`, at most about 2 MiB:
+- when it was made, daemon version and state, host name and addresses, machine profile,
+  session and running test;
+- the `zencurved probe` report (the same code as the command in the tty2 shell): BIOS,
+  CPU, SMU version and Curve Optimizer range, sensors, a row per core with its current
+  offset, cgroups, the kernel log's readability, watchdog, tools;
+- the last 400 journal lines of this boot and of the boot before it, and the kernel's
+  warnings and errors of this boot (newest 2000), with monotonic time stamps.
+
+It reads only. Collecting takes a few seconds; every part has a time limit and a size
+limit, and what could not be had is said in the text. One run at a time: a second request
+meanwhile gets 503 with `Retry-After: 5`; 500 if the text is not there within 90 s.
+With `--simulate` the probe part describes the simulated machine and the journal is not
+read.
 
 ## Machines: GET /api/machines, PATCH /api/machines/{id}, POST /api/machine
 

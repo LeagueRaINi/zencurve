@@ -148,6 +148,32 @@ check('the next accepted request clears the "not accepted" mark', `${run.r.ok} $
   check('without a stored key nothing is sent, and the answer is not "unpaired"', `${r.code} ${asked} ${auth.isRefused()}`, 'no_key 0 false');
 }
 
+{ // GET /api/diagnostics: a plain-text answer arrives whole, and a control sent meanwhile does not wait for it
+  mem.set('zencurve.device', JSON.stringify({ id: deviceId, key: hex(K), name: 'check', counter: 0 }));
+  globalThis.window.onstorage?.({ key: 'zencurve.device' });
+  auth.setClock({ epoch: 'aaaaaaaa', ms: 5000 });
+  const report = `zencurve diagnostics\n${'journal line\n'.repeat(400)}`;
+  const order = [], counters = {};
+  let release;
+  globalThis.fetch = async (target, init) => {
+    counters[target] = Number(AUTH.exec(init.headers.Authorization)[2]);
+    if (target === '/api/diagnostics') {
+      await new Promise((done) => { release = done; });
+      order.push('report');
+      return new Response(report, { status: 200, headers: { 'Content-Type': 'text/plain; charset=utf-8' } });
+    }
+    order.push('control');
+    return reply(200, {});
+  };
+  const slow = auth.signed('GET', '/api/diagnostics', undefined, { slow: true });
+  const control = await auth.signed('POST', '/api/session/stop', {});
+  release();
+  const r = await slow;
+  check('a plain-text answer is handed through whole', `${r.ok} ${r.text === report}`, 'true true');
+  check('a control sent during a slow request is answered first, with the later counter',
+    `${control.ok} ${order.join(',')} ${counters['/api/session/stop'] > counters['/api/diagnostics']}`, 'true control,report true');
+}
+
 // ---- the same rule against the dev mock (optional): --mock http://127.0.0.1:8090
 const mockAt = process.argv.indexOf('--mock');
 if (mockAt > 0) {

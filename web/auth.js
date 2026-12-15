@@ -107,7 +107,8 @@ async function fetchJson(target, init) {
   let data = null;
   const text = await r.text().catch(() => '');
   try { data = JSON.parse(text); } catch { data = text.trim() ? { error: text.trim().slice(0, 300) } : null; } // 421 answers in plain text
-  return { ok: r.ok, status: r.status, data, code: str(obj(data).code), headers: r.headers };
+  // `text`: the answer as sent, for the one endpoint that answers in plain text (diagnostics)
+  return { ok: r.ok, status: r.status, data, code: str(obj(data).code), headers: r.headers, text };
 }
 
 function fail(code, message) {
@@ -184,9 +185,13 @@ async function send(method, target, body, forcedCounter) {
  * that request, never a second, so at most three sends. An `unpaired` answer deletes
  * nothing: it marks this device as not accepted, and only if it was about the key that is
  * stored now (a request still in flight under an older key says nothing about a newer
- * pairing). Returns { ok, status, data, code }; throws when unreachable.
+ * pairing). Returns { ok, status, data, code, text }; throws when unreachable.
+ *
+ * `slow`: the tuner takes long to answer this one (diagnostics: up to 90 s). It is
+ * sent in its turn, but the requests after it do not wait for its answer: Stop must not
+ * queue behind a report.
  */
-export function signed(method, target, body) {
+export function signed(method, target, body, { slow = false } = {}) {
   const run = async () => {
     let r = await send(method, target, body), forced;
     const retried = new Set();
@@ -218,6 +223,7 @@ export function signed(method, target, body) {
     return r;
   };
   const p = queue.then(run, run); // one at a time: counters reach the daemon in order
-  queue = p.catch(() => {});
+  const sent = () => new Promise((done) => { setTimeout(done, 250); }); // on its way; a later one that overtakes it costs it one retry
+  queue = slow ? queue.then(sent, sent) : p.catch(() => {});
   return p;
 }

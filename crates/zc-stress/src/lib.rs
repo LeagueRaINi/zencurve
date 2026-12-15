@@ -10,6 +10,7 @@
 //! pinned tools with [`Tools::ensure`].
 
 pub mod backend;
+pub mod bench;
 pub mod containment;
 pub mod execution;
 pub mod freq;

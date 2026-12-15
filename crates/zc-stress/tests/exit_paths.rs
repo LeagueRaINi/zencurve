@@ -31,21 +31,25 @@ fn ms(n: u64) -> Duration {
 fn contained_runs_possible() -> bool {
     let cpuset = fs::read_to_string(format!("{MOUNT}/cgroup.controllers"))
         .is_ok_and(|c| c.split_whitespace().any(|x| x == "cpuset"));
-    let ok = rustix::process::geteuid().is_root() && cpuset;
+    let cpus = thread::available_parallelism().map_or(0, usize::from);
+    let ok = rustix::process::geteuid().is_root() && cpuset && cpus >= 16;
     if !ok {
-        eprintln!("SKIPPED: contained runs need root and a cgroup2 cpuset controller");
+        eprintln!("SKIPPED: contained runs need root, a cgroup2 cpuset controller and 16 CPUs");
     }
     ok
 }
 
-/// Four cores, SMT siblings adjacent (the WSL builder's layout).
+/// Eight cores, SMT siblings adjacent (the WSL builder's layout). The scenarios crowd
+/// cores 0 to 3. Cores 4 to 7 are quiet: a scenario that stresses only those has them to
+/// itself ([`QUIET`]), as a lane has its core on the real machine. zc-torture is no pass
+/// when something else takes its CPUs, and a benchmark measures nothing then.
 fn topology() -> Topology {
     Topology {
         cpu_model: "AMD Ryzen 7 7700X 8-Core Processor".into(),
         family: 0x19,
         model: 0x61,
         generation: Some(Generation::Zen4),
-        cores: (0..4u16)
+        cores: (0..8u16)
             .map(|i| CoreInfo {
                 id: CoreId(i),
                 cpus: vec![CpuId(2 * u32::from(i)), CpuId(2 * u32::from(i) + 1)],
@@ -57,6 +61,10 @@ fn topology() -> Topology {
         x3d_ccds: vec![],
     }
 }
+
+const FIRST_QUIET_CORE: u16 = 4;
+/// One lock per quiet core.
+static QUIET: [Mutex<()>; 4] = [const { Mutex::new(()) }; 4];
 
 fn fast() -> Timings {
     Timings {
@@ -75,6 +83,7 @@ fn fast() -> Timings {
         spectrum_idle: ms(400),
         transition_load: ms(800),
         transition_idle: ms(400),
+        min_load: ms(600),
     }
 }
 
@@ -264,6 +273,17 @@ struct Scenario {
     /// The fake sysfs has cpufreq policies (`<dir>/sys/cpuN/cpufreq`, 5450 MHz caps).
     cpufreq: bool,
     timings: Timings,
+    /// `zencurve` backend: what happened to zc-torture's self-test before the test.
+    self_test: SelfTest,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum SelfTest {
+    /// The real tool, through a wrapper that only passes its arguments on.
+    Passed,
+    NotRun,
+    /// A stand-in that reports wrong blocks.
+    Failed,
 }
 
 fn scenario(name: &'static str, body: &str) -> Scenario {
@@ -287,6 +307,7 @@ fn scenario(name: &'static str, body: &str) -> Scenario {
         freq_cap_mhz: None,
         cpufreq: true,
         timings: fast(),
+        self_test: SelfTest::Passed,
     }
 }
 
@@ -325,17 +346,22 @@ impl Scenario {
             stressapptest: bin.join("stressapptest"),
             zc_torture: bin.join("zc-torture"),
         };
+        let torture = binaries.zc_torture.clone();
         match self.backend {
             Backend::Mprime => script(&binaries.mprime),
             Backend::YCruncher => script(&binaries.y_cruncher.join("Binaries/22-ZN4 ~ Kizuna")),
             Backend::Stressapptest => script(&binaries.stressapptest),
-            // a wrapper around the real tool, `$T`: it adds arguments and sends signals
-            Backend::Zencurve => {
-                if let Some(body) = &self.script {
-                    let real = format!("#!/bin/sh\nT='{}'\n", TORTURE_BINARY.display());
-                    write_script(&binaries.zc_torture, &real, body);
-                }
-            }
+            // installed below, once the runner has seen (or not seen) the self-test
+            Backend::Zencurve => {}
+        }
+        let powercap = dir.path().join("powercap/intel-rapl:0");
+        fs::create_dir_all(&powercap).map_err(|e| e.to_string())?;
+        for (file, content) in [
+            ("name", "package-0"),
+            ("energy_uj", "1000"),
+            ("max_energy_range_uj", "65532610987"),
+        ] {
+            fs::write(powercap.join(file), content).map_err(|e| e.to_string())?;
         }
         let sys = dir.path().join("sys");
         for cpu in (0..8).filter(|_| self.cpufreq) {
@@ -343,6 +369,17 @@ impl Scenario {
             fs::create_dir_all(&policy).map_err(|e| e.to_string())?;
             fs::write(policy.join("scaling_max_freq"), "5450000\n").map_err(|e| e.to_string())?;
         }
+        let mut quiet: Vec<u16> = self.stressed.clone();
+        quiet.sort_unstable();
+        quiet.retain(|_| self.stressed.iter().all(|core| *core >= FIRST_QUIET_CORE));
+        let _alone: Vec<_> = quiet
+            .iter()
+            .filter_map(|core| QUIET.get(usize::from(core - FIRST_QUIET_CORE)))
+            .map(|lock| {
+                lock.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+            })
+            .collect();
         let _parent = ParentCgroup::enter();
         let root = ParentCgroup::path().join(self.name);
         let cgroups = if self.uncontained {
@@ -360,12 +397,33 @@ impl Scenario {
             proc_root: "/proc".into(),
             cpu_sysfs: sys,
             msr_root: dir.path().join("no-msr"),
+            powercap_root: dir.path().join("powercap"),
         };
         let runner = if self.idle_cpus {
             StressRunner::with_cpu_times(cfg, Box::new(IdleCpus::default()))
         } else {
             StressRunner::new(cfg)
         };
+        if self.backend == Backend::Zencurve {
+            // a wrapper around the real tool, `$T`: scenarios add arguments and send signals
+            let real = format!("#!/bin/sh\nT='{}'\n", TORTURE_BINARY.display());
+            let self_test = match self.self_test {
+                SelfTest::Passed => Some(r#"exec "$T" "$@""#),
+                SelfTest::Failed => Some("echo 'fma/avx2: 3 of 256 blocks WRONG'; exit 11"),
+                SelfTest::NotRun => None,
+            };
+            if let Some(body) = self_test {
+                write_script(&torture, &real, body);
+                let passed = runner.self_test_zencurve(&topology());
+                if passed.is_ok() != (self.self_test == SelfTest::Passed) {
+                    return Err(format!("the self-test ended as {passed:?}"));
+                }
+                fs::remove_file(&torture).map_err(|e| e.to_string())?;
+            }
+            if let Some(body) = &self.script {
+                write_script(&torture, &real, body);
+            }
+        }
         let req = TestRequest {
             id: 7,
             label: self.name.into(),
@@ -971,7 +1029,8 @@ fn multi_core_workloads_give_per_core_verdicts() {
     run_all(cases);
 }
 
-/// `zc-torture` on core 3 (CPUs 6 and 7), away from the fake tools of the other tests.
+/// `zc-torture` on core 3 (CPUs 6 and 7), away from the fake tools of the other tests but
+/// together with its like: for scenarios that end before a clean run could be proven.
 fn torture(name: &'static str, body: &str) -> Scenario {
     Scenario {
         backend: Backend::Zencurve,
@@ -984,14 +1043,14 @@ fn torture(name: &'static str, body: &str) -> Scenario {
     }
 }
 
-/// A wrong result charged to `core`, its message naming the kernel and one of `cpus`.
-fn wrong_result(core: u16, kernel: &'static str, cpus: [u32; 2]) -> Check {
+/// A wrong result charged to `core`, its message naming the kernel and the thread, and no
+/// Linux CPU number (the owner knows cores).
+fn wrong_result(core: u16, kernel: &'static str) -> Check {
     Box::new(move |ran| {
         let named = |message: &str| {
             message.contains(&format!("kernel {kernel}"))
-                && cpus
-                    .iter()
-                    .any(|cpu| message.contains(&format!("on CPU {cpu} ")))
+                && message.contains(" of the core")
+                && !message.contains("CPU")
         };
         let charged = matches!(
             &ran.report.verdict,
@@ -1016,10 +1075,6 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
     let early = ms(3600); // detected before the 4 s deadline
     let run = r#"exec "$T" "$@""#;
     let signal = |name: &str| format!(r#"(sleep 1; kill -{name} $$) & exec "$T" "$@""#);
-    // Rust's runtime handles SIGSEGV to tell a stack overflow from other faults; for any
-    // other it steps aside and lets the faulting instruction fault again. A SIGSEGV that
-    // was sent has no such instruction: the first is consumed, the second kills.
-    let segv = r#"(sleep 1; kill -SEGV $$; sleep 0.3; kill -SEGV $$) & exec "$T" "$@""#;
     let multi = |workload: Workload, stressed: Vec<u16>, name, body: &str| Scenario {
         workload,
         stressed,
@@ -1028,7 +1083,10 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
     let cases: Vec<(Scenario, Check)> = vec![
         // ran to the deadline and answered the runner's SIGTERM with a clean summary
         (
-            torture("zc_pass", run),
+            Scenario {
+                stressed: vec![4],
+                ..torture("zc_pass", run)
+            },
             Box::new(|ran: &Ran| {
                 expect(Expect::Pass)(ran)?;
                 ensure(ran.wall >= ms(4000), "ended before the deadline")
@@ -1042,29 +1100,72 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
             ),
             Box::new(|ran: &Ran| {
                 within(Expect::Computation, ms(3600))(ran)?;
-                wrong_result(3, "clmul", [6, 7])(ran)
+                wrong_result(3, "clmul")(ran)
             }),
         ),
         (
             torture("zc_instant_fault", r#"exec "$T" "$@" --inject-fault sha@1"#),
             within(Expect::Computation, early),
         ),
+        // one signal is one crash: nothing in the tool catches a fault and carries on
         (
-            torture("zc_sigsegv", segv),
+            torture("zc_sigsegv", &signal("SEGV")),
             within(Expect::Crashed(11), early),
+        ),
+        (
+            torture("zc_sigbus", &signal("BUS")),
+            within(Expect::Crashed(7), early),
         ),
         (
             torture("zc_sigill", &signal("ILL")),
             within(Expect::Crashed(4), early),
         ),
-        // an end before the deadline is never a pass: its own duration, a SIGTERM from outside
+        // a mask narrower than the lane: the tool refuses instead of testing half a core
         (
-            torture("zc_own_duration", r#"exec "$T" "$@" --duration 1"#),
-            within(Expect::Apparatus("exited on its own"), early),
+            torture("zc_narrow_mask", r#"exec taskset -c 6 "$T" "$@""#),
+            within(Expect::Startup("the caller expects 2"), early),
+        ),
+        // frozen for most of the test: it ends with a clean summary of a schedule it
+        // mostly skipped, which proves nothing
+        (
+            torture(
+                "zc_frozen",
+                r#"(sleep 0.5; kill -STOP $$; sleep 2.5; kill -CONT $$) & exec "$T" "$@" --patterns chatter"#,
+            ),
+            expect(Expect::Apparatus("skipped")),
+        ),
+        // no self-test, no test: nothing the tool says could be told from instability
+        (
+            Scenario {
+                self_test: SelfTest::NotRun,
+                ..torture("zc_not_self_tested", run)
+            },
+            within(Expect::Startup("has not passed its self-test"), early),
         ),
         (
-            torture("zc_external_sigterm", &signal("TERM")),
-            within(Expect::Apparatus("exited on its own"), early),
+            Scenario {
+                self_test: SelfTest::Failed,
+                ..torture("zc_self_test_failed", run)
+            },
+            within(
+                Expect::Startup("failed its self-test on this CPU at stock settings"),
+                early,
+            ),
+        ),
+        // an end before the deadline is never a pass: its own duration, a SIGTERM from outside
+        (
+            Scenario {
+                stressed: vec![5],
+                ..torture("zc_own_duration", r#"exec "$T" "$@" --duration 1"#)
+            },
+            expect(Expect::Apparatus("exited on its own")),
+        ),
+        (
+            Scenario {
+                stressed: vec![5],
+                ..torture("zc_external_sigterm", &signal("TERM"))
+            },
+            expect(Expect::Apparatus("exited on its own")),
         ),
         // frozen: it cannot answer the SIGTERM at the deadline, and a run killed without
         // its summary proves nothing
@@ -1151,7 +1252,7 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
                 r#"case "$PWD" in */core2) sleep 1; exec "$T" "$@" --inject-fault aes@1 ;; *) exec "$T" "$@" ;; esac"#,
             ),
             Box::new(|ran: &Ran| {
-                wrong_result(2, "aes", [4, 5])(ran)?;
+                wrong_result(2, "aes")(ran)?;
                 let judged: Vec<u16> = lanes(ran).into_keys().collect();
                 ensure(judged == [2], "a lane without a fault got a verdict")
             }),
@@ -1162,14 +1263,14 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
                 Workload::Transitions {
                     spec: spec(Backend::Zencurve),
                 },
-                vec![2, 3],
+                vec![6, 7],
                 "zc_transitions_pass",
                 &format!("{COUNT_LAUNCH_HERE}; {run}"),
             ),
             Box::new(|ran: &Ran| {
                 let cycles = (
-                    launches(ran, "transitions", 2),
-                    launches(ran, "transitions", 3),
+                    launches(ran, "transitions", 6),
+                    launches(ran, "transitions", 7),
                 );
                 let all_pass = lanes(ran).values().filter(|v| **v == Verdict::Pass).count() == 2;
                 (ran.report.verdict == Verdict::Pass && all_pass && cycles.0 >= 2 && cycles.1 >= 2)
@@ -1183,6 +1284,80 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
 
 /// [`COUNT_LAUNCH`] for a payload that is not handed its work directory: it starts in it.
 const COUNT_LAUNCH_HERE: &str = "echo x >> launches";
+
+#[test]
+fn a_benchmark_reports_a_score_only_with_a_clean_measured_run() {
+    if !contained_runs_possible() {
+        return;
+    }
+    let bench = |name, stressed: Vec<u16>, body: &str| Scenario {
+        workload: Workload::Bench,
+        stressed,
+        ..torture(name, body)
+    };
+    let unmeasured = |want: Expect| -> Check {
+        Box::new(move |ran: &Ran| {
+            ensure(
+                want.holds(&ran.report.verdict),
+                &format!("expected {want:?}"),
+            )?;
+            ensure(ran.report.bench.is_none(), "a score without a pass")
+        })
+    };
+    let cases: Vec<(Scenario, Check)> = vec![
+        // two cores to the deadline: one score, a verdict per core; the fake powercap
+        // counter stands still (0 W) and there is no msr device (no clock)
+        (
+            bench("bench_pass", vec![6, 7], r#"exec "$T" "$@""#),
+            Box::new(|ran: &Ran| {
+                let passed = lanes(ran).values().filter(|v| **v == Verdict::Pass).count();
+                ensure(
+                    ran.report.verdict == Verdict::Pass && passed == 2,
+                    "not passed on both cores",
+                )?;
+                let Some(bench) = ran.report.bench else {
+                    return Err("passed without a score".into());
+                };
+                // four CPUs, each far above a thousand blocks a second on anything
+                let ok = bench.score > 4000.0
+                    && bench.package_w == Some(0.0)
+                    && bench.effective_mhz.is_none()
+                    && bench.max_temp_c == Some(60.0);
+                ensure(ok, &format!("{bench:?}"))
+            }),
+        ),
+        // a wrong result is a failure of its core, and nothing was measured
+        (
+            bench(
+                "bench_fault",
+                vec![2, 3],
+                r#"case "$PWD" in */core3) sleep 1; exec "$T" "$@" --inject-fault fdiv@1 ;; *) exec "$T" "$@" ;; esac"#,
+            ),
+            Box::new(move |ran: &Ran| {
+                wrong_result(3, "fdiv")(ran)?;
+                ensure(ran.report.bench.is_none(), "a score without a pass")
+            }),
+        ),
+        // a clean run that measured nothing (here: the tool not in benchmark mode) is
+        // no pass
+        (
+            bench(
+                "bench_without_summary",
+                vec![5],
+                r#"exec "$T" --heartbeat 5000 --expect-cpus 2"#,
+            ),
+            unmeasured(Expect::Apparatus("measured nothing usable")),
+        ),
+        (
+            Scenario {
+                self_test: SelfTest::NotRun,
+                ..bench("bench_not_self_tested", vec![3], r#"exec "$T" "$@""#)
+            },
+            unmeasured(Expect::Startup("has not passed its self-test")),
+        ),
+    ];
+    run_all(cases);
+}
 
 #[test]
 fn a_soak_watches_the_kernel_without_load() {

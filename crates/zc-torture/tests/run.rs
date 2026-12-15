@@ -182,6 +182,110 @@ fn the_mostly_idle_pattern_idles_and_the_busy_one_works() {
 }
 
 #[test]
+fn a_benchmark_measures_every_cpu_after_the_warmup_and_only_a_clean_run() {
+    let allowed = allowed();
+    let cpus = &allowed[allowed.len() - 2.min(allowed.len())..];
+    let list = list(cpus);
+    let bench = |extra: &[&str]| {
+        let mut args = vec!["--bench", "--warmup", "500", "--cpus", &list];
+        args.extend(extra);
+        torture(&args)
+    };
+    let measurement = |ran: &Ran| {
+        let mut found = None;
+        for record in &ran.records {
+            if let Record::Bench {
+                window_us, rate, ..
+            } = record
+            {
+                found = Some((window_us.clone(), rate.clone()));
+            }
+        }
+        found
+    };
+
+    let ran = bench(&["--duration", "2"]);
+    assert_eq!(ran.code, Some(EXIT_CLEAN));
+    let (window_us, rate) = measurement(&ran).expect("a clean benchmark has a bench record");
+    let measured: Vec<u32> = rate.iter().map(|(cpu, _)| *cpu).collect();
+    assert_eq!(measured, cpus);
+    // the window is the run without its warm-up (and the start-up before it)
+    for (cpu, us) in &window_us {
+        assert!((1_300_000..1_500_000).contains(us), "CPU {cpu}: {us} us");
+    }
+    // the rate is the work of the window, not of the run: with the warm-up counted in,
+    // it would come out a third higher
+    let Some(Record::End { blocks, .. }) = ran.records.last() else {
+        panic!("{:?}", ran.records.last());
+    };
+    for ((cpu, rate), (_, blocks)) in rate.iter().zip(blocks) {
+        let whole_run = *blocks as f64 / 2.0;
+        let ratio = *rate as f64 / whole_run;
+        assert!(
+            (0.85..1.15).contains(&ratio),
+            "CPU {cpu}: {rate}/s of {blocks} blocks"
+        );
+    }
+    // no schedule ran
+    let scheduled = |record: &Record| matches!(record, Record::Pattern { .. });
+    assert!(!ran.records.iter().any(scheduled));
+
+    // a wrong result ends a benchmark like any run, and nothing is measured
+    let faulty = bench(&["--duration", "30", "--inject-fault", "mem@3000"]);
+    assert_eq!(faulty.code, Some(EXIT_FAULT));
+    assert_eq!(measurement(&faulty), None);
+    // stopped inside the warm-up: clean, and nothing measured
+    let short = bench(&["--warmup", "5000", "--duration", "1"]);
+    assert_eq!(short.code, Some(EXIT_CLEAN));
+    assert_eq!(measurement(&short), None);
+}
+
+#[test]
+fn a_worker_moved_off_its_cpu_ends_the_run_as_an_error() {
+    let allowed = allowed();
+    let [.., first, second] = allowed.as_slice() else {
+        eprintln!("NOT TESTED: fewer than two CPUs in the affinity mask");
+        return;
+    };
+    let child = Command::new(env!("CARGO_BIN_EXE_zc-torture"))
+        .args(["--patterns", "chatter", "--duration", "30"])
+        .args(["--cpus", &list(&[*first, *second])])
+        .stdout(std::process::Stdio::piped())
+        .spawn()
+        .expect("zc-torture starts");
+    std::thread::sleep(Duration::from_millis(500));
+    // what the kernel does to a thread whose CPU goes offline: every thread onto `first`
+    let mut only_first = rustix::thread::CpuSet::new();
+    only_first.set(*first as usize);
+    let tasks = std::fs::read_dir(format!("/proc/{}/task", child.id())).expect("its threads");
+    for task in tasks.flatten() {
+        let tid = task
+            .file_name()
+            .to_string_lossy()
+            .parse()
+            .expect("a thread id");
+        let tid = rustix::process::Pid::from_raw(tid).expect("a thread id");
+        rustix::thread::sched_setaffinity(Some(tid), &only_first).expect("moved");
+    }
+    let output = child.wait_with_output().expect("it ends");
+    let stdout = String::from_utf8(output.stdout).expect("stdout is text");
+    assert_eq!(output.status.code(), Some(EXIT_INTERNAL), "{stdout}");
+    let records = protocol::parse(&stdout).expect("records");
+    let said = records.iter().any(|record| {
+        matches!(record, Record::Error { message }
+            if message.contains(&format!("pinned to CPU {second} runs on CPU {first}")))
+    });
+    assert!(said, "{stdout}");
+    assert!(matches!(
+        records.last(),
+        Some(Record::End {
+            reason: Reason::Error,
+            ..
+        })
+    ));
+}
+
+#[test]
 fn a_worker_that_stops_making_progress_is_a_stall() {
     let cpu = allowed()[0].to_string();
     let ran = torture(&[
@@ -218,6 +322,7 @@ fn a_worker_that_stops_making_progress_is_a_stall() {
 fn a_run_that_cannot_start_says_why_and_exits_with_the_error_code() {
     for args in [
         &["--cpus", "1000"][..],
+        &["--expect-cpus", "4096"],
         &["--patterns", "plateau"],
         &["--inject-fault", "aes"],
         &["--stall-timeout", "5"],
