@@ -16,6 +16,23 @@ export function str(v) {
 }
 export const clamp = (v, lo, hi) => Math.min(hi, Math.max(lo, v));
 
+/** A number never breaks from its unit: "10 s", "55 %", "9 d ago" keep a no-break space. */
+const UNIT = /(\d) (?=(?:%|s|min|h|d|MHz|RPM|V|W|MB|°C)(?![\p{L}\d]))/gu;
+const nb = (t) => (t.includes(' ') ? t.replace(UNIT, '$1\u00a0') : t);
+
+/**
+ * Daemon text is shown as sent; only its typography follows the page: a real minus sign
+ * before a number and a typographic apostrophe.
+ */
+export const typo = (v) => str(v).replace(/(^|[\s(:=])-(?=\d)/g, '$1−').replace(/(\p{L})'(?=\p{L})/gu, '$1’');
+
+/** A reason as a sentence: trimmed, first letter upper case, closed by a full stop. */
+export function sentence(v) {
+  const t = typo(v).trim();
+  if (!t) return '';
+  return `${t[0].toUpperCase()}${t.slice(1)}${/[.!?…:]$/.test(t) ? '' : '.'}`;
+}
+
 export const $ = (sel, root = document) => root.querySelector(sel);
 export const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
@@ -29,12 +46,12 @@ export function h(tag, props, ...kids) {
     else if (k.includes('-') || k === 'role' || k === 'for' || k === 'scope') el.setAttribute(k, v === true ? '' : v);
     else el[k] = v;
   }
-  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid);
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(typeof kid === 'string' ? nb(kid) : kid);
   return el;
 }
 
 export function setText(el, value) {
-  const t = value == null ? '' : String(value);
+  const t = value == null ? '' : nb(String(value));
   if (el && el.textContent !== t) el.textContent = t;
 }
 
@@ -66,6 +83,14 @@ export const store = {
       else localStorage.setItem(key, value);
     } catch { /* storage unavailable (private mode): keep working without it */ }
   },
+  /** False where the browser refuses to store anything (some private modes, blocked site data). */
+  works() {
+    try {
+      localStorage.setItem('zencurve.probe', '1');
+      localStorage.removeItem('zencurve.probe');
+      return true;
+    } catch { return false; }
+  },
 };
 
 export const reducedMotion = () => matchMedia('(prefers-reduced-motion: reduce)').matches;
@@ -93,14 +118,14 @@ export function fmtNum(v, digits = 0, unit = '') {
   return n == null ? '—' : `${n.toFixed(digits)}${unit}`;
 }
 
-/** 42 s, 4 m 05 s, 1 h 03 m */
+/** 42 s, 4 min 05 s, 1 h 03 min */
 export function fmtDur(seconds) {
   const n = num(seconds);
   if (n == null) return '—';
   const s = Math.max(0, Math.round(n));
   const hh = Math.floor(s / 3600), mm = Math.floor((s % 3600) / 60), ss = s % 60;
-  if (hh) return `${hh} h ${String(mm).padStart(2, '0')} m`;
-  if (mm) return `${mm} m ${String(ss).padStart(2, '0')} s`;
+  if (hh) return `${hh} h ${String(mm).padStart(2, '0')} min`;
+  if (mm) return `${mm} min ${String(ss).padStart(2, '0')} s`;
   return `${ss} s`;
 }
 
@@ -186,9 +211,23 @@ const HOLD_MS = 900;
  * Press-and-hold for destructive or disruptive actions: a [data-hold] element fires a
  * bubbling `hold` event after it was held for HOLD_MS with the pointer, Enter or Space.
  * Releasing early cancels. The fill is CSS (.holding); nothing here confirms by dialog.
+ *
+ * A completed hold must not also click: on touch the release would otherwise activate
+ * whatever is under the finger by then (the control that replaced the held one). Every
+ * click is swallowed from the moment the hold fires until shortly after the release.
  */
 export function initHold() {
-  let cur = null;
+  let cur = null, held = false, swallowUntil = 0;
+  document.addEventListener('click', (e) => {
+    if (performance.now() >= swallowUntil) return;
+    e.stopImmediatePropagation();
+    e.preventDefault();
+  }, true);
+  const released = () => {
+    if (!held) return;
+    held = false;
+    swallowUntil = performance.now() + 350;
+  };
   const cancel = () => {
     if (!cur) return;
     clearTimeout(cur.timer);
@@ -209,6 +248,8 @@ export function initHold() {
         el.classList.remove('holding');
         el.classList.add('held');
         setTimeout(() => el.classList.remove('held'), 500);
+        held = true;
+        swallowUntil = performance.now() + 10000; // until the release, however long the finger stays
         el.dispatchEvent(new CustomEvent('hold', { bubbles: true }));
       }, HOLD_MS),
     };
@@ -218,7 +259,7 @@ export function initHold() {
     const el = target(e);
     if (el && e.button === 0) start(el);
   });
-  for (const ev of ['pointerup', 'pointercancel']) document.addEventListener(ev, cancel);
+  for (const ev of ['pointerup', 'pointercancel']) document.addEventListener(ev, () => { released(); cancel(); }, true);
   document.addEventListener('pointermove', (e) => {
     if (!cur) return;
     const r = cur.el.getBoundingClientRect();
@@ -231,9 +272,11 @@ export function initHold() {
     if (!e.repeat) start(el);
   });
   document.addEventListener('keyup', (e) => {
-    if (cur && (e.key === 'Enter' || e.key === ' ')) { e.preventDefault(); cancel(); }
+    if (e.key !== 'Enter' && e.key !== ' ') return;
+    released();
+    if (cur) { e.preventDefault(); cancel(); }
   });
   document.addEventListener('focusout', (e) => { if (cur && e.target === cur.el) cancel(); });
   document.addEventListener('contextmenu', (e) => { if (target(e)) e.preventDefault(); }); // long press on touch
-  window.addEventListener('blur', cancel);
+  window.addEventListener('blur', () => { released(); cancel(); });
 }

@@ -58,7 +58,7 @@
       </a>
       <h1 class="topbar__title" id="page-title">Status</h1>
       <span class="spacer"></span>
-      <span class="badge badge--warning" id="top-sim" hidden title="The daemon runs with --simulate: nothing touches the CPU">Simulation</span>
+      <span class="badge badge--warning" id="top-sim" hidden title="The tuner runs as a simulation: nothing touches the CPU">Simulation</span>
       <a class="status top-state" id="top-state" href="#/status"><i class="status__dot"></i><span id="top-state-text">Connecting</span><span class="num" id="top-state-time"></span></a>
       <span class="status conn" id="conn" data-tone="wait"><i class="status__dot"></i><span id="conn-text">Connecting</span></span>
     </header>
@@ -74,42 +74,63 @@
           <div class="notices" id="notices"></div>
           <article class="card hero" id="hero">
             <header class="card__header">
-              <h2 class="card__title" id="hero-kicker">Current test</h2>
+              <h2 class="card__title" id="hero-kicker">Tuner</h2>
               <span class="status" id="hero-phase"><i class="status__dot"></i><span id="hero-phase-text"></span></span>
             </header>
-            <p class="hero__title" id="hero-title">Waiting for the daemon…</p>
-            <p class="hero__sub" id="hero-sub"></p>
-            <div class="stats" id="hero-stats" hidden>
-              <div class="stat" id="stat-a">
-                <span class="stat__label" id="stat-a-label">Offset</span>
-                <span class="stat__num num" id="stat-a-num">—</span>
-                <span class="stat__sub" id="stat-a-sub"></span>
+            <p class="hero__session" id="hero-session" hidden></p>
+            <!-- While a test or a countdown runs: a block of fixed height, so the buttons under it never move. -->
+            <div class="hero__now" id="hero-now" hidden>
+              <div class="stats" id="hero-stats">
+                <div class="stat" id="stat-a">
+                  <span class="stat__label" id="stat-a-label">Offset under test</span>
+                  <span class="stat__num num" id="stat-a-num">—</span>
+                  <span class="stat__sub" id="stat-a-sub"></span>
+                </div>
+                <div class="stat" id="stat-b">
+                  <span class="stat__label" id="stat-b-label">This test ends in</span>
+                  <span class="stat__num num" id="stat-b-num">—</span>
+                  <span class="stat__sub" id="stat-b-sub"></span>
+                </div>
               </div>
-              <div class="stat" id="stat-b">
-                <span class="stat__label" id="stat-b-label">Remaining</span>
-                <span class="stat__num num" id="stat-b-num">—</span>
-                <span class="stat__sub num" id="stat-b-sub"></span>
-              </div>
+              <div class="progress" id="test-progress" role="progressbar" aria-label="Progress of this test" aria-valuemin="0" aria-valuemax="100"><i></i></div>
             </div>
-            <div class="progress" id="test-progress" role="progressbar" aria-label="Test progress" aria-valuemin="0" aria-valuemax="100" hidden><i></i></div>
-            <p class="hero__cap" id="test-cap" hidden></p>
-            <ul class="co-map" id="test-co" aria-label="Offsets applied in this test" hidden></ul>
+            <!-- Every other state: what the tuner is doing and why, above the buttons. -->
+            <div class="hero__say" id="hero-say">
+              <p class="hero__title" id="hero-title">Waiting for the tuner…</p>
+              <p class="hero__sub" id="hero-sub"></p>
+            </div>
             <ul class="tools" id="hero-tools" hidden></ul>
             <footer class="hero__actions">
-              <div class="hero__buttons">
-                <button type="button" class="btn btn--primary btn--lg" id="primary" disabled><span class="hold-fill"></span><span class="btn__label" id="primary-label">Start</span></button>
-                <button type="button" class="btn btn--danger btn--lg" id="stop" data-hold disabled><span class="hold-fill"></span><span class="btn__label">Hold to stop</span></button>
+              <div class="hero__buttons" id="hero-buttons">
+                <button type="button" class="btn btn--primary btn--lg" id="primary" disabled><span class="btn__label" id="primary-label">Start</span></button>
+                <a class="btn btn--primary btn--lg" id="primary-link" href="#/results" hidden>Open the BIOS entry sheet</a>
+                <button type="button" class="btn btn--lg" id="secondary" hidden>Start a new session</button>
+                <a class="btn btn--lg" id="secondary-link" href="#/results" hidden>Open the results sheet</a>
+                <button type="button" class="btn btn--danger btn--lg" id="stop" data-hold hidden><span class="hold-fill"></span><span class="btn__label">Hold to stop</span></button>
               </div>
               <p class="why" id="ctl-why"></p>
+            </footer>
+            <!-- What the running test is, in the tuner's words: below the buttons, where its length moves nothing. -->
+            <div class="hero__test" id="hero-test" hidden>
+              <p class="hero__label" id="test-label"></p>
+              <p class="hero__sub" id="test-sub"></p>
+              <p class="hero__cap" id="test-cap" hidden></p>
+              <div class="co" id="test-co-box" hidden>
+                <span class="co__title">Offsets in this test, by core</span>
+                <ul class="co-map" id="test-co"></ul>
+              </div>
+            </div>
+            <div class="hero__option">
               <label class="switch" id="poweroff-row">
                 <span class="switch__text">
                   <span class="switch__label">Power off when finished</span>
-                  <span class="switch__desc" id="poweroff-desc">Only a completed session powers the machine off, after a 60 s countdown you can cancel.</span>
+                  <span class="switch__desc" id="poweroff-desc">Only a completed session powers the machine off, after a 60&nbsp;s countdown you can cancel.</span>
                 </span>
                 <input class="switch__input" type="checkbox" id="poweroff" disabled>
                 <span class="switch__track"><span class="switch__thumb"></span></span>
               </label>
-            </footer>
+              <p class="why" id="poweroff-why"></p>
+            </div>
           </article>
         </div>
         <div class="col col-tele">
@@ -137,7 +158,7 @@
               </div>
             </div>
             <div class="fans">
-              <div class="fanread"><span class="fanread__name">Vcore</span><span class="fanread__val"><span class="num" id="t-vcore">—</span><span class="unit">V</span></span></div>
+              <div class="fanread"><span class="fanread__name">Vcore</span><span class="fanread__val"><span class="num" id="t-vcore">—</span><span class="unit">V</span></span><span class="fanread__duty"></span></div>
               <ul class="fans__list" id="tele-fans" aria-label="Fan and pump speeds" hidden></ul>
             </div>
             <p class="tele__foot" id="tele-age"></p>
@@ -157,7 +178,10 @@
         <article class="card cores" id="cores-card">
           <header class="card__header">
             <h2 class="card__title">Cores <span class="num" id="cores-count"></span></h2>
-            <span class="status" id="cores-final"><i class="status__dot"></i><span id="cores-final-text"></span></span>
+            <span class="cores__flags">
+              <span class="status" id="cores-load" data-tone="ok" data-live="true" hidden><i class="status__dot"></i><span id="cores-load-text"></span></span>
+              <span class="status" id="cores-final"><i class="status__dot"></i><span id="cores-final-text"></span></span>
+            </span>
           </header>
           <div class="axis" id="axis" aria-hidden="true">
             <span class="axis__pad"></span>
@@ -188,10 +212,11 @@
             <p class="notice__text" id="results-why"></p>
             <div class="actions" id="results-back" hidden><a class="btn btn--sm" href="#/results">Show the current session</a></div>
           </div>
+          <p class="keep" id="results-keep" hidden>Before you restart into the BIOS: copy this sheet or keep this page open. The tuner is off while you are in the BIOS, and a reloaded page cannot reach it. The sheet and your ticks stay in this open page.</p>
           <div class="margin" id="margin-row">
             <div class="margin__text">
               <span class="switch__label">Safety margin</span>
-              <span class="switch__desc">Counts taken off each validated offset, toward 0. The daemon’s default is 2.</span>
+              <span class="switch__desc">Counts taken off each validated offset, toward 0. The tuner’s default is 2.</span>
             </div>
             <div class="stepper" role="group" aria-label="Safety margin">
               <button type="button" class="btn btn--icon" id="margin-dec" aria-label="Smaller margin">−</button>
@@ -201,8 +226,8 @@
           </div>
           <div class="sheet-head" id="sheet-head" hidden><span>Core</span><span>BIOS value</span><span></span><span>Proven</span></div>
           <ol class="sheet-rows" id="results-rows"></ol>
-          <p class="hint" id="results-entered" hidden></p>
-          <details class="raw" id="results-text-box" hidden>
+          <p class="hint" id="results-entered" role="status" hidden></p>
+          <details class="raw disc" id="results-text-box" hidden>
             <summary>Plain text, as copied</summary>
             <pre id="results-text"></pre>
           </details>
@@ -214,7 +239,7 @@
         <div class="page">
           <header class="page-header">
             <div class="page-header__titles">
-              <h2 class="page-title">Log</h2>
+              <h2 class="page-title page-title--dup">Log</h2>
               <p class="page-subtitle" id="log-sub">What the tuner did and why</p>
             </div>
             <div class="segmented" role="radiogroup" aria-label="Log section" id="log-seg">
@@ -254,7 +279,7 @@
           <header class="page-header">
             <div class="page-header__titles">
               <a class="back" id="set-back" href="#/settings"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 6-6 6 6 6"/></svg>Settings</a>
-              <h2 class="page-title" id="set-title">Settings</h2>
+              <h2 class="page-title page-title--dup" id="set-title">Settings</h2>
             </div>
           </header>
           <nav class="set-index" id="set-index" aria-label="Settings sections">
@@ -275,6 +300,24 @@
               <div class="actions"><a class="btn btn--primary" href="#/pair">Pair this device</a></div>
             </div>
             <div id="dev-paired" hidden>
+              <div class="notice" id="dev-refused" data-tone="warn" hidden></div>
+              <article class="card add" id="add-device" hidden>
+                <header class="card__header">
+                  <h3 class="card__title" id="add-title" tabindex="-1">Add a device</h3>
+                  <button type="button" class="btn btn--sm btn--ghost" id="add-close">Close</button>
+                </header>
+                <div class="add__body">
+                  <div class="qr" id="add-qr-box"><canvas id="add-qr" role="img" aria-label="QR code with the pairing link"></canvas></div>
+                  <div class="add__text">
+                    <p id="add-how">Scan this with the new device’s camera, or open this page there and type the code.</p>
+                    <p class="code num" id="add-code" aria-label="Pairing code"></p>
+                    <p class="add__timer"><span class="status" id="add-status"><i class="status__dot"></i><span id="add-status-text"></span></span></p>
+                    <div class="actions">
+                      <button type="button" class="btn btn--sm" id="add-new">New code</button>
+                    </div>
+                  </div>
+                </div>
+              </article>
               <article class="card">
                 <header class="card__header">
                   <h3 class="card__title">Paired devices <span class="num" id="dev-count"></span></h3>
@@ -282,25 +325,7 @@
                 </header>
                 <p class="form-msg" id="dev-msg" role="status"></p>
                 <ul class="devices" id="devices"></ul>
-                <p class="card__lede">Two ways to pair another phone or browser: scan the QR code on the tuner’s own screen (the monitor of the PC being tuned always shows the current one, with its 20 characters to type), or press Add device here and let the new device scan this one.</p>
-              </article>
-              <article class="card add" id="add-device" hidden>
-                <header class="card__header">
-                  <h3 class="card__title">Add a device</h3>
-                  <button type="button" class="btn btn--sm btn--ghost" id="add-close">Done</button>
-                </header>
-                <div class="add__body">
-                  <div class="qr" id="add-qr-box"><canvas id="add-qr" role="img" aria-label="QR code with the pairing link"></canvas></div>
-                  <div class="add__text">
-                    <p id="add-how">Scan this with the new phone’s camera, or open this page there and type the code.</p>
-                    <p class="code num" id="add-code" aria-label="Pairing code"></p>
-                    <p class="add__timer"><span class="status" id="add-status"><i class="status__dot"></i><span id="add-status-text"></span></span></p>
-                    <div class="actions">
-                      <button type="button" class="btn btn--sm" id="add-copy">Copy link</button>
-                      <button type="button" class="btn btn--sm" id="add-new">New code</button>
-                    </div>
-                  </div>
-                </div>
+                <p class="card__lede">Two ways to pair another phone or browser: scan the QR code on the tuner’s own screen (the monitor of the PC being tuned always shows the current one, with its 20 characters to type), or press “Add device” here and let the new device scan this one.</p>
               </article>
               <article class="card">
                 <div class="rowline">
@@ -320,7 +345,7 @@
               <label class="switch">
                 <span class="switch__text">
                   <span class="switch__label">Power off when finished</span>
-                  <span class="switch__desc" id="poweroff2-desc">Only a completed session powers the machine off, after a 60 s countdown you can cancel. A paused, quarantined, stopped or failed session keeps it on.</span>
+                  <span class="switch__desc" id="poweroff2-desc">Only a completed session powers the machine off, after a 60&nbsp;s countdown you can cancel. A paused, quarantined, stopped or failed session keeps it on.</span>
                 </span>
                 <input class="switch__input" type="checkbox" id="poweroff2" disabled>
                 <span class="switch__track"><span class="switch__thumb"></span></span>
@@ -358,7 +383,7 @@
               <header class="card__header">
                 <h3 class="card__title">Fan and pump headers <span class="num" id="fans-count"></span></h3>
               </header>
-              <p class="card__lede" id="fans-lede">A header left on BIOS is never written. A fixed duty or a curve holds for as long as the tuner runs, session or not; when it stops, the BIOS has the fans back.</p>
+              <p class="card__lede" id="fans-lede">A header left on BIOS is never written. A fixed duty or a curve holds for as long as the tuner runs, session or not; when it stops, the BIOS has the fans back. The mode and a fixed duty apply the moment you set them; a curve applies with its “Apply curve” button. “Identify” runs a header at full speed for 8&nbsp;s, so you can tell which fan it is.</p>
               <p class="why" id="fans-why"></p>
               <p class="form-msg" id="fans-msg" role="status"></p>
               <ul class="fanlist" id="fans"></ul>
@@ -368,6 +393,7 @@
           <div class="set-pane" data-pane="machines">
             <p class="card__lede">The stick keeps a profile for every PC it ran on. Sessions, results, tuner config and fan settings belong to one machine and are never carried to another: there they are history.</p>
             <div class="notice" id="machines-question" data-tone="warn" hidden></div>
+            <p class="why" id="machines-why"></p>
             <p class="form-msg" id="machines-msg" role="status"></p>
             <ul class="machines" id="machines"></ul>
           </div>
@@ -376,14 +402,14 @@
             <p class="card__lede">Saved changes apply to the next session; a running session keeps the config it started with.</p>
             <p class="why" id="config-why"></p>
             <form id="config-form" novalidate></form>
-            <div class="form-msg" id="config-msg" role="status"></div>
-            <details class="raw" id="config-raw-box">
+            <details class="raw disc" id="config-raw-box">
               <summary>Every field, as JSON</summary>
               <textarea id="config-raw" class="input code-area" rows="14" spellcheck="false" autocomplete="off" aria-label="Tuner config as JSON"></textarea>
               <div class="actions">
                 <button type="button" class="btn btn--sm" id="config-raw-to-form">Load into the form</button>
                 <button type="button" class="btn btn--sm" id="config-save-raw">Save this JSON</button>
               </div>
+              <div class="form-msg" id="config-raw-msg" role="status"></div>
             </details>
           </div>
 
@@ -407,6 +433,7 @@
           <h2 class="pair__title" id="pair-title">Pair this device</h2>
           <div class="notice" id="pair-notice" data-tone="warn" hidden><strong class="notice__head" id="pair-notice-text"></strong></div>
           <p class="pair__lede" id="pair-lede"></p>
+          <p class="pair__lede" id="pair-storage" hidden>This browser does not let the page store anything (a private window, or site data is blocked), so a pairing made here lasts only until this page is closed or reloaded.</p>
           <p class="pair__lede" id="pair-standalone" hidden>Opened from the home screen: this app keeps its own pairing, separate from Safari, and a scanned QR code opens in Safari. Type the code here, or use “Add device” on a device that is already paired and type the code it shows.</p>
           <form class="pair__form" id="pair-form" novalidate>
             <fieldset class="codegroups" id="pair-code">
@@ -451,7 +478,7 @@
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M14 3H7.5A2.5 2.5 0 0 0 5 5.5v13A2.5 2.5 0 0 0 7.5 21h9a2.5 2.5 0 0 0 2.5-2.5V8zM14 3v5h5M9 14.5l2 2 4-4.5"/></svg><span>Results</span>
       </a>
       <a class="tabbar__tab" data-tab="log" href="#/log">
-        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/></svg><span>Log</span><i class="tabbar__flag" id="log-flag" hidden></i>
+        <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M9 6.5h11M9 12h11M9 17.5h11M4.5 6.5h.01M4.5 12h.01M4.5 17.5h.01"/></svg><span>Log</span><i class="tabbar__flag" id="log-flag" hidden><span class="sr-only" id="log-flag-text"></span></i>
       </a>
       <a class="tabbar__tab" data-tab="settings" href="#/settings">
         <svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7.5h8.5M17.5 7.5H20M4 16.5h2.5M11.5 16.5H20"/><circle cx="15" cy="7.5" r="2.5"/><circle cx="9" cy="16.5" r="2.5"/></svg><span>Settings</span>
@@ -463,10 +490,10 @@
 <!-- Core detail: bottom sheet on phones, side panel on desktop -->
 <div class="scrim" id="scrim" hidden></div>
 <aside class="sheet" id="core-sheet" role="dialog" aria-labelledby="cs-title" hidden>
-  <span class="sheet__grip" aria-hidden="true"></span>
-  <header class="sheet__head">
+  <header class="sheet__head" id="cs-head">
+    <span class="sheet__grip" aria-hidden="true"></span>
     <div>
-      <h2 class="sheet__title" id="cs-title">Core</h2>
+      <h2 class="sheet__title" id="cs-title" tabindex="-1">Core</h2>
       <span class="status" id="cs-phase"><i class="status__dot"></i><span id="cs-phase-text"></span></span>
     </div>
     <a class="btn btn--ghost btn--icon" id="cs-close" href="#/cores" aria-label="Close core details"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6 6 18"/></svg></a>
@@ -481,20 +508,21 @@
       <div class="track track--big" id="cs-track-inner"></div>
       <div class="bigtrack__scale num" id="cs-scale" aria-hidden="true"></div>
     </div>
-    <div class="rowline">
+    <div class="rowline rowline--stack">
       <div class="switch__text">
-        <span class="switch__label">Retest from <span class="num pick" id="cs-from">—</span></span>
-        <span class="switch__desc">Tap the track or use the steppers. The search for this core starts again there; its proven best is cleared.</span>
+        <span class="switch__label">Retest from another offset</span>
+        <span class="switch__desc">Pick the offset on the track or with the arrows. The search for this core starts again there; its proven best is cleared.</span>
       </div>
       <div class="rowline__ctl">
         <div class="stepper" role="group" aria-label="Offset to retest from">
-          <button type="button" class="btn btn--icon" id="cs-from-dec" aria-label="Towards the baseline">−</button>
-          <button type="button" class="btn btn--icon" id="cs-from-inc" aria-label="Away from the baseline">+</button>
+          <button type="button" class="btn btn--icon" id="cs-from-dec" aria-label="One count towards the baseline"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 6-6 6 6 6"/></svg></button>
+          <output class="stepper__val num" id="cs-from" aria-live="polite">—</output>
+          <button type="button" class="btn btn--icon" id="cs-from-inc" aria-label="One count away from the baseline"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></button>
         </div>
         <button type="button" class="btn btn--danger" id="cs-retest" data-hold disabled><span class="hold-fill"></span><span class="btn__label">Hold to retest</span></button>
       </div>
     </div>
-    <div class="rowline">
+    <div class="rowline rowline--stack">
       <div class="switch__text">
         <span class="switch__label" id="cs-excl-label">Exclude this core</span>
         <span class="switch__desc" id="cs-excl-desc">It goes back to its baseline and leaves the session. All-core stages still stress it, at the baseline.</span>

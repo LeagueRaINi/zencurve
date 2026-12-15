@@ -4,18 +4,21 @@
 // A track runs from the core's baseline (left) to the session's max offset (right). The
 // proven best is the fill, the offset under test is the marker that moves along it, and
 // failures, crashes and thermal stops are ticks at the offsets where they happened.
-import { $, h, isObj, obj, arr, num, str, clamp, setText, setAttr, setClass, show, flash, fmtOff, fmtDur, fmtTime } from './util.js';
+import { $, h, isObj, obj, arr, num, str, clamp, setText, setAttr, setClass, show, flash, typo, fmtOff, fmtDur, fmtTime } from './util.js';
 import {
   S, getJSON, command, daemonState, session, sessionStopped, sessionLive, coreRows, valuesFinal,
-  configMaxOffset, generalGate, setWhy,
+  trackEnd, generalGate, setWhy,
 } from './state.js';
 
+// A core's own state between tests. What a running test does is the tuner's sentence on
+// the Status screen (`test.label`); nothing here rephrases it, so the two cannot disagree.
 const PHASES = {
   not_started: 'not started', coarse_search: 'coarse search', fine_search: 'fine search', settled: 'settled',
   confirming: 'confirming', confirmed: 'confirmed', failed_confirm: 'failed confirm',
-  backoff_preconfirm: 'back-off, pre-confirm', backoff_confirming: 'back-off, confirming',
+  backoff_preconfirm: 'backing off', backoff_confirming: 'backing off',
   hardening_t1: 'hardening', hardening_t2: 'hardening', hardened: 'hardened', excluded: 'excluded',
 };
+const desktop = matchMedia('(min-width: 1024px)');
 export function phaseLabel(p) {
   const k = str(p);
   if (Object.hasOwn(PHASES, k)) return PHASES[k];
@@ -37,7 +40,7 @@ function makeTrack(big) {
 /** Range of a track: baseline to max offset, widened by every offset that must be on it. */
 function rangeOf(row, extra) {
   const base = num(row.baseline) ?? 0;
-  let max = configMaxOffset();
+  let max = trackEnd();
   const dir = max < base ? -1 : 1;
   for (const v of [num(row.best), num(row.current), ...extra]) if (v != null && (v - max) * dir > 0) max = v;
   return { base, max };
@@ -81,7 +84,7 @@ const lanes = new Map();
 function makeLane(core, index) {
   const t = makeTrack(false);
   const k = {
-    t, id: h('span', { class: 'lane__id' }, String(core).padStart(2, '0')), meta: h('span', { class: 'lane__meta' }),
+    t, id: h('span', { class: 'lane__id' }, String(core)), meta: h('span', { class: 'lane__meta' }),
     num: h('span', { class: 'lane__num' }), metaKey: null,
   };
   k.btn = h('a', { class: 'lane', href: `#/cores/${core}` }, k.id, h('span', { class: 'lane__mid' }, t.el, k.meta), k.num);
@@ -109,7 +112,7 @@ export function renderLanes() {
   const empty = $('#cores-empty');
   show(empty, !rows.length);
   if (!rows.length) {
-    setText(empty, !S.status ? 'Waiting for the daemon…'
+    setText(empty, !S.status ? 'Waiting for the tuner…'
       : sess ? `${stopped ? 'This session’s per-core state is not available here.' : 'No per-core data yet.'}`
         : `No session yet${detected ? `: ${detected} cores detected` : ''}. Each core gets a lane here once a session runs.`);
   }
@@ -121,6 +124,13 @@ export function renderLanes() {
 
   const running = daemonState() === 'running' && !S.stale;
   const mhz = obj(obj(S.status?.telemetry).core_mhz);
+  // An all-core stage loads every lane: one indicator in the header instead of a pulse on each.
+  const loaded = running ? rows.filter((r) => r.in_test === true).length : 0;
+  const single = loaded === 1;
+  const all = loaded > 4;
+  setAttr(list, 'data-all', all ? 'true' : null);
+  show($('#cores-load'), all);
+  setText($('#cores-load-text'), `${loaded} under load`);
   let axisRange = null;
   rows.forEach((r, i) => {
     let k = lanes.get(r.core);
@@ -138,19 +148,21 @@ export function renderLanes() {
     setText(k.num, excluded ? 'excluded' : fmtOff(best));
     k.num.classList.toggle('is-none', best == null && !excluded);
 
-    const crashes = num(r.crash_count) || 0, thermal = num(r.thermal_aborts) || 0, tier = num(r.hardening_tier);
+    const crashes = num(r.crash_count) || 0, thermal = num(r.thermal_aborts) || 0;
     const clock = testing ? num(mhz[String(r.core)]) : null;
-    const metaKey = [phase, probing && cur !== best ? cur : '', crashes, thermal, tier, clock == null ? '' : Math.round(clock / 10)].join('|');
+    const alone = testing && single; // the one core of a single-core test: the Status screen says what the test is
+    const trying = probing && cur !== best && cur !== range.base;
+    const metaKey = [phase, alone, trying ? cur : '', crashes, thermal, clock == null ? '' : Math.round(clock / 10)].join('|');
     if (metaKey !== k.metaKey && !dense) {
       k.metaKey = metaKey;
       k.meta.replaceChildren(
-        h('span', {}, `${phaseLabel(phase)}${tier != null ? ` · tier ${tier + 1}` : ''}`),
-        probing && cur !== best ? h('b', {}, `testing ${fmtOff(cur)}`) : '',
+        h('span', {}, alone ? 'in test' : phaseLabel(phase)),
+        trying ? h('b', {}, `at ${fmtOff(cur)}`) : '',
         crashes ? h('span', { class: 'is-bad' }, plural(crashes, 'crash')) : '',
         thermal ? h('span', { class: 'is-warn' }, plural(thermal, 'thermal stop')) : '',
         clock != null ? h('span', { class: 'num' }, `${Math.round(clock)} MHz`) : '');
     }
-    setAttr(k.btn, 'aria-label', `Core ${r.core}: ${phaseLabel(phase)}, proven best ${fmtOff(best)}${probing ? `, testing ${fmtOff(cur)}` : ''}`
+    setAttr(k.btn, 'aria-label', `Core ${r.core}: ${alone ? 'in test' : phaseLabel(phase)}, proven best ${fmtOff(best)}${trying ? `, testing ${fmtOff(cur)}` : ''}`
       + `${crashes ? `, ${plural(crashes, 'crash')}` : ''}${thermal ? `, ${plural(thermal, 'thermal stop')}` : ''}${final ? ', final' : excluded ? '' : ', provisional'}. Open details`);
   });
   for (const [c, k] of lanes) if (!seen.has(c)) { k.el.remove(); lanes.delete(c); }
@@ -229,24 +241,46 @@ function ensureDetail() {
 
 const rowOf = (core) => coreRows().find((r) => r.core === core) ?? null;
 
+/** On a phone the sheet is modal: the page behind it is inert. On desktop it is a panel beside the page. */
+function setModal(open) {
+  const modal = open && !desktop.matches;
+  setAttr($('#core-sheet'), 'aria-modal', modal ? 'true' : null);
+  $('.shell').inert = modal;
+}
+
+let opener = null;
 export function openCore(core) {
   const d = ensureDetail();
+  const fresh = S.core == null;
   if (S.core !== core) { d.tests = null; d.pick = null; d.histKey = null; }
   S.core = core;
-  show($('#core-sheet'), true);
+  const sheet = $('#core-sheet');
+  if (fresh) opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
+  show(sheet, true);
   show($('#scrim'), true);
   document.body.dataset.sheet = 'open';
+  setModal(true);
   renderLanes();
   loadCoreHistory();
+  if (fresh || !sheet.contains(document.activeElement)) $('#cs-title').focus({ preventScroll: true }); // keyboard and screen reader land in the sheet
 }
 
 export function closeCore() {
   if (S.core == null) return;
+  const core = S.core;
   S.core = null;
-  show($('#core-sheet'), false);
+  const sheet = $('#core-sheet');
+  const hadFocus = sheet.contains(document.activeElement) || document.activeElement === document.body;
+  show(sheet, false);
   show($('#scrim'), false);
+  sheet.classList.remove('is-open', 'is-back');
+  sheet.style.transform = '';
   delete document.body.dataset.sheet;
+  setModal(false);
   renderLanes();
+  // focus goes back to where the sheet was opened from: that core's lane
+  if (hadFocus) (opener?.isConnected ? opener : lanes.get(core)?.btn)?.focus({ preventScroll: true });
+  opener = null;
 }
 
 async function loadCoreHistory() {
@@ -285,8 +319,7 @@ export function renderCore() {
   setText($('#cs-title'), `Core ${core}`);
   const phase = str(r?.phase), excluded = phase === 'excluded', testing = r?.in_test === true;
   const final = valuesFinal(), stopped = sessionStopped();
-  setText($('#cs-phase-text'), !r ? 'not part of the current session'
-    : `${phaseLabel(phase)}${num(r.hardening_tier) != null ? ` · tier ${r.hardening_tier + 1}` : ''}${testing ? ' · in test now' : ''}`);
+  setText($('#cs-phase-text'), !r ? 'not part of the current session' : `${phaseLabel(phase)}${testing ? ' · in test now' : ''}`);
   setAttr($('#cs-phase'), 'data-tone', testing ? 'ok' : null);
   setAttr($('#cs-phase'), 'data-live', testing && !S.stale ? 'true' : null);
   const best = num(r?.best), cur = num(r?.current), base = num(r?.baseline);
@@ -374,7 +407,7 @@ export function renderCore() {
               h('time', {}, fmtTime(t.started_at)),
               h('span', { class: 'off' }, fmtOff(obj(t.co)[String(core)])),
               h('span', { class: 'v', 'data-v': v }, v),
-              h('span', { class: 'what' }, str(t.label) || `test ${str(t.id)}`, t.message ? h('small', {}, str(t.message)) : ''));
+              h('span', { class: 'what' }, typo(t.label) || `Test ${str(t.id)}`, t.message ? h('small', {}, typo(t.message)) : ''));
           })));
   }
 }
@@ -388,9 +421,47 @@ async function coreAction(body, okText) {
   await command('POST', `/api/session/cores/${core}`, body, okText);
   busy = false;
   renderCore();
+  // the held button may be gone or disabled now: focus must not fall out of the sheet
+  const a = document.activeElement;
+  if (S.core != null && (!a || a === document.body || a.disabled || a.hidden)) {
+    const next = body.action === 'exclude' && !$('#cs-include').hidden ? $('#cs-include') : body.action === 'include' && !$('#cs-exclude').hidden ? $('#cs-exclude') : $('#cs-title');
+    next.focus({ preventScroll: true });
+  }
+}
+
+/** The sheet's head is its handle on a phone: dragged down far enough, the sheet closes. */
+function initSheetDrag() {
+  const sheet = $('#core-sheet'), head = $('#cs-head');
+  let drag = null;
+  head.addEventListener('pointerdown', (e) => {
+    if (desktop.matches || e.button !== 0 || e.target.closest('a, button')) return;
+    drag = { id: e.pointerId, y: e.clientY, dy: 0 };
+    head.setPointerCapture(e.pointerId);
+    sheet.classList.remove('is-back');
+    sheet.classList.add('is-open');
+  });
+  head.addEventListener('pointermove', (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    drag.dy = Math.max(0, e.clientY - drag.y);
+    sheet.style.transform = `translateY(${drag.dy}px)`;
+  });
+  const end = (e) => {
+    if (!drag || e.pointerId !== drag.id) return;
+    const far = drag.dy > 90;
+    drag = null;
+    if (far) { location.hash = '#/cores'; return; }
+    sheet.classList.add('is-back');
+    sheet.style.transform = '';
+    setTimeout(() => sheet.classList.remove('is-back'), 220);
+  };
+  head.addEventListener('pointerup', end);
+  head.addEventListener('pointercancel', end);
 }
 
 export function initLanes() {
+  initSheetDrag();
+  $('#core-sheet').addEventListener('animationend', (e) => { if (e.target === e.currentTarget) e.currentTarget.classList.add('is-open'); });
+  desktop.addEventListener('change', () => setModal(S.core != null));
   const slider = $('#cs-track');
   const fromPointer = (e) => {
     const d = ensureDetail();

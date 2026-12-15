@@ -127,7 +127,8 @@ SPEC_NAMES = {"mprime": "mprime", "y_cruncher": "y-cruncher", "stressapptest": "
 
 
 def spec_label(spec):
-    return f"{SPEC_NAMES.get(spec['backend'], spec['backend'])} {spec['mode'].upper()} {spec['fft']}"
+    """As zc-tuner writes it in labels: `SSE small FFT` (the backend is in `workload.spec`)."""
+    return f"{spec['mode'].upper()} {spec['fft'].replace('_', ' ')} FFT"
 
 
 CHAOS_VALUES = (None, None, None, "garbage", -1, 1e308, [], {}, True, "", {"kind": 7}, [None, "x"])
@@ -176,9 +177,9 @@ def read_config(data):
     cfg, warnings = copy.deepcopy(DEFAULT_CONFIG), []
     for key, value in data.items():
         if key not in cfg:
-            warnings.append(f"unknown field {key} ignored")
+            warnings.append({"field": None, "message": f"An unknown setting ({key}) was ignored."})
         elif not type_ok(key, value, DEFAULT_CONFIG[key]):
-            warnings.append(f"field {key} has the wrong type; default kept")
+            warnings.append({"field": key, "message": "The value had the wrong type; the default was kept."})
         else:
             cfg[key] = value
     for t in cfg["hardening_tiers"]:
@@ -187,40 +188,46 @@ def read_config(data):
 
 
 def validate(c):
-    """Port of TunerConfig::validate()."""
+    """Port of TunerConfig::validate(): `[{field, message}]`, the message a sentence without the key."""
     e = []
+    err = lambda field, message: e.append({"field": field, "message": message})
+    for i, t in enumerate(c["hardening_tiers"]):
+        if t.get("profile") == "curve" and "points_pct" in t and (not t["points_pct"] or any(not 1 <= p <= 100 for p in t["points_pct"])):
+            err(f"hardening_tiers.{i}.points_pct", "Must be a list of at least one value, each between 1 and 100.")
     if c["direction"] not in (-1, 1):
-        e.append(f"direction must be -1 or 1, got {c['direction']}")
+        err("direction", f"Must be -1 or 1, not {c['direction']}.")
     if c["coarse_step"] < 1:
-        e.append(f"coarse_step must be >= 1, got {c['coarse_step']}")
+        err("coarse_step", f"Must be at least 1, not {c['coarse_step']}.")
     if c["fine_step"] < 1:
-        e.append(f"fine_step must be >= 1, got {c['fine_step']}")
+        err("fine_step", f"Must be at least 1, not {c['fine_step']}.")
     if c["fine_step"] > c["coarse_step"]:
-        e.append(f"fine_step ({c['fine_step']}) must be <= coarse_step ({c['coarse_step']})")
+        err("fine_step", f"Must not be larger than the coarse step ({c['coarse_step']}).")
     if c["cores_to_test"] is not None and not c["cores_to_test"]:
-        e.append("cores_to_test is empty — no cores to test")
+        err("cores_to_test", "Must name at least one core; leave it unset to test every core.")
     for k in ("search_duration_seconds", "confirm_duration_seconds", "validate_duration_seconds", "midpoint_jump_threshold"):
         if c[k] < 1:
-            e.append(f"{k} must be >= 1")
+            err(k, "Must be at least 1.")
     for k, lo, hi in (("crash_penalty_steps", 1, 10), ("resume_crash_quarantine_threshold", 1, 20),
                       ("hunt_slot_seconds", 30, 600), ("spectrum_slot_seconds", 30, 600),
                       ("soak_duration_seconds", 60, 14400), ("max_unattributed_crash_hunts", 1, 10),
                       ("max_core_time_seconds", 1800, 14400)):
         if not lo <= c[k] <= hi:
-            e.append(f"{k} must be {lo}-{hi}")
+            err(k, f"Must be between {lo} and {hi}.")
     if c["apparatus_failure_streak"] > 100:
-        e.append("apparatus_failure_streak must be 0-100 (0 disables)")
+        err("apparatus_failure_streak", "Must be between 0 and 100 (0 switches it off).")
     if 0 < c["apparatus_failure_streak"] <= c["max_confirm_retries"]:
-        e.append("apparatus_failure_streak must exceed max_confirm_retries (legitimate confirm retries would trip it)")
+        err("apparatus_failure_streak", f"Must be larger than the number of confirmation retries ({c['max_confirm_retries']}), "
+                                        "or ordinary retries would trip it; 0 switches it off.")
     if not 60 <= c["max_temperature_c"] <= 110:
-        e.append(f"max_temperature_c must be 60-110, got {c['max_temperature_c']}")
+        err("max_temperature_c", f"Must be between 60 and 110, not {c['max_temperature_c']:g}.")
     for k in ("over_temp_grace_seconds", "over_temp_hard_margin_c", "thermal_cooldown_seconds", "stretch_threshold_pct"):
         if c[k] < 0:
-            e.append(f"{k} must be >= 0")
+            err(k, "Must be 0 or more.")
     if c["backoff_preconfirm_multiplier"] <= 0:
-        e.append("backoff_preconfirm_multiplier must be > 0")
-    if abs(c["start_offset"]) > 100 or abs(c["max_offset"]) > 100:
-        e.append("start_offset and max_offset must lie within the sane CO range")
+        err("backoff_preconfirm_multiplier", "Must be more than 0.")
+    for k in ("start_offset", "max_offset"):
+        if abs(c[k]) > 100:
+            err(k, "Must lie within -100 and 100.")
     return e
 
 
@@ -258,7 +265,7 @@ class Fans:
                                                   "hysteresis_c": 3, "ramp_pct_per_s": 8}),
             header(3, None, "fixed", 1500, fixed_pct=55),
             header(4, None, "bios", 1200, controllable=False,
-                   reason="the header has no writable control (pwm4_enable is read-only on this board)"),
+                   reason="The driver exposes no writable pwm4_enable."),
         ]
 
     def boot(self):
@@ -331,7 +338,7 @@ class Fans:
 
     def stall(self, h):
         h["stalled"] = True
-        reason = f"{h['name'] or h['id']} stopped (0 RPM for 10 s at {h['_target']} %)"
+        reason = f"Fan {h['name'] or h['id']} stopped (0 RPM for 10 s at {h['_target']} %)."
         self.sim.log("error", None, reason)
         if self.sim.s and self.sim.act and self.sim.act["kind"] in ("test", "wait"):
             self.sim.pause(reason=reason)
@@ -355,68 +362,72 @@ class Fans:
             rows.append({k: row[k] for k in ("id", "chip", "label", "name", "rpm", "duty_pct", "target_pct", "controllable",
                                              "reason", "mode", "fixed_pct", "curve", "failsafe", "stalled")})
         return {"available": self.available,
-                "reason": None if self.available else "the firmware reserves the fan controller's I/O ports (ACPI resource conflict at 0x290-0x299), so the kernel refused the nct6775 driver",
+                "reason": None if self.available else "A fan controller was found (NCT6799D-R at 0x2e:0x290), but the firmware (ACPI) reserves its I/O ports: allow firmware access to the fan controller and reboot.",
                 "access": {"needed": self.needed, "allowed": self.allowed, "active": self.active},
                 "sensors": [{"id": s[0], "label": s[1], "temp_c": self.temp(s[0])} for s in self.sensors],
                 "headers": rows}
 
     def put(self, body):
         if not self.available:
-            raise ApiError(412, "fan control is not available on this boot")
+            raise ApiError(412, "Fan control is not available in this boot.")
         want = body.get("headers") if isinstance(body, dict) else None
         if not isinstance(want, dict):
-            raise ApiError(400, "invalid fan settings", {"errors": ["headers must be an object keyed by header id"]})
+            raise ApiError(400, "invalid fan settings", {"errors": [{"header": None, "field": None, "message": "headers must be an object keyed by header id"}]})
         errors, plans, known = [], [], {s[0] for s in self.sensors}
         for hid, cfg in want.items():
+            err = lambda field, message, hid=hid: errors.append({"header": hid, "field": field, "message": message})
             h = self.find(hid)
             if not h or not isinstance(cfg, dict):
-                errors.append(f"{hid}: unknown header")
+                err(None, f"unknown fan header {hid}")
                 continue
             mode = cfg.get("mode", h["mode"])
             plan = {"mode": mode}
             if mode not in ("bios", "fixed", "curve"):
-                errors.append(f"{hid}: mode must be bios, fixed or curve")
+                err("mode", "mode must be bios, fixed or curve")
             elif mode != "bios" and not h["controllable"]:
-                errors.append(f"{hid}: mode {mode} on a header that is not controllable")
-            if mode == "fixed":
+                err("mode", f"{hid} is not controllable: {h['reason']}")
+            if "fixed_pct" in cfg or mode == "fixed":
                 pct = cfg.get("fixed_pct", h["fixed_pct"])
                 if not is_int(pct) or not 20 <= pct <= 100:
-                    errors.append(f"{hid}: fixed_pct must be 20-100")
+                    err("fixed_pct", f"fixed_pct must be 20-100, got {pct}" if "fixed_pct" in cfg else "fixed mode needs a fixed_pct of 20-100")
                 plan["fixed_pct"] = pct
             if mode == "curve":
                 c = cfg.get("curve", h["curve"])
                 if not isinstance(c, dict):
-                    errors.append(f"{hid}: curve is missing")
-                    c = {}
-                src, pts = c.get("sources"), c.get("points")
-                hyst, ramp = c.get("hysteresis_c", 3), c.get("ramp_pct_per_s", 8)
-                if not isinstance(src, list) or not 1 <= len(src) <= 4:
-                    errors.append(f"{hid}: curve.sources must name 1-4 sensors")
-                else:
-                    errors += [f"{hid}: curve.sources: unknown sensor {s}" for s in src if s not in known]
-                num_ok = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
-                if not isinstance(pts, list) or not 2 <= len(pts) <= 8 or not all(
-                        isinstance(p, list) and len(p) == 2 and num_ok(p[0]) and num_ok(p[1]) for p in pts):
-                    errors.append(f"{hid}: curve.points must be 2-8 pairs [temp_c, duty_pct]")
-                else:
-                    for i, (tc, d) in enumerate(pts):
-                        if not 0 <= tc <= 120:
-                            errors.append(f"{hid}: curve.points[{i}]: temperature {tc} must be 0-120")
-                        if not 0 <= d <= 100:
-                            errors.append(f"{hid}: curve.points[{i}]: duty {d} must be 0-100")
-                        if i and tc <= pts[i - 1][0]:
-                            errors.append(f"{hid}: curve.points[{i}]: temperature {tc} must be above {pts[i - 1][0]}")
-                        if i and d < pts[i - 1][1]:
-                            errors.append(f"{hid}: curve.points[{i}]: duty {d} must not fall below {pts[i - 1][1]}")
-                if not num_ok(hyst) or not 0 <= hyst <= 10:
-                    errors.append(f"{hid}: curve.hysteresis_c must be 0-10")
-                if not num_ok(ramp) or not 1 <= ramp <= 100:
-                    errors.append(f"{hid}: curve.ramp_pct_per_s must be 1-100")
-                plan["curve"] = {"sources": src, "points": pts, "hysteresis_c": hyst, "ramp_pct_per_s": ramp}
+                    err("mode", "curve mode needs a curve")
+                    c = None
+                if c is not None:
+                    src, pts = c.get("sources"), c.get("points")
+                    hyst, ramp = c.get("hysteresis_c", 3), c.get("ramp_pct_per_s", 8)
+                    if not isinstance(src, list) or not 1 <= len(src) <= 4:
+                        err("curve.sources", "sources: 1-4 sensors are needed")
+                    else:
+                        for i, sid in enumerate(src):
+                            if sid not in known:
+                                err("curve.sources", f'sources[{i}]: unknown sensor "{sid}"')
+                    num_ok = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
+                    if not isinstance(pts, list) or not 2 <= len(pts) <= 8 or not all(
+                            isinstance(p, list) and len(p) == 2 and num_ok(p[0]) and num_ok(p[1]) for p in pts):
+                        err("curve.points", "points: 2-8 pairs [temp_c, duty_pct] are needed")
+                    else:
+                        for i, (tc, d) in enumerate(pts):
+                            if not 0 <= tc <= 120:
+                                err("curve.points", f"points[{i}]: temperature {tc:g} is outside 0-120")
+                            if not 0 <= d <= 100:
+                                err("curve.points", f"points[{i}]: duty {d:g} is outside 0-100")
+                            if i and tc <= pts[i - 1][0]:
+                                err("curve.points", f"points[{i}]: temperature {tc:g} is not above the previous {pts[i - 1][0]:g}")
+                            if i and d < pts[i - 1][1]:
+                                err("curve.points", f"points[{i}]: duty {d:g} is below the previous {pts[i - 1][1]:g}")
+                    if not num_ok(hyst) or not 0 <= hyst <= 10:
+                        err("curve.hysteresis_c", f"hysteresis_c: {hyst} is outside 0-10")
+                    if not num_ok(ramp) or not 1 <= ramp <= 100:
+                        err("curve.ramp_pct_per_s", f"ramp_pct_per_s: {ramp} is outside 1-100")
+                    plan["curve"] = {"sources": src, "points": pts, "hysteresis_c": hyst, "ramp_pct_per_s": ramp}
             if "name" in cfg:
                 name = cfg["name"]
                 if name is not None and not name_ok(name, 24):
-                    errors.append(f"{hid}: name must be 1-24 characters without control or format characters")
+                    err("name", "name must be 1-24 characters without control, format, separator, private-use or unassigned characters")
                 plan["name"] = name
             plans.append((h, plan))
         if errors:
@@ -444,7 +455,7 @@ class Fans:
         if not isinstance(allow, bool):
             raise ApiError(400, "allow must be true or false")
         if self.sim.a.efi_readonly:
-            raise ApiError(412, "the stick's EFI partition is write-protected: the kernel option cannot be stored")
+            raise ApiError(412, "The stick's EFI partition cannot be written, so the setting was not stored.")
         self.allowed = allow
         self.sim.log("warn", None, f"Kernel option acpi_enforce_resources=lax {'switched on' if allow else 'removed'} for the next boots by a paired device")
         return {"needed": self.needed, "allowed": self.allowed, "active": self.active}
@@ -648,7 +659,7 @@ class Sim:
             self.machines.append(new)
             self.machine_id = new["id"]
             if self.s and self.s["status"] != "completed":
-                self.s["status"], self.s["status_reason"] = "stopped", "The CPU was replaced: this session belongs to the previous CPU"
+                self.s["status"], self.s["status_reason"] = "stopped", "The CPU was replaced: this session belongs to the previous CPU."
             self.s, self.act = None, None
             self.config = copy.deepcopy(DEFAULT_CONFIG)
             self.log("warn", None, "The owner answered: a different CPU. A new machine profile was created; earlier sessions are history")
@@ -713,7 +724,7 @@ class Sim:
         if s and a and a["kind"] == "wait":
             wait = {"reason": a["reason"], "until_at": int(a["end"] * 1000)}
         if s and a and a["kind"] == "complete" and a.get("poweroff_at"):
-            wait = {"reason": "powering off", "until_at": int(a["poweroff_at"] * 1000)}
+            wait = {"reason": "Powering off.", "until_at": int(a["poweroff_at"] * 1000)}
         sup = {"present": False, "armed": False, "lost": False, "last": None}
         if self.a.supervisor:
             sup = {"present": True, "armed": bool(s and st in ("running", "waiting")), "lost": False,
@@ -727,7 +738,10 @@ class Sim:
             "session": None if not s else {"id": s["id"], "created_at": s["created_at"], "status": s["status"],
                                            "status_reason": s["status_reason"], "phase": s["phase"],
                                            "reason": s["reason"], "validation_dirty": s["validation_dirty"],
-                                           "poweroff_when_done": s["poweroff_when_done"]},
+                                           "poweroff_when_done": s["poweroff_when_done"],
+                                           # the session's own search limit and direction (its config, not the saved one)
+                                           "max_offset": s["cfg"]["max_offset"] if "cfg" in s else None,
+                                           "direction": ("negative" if s["cfg"]["direction"] < 0 else "positive") if "cfg" in s else None},
             "test": test,
             "wait": wait,
             "cores": [] if not s else [dict(r) for r in s["rows"]],
@@ -735,6 +749,7 @@ class Sim:
             "tools": [{k: v for k, v in tl.items() if not k.startswith("_")} for tl in self.tools],
             "supervisor": sup,
             "watchdog": {"device": "sp5100-tco", "timeout_s": 20},
+            "machine": {"id": self.machine_id, "undecided": self.undecided},
         }
 
     def system(self):
@@ -777,7 +792,7 @@ class Sim:
             self.verify_tools()
         if a and a["kind"] == "complete" and a.get("poweroff_at") and a["poweroff_at"] <= t:
             a["poweroff_at"] = None
-            self.log("warn", None, "Session complete and power off when finished is set: powering off")
+            self.log("info", None, "simulated poweroff" if self.a.simulate_flag else "Powering off.")
             self.power_at = ("poweroff", t + 0.5)
             self.bump()
         if a and a["kind"] == "down":
@@ -786,9 +801,10 @@ class Sim:
             self.act = {"kind": "recover", "end": t + 2.0}
             r = a["req"]
             core = r["stressed"][0] if len(r["stressed"]) == 1 else None
-            self.log("warn", None, f"Pending test {a['id']} found at startup: the previous boot never finished it")
-            self.log("error", core, f"Crash attributed to core {core} via kernel MCE (bank 1, previous boot): "
-                                    f"{r['label']} — counted as a failure, crash penalty applied")
+            self.log("warn", None, f"Recovering from a crash: test {a['id']} ({r['label']}) never finished and the machine rebooted")
+            off = r["co"].get(core, 0) if core is not None else 0
+            self.log("error", core, f"The system rebooted. Offset {off} caused a hard crash on core {core} (it was the only core under test). "
+                                    f"Penalty applied: the offset is now {off + 2}.")
         elif a and a["kind"] == "recover" and t >= a["end"]:
             self._advance("crash")
         elif a and a["kind"] == "test" and t >= a["end"]:
@@ -883,7 +899,7 @@ class Sim:
         elif kind == "wait":
             # at least 8 s so the UI countdown is visible even at high --speed
             self.act = {"kind": "wait", "reason": item[2], "end": t + max(8.0, self.real(item[1])), "item": item}
-            self.log("info", None, f"Waiting: {item[2]}")
+            self.log("info", None, item[2])
         else:  # pause / quarantine requested by the tuner
             self._hold(kind, item[1], None)
             return
@@ -898,8 +914,7 @@ class Sim:
         s["phase"] = {"kind": "paused" if kind == "pause" else "quarantined"}
         s["reason"] = reason
         s["status"], s["status_reason"] = ("paused" if kind == "pause" else "quarantined"), reason
-        self.log("warn" if kind == "pause" else "error", None,
-                 f"Session {'paused' if kind == 'pause' else 'quarantined'}: {reason}")
+        self.log("info" if kind == "pause" else "error", None, f"Paused: {reason}" if kind == "pause" else reason)
 
     def _cancel_running(self, why):
         a = self.act
@@ -933,7 +948,7 @@ class Sim:
             self.bump()  # wakes SSE handlers so they drop their connections
             return
         if outcome == "crash":
-            self.log("error", r["stressed"][0], f"Crash attributed to core {r['stressed'][0]} via kernel MCE: {r['label']}")
+            self.log("error", r["stressed"][0], f"The system rebooted. Offset {r['co'].get(r['stressed'][0], 0)} caused a hard crash on core {r['stressed'][0]} (it was the only core under test).")
         self._advance(outcome)
 
     def _complete(self):
@@ -948,11 +963,8 @@ class Sim:
         self.act = {"kind": "complete", "poweroff_at": None}
         if s["poweroff_when_done"] and not self.ff:
             self.act["poweroff_at"] = time.time() + self.a.grace
-            self.log("warn", None, f"Power off when finished is set: powering off in {self.a.grace:g} s unless cancelled")
-        if unvalidated:
-            self.log("warn", None, f"Session {s['id']} finished, but the values are NOT validated: {unvalidated}")
-        else:
-            self.log("info", None, f"Session {s['id']} complete: every core validated; results are final")
+            self.log("info", None, "Power-off: the session completed with power off when done")
+        self.log("info", None, f"Tuning complete: {sum(r['phase'] == 'hardened' for r in s['rows'])} cores confirmed.")
         self.bump()
 
     # ----------------------------------------------------------------- the tuner script
@@ -985,25 +997,32 @@ class Sim:
             out = self.outcome(c, off, stage or phase)
             msg = {"fail": "mprime: FATAL ERROR: Rounding was 0.5, expected less than 0.4",
                    "thermal": f"Tctl 96.4 °C above {s['cfg']['max_temperature_c']} °C for 3 s",
-                   "crash": "system reset during the test"}.get(out)
-            extra = (", spectrum" if spectrum else "") + (f", curve point {cap} MHz" if cap else "")
-            self.log("info", c, f"Testing core {c} at offset {off} (phase: {phase})")
-            res = yield self.T(f"core {c} {phase} at {off} ({spec_label(spec)}{extra})",
+                   "crash": "Kernel panic - not syncing: Fatal machine check"}.get(out)
+            what = {"coarse_search": f"coarse search at {off}", "fine_search": f"fine search at {off}",
+                    "backoff_preconfirm": f"backing off, checking {off}", "backoff_confirming": f"backing off, confirming {off}",
+                    }.get(phase, f"confirming {off}")
+            if stage == "curve":
+                what = f"curve point {cap} MHz at {off}"
+            elif stage == "hardening":
+                what = f"hardening, {spec_label(spec)}{' with varying load' if spectrum else ''}, at {off}"
+            self.log("info", c, f"Testing core {c}: {what}")
+            res = yield self.T(f"core {c}: {what}",
                                {"kind": "single", "spec": spec, "spectrum": spectrum}, [c],
                                {c: off}, nominal, out, cap, msg)
             self._replan_if(res, c)
             if res == "thermal":
                 row["thermal_aborts"] += 1
-                self.log("warn", c, f"Thermal stop on core {c} at {off}: {msg}; retrying the same offset after a cooldown")
-                res = yield ("wait", max(30.0, s["cfg"]["thermal_cooldown_seconds"] * 8), f"thermal cooldown after Tctl 96.4 °C on core {c}")
+                self.log("warn", c, f"core {c} at offset {off}: stopped at the temperature limit ({row['thermal_aborts']} of 5, 96.4 °C). "
+                                    "Cooling down, then the same offset is tested again.")
+                res = yield ("wait", max(30.0, s["cfg"]["thermal_cooldown_seconds"] * 8), f"Cooling down after core {c} hit the temperature limit.")
                 self._replan_if(res, c)
                 continue
             if res == "crash":
                 row["crash_count"] += 1
             elif res == "fail":
-                self.log("warn", c, f"Core {c} failed at {off}: {msg}")
+                self.log("warn", c, f"Core {c} at offset {off}: failed ({msg}).")
             else:
-                self.log("info", c, f"Core {c} passed at {off}")
+                self.log("info", c, f"Core {c} at offset {off}: passed.")
             return res
 
     def _replan_if(self, res, c=None):
@@ -1035,7 +1054,7 @@ class Sim:
             fail_at = nxt
             if res == "crash":
                 fail_at = nxt - d * cfg["crash_penalty_steps"] * cfg["fine_step"]
-                self.log("warn", c, f"Crash penalty: core {c} search bound moved to {fail_at}")
+                self.log("warn", c, f"Resumed after a crash blamed on core(s) {c}.")
             break
         if fail_at is not None:
             o = off + d * cfg["fine_step"]
@@ -1048,12 +1067,11 @@ class Sim:
         row["phase"], row["current"] = "settled", off
         if row["best"] is None:
             row["best"] = off
-        self.log("info", c, f"Core {c} settled at {off}")
         res = yield from self.run_core(c, off, "confirming", cfg["confirm_duration_seconds"], base)
         while res != "pass":
             row["phase"] = "failed_confirm"
             off -= d * cfg["fine_step"]
-            self.log("warn", c, f"Core {c} failed its confirm run; backing off to {off}")
+            self.log("info", c, f"Backed off core {c}: offset {off} (was {off + d * cfg['fine_step']}).")
             nominal = cfg["search_duration_seconds"] * cfg["backoff_preconfirm_multiplier"]
             res = yield from self.run_core(c, off, "backoff_preconfirm", nominal, base)
             if res == "pass":
@@ -1061,7 +1079,7 @@ class Sim:
             row["best"] = off
             s["validation_dirty"] = s["validated_once"]
         row["phase"] = "confirmed"
-        self.log("info", c, f"Core {c} confirmed at {off}")
+        self.log("info", None, "Moving 1 confirmed core(s) on to hardening.")
         i = 0
         tiers = cfg["hardening_tiers"]
         while i < len(tiers):
@@ -1079,9 +1097,8 @@ class Sim:
                 continue
             off -= d * cfg["fine_step"]
             row["best"] = off
-            self.log("warn", c, f"Core {c} failed hardening tier {i + 1}; backing off to {off} and repeating the tier")
+            self.log("info", c, f"Backed off core {c}: offset {off} (was {off + d * cfg['fine_step']}).")
         row.update(phase="hardened", hardening_tier=None, current=off)
-        self.log("info", c, f"Core {c} hardened at {off}")
 
     def validation(self):
         s = self.s
@@ -1100,17 +1117,20 @@ class Sim:
                 active = [c for c in order if rows[c]["phase"] != "excluded"]
                 for c in order:
                     rows[c]["current"] = live[c]
-                self.log("info", None, f"Validation stage {stage} of {len(stages)} started")
                 if stage in (1, 5):
                     spectrum = stage == 5
                     for c in active:
                         nominal = cfg["spectrum_slot_seconds"] + 15 if spectrum else vd
-                        res = yield self.T(f"validation stage {stage} slot: core {c} at {live[c]}, all offsets live ({spec_label(base)}{', spectrum' if spectrum else ''})",
+                        self.log("info", c, f"Validation stage {stage} ({len(active)} cores): core {c} "
+                                            + (f"under varying load at {live[c]} (bursts, transitions and idle, all offsets applied)." if spectrum
+                                               else f"at offset {live[c]} with all offsets applied."))
+                        res = yield self.T(f"validation stage {stage}: core {c} at {live[c]}{', varying load' if spectrum else ''}",
                                            {"kind": "single", "spec": base, "spectrum": spectrum}, [c], live, nominal)
                         self._replan_if(res)
                 elif stage == 2:
                     fail = s["val_attempts"] == 1
-                    res = yield self.T(f"validation stage 2: parallel stress on {len(order)} cores, all offsets live",
+                    self.log("info", None, f"Validation stage 2: all {len(order)} cores loaded at the same time.")
+                    res = yield self.T("validation stage 2: sustained load, all cores",
                                        {"kind": "parallel", "spec": base}, order, live, vd, "fail" if fail else "pass",
                                        msg="mprime worker 5: FATAL ERROR: Rounding was 0.5 (no MCE, not attributable)")
                     self._replan_if(res)
@@ -1121,25 +1141,29 @@ class Sim:
                 elif stage == 3:
                     halves = (order[0::2], order[1::2]) if len(order) > 1 else (order,)
                     for name, half in zip("AB", halves):
-                        res = yield self.T(f"Validation stage 3{name}: cores [{', '.join(map(str, half))}] loaded simultaneously, the other half idle at their offsets",
+                        self.log("info", None, f"Validation stage 3, half {name}: cores {', '.join(map(str, half))} loaded at the same time, the other half idle at their offsets.")
+                        res = yield self.T(f"validation stage 3: sustained load, cores {', '.join(map(str, half))}, the others idle",
                                            {"kind": "parallel", "spec": base}, half, live, vd)
                         self._replan_if(res)
                 elif stage == 4:
-                    res = yield self.T(f"validation stage 4: load/idle transitions on {len(order)} cores, all offsets live",
+                    self.log("info", None, f"Validation stage 4: rapid load/idle transitions on {len(order)} cores.")
+                    res = yield self.T("validation stage 4: load/idle transitions, all cores",
                                        {"kind": "transitions", "spec": base}, order, live, vd)
                     self._replan_if(res)
                 elif stage == 6:
-                    res = yield self.T(f"validation stage 6: memory stress on {len(order)} cores, all offsets live",
+                    self.log("info", None, f"Validation stage 6: memory load on all {len(order)} cores at the same time.")
+                    res = yield self.T("validation stage 6: memory load, all cores",
                                        {"kind": "memory", "mb_per_core": 1024}, order, live, vd)
                     self._replan_if(res)
                 elif stage == 7:
-                    res = yield self.T(f"validation stage 7: soak (kernel error watch) on {len(order)} cores, all offsets live",
+                    self.log("info", None, f"Validation stage 7: soak. Watching for hardware errors for {cfg['soak_duration_seconds']} s with no synthetic load.")
+                    res = yield self.T("validation stage 7: soak, no synthetic load, watching for hardware errors",
                                        {"kind": "soak"}, order, live, cfg["soak_duration_seconds"])
                     self._replan_if(res)
-                self.log("info", None, f"Validation stage {stage} passed")
+                self.log("info", None, f"Validation stage {stage} passed.")
             if clean:
                 s["validation_dirty"] = False
-                self.log("info", None, "All validation stages passed in one clean pass")
+                self.log("info", None, "All validation stages passed in one clean pass.")
                 return
 
     def hunt(self, live, active):
@@ -1147,11 +1171,12 @@ class Sim:
         cfg, rows, order = s["cfg"], s["rows"], s["order"]
         s["phase"] = {"kind": "hunting"}
         culprit = active[min(3, len(active) - 1)]
-        self.log("warn", None, "Validation stage 2 failed without attribution; starting a crash hunt (one core at its offset, the others at stock)")
+        self.log("warn", None, "Validation stage 2 failed and no core could be blamed. Crash hunt: each core in turn at its offset, all other cores at stock.")
         for c in active:
             out = "fail" if c == culprit else "pass"
             co = {k: (live[k] if k == c else 0) for k in order}
-            res = yield self.T(f"crash hunt: core {c} at {live[c]}, others at stock ({spec_label(s['base_spec'])}, spectrum)",
+            self.log("info", c, f"Crash hunt: core {c} at {live[c]}, all other cores at stock.")
+            res = yield self.T(f"crash hunt: core {c} at {live[c]}, the other cores at stock",
                                {"kind": "single", "spec": s["base_spec"], "spectrum": True}, [c], co,
                                cfg["hunt_slot_seconds"] + 15, out, msg="mprime: FATAL ERROR: Rounding was 0.5")
             self._replan_if(res)
@@ -1159,19 +1184,21 @@ class Sim:
                 rows[c]["best"] -= cfg["direction"] * cfg["fine_step"]
                 rows[c]["current"] = rows[c]["best"]
                 s["validation_dirty"] = True
-                self.log("error", c, f"Crash hunt: core {c} failed at {live[c]}; backing off to {rows[c]['best']}. Validation restarts at stage 1")
+                self.log("error", c, f"Crash hunt: core {c} failed alone at {live[c]}. Culprit found.")
+                self.log("info", c, f"Backed off core {c}: offset {rows[c]['best']} (was {live[c]}).")
                 return
-        self.log("warn", None, "Crash hunt found no culprit; repeating validation")
+        self.log("warn", None, "The crash hunt found no culprit. Validation runs again.")
 
     def script(self):
         s = self.s
         cfg, order = s["cfg"], s["order"]
         s["phase"] = {"kind": "preflight"}
-        self.log("info", None, "Preflight: checking the system at stock offsets (all-core memory + CPU stress)")
+        self.log("info", None, "Preflight: checking that the system is stable at stock Curve Optimizer settings before tuning.")
         stock = {c: 0 for c in order}
         while True:
             fail = self.preflight_fail
-            res = yield self.T("preflight: all-core memory stress at stock offsets",
+            self.log("info", None, f"Preflight 1 of 2: memory stress on all {len(order)} cores at their baseline offsets.")
+            res = yield self.T("preflight 1 of 2: memory stress, all cores at baseline offsets",
                                {"kind": "memory", "mb_per_core": 1024}, order, stock, 120,
                                "fail" if fail else "pass", msg="stressapptest: 3 miscompares at stock settings")
             if res == "pass":
@@ -1179,13 +1206,13 @@ class Sim:
             if res == "replan":
                 continue
             self.preflight_fail = False
-            self.log("error", None, "Preflight failed at stock offsets: stressapptest reported 3 memory miscompares")
-            yield ("pause", "Preflight failed at stock offsets (stressapptest: 3 memory miscompares). "
-                            "The system is unstable before any undervolt: fix RAM/EXPO first, then resume.")
+            yield ("pause", "The system is unstable at stock Curve Optimizer settings (stressapptest: 3 miscompares at stock settings). "
+                            "Fix the memory profile (EXPO/XMP) or other overclocks first, then resume; the check runs again.")
             s["phase"] = {"kind": "preflight"}
-        yield self.T(f"preflight: all-core CPU stress at stock offsets ({spec_label(s['base_spec'])})",
+        self.log("info", None, "Preflight 1 of 2 passed: memory is stable at stock settings.")
+        yield self.T(f"preflight 2 of 2: CPU stress, {spec_label(s['base_spec'])}, all cores at baseline offsets",
                      {"kind": "parallel", "spec": s["base_spec"]}, order, stock, 120)
-        self.log("info", None, "Preflight passed: the system is stable at stock")
+        self.log("info", None, "Preflight passed: the system is stable at stock settings. Starting the search.")
         rows = s["rows"]
         while True:
             s["replan"] = False
@@ -1197,13 +1224,15 @@ class Sim:
                         break
                     yield from self.tune_core(c)
                 if not cfg["auto_validate"]:
-                    s["unvalidated"] = "auto_validate is off, so no validation stage ran"
+                    self.log("warn", None, "Validation is switched off in the settings: tuning completes, but every value stays provisional "
+                                           "until it has passed the validation stages.")
+                    s["unvalidated"] = "Validation is switched off in the settings, so these values were never tested together."
                     return
                 s["validated_once"] = True
                 yield from self.validation()
                 return
             except Replan:
-                self.log("info", None, "Plan rebuilt after a core action")
+                self.log("info", None, "The plan was rebuilt after a change to a core.")
 
     def new_session(self, cfg):
         sid = self.next_session
@@ -1225,7 +1254,7 @@ class Sim:
                "curve_weak": set(order[3::4])}
         self.sessions.append(rec)
         self.s = rec
-        self.log("info", None, f"Session {sid} started on {len(order)} cores")
+        self.log("info", None, f"Tuning started: {len(order)} cores, coarse step {cfg['coarse_step']}, fine step {cfg['fine_step']}.")
         rec["script"] = self.script()
         self._advance(None)
         return sid
@@ -1254,8 +1283,8 @@ class Sim:
     def pause(self, who=WHO, reason=None):
         if not self.s or not self.act or self.act["kind"] not in ("test", "wait"):
             raise ApiError(409, "nothing is running")
-        item = self._cancel_running(f"paused from {who}")
-        self._hold("pause", reason or f"Paused from {who}", item)
+        item = self._cancel_running("no verdict, the step will be run again")
+        self._hold("pause", reason or "Paused by the owner.", item)
         return {}
 
     def resume(self, who=WHO):
@@ -1269,7 +1298,7 @@ class Sim:
         s, item = self.s, self.act["resume"]
         s["phase"], s["reason"] = s["saved_phase"], None
         s["status"], s["status_reason"] = "running", None
-        self.log("info", None, f"Session resumed from {who}; the interrupted test is re-planned")
+        self.log("info", None, "Tuning resumed.")
         if item == "replan":
             self._advance("replan")
         elif item:
@@ -1282,12 +1311,12 @@ class Sim:
         if not self.s or self.s["status"] not in ("running", "paused", "quarantined"):
             raise ApiError(409, "no active session")
         s = self.s
-        self._cancel_running(f"stopped from {who}")
-        s["status"], s["status_reason"] = "stopped", f"Stopped from {who}"
+        self._cancel_running("the session was stopped")
+        s["status"], s["status_reason"] = "stopped", "Stopped by the owner."
         s["cores_done"] = sum(r["phase"] == "hardened" for r in s["rows"])
         for r in s["rows"]:
             r.update(in_test=False, current=r["baseline"])
-        self.log("warn", None, f"Session {s['id']} stopped from {who}; every core is back at stock (offset 0)")
+        self.log("warn", None, "Stopped by the owner. All cores are back at stock (offset 0).")
         self.act = None  # like zencurved: the stopped session stays in status for display
         self.bump()
         return {}
@@ -1370,12 +1399,12 @@ class Sim:
             raise ApiError(409, "the daemon is still starting")
         if self.power_at:
             raise ApiError(409, f"a {self.power_at[0]} is under way already")
-        word = "reboot" if action == "reboot" else "power-off"
+        word = "Reboot" if action == "reboot" else "Power-off"
         if self.s and self.act and self.act["kind"] in ("test", "wait"):
-            self.pause(who, f"{word} requested from {who}")
+            self.pause(who, f"{word} requested from {who}.")
         if self.act and self.act["kind"] == "complete":
             self.act["poweroff_at"] = None
-        self.log("warn", None, f"{word} requested from {who}; store flushed")
+        self.log("info", None, f"{word} requested from {who}.")
         self.power_at = (action, time.time() + 1.5)
         self.bump()
         return {}
@@ -1384,7 +1413,7 @@ class Sim:
     def jump(self, to):
         def reset(fresh_tools=False):
             if self.s and self.s["status"] in ("running", "paused", "quarantined"):
-                self.s["status"], self.s["status_reason"] = "stopped", "Stopped by a dev jump"
+                self.s["status"], self.s["status_reason"] = "stopped", "Stopped by the owner."
             self.s, self.act, self.error_reason, self.down_until = None, None, None, 0.0
             self.boot_until = 0.0
             self.undecided = False
@@ -1423,9 +1452,9 @@ class Sim:
             reset()
         elif to == "error":
             reset()
-            self.error_reason = ("Secure Boot is enabled: kernel lockdown blocks the SMN debugfs. "
-                                 "Disable Secure Boot in the BIOS setup and reboot.")
-            self.log("error", None, f"Cannot operate: {self.error_reason}")
+            self.error_reason = ("Secure Boot is on, and with it the kernel blocks the access to the CPU that tuning needs. "
+                                 "Turn Secure Boot off in the BIOS.")
+            self.log("error", None, self.error_reason)
         elif to == "paused":
             reset()
             self.preflight_fail = True
@@ -1436,7 +1465,7 @@ class Sim:
             sid = self.next_session
             self.next_session += 1
             self.s = {"id": sid, "machine": self.machine_id, "created_at": now_ms() - 86400000, "updated_at": now_ms() - 80000000, "status": "stopped",
-                      "status_reason": "Saved on another machine (Ryzen 9 7950X, board B650E-F): it cannot continue here",
+                      "status_reason": "This session was saved on another machine (Ryzen 9 7950X, board B650E-F): it cannot continue here.",
                       "cpu_model": "AMD Ryzen 9 7950X 16-Core Processor", "bios_version": "1654", "cores_done": None,
                       "cores_total": None, "phase": None, "reason": None, "validation_dirty": False,
                       "poweroff_when_done": False, "rows": [], "tests": [], "order": []}
@@ -1482,9 +1511,9 @@ class Sim:
                 self.stop()
             elif to == "undecided":  # same board and model, other per-core ratings: the owner must answer
                 self.undecided = True
-                item = self._cancel_running("interrupted by a reboot")
-                self._hold("pause", "the CPU's per-core ratings differ from when this session was saved: "
-                                    "the CPU was replaced or a BIOS update changed them", item)
+                item = self._cancel_running("no verdict, the step will be run again")
+                self._hold("pause", "The CPU's per-core ratings differ from when this session was saved: "
+                                    "the CPU was replaced or a BIOS update changed them.", item)
             elif to == "stalled":  # the pump stops: the session pauses with that reason
                 pump = self.fans.find("nct6799-pwm2")
                 pump.update(_stuck=True, _rpm=0, _spun=True, _target=pump["_target"] or 72)
@@ -1492,12 +1521,14 @@ class Sim:
             elif to == "grace":
                 self.s["poweroff_when_done"] = True
                 self.act["poweroff_at"] = time.time() + self.a.grace
-                self.log("warn", None, f"Power off when finished is set: powering off in {self.a.grace:g} s unless cancelled")
+                self.log("info", None, "Power-off: the session completed with power off when done")
             elif to == "quarantined":
                 c = next(r["core"] for r in rows() if r["phase"] == "coarse_search")
                 item = self._cancel_running("quarantined")
-                self._hold("quarantine", f"Core {c}: 3 crash-resumes in a row without a surviving test "
-                                         f"(resume_crash_quarantine_threshold 3). Check cooling and RAM, then resume or stop.", item)
+                self._hold("quarantine", "Quarantined: the PC crashed 3 times in a row right after resuming, so tuning is stopped "
+                                         "until you look at it. All cores are back at stock (offset 0). The last offsets are unsafe on "
+                                         "this machine: lower the offset limit in the settings, improve the cooling, or check the PBO "
+                                         "settings in the BIOS, then resume.", item)
         self.state_now = None
         self.bump()
         return {"jumped": to}
@@ -1578,6 +1609,8 @@ class Handler(BaseHTTPRequestHandler):
         if not dev or counter > 2**53 - 1 or t > 2**53 - 1:
             raise ApiError(401, "this device is not paired", {"code": "unpaired"})
         forced = SIM.force_stale.pop(0) if SIM.force_stale else None
+        if forced == "unpaired":  # what a revoked device, or another stick at this address, would hear
+            raise ApiError(401, "this device is not paired", {"code": "unpaired"})
         if forced == "counter" or counter <= dev["counter"]:
             raise ApiError(401, "counter already used", {"code": "stale_counter", "last_counter": dev["counter"]})
         clock = SIM.clock()
@@ -1796,10 +1829,10 @@ class Handler(BaseHTTPRequestHandler):
                     SIM.devices[did] = {"id": did, "name": name, "created_at": t - 9 * 86400_000, "last_seen_at": seen,
                                         "key": secrets.token_bytes(32), "counter": 0, "used": time.time()}
             return {"devices": len(SIM.devices)}
-        if path == "/dev/stale" and method == "POST":  # ?seq=counter,time: the next signed requests get these 401s in order
+        if path == "/dev/stale" and method == "POST":  # ?seq=counter,time,unpaired: the next signed requests get these 401s in order
             seq = [x for x in q.get("seq", [""])[0].split(",") if x]
-            if any(x not in ("counter", "time") for x in seq):
-                raise ApiError(400, "seq is a comma separated list of counter and time")
+            if any(x not in ("counter", "time", "unpaired") for x in seq):
+                raise ApiError(400, "seq is a comma separated list of counter, time and unpaired")
             SIM.force_stale = seq
             return {"seq": seq}
         if path == "/dev/expire" and method == "POST":  # every add-device code expires now; ?keys=1: every device key too
@@ -1819,6 +1852,9 @@ class Handler(BaseHTTPRequestHandler):
                     if h["_target"] is None:
                         h["_target"] = h["fixed_pct"] or 100
                     SIM.fans.stall(h)
+            if "fallback" in q and h:  # a controllable header with a notice: its BIOS mode was lost, it runs at full speed when not driven
+                h["reason"] = ("The saved BIOS mode of this header was unreadable: it cannot be given back to the BIOS in this boot "
+                               "and runs at full speed whenever zencurve does not drive it.") if q["fallback"][0] == "1" else None
             if "blind" in q:
                 SIM.fans.blind = set(filter(None, q["blind"][0].split(",")))
                 if q.get("now"):
@@ -1846,12 +1882,10 @@ class Handler(BaseHTTPRequestHandler):
             rows.append({"core": r["core"], "phase": r["phase"], "validated": v, "provisional": r["provisional"],
                          "recommended_bios": rec})
             shown = "(excluded)" if r["phase"] == "excluded" else "(not finished)" if rec is None else \
-                f"{rec}{' (provisional)' if r['provisional'] else ''}"
+                f"{rec}{' (provisional)' if r['provisional'] else ''}"  # as zencurved writes it
             lines.append(f"Core {r['core']}: {shown}")
-        head = [f"zencurve session {s['id']}: {s['cpu_model']}, BIOS {s['bios_version']}",
-                f"Curve Optimizer per core, margin {margin} toward 0" + ("" if complete else " (PROVISIONAL: validation not finished)")]
-        return {"session_id": s["id"], "complete": complete, "margin": margin, "cores": rows,
-                "text": "\n".join(head + lines) + "\n"}
+        return {"session_id": s["id"], "machine": s.get("machine"), "complete": complete, "margin": margin, "cores": rows,
+                "text": "\n".join(lines)}
 
     def stream(self):
         raw = self.headers.get("Last-Event-ID")

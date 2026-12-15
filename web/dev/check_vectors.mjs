@@ -72,11 +72,13 @@ check('randomCode: 20 characters of the alphabet', String(fresh.length === 20 &&
 check('normalizeCode rejects 0, 1, 8, 9, short and the old 16-character length',
   String([normalizeCode('K7QF-2M5X-PD4T-HW3A-Z6B0'), normalizeCode('K7QF-2M5X-PD4T'), normalizeCode('K7QF-2M5X-PD4T-HW3A'), normalizeCode('')]), ',,,');
 
-// ---- the retry rule of web/auth.js: one request may meet stale_counter and stale_time,
-// in either order; each gets one retry on that request and never a second.
+// ---- the client rules of web/auth.js against scripted answers.
+// Retry: one request may meet stale_counter and stale_time, in either order; each gets one
+// retry on that request and never a second. Answers are not authenticated: none deletes the
+// stored key, and a forged counter is not followed.
 const mem = new Map();
 globalThis.localStorage = { getItem: (k) => mem.get(k) ?? null, setItem: (k, v) => { mem.set(k, String(v)); }, removeItem: (k) => { mem.delete(k); } };
-globalThis.window = { addEventListener() {} };
+globalThis.window = { addEventListener(type, fn) { if (type === 'storage') this.onstorage = fn; } };
 const realFetch = globalThis.fetch;
 const auth = await import('../auth.js');
 const AUTH = /^ZC1 ([0-9a-f]{16}):(\d+):([0-9a-f]{8}):(\d+):([0-9a-f]{64})$/;
@@ -99,7 +101,8 @@ async function scripted(answers) {
 }
 const staleCounter = (last) => ({ error: 'counter already used', code: 'stale_counter', last_counter: last });
 const staleTime = (epoch) => ({ error: 'outside the clock window', code: 'stale_time', clock: { epoch, ms: 9000 } });
-const FAR = 8e15; // a counter far ahead of Date.now(), as another tab would have left it
+const FAR = Date.now() + 5e6; // a counter ahead of this device's clock, as another tab would have left it
+const stored = () => JSON.parse(mem.get('zencurve.device') || 'null');
 
 let run = await scripted([staleCounter(FAR), staleTime('bbbbbbbb')]);
 check('retry: stale_counter then stale_time on one request succeeds in 3 sends',
@@ -115,8 +118,35 @@ run = await scripted([staleTime('dddddddd'), staleTime('eeeeeeee'), staleTime('f
 check('retry: a second stale_time is not retried', `${run.r.ok} ${run.r.code} ${run.sent.length}`, 'false stale_time 2');
 run = await scripted([staleCounter(FAR), staleTime('bbbbbbbb'), staleCounter(FAR + 5), staleTime('cccccccc')]);
 check('retry: never more than one retry for each (3 sends at most)', `${run.r.ok} ${run.r.code} ${run.sent.length}`, 'false stale_counter 3');
+run = await scripted([staleCounter(2 ** 53 - 2)]);
+check('retry: a forged last_counter near 2^53 is not followed and burns nothing',
+  `${run.r.ok} ${run.r.code} ${run.sent.length} ${stored().counter < FAR}`, 'false stale_counter 1 true');
 run = await scripted([{ error: 'this device is not paired', code: 'unpaired' }]);
-check('unpaired is not retried and drops the stored key', `${run.r.code} ${run.sent.length} ${auth.isPaired()}`, 'unpaired 1 false');
+check('an unpaired answer is not retried and leaves the stored key untouched',
+  `${run.r.code} ${run.sent.length} ${stored().id} ${stored().key === hex(K)} ${auth.isPaired()} ${auth.isRefused()}`, `unpaired 1 ${deviceId} true true true`);
+run = await scripted([]);
+check('the next accepted request clears the "not accepted" mark', `${run.r.ok} ${auth.isRefused()}`, 'true false');
+{ // a request still in flight under an old key is refused after this browser paired again (another tab)
+  mem.set('zencurve.device', JSON.stringify({ id: deviceId, key: hex(K), name: 'old', counter: 0 }));
+  auth.setClock({ epoch: 'aaaaaaaa', ms: 5000 });
+  const newer = { id: 'fedcba9876543210', key: 'ab'.repeat(32), name: 'new', counter: 0 };
+  globalThis.fetch = async () => {
+    mem.set('zencurve.device', JSON.stringify(newer)); // the re-pair lands while the request is under way
+    globalThis.window.onstorage?.({ key: 'zencurve.device' });
+    return reply(401, { error: 'this device is not paired', code: 'unpaired' });
+  };
+  const r = await auth.signed('GET', '/api/devices');
+  check('an unpaired answer about an older key leaves a newer pairing untouched',
+    `${r.code} ${stored().id} ${stored().key === newer.key} ${auth.isRefused()}`, 'unpaired fedcba9876543210 true false');
+}
+{ // no storage (some private modes): nothing can be "revoked", and nothing is signed without a key
+  mem.delete('zencurve.device');
+  globalThis.window.onstorage?.({ key: 'zencurve.device' });
+  let asked = 0;
+  globalThis.fetch = async () => { asked++; return reply(200, {}); };
+  const r = await auth.signed('GET', '/api/devices');
+  check('without a stored key nothing is sent, and the answer is not "unpaired"', `${r.code} ${asked} ${auth.isRefused()}`, 'no_key 0 false');
+}
 
 // ---- the same rule against the dev mock (optional): --mock http://127.0.0.1:8090
 const mockAt = process.argv.indexOf('--mock');
@@ -138,6 +168,11 @@ if (mockAt > 0) {
     const r = await auth.signed('GET', '/api/devices');
     check(`mock: one request answered ${seq}`, `${r.ok} ${r.ok ? '' : r.code} ${sends}`, want);
   }
+  await dev('/dev/stale?seq=unpaired');
+  const refused = await auth.signed('GET', '/api/devices');
+  check('mock: an unpaired answer keeps the key and marks the device', `${refused.code} ${auth.isPaired()} ${auth.isRefused()}`, 'unpaired true true');
+  const again = await auth.signed('GET', '/api/devices');
+  check('mock: the next accepted request clears the mark', `${again.ok} ${auth.isRefused()}`, 'true false');
   await dev('/dev/stale?seq=');
   const gone = await auth.signed('DELETE', `/api/devices/${auth.device().id}`);
   check('mock: the check device removed itself again', String(gone.ok), 'true');

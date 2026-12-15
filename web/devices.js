@@ -1,15 +1,16 @@
 // Pairing (this browser) and the paired-device list with "Add device" (docs/api.md, Auth
 // and Devices). The pairing code only ever arrives optically or typed: it is read from the
 // URL fragment, which browsers do not send, and removed from the address bar at once.
-import { $, $$, h, isObj, obj, arr, num, str, setText, setAttr, show, flash, fmtAgo, fmtClock, copyText } from './util.js';
+import { $, $$, h, isObj, obj, arr, num, str, setText, setAttr, show, flash, fmtAgo, fmtClock } from './util.js';
 import { S, serverNow, command, toast, failText } from './state.js';
-import { pair, signed, device, isPaired, forget, suggestName, cleanName, setLocalName } from './auth.js';
+import { pair, signed, device, isPaired, isRefused, canStore, forget, suggestName, cleanName, setLocalName } from './auth.js';
 import { normalizeCode, formatCode, randomCode, wrapCode, pairingId, CODE_ALPHABET, CODE_LENGTH } from './crypto.js';
 import { drawQr } from './qr.js';
 
 // ------------------------------------------------------------------ pairing view
 
-let pairBusy = false;
+let pairBusy = false, viaLink = false;
+const DEVICE_ID = /^[0-9a-f]{16}$/; // nothing else goes into the target of a signed request
 const groups = () => $$('.codegroups__in');
 const typedCode = () => groups().map((i) => i.value).join('');
 
@@ -41,6 +42,7 @@ export function takePairFragment() {
   const code = normalizeCode(rawCode);
   if (code) {
     fillCode(code);
+    viaLink = true;
     sayPair('', '');
     setTimeout(() => $('#pair-go').focus(), 50);
   } else {
@@ -50,21 +52,18 @@ export function takePairFragment() {
   return true;
 }
 
-/** Why this device has to pair again (revoked, expired): stays until it paired. */
-let pairNotice = '';
-export function setPairNotice(text) {
-  pairNotice = text;
-}
-
 export function renderPairView() {
   const dev = device();
-  if (dev) pairNotice = '';
-  show($('#pair-notice'), !!pairNotice);
-  setText($('#pair-notice-text'), pairNotice);
+  const refused = isRefused();
+  show($('#pair-notice'), refused);
+  setText($('#pair-notice-text'), refused ? 'The tuner did not accept this device’s key. Pairing again gives it a new one.' : '');
   setText($('#pair-title'), dev ? 'Pair again' : 'Pair this device');
+  const filled = viaLink && typedCode().length === CODE_LENGTH;
   setText($('#pair-lede'), dev
     ? `This device is paired as “${dev.name}”. Pairing again gives it a fresh key and replaces that entry.`
-    : `The pairing code is on the tuner’s own screen: the monitor of the PC being tuned shows a QR code with ${CODE_LENGTH} characters under it. Scan the QR with this phone’s camera, or type the characters here. The code changes every 5 minutes.`);
+    : filled ? 'The code from the link is filled in. Give this device a name and press Pair.'
+      : `The pairing code is on the tuner’s own screen: the monitor of the PC being tuned shows a QR code with ${CODE_LENGTH} characters under it. Scan the QR with a phone’s camera, or type the characters here. The code changes every 5 minutes.`);
+  show($('#pair-storage'), !canStore());
   // A home-screen app on iOS has its own storage: a pairing made in Safari is not in here,
   // and the camera opens QR links in Safari, not in this app.
   show($('#pair-standalone'), !dev && navigator.standalone === true);
@@ -90,20 +89,22 @@ async function submitPair(e) {
   const old = device();
   try {
     const dev = await pair(code, $('#pair-name').value);
-    if (old && old.id !== dev.id) await signed('DELETE', `/api/devices/${old.id}`).catch(() => {}); // the replaced entry
+    if (old && old.id !== dev.id && DEVICE_ID.test(old.id)) await signed('DELETE', `/api/devices/${old.id}`).catch(() => {}); // the replaced entry
     sayPair('ok', `Paired as “${dev.name}”.`);
     box.classList.add('is-ok');
     toast('ok', `Paired as “${dev.name}”. Controls are unlocked on this device.`);
     setTimeout(() => {
       box.classList.remove('is-ok');
       fillCode('');
+      viaLink = false;
       sayPair('', '');
       if (S.view === 'pair') location.hash = '#/status';
     }, 700);
   } catch (err) {
     sayPair('bad', err.message);
     flash(box, 'is-bad');
-    if (err.code === 'bad_pairing') { fillCode(''); groups()[0].focus(); }
+    // the typed code stays, selected: one wrong character is corrected, not all twenty retyped
+    if (err.code === 'bad_pairing') { const first = groups()[0]; first.focus(); first.select(); }
   } finally {
     pairBusy = false;
     $('#pair-go').disabled = false;
@@ -115,6 +116,12 @@ function initPairForm() {
   inputs.forEach((input, i) => {
     input.addEventListener('input', () => {
       const clean = sanitize(input.value);
+      // a character that cannot be part of a code (8, 9, punctuation) is refused visibly, not dropped silently
+      if (clean.length < input.value.replace(/[\s-]/g, '').length) {
+        flash(input, 'is-bad');
+        sayPair('bad', 'Codes use the letters A–Z and the digits 2–7 only.');
+      } else if ($('#pair-msg').dataset.tone === 'bad') sayPair('', ''); // a new attempt: the old complaint goes
+      viaLink = false;
       if (clean.length > 4) { // typed or autofilled past the group: spill into the next ones
         const rest = clean + inputs.slice(i + 1).map((x) => x.value).join('');
         inputs.slice(i).forEach((x, j) => { x.value = rest.slice(j * 4, j * 4 + 4); });
@@ -181,9 +188,14 @@ function deviceRow(d) {
       onsubmit: async (e) => {
         e.preventDefault();
         const next = cleanName(input.value);
-        if (!next) return input.focus();
-        const r = await command('PATCH', `/api/devices/${id}`, { name: next }, `Renamed to “${next}”.`);
-        if (r?.ok) { D.renaming = null; if (mine) setLocalName(next); }
+        if (!next || !DEVICE_ID.test(id)) return input.focus();
+        const r = await command('PATCH', `/api/devices/${id}`, { name: next });
+        if (r?.ok) {
+          D.renaming = null;
+          D.saved = id; // "Saved" beside the name, where the change was made
+          setTimeout(() => { if (D.saved === id) { D.saved = null; renderDevices(); } }, 4000);
+          if (mine) setLocalName(next);
+        }
         loadDevices();
       },
     }, input, h('button', { type: 'submit', class: 'btn btn--sm btn--primary' }, 'Save'),
@@ -193,13 +205,15 @@ function deviceRow(d) {
   }
   return h('li', { class: 'device' },
     h('div', { class: 'device__text' },
-      h('span', { class: 'device__name' }, h('span', {}, name), mine ? h('span', { class: 'badge badge--accent' }, 'This device') : ''),
+      h('span', { class: 'device__name' }, h('span', {}, name), mine ? h('span', { class: 'badge badge--accent' }, 'This device') : '',
+        D.saved === id ? h('span', { class: 'saved', role: 'status' }, 'Saved') : ''),
       h('span', { class: 'device__meta' }, `${d.last_seen_at == null ? 'Never used' : `Last seen ${fmtAgo(d.last_seen_at, serverNow())}`} · paired ${fmtAgo(d.created_at, serverNow())}`)),
     h('div', { class: 'device__ctl' },
       h('button', { type: 'button', class: 'btn btn--sm btn--ghost', onclick: () => { D.renaming = id; renderDevices(); } }, 'Rename'),
       mine ? '' : h('button', {
         type: 'button', class: 'btn btn--sm btn--danger', 'data-hold': '', 'aria-label': `Hold to revoke ${name}`,
         onhold: async () => {
+          if (!DEVICE_ID.test(id)) return;
           await command('DELETE', `/api/devices/${id}`, undefined, `Revoked “${name}”. It can no longer control the tuner.`);
           loadDevices();
         },
@@ -216,12 +230,35 @@ export function renderDevices() {
   setAttr(side, 'data-paired', paired ? 'true' : 'false');
   setAttr(side, 'href', paired ? '#/settings/devices' : '#/pair');
   if (!paired) { D.list = null; closeAdd(); return; }
+  renderRefused();
   const list = D.list ?? [];
   setText($('#dev-count'), D.list ? `${list.length} / ${D.max}` : '');
   sayDev(D.error ? 'bad' : '', D.error || (D.list ? '' : 'Loading…'));
   $('#devices').replaceChildren(...[...list].sort((a, b) => (b.current === true) - (a.current === true) || (num(b.created_at) ?? 0) - (num(a.created_at) ?? 0)).map(deviceRow));
   $('#dev-add').disabled = !!D.add || (D.list != null && list.length >= D.max);
   setAttr($('#dev-add'), 'title', D.list && list.length >= D.max ? `The tuner pairs at most ${D.max} devices: revoke one first.` : null);
+}
+
+/**
+ * The tuner answered "not paired" to this device's key. An answer deletes nothing (it is
+ * not authenticated): the owner decides here. Trying again costs nothing, and one accepted
+ * request clears the mark.
+ */
+function renderRefused() {
+  const box = $('#dev-refused'), on = isRefused();
+  show(box, on);
+  if (box.dataset.on === String(on)) return;
+  box.dataset.on = String(on);
+  if (!on) return box.replaceChildren();
+  box.replaceChildren(
+    h('strong', { class: 'notice__head' }, 'The tuner did not accept this device'),
+    h('p', { class: 'notice__text' }, 'A control from this device was answered with “not paired”. That happens when this device was revoked from another one, when its pairing was unused for 30 days, or when something other than your tuner answered at this address (another stick, or the PC while it is not running zencurve).'),
+    h('p', { class: 'notice__text' }, 'Its key is kept, and the controls are off here until the tuner accepts it again. If the tuner was just restarted or swapped back, try again. If this device really was revoked, pair it again with the code on the tuner’s screen.'),
+    h('div', { class: 'actions' },
+      h('button', { type: 'button', class: 'btn', onclick: () => loadDevices() }, 'Try again'),
+      h('a', { class: 'btn', href: '#/pair' }, 'Pair again'),
+      h('button', { type: 'button', class: 'btn btn--danger', 'data-hold': '', onhold: () => { forget('unpaired'); toast('ok', 'This browser forgot its pairing. It can still watch.'); } },
+        h('span', { class: 'hold-fill' }), h('span', { class: 'btn__label' }, 'Hold to forget this pairing'))));
 }
 
 // ------------------------------------------------------------------ add device
@@ -248,7 +285,9 @@ async function startAdd() {
   tickAdd();
   clearInterval(D.timer);
   D.timer = setInterval(() => { tickAdd(); if (D.add && !D.add.done) loadDevices(); }, 3000);
-  $('#add-device').scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+  // the panel is the top of the pane: bring it into view and put the focus on its heading
+  $('#add-device').scrollIntoView({ block: 'start' });
+  $('#add-title').focus({ preventScroll: true });
 }
 
 /** A device that was not in the list when the code was made has used it. */
@@ -273,7 +312,6 @@ export function tickAdd() {
   setAttr(st, 'data-tone', a.done ? 'ok' : left <= 0 ? 'bad' : left < 60 ? 'warn' : null);
   setText($('#add-status-text'), a.done ? `Used: “${a.done}” is paired. The code is spent.`
     : left <= 0 ? 'Expired. Make a new code.' : `Valid for ${fmtClock(Math.ceil(left))}, for one device`);
-  $('#add-copy').disabled = off;
 }
 
 function closeAdd() {
@@ -289,15 +327,10 @@ export function initDevices() {
   initPairForm();
   $('#dev-add').addEventListener('click', startAdd);
   $('#add-new').addEventListener('click', () => { closeAdd(); startAdd(); });
-  $('#add-close').addEventListener('click', () => { closeAdd(); renderDevices(); });
-  $('#add-copy').addEventListener('click', () => {
-    if (!D.add) return;
-    const ok = copyText(D.add.url);
-    toast(ok ? 'ok' : 'bad', ok ? 'Pairing link copied. Anyone who gets it within 5 minutes can pair.' : 'The browser blocked copying.');
-  });
+  $('#add-close').addEventListener('click', () => { closeAdd(); renderDevices(); $('#dev-add').focus({ preventScroll: true }); });
   $('#dev-unpair').addEventListener('hold', async () => {
     const dev = device();
-    if (!dev) return;
+    if (!dev || !DEVICE_ID.test(dev.id)) return;
     const r = await command('DELETE', `/api/devices/${dev.id}`);
     if (r?.ok) {
       forget('unpaired');

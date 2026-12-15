@@ -1,15 +1,16 @@
 // Machine profiles (docs/api.md "Machines"; DESIGN.md I11): the stick remembers every PC
 // it ran on and keeps their sessions as history. Nothing crosses machines: another
 // machine's results are shown as history only and never as values for this BIOS.
-import { $, h, isObj, obj, arr, num, str, setText, show, fmtDateTime, fmtAgo } from './util.js';
-import { S, serverNow, getJSON, command, generalGate } from './state.js';
+import { $, h, isObj, obj, arr, num, str, setText, show, typo, fmtDateTime, fmtAgo } from './util.js';
+import { serverNow, getJSON, command, generalGate, setWhy, machineInfo } from './state.js';
 import { cleanName } from './auth.js';
 
-const M = { list: null, error: '', loading: false, renaming: null, sessions: new Map(), open: new Set(), busy: false, key: null };
+const M = { list: null, error: '', loading: false, renaming: null, saved: null, sessions: new Map(), open: new Set(), busy: false, key: null };
 
 export const machines = () => M.list ?? [];
-export const thisMachineId = () => num(obj(obj(S.system).machine).id);
-export const machineUndecided = () => obj(obj(S.system).machine).undecided === true;
+// Both come with every status (docs/api.md, `machine`), so an open page follows a change.
+export const thisMachineId = () => num(machineInfo().id);
+export const machineUndecided = () => machineInfo().undecided === true;
 export const machineById = (id) => machines().find((m) => m.id === id) ?? null;
 export const machineName = (m) => (m ? str(m.name) || str(m.label) || `Machine ${str(m.id)}` : 'an unknown machine');
 
@@ -26,7 +27,7 @@ export async function loadMachines() {
     M.list = arr(obj(await getJSON('/api/machines')).machines).filter((m) => isObj(m) && num(m.id) != null);
     M.error = '';
   } catch (e) {
-    M.error = e.status === 404 ? 'This daemon keeps no machine profiles.' : `Could not load the machines: ${e.message}`;
+    M.error = e.status === 404 ? 'This tuner keeps no machine profiles.' : `Could not load the machines: ${e.message}`;
   } finally {
     M.loading = false;
   }
@@ -57,7 +58,7 @@ export function machineQuestion() {
     choices: [
       { label: 'Same CPU: continue', run: () => answer('same'),
         note: 'A BIOS update changed the ratings. The session, results and settings of this machine stay; the new ratings are recorded.' },
-      { label: 'Hold: different CPU, start fresh', hold: true, run: () => answer('new'),
+      { label: 'Hold to start fresh with a different CPU', hold: true, run: () => answer('new'),
         note: 'The CPU was replaced. A new machine profile starts from defaults; the old CPU’s sessions are kept as history and are never applied to this one.' },
     ],
   };
@@ -100,8 +101,12 @@ function machineRow(m, gate) {
       onsubmit: async (e) => {
         e.preventDefault();
         const name = cleanName(input.value) || null;
-        const r = await command('PATCH', `/api/machines/${id}`, { name }, name ? `Named “${name}”.` : 'Name cleared.');
-        if (r?.ok) M.renaming = null;
+        const r = await command('PATCH', `/api/machines/${id}`, { name });
+        if (r?.ok) {
+          M.renaming = null;
+          M.saved = id; // "Saved" beside the name, where the change was made
+          setTimeout(() => { if (M.saved === id) { M.saved = null; renderMachines(); } }, 4000);
+        }
         loadMachines();
       },
     }, input, h('button', { type: 'submit', class: 'btn btn--sm btn--primary' }, 'Save'),
@@ -109,20 +114,20 @@ function machineRow(m, gate) {
     setTimeout(() => input.focus(), 0);
   } else {
     title = h('div', { class: 'machine__title' },
-      h('span', { class: 'machine__name' }, h('span', {}, machineName(m)), mine ? h('span', { class: 'badge badge--accent' }, 'This machine') : h('span', { class: 'badge' }, 'History')),
+      h('span', { class: 'machine__name' }, h('span', {}, machineName(m)), mine ? h('span', { class: 'badge badge--accent' }, 'This machine') : h('span', { class: 'badge' }, 'History'),
+        M.saved === id ? h('span', { class: 'saved', role: 'status' }, 'Saved') : ''),
       h('button', { type: 'button', class: 'btn btn--sm btn--ghost', disabled: !!gate, onclick: () => { M.renaming = id; renderMachines(); } }, 'Rename'));
   }
   const sess = M.sessions.get(id);
-  const det = h('details', { class: 'machine__sessions', open: M.open.has(id) },
-    h('summary', {}, `Sessions (${num(m.sessions) ?? '?'})`),
+  const det = h('details', { class: 'machine__sessions disc', open: M.open.has(id) },
+    h('summary', {}, num(m.sessions) != null ? `Its ${m.sessions} session${m.sessions === 1 ? '' : 's'}` : 'Its sessions'),
     typeof sess === 'string' ? h('p', { class: 'hint' }, sess)
       : !sess ? h('p', { class: 'hint' }, 'Loading…')
         : !sess.length ? h('p', { class: 'hint' }, 'No sessions.')
           : h('ul', { class: 'machine__list' }, sess.map((x) => h('li', {},
-            h('span', { class: 'num machine__sid' }, `#${str(x.id)}`),
-            h('span', { class: 'machine__sinfo' }, h('span', {}, `${str(x.status) || 'unknown'} · ${fmtDateTime(x.created_at)}`),
-              h('span', { class: 'hint' }, `${num(x.cores_done) ?? '?'} of ${num(x.cores_total) ?? '?'} cores · BIOS ${str(x.bios_version) || '?'}${x.status_reason ? ` · ${str(x.status_reason)}` : ''}`)),
-            h('a', { class: 'btn btn--sm', href: `#/results/${encodeURIComponent(str(x.id))}` }, 'Results')))));
+            h('span', { class: 'machine__sinfo' }, h('span', {}, `Session ${str(x.id)} · ${str(x.status) === 'completed' ? 'complete' : str(x.status) || 'unknown'} · ${fmtDateTime(x.created_at)}`),
+              h('span', { class: 'hint' }, `${num(x.cores_done) != null && num(x.cores_total) != null ? `${x.cores_done} of ${x.cores_total} cores finished · ` : ''}BIOS ${str(x.bios_version) || 'unknown'}${x.status_reason ? ` · ${typo(x.status_reason)}` : ''}`)),
+            h('a', { class: 'btn btn--sm', href: `#/results/${encodeURIComponent(str(x.id))}` }, 'Open its sheet')))));
   det.addEventListener('toggle', () => {
     if (det.open) { M.open.add(id); if (!M.sessions.has(id)) loadMachineSessions(id); } else M.open.delete(id);
   });
@@ -139,11 +144,12 @@ function machineRow(m, gate) {
 export function renderMachines() {
   const list = machines(), gate = generalGate();
   const q = machineQuestion();
-  const key = JSON.stringify([list, M.renaming, [...M.open], [...M.sessions], M.error, gate, !!q, M.busy]);
+  const key = JSON.stringify([list, M.renaming, M.saved, [...M.open], [...M.sessions], M.error, gate, !!q, M.busy]);
   if (key === M.key) return;
   M.key = key;
   const me = list.find((m) => m.current === true);
   setText($('#idx-machines'), list.length ? `${me ? machineName(me) : 'This machine'}${list.length > 1 ? ` · ${list.length - 1} more in history` : ''}` : 'Every PC this stick ran on, with its history');
+  setWhy($('#machines-why'), gate && list.length ? gate : ''); // why Rename is off
   const msg = $('#machines-msg');
   msg.dataset.tone = M.error ? 'bad' : '';
   setText(msg, M.error || (M.list ? (list.length ? '' : 'No machine profile yet.') : 'Loading…'));
@@ -162,5 +168,11 @@ export function noticeBody(n, gate) {
         ? h('button', { type: 'button', class: 'btn btn--danger', 'data-hold': '', disabled: !!gate, onhold: c.run }, h('span', { class: 'hold-fill' }), h('span', { class: 'btn__label' }, c.label))
         : h('button', { type: 'button', class: 'btn btn--primary', disabled: !!gate, onclick: c.run }, c.label),
       h('p', { class: 'choice__note' }, c.note)))),
-    gate === 'unpaired' ? h('p', { class: 'why' }, 'Read-only: ', h('a', { href: '#/pair' }, 'pair this device'), ' to answer.') : gate ? h('p', { class: 'why' }, gate) : '');
+    why(gate));
+}
+
+function why(gate) {
+  const p = h('p', { class: 'why' });
+  setWhy(p, gate);
+  return p;
 }

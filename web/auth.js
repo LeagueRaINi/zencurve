@@ -22,8 +22,14 @@ function load() {
 }
 
 let dev = load();
+// The tuner answered `unpaired` to this device's own key. Answers are not authenticated
+// (anything on the LAN can send one, and so can whatever serves the address while the tuner
+// is off), so an answer never deletes the key: the device is only marked, in this page, and
+// the next accepted request clears the mark.
+let refused = false;
 
 function save(next, why) {
+  if ((next && next.id) !== (dev && dev.id)) refused = false;
   dev = next;
   store.set(DEVICE_KEY, next ? JSON.stringify(next) : null);
   for (const fn of listeners) fn(dev, why);
@@ -32,8 +38,13 @@ function save(next, why) {
 /** { id, name } of this browser's pairing, or null. */
 export const device = () => dev;
 export const isPaired = () => dev !== null;
-/** fn(device|null, why) runs on pair, unpair and when the daemon revoked this device. */
+/** True while the tuner does not accept the stored key (see `refused`). */
+export const isRefused = () => refused && dev !== null;
+/** False where this browser cannot keep a pairing beyond the open page. */
+export const canStore = () => store.works();
+/** fn(device|null, why) runs on pair, unpair, rename, and with 'refused' / 'accepted' when the mark changes. */
 export const onAuthChange = (fn) => { listeners.add(fn); };
+/** Only ever called by the owner's own action (unpair, "Forget this pairing"). */
 export const forget = (why = 'unpaired') => save(null, why);
 export function setLocalName(name) {
   if (dev) save({ ...dev, name }, 'renamed');
@@ -44,6 +55,7 @@ window.addEventListener('storage', (e) => {
   if (e.key !== DEVICE_KEY) return;
   const next = load();
   const changed = (next && next.id) !== (dev && dev.id);
+  if (changed) refused = false;
   dev = next;
   if (changed) for (const fn of listeners) fn(dev, next ? 'paired' : 'unpaired');
 });
@@ -90,7 +102,7 @@ async function fetchJson(target, init) {
   try {
     r = await fetch(target, { cache: 'no-store', ...init });
   } catch {
-    throw new Error('zencurved is unreachable');
+    throw new Error('The tuner is unreachable');
   }
   let data = null;
   const text = await r.text().catch(() => '');
@@ -121,11 +133,11 @@ export async function pair(codeInput, nameInput) {
     if (r.code === 'bad_pairing') throw fail(r.code, 'That code is not valid: mistyped, already used or expired. The tuner’s screen always shows the current one.');
     if (r.code === 'device_limit') throw fail(r.code, 'The tuner already has its maximum of paired devices. Revoke one from a paired device first.');
     if (r.status === 421) throw fail('wrong_host', str(obj(r.data).error) || 'Open the tuner by the address shown on its screen.');
-    throw fail('rejected', `Pairing failed (${r.status}): ${str(obj(r.data).error) || 'no details from the daemon'}`);
+    throw fail('rejected', `Pairing failed. ${str(obj(r.data).error) || 'The tuner gave no reason.'}`);
   }
   const d = obj(r.data);
   const id = str(d.device_id), serverNonce = str(d.server_nonce);
-  if (!/^[0-9a-f]{16}$/.test(id) || !/^[0-9a-f]{32}$/.test(serverNonce)) throw fail('bad_reply', 'The daemon sent an unusable pairing answer.');
+  if (!/^[0-9a-f]{16}$/.test(id) || !/^[0-9a-f]{32}$/.test(serverNonce)) throw fail('bad_reply', 'The tuner sent a pairing answer this page cannot use.');
   const key = deviceKey(code, nonce, serverNonce);
   if (!sameHex(pairConfirm(key, id), str(d.confirm))) {
     throw fail('bad_confirm', 'The answer did not prove knowledge of the code, so nothing was stored. Is something between this device and the tuner?');
@@ -135,14 +147,16 @@ export async function pair(codeInput, nameInput) {
 }
 
 let queue = Promise.resolve();
+const COUNTER_AHEAD_MS = 366 * 86400 * 1000; // how far past this device's own counter an answered `last_counter` is followed
 
 async function send(method, target, body, forcedCounter) {
-  const d = load(); // re-read: another tab may have moved the counter
-  if (!d) return { ok: false, status: 401, code: 'unpaired', data: { error: 'this device is not paired' }, local: true };
+  // Re-read: another tab may have moved the counter. Without storage the key lives in this page only.
+  const d = load() ?? (dev && !store.works() ? dev : null);
+  if (!d) return { ok: false, status: 0, code: 'no_key', data: { error: 'This device is not paired' }, local: true };
   if (!clock) { // no status seen yet: a signed request needs the daemon's clock first
     const s = await fetchJson('/api/status', {});
     setClock(obj(s.data).clock);
-    if (!clock) return { ok: false, status: s.ok ? 500 : s.status, code: '', data: { error: s.ok ? 'the daemon reports no clock to sign against' : str(obj(s.data).error) || 'the daemon did not answer with its status' } };
+    if (!clock) return { ok: false, status: s.ok ? 500 : s.status, code: '', data: { error: s.ok ? 'The tuner reports no clock to sign against' : str(obj(s.data).error) || 'the daemon did not answer with its status' } };
   }
   // docs/api.md: max(last sent + 1, Date.now())
   const counter = forcedCounter ?? Math.max(d.counter + 1, Date.now());
@@ -156,7 +170,10 @@ async function send(method, target, body, forcedCounter) {
   const sig = requestSignature(key, method, target, counter, clock.epoch, t, utf8(text));
   const headers = { Authorization: authorization(d.id, counter, clock.epoch, t, sig) };
   if (payload !== undefined) headers['Content-Type'] = 'application/json';
-  return fetchJson(target, { method, headers, body: payload === undefined ? undefined : text });
+  const r = await fetchJson(target, { method, headers, body: payload === undefined ? undefined : text });
+  r.sentAs = d.id;
+  r.counter = counter;
+  return r;
 }
 
 /**
@@ -164,8 +181,10 @@ async function send(method, target, body, forcedCounter) {
  * JSON value, undefined for none, or a function (counter, keyBytes) => value for bodies
  * that depend on the counter (the wrapped add-device code). One request may meet
  * `stale_counter` and then `stale_time`, or the other way round: each gets one retry on
- * that request, never a second, so at most three sends. `unpaired` drops the key. Returns
- * { ok, status, data, code }; throws when unreachable.
+ * that request, never a second, so at most three sends. An `unpaired` answer deletes
+ * nothing: it marks this device as not accepted, and only if it was about the key that is
+ * stored now (a request still in flight under an older key says nothing about a newer
+ * pairing). Returns { ok, status, data, code }; throws when unreachable.
  */
 export function signed(method, target, body) {
   const run = async () => {
@@ -174,8 +193,10 @@ export function signed(method, target, body) {
     while (r.status === 401 && (r.code === 'stale_counter' || r.code === 'stale_time') && !retried.has(r.code)) {
       retried.add(r.code);
       if (r.code === 'stale_counter') {
+        // An answer is not authenticated: a forged huge value must not burn the counter.
         const last = num(obj(r.data).last_counter);
-        if (last == null || !Number.isSafeInteger(last + 1)) break;
+        const ceiling = Math.max(Date.now(), num(r.counter) ?? 0) + COUNTER_AHEAD_MS;
+        if (last == null || !Number.isSafeInteger(last) || last < 0 || last + 1 > ceiling) break;
         forced = last + 1;
       } else { // the daemon restarted or this device slept: take the clock it answered with
         const before = clock;
@@ -185,7 +206,15 @@ export function signed(method, target, body) {
       }
       r = await send(method, target, body, forced);
     }
-    if (r.status === 401 && r.code === 'unpaired' && dev) forget('revoked');
+    const current = dev && dev.id;
+    if (current && r.sentAs === current) {
+      if (r.status === 401 && r.code === 'unpaired') {
+        if (!refused) { refused = true; for (const fn of listeners) fn(dev, 'refused'); }
+      } else if (r.ok && refused) {
+        refused = false;
+        for (const fn of listeners) fn(dev, 'accepted');
+      }
+    }
     return r;
   };
   const p = queue.then(run, run); // one at a time: counters reach the daemon in order

@@ -4,18 +4,18 @@
 // util.js guards and never throw, and when the connection drops the last data stays on
 // screen, marked stale.
 import {
-  $, $$, h, isObj, obj, arr, num, str, setText, setAttr, setClass, show, store, initHold,
+  $, $$, h, isObj, obj, arr, num, str, setText, setAttr, show, store, initHold, typo,
   fmtOff, fmtNum, fmtDur, fmtClock, fmtTime, fmtDateTime, coreRanges, copyText,
 } from './util.js';
 import {
-  S, serverNow, getJSON, command, toast, announce, daemonState, session, sessionStopped, sessionLive,
-  powerOffGrace, valuesFinal, generalGate, setWhy,
+  S, serverNow, getJSON, command, toast, announce, daemonState, session, sessionStopped, sessionLive, coreRows,
+  powerOffGrace, valuesFinal, generalGate, setWhy, machineInfo,
 } from './state.js';
-import { isPaired, onAuthChange, setClock } from './auth.js';
+import { isPaired, isRefused, onAuthChange, setClock } from './auth.js';
 import { initScope, scopeKick, scopeWindow } from './scope.js';
 import { initLanes, renderLanes, watchHistory, openCore, closeCore, phaseLabel } from './lanes.js';
 import { initConfig } from './config.js';
-import { initDevices, renderDevices, renderPairView, setPairNotice, takePairFragment, loadDevices, leaveDevices, tickAdd } from './devices.js';
+import { initDevices, renderDevices, renderPairView, takePairFragment, loadDevices, leaveDevices, tickAdd } from './devices.js';
 import { loadFans, watchFans, renderCooling, renderFanReadouts, tickCooling, fanAlerts } from './cooling.js';
 import {
   initMachines, setAnswered, loadMachines, renderMachines, machines, machineById, machineName, thisMachineId,
@@ -23,6 +23,8 @@ import {
 } from './machines.js';
 
 const MARGIN_KEY = 'zencurve.margin';
+const SHEET_KEY = 'zencurve.sheet'; // the last final BIOS entry sheet, for when the tuner is unreachable
+const TICKS_KEY = 'zencurve.entered'; // the rows ticked off as entered, per session and margin
 const SAMPLES_KEY = 'zencurve.samples'; // sessionStorage: the scope survives a reload
 const HISTORY_MS = 10 * 60 * 1000; // telemetry kept in memory
 const STALE_MS = 6000; // no status for this long = connection lost
@@ -41,10 +43,11 @@ const L = { // event log
   rows: LOG_PAGE, noOlder: false, coreOptsKey: null, flag: null,
 };
 const R = {
-  err: '', key: null, margin: 2, seq: 0, timer: 0, entered: new Set(), enteredKey: '',
-  session: null, hist: null, record: null, // history: the results of a past session, by route
+  err: '', key: null, margin: 2, seq: 0, timer: 0, entered: new Set(), enteredKey: '', tickNote: '',
+  session: null, hist: null, // history: the results of a past session, by route
+  saved: null, // { at, results } from SHEET_KEY
 };
-let busy = false, cfg = null;
+let busy = false, cfg = null, restartedAt = 0;
 
 // ------------------------------------------------------------------ vocabulary
 
@@ -63,19 +66,31 @@ function stateInfo() {
   return STATES[st] ?? [st.replace(/_/g, ' ') || 'Unknown', ''];
 }
 
-function sessionPhaseText(p) {
-  if (!isObj(p)) return '';
-  const kind = str(p.kind);
+const STEPS = { preflight: 'Preflight', searching: 'Search', validating: 'Validation', hunting: 'Crash hunt',
+  paused: 'Paused', quarantined: 'Quarantined', complete: 'Complete' };
+const stepName = (p) => (Object.hasOwn(STEPS, str(obj(p).kind)) ? STEPS[str(p.kind)] : str(obj(p).kind).replace(/_/g, ' '));
+
+/**
+ * Where the whole session is, in one line: the countdown beside it is only the running
+ * test's. The tuner gives no estimate for a session, so none is invented here: the line
+ * says which step runs and how far it is.
+ */
+function sessionLine() {
+  const sess = session();
+  if (!sess || sessionStopped()) return '';
+  const p = obj(sess.phase), kind = str(p.kind);
+  if (kind === 'preflight') return 'Step 1 of 3: preflight, every core at its baseline';
+  if (kind === 'searching') {
+    const rows = coreRows().filter((r) => str(r.phase) !== 'excluded');
+    const done = rows.filter((r) => ['confirmed', 'hardened'].includes(str(r.phase))).length;
+    return `Step 2 of 3: search${rows.length ? `, ${done} of ${rows.length} cores finished` : ''}`;
+  }
   if (kind === 'validating') {
     const st = num(p.stage), of = num(p.of), index = num(p.index);
-    if (st == null) return 'validating';
-    if (index != null && of != null) return `validating, stage ${st} (${index} of ${of})`;
-    if (of == null) return `validating, stage ${st}`;
-    return st <= of ? `validating, stage ${st} of ${of}` : `validating, stage ${st} (${of} stages enabled)`;
+    return `Step 3 of 3: validation${st == null ? '' : `, stage ${st}`}${index != null && of != null ? ` (${index} of ${of})` : ''}`;
   }
-  const known = { preflight: 'preflight at stock', searching: 'searching', hunting: 'crash hunt',
-    paused: 'paused', quarantined: 'quarantined', complete: 'complete' };
-  return Object.hasOwn(known, kind) ? known[kind] : kind.replace(/_/g, ' ');
+  if (kind === 'hunting') return 'Crash hunt: finding the core that failed validation';
+  return '';
 }
 
 const BACKENDS = { mprime: 'mprime', y_cruncher: 'y-cruncher', stressapptest: 'stressapptest' };
@@ -245,8 +260,20 @@ function onStatus(s) {
   if (S.stale) {
     S.stale = false;
     renderStale();
-    announce('Connection to zencurved restored');
-    loadSystem(); // the daemon may have rebooted
+    announce('Connection to the tuner restored');
+    loadSystem(); // the tuner may have restarted
+    if (isRefused()) loadDevices(); // one accepted request clears the "not accepted" mark
+  }
+  // A new boot of the tuner, seen by an open page: say so, and reload what a boot decides.
+  const epoch = str(obj(s.clock).epoch), was = str(obj(prev?.clock).epoch);
+  if (prev && epoch && was && epoch !== was) {
+    restartedAt = Date.now();
+    loadSystem();
+    if (isRefused()) loadDevices();
+  }
+  // An undecided CPU, or its answer, arrives with the status (docs/api.md, `machine`).
+  if (isObj(s.machine) && JSON.stringify(s.machine) !== JSON.stringify(obj(prev?.machine))) {
+    if (prev) { loadSystem(); loadMachines(); queueSessions(); queueResults(0); }
   }
   const rk = resultsKey(s);
   if (rk !== R.key) { R.key = rk; queueResults(); }
@@ -301,11 +328,11 @@ window.addEventListener('pagehide', () => {
 function announceChanges(prev, s) {
   const a = obj(prev?.daemon), b = obj(s.daemon);
   if (!prev || a.state !== b.state || a.reason !== b.reason) {
-    announce(`zencurved ${stateInfo()[0]}${b.reason ? `: ${str(b.reason)}` : ''}`);
+    announce(`Tuner: ${stateInfo()[0]}${b.reason ? `. ${typo(b.reason)}` : ''}`);
     return;
   }
-  const pa = sessionPhaseText(obj(prev.session).phase), pb = sessionPhaseText(obj(s.session).phase);
-  if (pa !== pb && pb) announce(`Session ${pb}`);
+  const pa = stepName(obj(prev.session).phase), pb = stepName(obj(s.session).phase);
+  if (pa !== pb && pb) announce(`Session: ${pb}`);
 }
 
 // ------------------------------------------------------------------ event log
@@ -406,8 +433,8 @@ function logRow(line, fresh) {
   const core = num(line.core);
   return h('li', { 'data-level': level, class: fresh ? 'is-new' : null },
     h('time', {}, fmtTime(line.at)),
-    h('span', { class: 'lcore' }, core != null ? `C${core}` : ''),
-    h('span', { class: 'lmsg' }, level === 'info' ? '' : h('span', { class: 'sr-only' }, `${level}: `), str(line.message)));
+    h('span', { class: 'lmsg' }, level === 'info' ? '' : h('span', { class: 'sr-only' }, `${level}: `),
+      core != null ? h('span', { class: 'lcore' }, `Core ${core}`) : '', typo(line.message)));
 }
 
 function renderLogFull() {
@@ -424,7 +451,13 @@ function renderLogFull() {
   L.unseen = 0;
   renderNewer();
   show($('#log-older'), more || (!L.noOlder && L.logs.length > 0 && L.logs[0].id > 1));
-  setText($('#log-sub'), L.logs.length ? `${L.logs.length} events loaded, newest first` : 'What the tuner did and why');
+  renderLogSub();
+}
+
+let logSeg = 'events';
+function renderLogSub() {
+  setText($('#log-sub'), logSeg === 'sessions' ? 'Every session this stick ran, newest first'
+    : L.logs.length ? `${L.logs.length} events loaded, newest first` : 'What the tuner did and why');
 }
 
 function prependLogs(lines, live) {
@@ -456,6 +489,7 @@ function renderLogFlag() {
   const f = $('#log-flag');
   show(f, !!L.flag);
   setAttr(f, 'data-tone', L.flag === 'warn' ? 'warn' : null);
+  setText($('#log-flag-text'), L.flag === 'error' ? ', new errors' : L.flag === 'warn' ? ', new warnings' : '');
 }
 
 function renderRecent() {
@@ -472,7 +506,7 @@ function renderCoreFilter() {
   L.coreOptsKey = key;
   const sel = $('#log-core');
   const keep = sel.value;
-  sel.replaceChildren(h('option', { value: '' }, 'Every core'), h('option', { value: 'none' }, 'Daemon only'),
+  sel.replaceChildren(h('option', { value: '' }, 'Every core'), h('option', { value: 'none' }, 'Not about one core'),
     ...[...new Set(list)].sort((a, b) => a - b).map((c) => h('option', { value: String(c) }, `Core ${c}`)));
   sel.value = [...sel.options].some((o) => o.value === keep) ? keep : '';
 }
@@ -499,13 +533,15 @@ function remaining() {
     const dur = num(t.duration_s), base = num(t.elapsed_s);
     if (dur == null || base == null) return null;
     const ticking = daemonState() === 'running' && !S.stale;
-    const el = Math.min(dur, base + (ticking ? (performance.now() - S.statusPerf) / 1000 : 0));
+    // without a signal the countdown stops where it stood when the signal was lost
+    const upTo = S.stale && daemonState() === 'running' ? Math.max(S.statusPerf, S.stalePerf) : performance.now();
+    const el = Math.min(dur, base + (ticking || S.stale ? (upTo - S.statusPerf) / 1000 : 0));
     return { left: dur - el, el, dur };
   }
   if (isObj(s.wait)) {
     const until = num(s.wait.until_at);
     if (until == null) return { left: null };
-    const now = S.stale ? S.lastData + S.skew : serverNow();
+    const now = S.stale ? S.lastData + S.skew + Math.max(0, S.stalePerf - S.statusPerf) : serverNow();
     return { left: Math.max(0, (until - now) / 1000) };
   }
   return null;
@@ -515,7 +551,8 @@ function renderTop() {
   const [label, tone] = stateInfo();
   const d = obj(S.status?.daemon);
   const top = $('#top-state');
-  setText($('#top-state-text'), label);
+  // the time beside the state is the running test's, and says so
+  setText($('#top-state-text'), isObj(S.status?.test) ? `${label} · test` : label);
   setAttr(top, 'data-tone', tone || null);
   setAttr(top, 'data-live', daemonState() === 'running' && !S.stale ? 'true' : null);
   const since = num(d.since_at);
@@ -535,9 +572,9 @@ function renderClock() {
   const r = remaining();
   const left = r && r.left != null ? fmtClock(Math.ceil(r.left)) : '';
   setText($('#top-state-time'), left);
-  document.title = S.status ? `${stateInfo()[0]}${left ? ` ${left}` : ''} · zencurve` : 'zencurve';
   const s = S.status ?? {};
   const t = isObj(s.test) ? s.test : null, w = !t && isObj(s.wait) ? s.wait : null;
+  document.title = S.status ? `${stateInfo()[0]}${left ? `${t ? ', test' : ''} ${left}` : ''} · zencurve` : 'zencurve';
   if (!t && !w) return;
   const numEl = $('#stat-b-num');
   setText(numEl, r?.left == null ? (w ? '∞' : '—') : left);
@@ -559,7 +596,7 @@ function renderClock() {
       } else fill.style.setProperty('--p', p.toFixed(4));
     }
   } else {
-    setText($('#stat-b-sub'), r?.left == null ? 'until further notice' : powerOffGrace() ? 'until power off' : 'until the next test');
+    setText($('#stat-b-sub'), r?.left == null ? 'no end time given' : powerOffGrace() ? '' : 'then the next test starts');
   }
 }
 
@@ -578,8 +615,8 @@ function renderStale() {
   if (S.stale) {
     setText($('#stale-text'), wrongHost ? `The tuner refused this address: ${wrongHost}`
       : S.lastData
-        ? `No signal for ${fmtDur((Date.now() - S.lastData) / 1000)}. This is the last data received; the tuner keeps running on its own. Retrying…`
-        : 'Cannot reach zencurved. Retrying…');
+        ? `No signal for ${fmtDur((Date.now() - S.lastData) / 1000)}. This is the last data received; the tuner may still be running. Retrying…`
+        : 'Cannot reach the tuner. Retrying…');
   }
   renderConn();
   scopeKick();
@@ -590,93 +627,105 @@ function renderStale() {
 function renderNotices() {
   const s = S.status ?? {}, sess = session(), st = daemonState();
   const items = [];
+  // `fold`: said for information, not the reason of a stop. Such a notice shrinks to its
+  // headline while another notice is on screen, so the one that blocks stays in view.
   const question = machineQuestion(); // blocks start and resume until the owner answers
   if (question) items.push(question);
-  if (!isPaired()) items.push({ tone: 'quiet', head: 'Read-only', text: 'This device can watch. Controls need a paired device.', link: ['#/pair', 'Pair'] });
+  if (isRefused()) {
+    items.push({ tone: 'warn', head: 'The tuner did not accept this device', link: ['#/settings/devices', 'Open Devices'],
+      text: 'A control from this device was answered with “not paired”. Its key is kept. Controls are off here until the tuner accepts it again or you pair again.' });
+  } else if (!isPaired()) {
+    items.push({ tone: 'quiet', fold: true, head: 'Read-only: this device is not paired', text: 'It can watch. Every control needs a paired device.', link: ['#/pair', 'Pair this device'] });
+  }
   items.push(...fanAlerts()); // a stopped pump is the reason the session paused; a blind curve runs at 100 % (I8)
   if (streamBusy && !S.stale) {
-    items.push({ tone: 'quiet', head: 'Live stream busy', text: `The tuner already serves its maximum of live viewers. This page fetches the status every ${POLL_BUSY_MS / 1000} s instead and keeps retrying the stream.` });
+    items.push({ tone: 'quiet', fold: true, head: 'Live stream busy', text: `The tuner already serves its maximum of live viewers. This page fetches the status every ${POLL_BUSY_MS / 1000} s instead and keeps retrying the stream.` });
   }
   if (sess && sessionStopped()) {
     items.push({ tone: 'warn', head: `Session ${str(sess.id)} was stopped`,
-      text: `${str(sess.status_reason) || 'No reason was recorded'}. ${arr(s.cores).length ? 'Every core is back at its stock offset; its values are not final.' : ''}` });
+      text: `${typo(sess.status_reason) || 'No reason was recorded.'}${arr(s.cores).length ? ' Every core is back at its stock offset; its values are not final.' : ''}` });
   }
   const dreason = str(obj(s.daemon).reason);
-  for (const [kind, text] of [['Session', str(sess?.reason)], [str(sess?.status) || 'Session', sessionStopped() ? '' : str(sess?.status_reason)]]) {
+  for (const [head, text] of [['Why the session is where it is', str(sess?.reason)], ['Why the session is in this state', sessionStopped() ? '' : str(sess?.status_reason)]]) {
     // the hero already shows daemon.reason and, for a finished session, session.reason
-    if (text && text !== dreason && !(st === 'complete' && text === str(sess?.reason)) && !items.some((i) => i.text === text)) {
-      items.push({ tone: 'warn', head: `${kind[0].toUpperCase()}${kind.slice(1)}: reason`, text });
+    if (text && text !== dreason && !(st === 'complete' && text === str(sess?.reason)) && !items.some((i) => i.raw === text)) {
+      items.push({ tone: 'warn', head, text: typo(text), raw: text });
     }
   }
   if (sess && sess.validation_dirty === true && !sessionStopped() && st !== 'complete') {
-    items.push({ tone: 'quiet', head: 'Re-validation owed', text: 'An offset changed after validation began: a full clean validation pass is still to run before any value is final.' });
+    items.push({ tone: 'quiet', fold: true, head: 'Validation runs again from its first stage', text: 'An offset changed after validation began: a full clean validation pass is still to run before any value is final.' });
   }
   const failed = arr(s.tools).filter((t) => isObj(t) && t.state === 'failed');
   if (failed.length && st !== 'fetching_tools') {
-    items.push({ tone: 'warn', head: 'A stress tool failed to install', text: failed.map((t) => `${str(t.name)}: ${str(t.error) || 'no details'}`).join(' · ') });
+    items.push({ tone: 'warn', fold: true, head: 'A stress tool failed to install', text: failed.map((t) => `${str(t.name)}: ${typo(t.error) || 'no details'}`).join(' · ') });
   }
   const sup = obj(s.supervisor);
   if (sup.lost === true) {
-    items.push({ tone: 'warn', head: 'Supervisor lost', text: `Its port vanished: no cold power cycle can rescue a hang until it is back.${sup.armed === true ? ' It may still be armed and power the PC on by itself.' : ''}` });
+    items.push({ tone: 'warn', fold: true, head: 'The supervisor is gone', text: `Its port vanished: no cold power cycle can rescue a hang until it is back.${sup.armed === true ? ' It may still be armed and power the PC on by itself.' : ''}` });
+  }
+  if (restartedAt && Date.now() - restartedAt < 10 * 60 * 1000) {
+    items.push({ tone: 'quiet', fold: true, head: `The tuner restarted at ${fmtTime(restartedAt + S.skew)}`, text: 'This page reconnected to a new start of the tuner. What happened to a running session is in the Log.', link: ['#/log', 'Open the Log'] });
   }
   const box = $('#notices');
   const gate = generalGate();
   const key = JSON.stringify([items, gate]);
   if (box.dataset.key === key) return;
   box.dataset.key = key;
-  box.replaceChildren(...items.map((n) => h('div', { class: 'notice', 'data-tone': n.tone },
-    n.choices ? noticeBody(n, gate) : h('div', { class: 'notice__row' },
-      h('div', {}, h('strong', { class: 'notice__head' }, n.head), h('p', { class: 'notice__text' }, n.text)),
-      n.link ? h('a', { class: 'btn btn--sm', href: n.link[0] }, n.link[1]) : ''))));
+  const alone = items.length === 1;
+  box.replaceChildren(...items.map((n) => {
+    if (n.choices) return h('div', { class: 'notice', 'data-tone': n.tone }, noticeBody(n, gate));
+    const link = n.link ? h('a', { class: 'btn btn--sm', href: n.link[0] }, n.link[1]) : '';
+    if (n.fold && !alone) {
+      return h('details', { class: 'notice notice--fold disc', 'data-tone': n.tone },
+        h('summary', {}, h('strong', { class: 'notice__head' }, n.head), link), h('p', { class: 'notice__text' }, n.text));
+    }
+    return h('div', { class: 'notice', 'data-tone': n.tone }, h('div', { class: 'notice__row' },
+      h('div', {}, h('strong', { class: 'notice__head' }, n.head), h('p', { class: 'notice__text' }, n.text)), link));
+  }));
 }
 
 // ---- hero: the current test, or what the tuner is doing instead
 
 const IDLE_TEXT = {
-  starting: ['Starting', 'The daemon is starting…'],
+  starting: ['Starting', 'The tuner is starting…'],
   fetching_tools: ['Fetching stress tools', 'A session can start once every tool is downloaded and verified.'],
-  idle: ['Idle', 'No session. Start tunes every core with the saved config.'],
+  idle: ['Idle', 'No session runs. Start tunes every core with the saved tuner config.'],
   running: ['Planning the next test…', ''],
   waiting: ['Waiting', ''],
-  paused: ['Paused', 'No test runs. Resume re-plans the interrupted test.'],
+  paused: ['Paused', 'No test runs.'],
   quarantined: ['Quarantined', 'No test runs until you resume or stop.'],
-  complete: ['Complete: validated', 'Every validation stage passed in one clean pass. The values on the Results sheet are final.'],
-  error: ['Cannot operate', 'The daemon gave no reason.'],
+  complete: ['Complete: validated', 'Every validation stage passed in one clean pass. The values on the BIOS entry sheet are final.'],
+  error: ['Cannot operate', 'The tuner gave no reason.'],
 };
 
 function renderHero() {
   const s = S.status ?? {}, st = daemonState(), sess = session();
   const hero = $('#hero');
   const t = isObj(s.test) ? s.test : null, w = !t && isObj(s.wait) ? s.wait : null;
+  const grace = !!w && powerOffGrace();
   const [, tone] = stateInfo();
-  const reason = str(obj(s.daemon).reason);
-  let kicker = 'Tuner', title, sub = '', big = false, heroTone = '';
-
+  const reason = typo(obj(s.daemon).reason);
+  // Two layouts. A test or a countdown: numbers of a fixed height, the buttons, then the
+  // test in the tuner's words. Anything else: the state and its reason, then the buttons.
+  const now = !!(t || w);
+  let kicker = 'Tuner', title = '', sub = '', heroTone = '';
   if (!S.status) {
-    title = 'Waiting for the daemon…';
+    title = 'Waiting for the tuner…';
   } else if (t) {
     kicker = 'Current test';
-    title = str(t.label) || 'Unnamed test';
-    sub = workloadText(t.workload);
-  } else if (w && powerOffGrace()) {
+  } else if (grace) {
     kicker = 'Power off when finished';
-    title = 'Powering off when the countdown ends';
-    sub = `${valuesFinal() ? 'The session is complete and validated; the results stay saved.' : 'The session finished.'} Cancel keeps the machine on.`;
-    heroTone = 'warn';
   } else if (w) {
-    kicker = 'Waiting';
-    title = st === 'waiting' ? 'Cooling down' : 'Waiting';
-    sub = str(w.reason);
+    kicker = st === 'waiting' ? 'Cooling down' : 'Waiting';
   } else {
-    big = true;
     [title, sub] = IDLE_TEXT[st] ?? [stateInfo()[0], ''];
-    heroTone = tone === 'wait' ? '' : tone;
+    heroTone = tone === 'wait' || tone === 'ok' ? '' : tone;
     if (st === 'complete' && !valuesFinal()) {
       title = 'Finished, not validated';
-      sub = `${(str(sess?.reason) || 'Not every core passed every validation stage').replace(/[.\s]+$/, '')}. The values stay provisional: do not enter them in the BIOS as final.`;
+      sub = `${typo(sess?.reason) || 'Not every core passed every validation stage.'} The values stay provisional: do not enter them in the BIOS as final.`;
       heroTone = 'warn';
     } else if (st === 'idle' && sess && sessionStopped()) {
-      sub = 'The last session was stopped. Start begins a new one with the saved config.';
+      sub = 'The last session was stopped. Start begins a new one with the saved tuner config.';
     } else if ((st === 'paused' || st === 'quarantined' || st === 'error') && reason) {
       sub = reason; // the reason is the headline's body, never a footnote (I8)
     }
@@ -684,107 +733,138 @@ function renderHero() {
   setText($('#hero-kicker'), kicker);
   setText($('#hero-title'), title);
   setText($('#hero-sub'), sub);
-  setAttr(hero, 'data-big', big ? 'true' : null);
   setAttr(hero, 'data-tone', heroTone || null);
+  show($('#hero-say'), !now);
+  show($('#hero-now'), now);
+  show($('#hero-test'), now);
 
   const phase = $('#hero-phase');
-  const ptext = sess ? `Session ${str(sess.id) || '?'}${sessionStopped() ? ' · stopped' : sessionPhaseText(sess.phase) ? ` · ${sessionPhaseText(sess.phase)}` : ''}` : S.status ? 'No session' : '';
+  const ptext = sess ? `Session ${str(sess.id) || '?'}${sessionStopped() ? ', stopped' : ''}` : '';
   setText($('#hero-phase-text'), ptext);
   setAttr(phase, 'data-tone', sess && !sessionStopped() ? tone || null : null);
   setAttr(phase, 'data-live', st === 'running' && !S.stale ? 'true' : null);
   show(phase, !!ptext);
+  const line = sessionLine();
+  setText($('#hero-session'), line);
+  show($('#hero-session'), !!line);
 
-  show($('#hero-stats'), !!(t || w));
-  show($('#test-progress'), !!t);
   show($('#stat-a'), !!t);
+  setAttr($('#test-progress'), 'data-off', t ? null : 'true');
   const cap = t ? num(t.freq_cap_mhz) : null;
-  show($('#test-cap'), cap != null);
-  if (cap != null) {
-    const capEl = $('#test-cap');
-    if (capEl.dataset.v !== String(cap)) {
-      capEl.dataset.v = String(cap);
-      capEl.replaceChildren('Frequency capped at ', h('b', { class: 'num' }, `${Math.round(cap)} MHz`), ': this test probes a point below the top of the voltage/frequency curve.');
-    }
+  const capEl = $('#test-cap');
+  show(capEl, cap != null);
+  if (cap != null && capEl.dataset.v !== String(cap)) {
+    capEl.dataset.v = String(cap);
+    capEl.replaceChildren('Frequency capped at ', h('b', { class: 'num' }, `${Math.round(cap)} MHz`), ': this test probes a point below the top of the voltage/frequency curve.');
   }
   const coBox = $('#test-co');
+  let showMap = false;
   if (t) {
     const stressed = arr(t.stressed).map(num).filter((c) => c != null);
     const co = obj(t.co);
     const single = stressed.length === 1;
     setText($('#stat-a-label'), single ? 'Offset under test' : 'Cores under load');
     setText($('#stat-a-num'), single ? fmtOff(co[String(stressed[0])]) : String(stressed.length || '—'));
-    setText($('#stat-a-sub'), single ? `core ${stressed[0]}` : stressed.length ? `cores ${coreRanges(stressed)}` : '');
-    setText($('#stat-b-label'), 'Remaining');
-    // the offsets applied during this test, for multi-core tests (the lanes show them too)
-    const entries = Object.entries(co).map(([k, v]) => [Number(k), v]).filter(([k]) => Number.isFinite(k)).sort((a, b) => a[0] - b[0]);
-    const showMap = !single && entries.length > 0 && entries.length <= 32;
-    show(coBox, showMap);
+    setText($('#stat-a-sub'), single ? `Core ${stressed[0]}` : stressed.length ? `Cores ${coreRanges(stressed)}` : '');
+    setText($('#stat-b-label'), 'This test ends in');
+    // The tuner's own words for the test (docs/api.md: `test.label` is written for people).
+    setText($('#test-label'), typo(t.label) || 'A test runs');
+    setText($('#test-sub'), workloadText(t.workload));
+    // the offsets a multi-core test runs with; nothing to show while every one of them is 0
+    const entries = Object.entries(co).map(([k, v]) => [Number(k), num(v)]).filter(([k]) => Number.isFinite(k)).sort((a, b) => a[0] - b[0]);
+    showMap = !single && entries.length > 0 && entries.length <= 32 && entries.some(([, v]) => v != null && v !== 0);
     const key = showMap ? JSON.stringify([entries, stressed]) : '';
     if (coBox.dataset.key !== key) {
       coBox.dataset.key = key;
       const on = new Set(stressed);
-      coBox.replaceChildren(...(showMap ? entries.map(([k, v]) => h('li', { class: on.has(k) ? 'on' : '' }, `C${k}`, h('b', {}, fmtOff(v)))) : []));
+      coBox.replaceChildren(...(showMap ? entries.map(([k, v]) => h('li', { class: on.has(k) ? 'on' : '', 'aria-label': `Core ${k}: ${fmtOff(v)}` }, String(k), h('b', {}, fmtOff(v)))) : []));
     }
-  } else {
-    show(coBox, false);
-    if (w) setText($('#stat-b-label'), powerOffGrace() ? 'Power off in' : 'Next test in');
+  } else if (w) {
+    setText($('#stat-b-label'), grace ? 'Powering off in' : 'Next test in');
+    setText($('#test-label'), grace ? 'The machine powers off when the countdown ends' : st === 'waiting' ? 'Cooling down between tests' : 'Waiting');
+    setText($('#test-sub'), grace
+      ? `${valuesFinal() ? 'The session is complete and validated; its results stay saved.' : 'The session finished.'} Cancel keeps the machine on.`
+      : typo(w.reason));
   }
+  show($('#test-co-box'), showMap);
   const tools = arr(s.tools).filter(isObj);
-  show($('#hero-tools'), !t && !w && (st === 'fetching_tools' || (st === 'starting' && tools.some((x) => x.state !== 'verified'))));
+  show($('#hero-tools'), !now && (st === 'fetching_tools' || (st === 'starting' && tools.some((x) => x.state !== 'verified'))));
   renderClock();
 }
 
-// ---- session controls: one contextual primary action, Stop on hold
+// ---- session controls: one contextual primary action; Stop, on hold, only while a session can be stopped
 
 const DONE = {
-  start: (d) => `Session ${num(d.session_id) ?? ''} started.`, pause: 'Paused. The interrupted test is re-planned on resume.',
+  start: (d) => `Session ${num(d.session_id) ?? ''} started.`, pause: 'Paused. The interrupted test is planned again on resume.',
   resume: 'Resumed.', stop: 'Session stopped. Every core is back at its stock offset.',
+  'cancel-poweroff': 'Power off cancelled. The machine stays on.',
 };
 
-function primaryModel() {
+/** `main` is the mint button, `side` an outlined one beside or under it; each acts or links. */
+function controlsModel() {
   const st = daemonState();
-  if (powerOffGrace()) return { label: 'Cancel power off', action: 'cancel-poweroff', hint: 'The machine powers off when the countdown ends.' };
-  // the daemon answers 409 to start and resume until the CPU question is answered
-  const ask = machineUndecided() ? 'Answer “Is this still the same CPU?” first.' : undefined;
+  if (powerOffGrace()) return { main: { label: 'Cancel power off', action: 'cancel-poweroff' }, hint: 'The session is finished. The machine powers off when the countdown ends.' };
+  // the tuner answers 409 to start and resume until the CPU question is answered
+  const ask = machineUndecided() ? 'Answer “Is this still the same CPU?” first.' : '';
+  const start = (label) => ({ label, action: 'start', off: ask });
   switch (st) {
-    case 'running': case 'waiting':
-      return { label: 'Pause', action: 'pause', hint: st === 'waiting' ? 'Cooling down between tests.' : 'Pause cancels the running test; it is re-planned on resume.' };
-    case 'paused':
-      return { label: 'Resume', action: 'resume', off: ask, hint: 'Resume continues the session. Stop ends it and restores the stock offsets.' };
-    case 'quarantined':
-      return { label: 'Resume', action: 'resume', off: ask, hint: 'Read the reason and fix the cause before you resume.' };
+    case 'running':
+      return { main: { label: 'Pause', action: 'pause' }, hint: 'Pause cancels the running test; it is planned again on resume.' };
+    case 'waiting':
+      return { main: { label: 'Pause', action: 'pause' }, hint: 'The tuner waits between two tests.' };
+    case 'paused': case 'quarantined':
+      return { main: { label: 'Resume', action: 'resume', off: ask },
+        hint: 'Read the reason above and fix its cause before you resume. The session stays paused across a restart of the tuner. Stop ends it and puts every core back to its stock offset.' };
     case 'idle':
-      return { label: 'Start', action: 'start', off: ask, hint: 'Start runs a new session with the saved config.' };
+      return { main: start('Start'), hint: 'Start runs a new session with the saved tuner config.' };
     case 'complete':
-      return { label: 'Hold to start a new session', action: 'start', off: ask, hold: true, hint: 'A new session replaces these results on the Results sheet; they stay in the history.' };
-    case 'starting': return { label: 'Start', action: 'start', off: 'The daemon is starting.' };
-    case 'fetching_tools': return { label: 'Start', action: 'start', off: 'Start is available once every stress tool is downloaded and verified.' };
-    case 'error': return { label: 'Start', action: 'start', off: 'The daemon cannot operate until the reason above is fixed.' };
-    default: return { label: 'Start', action: 'start', off: S.status ? 'The daemon reports a state this page does not know.' : 'Waiting for the daemon…' };
+      return valuesFinal()
+        ? { main: { label: 'Open the BIOS entry sheet', href: '#/results' }, side: start('Start a new session'), stack: true,
+          hint: 'A new session replaces these values on the BIOS entry sheet; they stay in the history.' }
+        : { main: start('Start a new session'), side: { label: 'Open the results sheet', href: '#/results' }, stack: true,
+          hint: 'This session’s values stay provisional. A new session replaces them on the sheet; they stay in the history.' };
+    case 'starting': return { main: { label: 'Start', action: 'start', off: 'The tuner is starting.' } };
+    case 'fetching_tools': return { main: { label: 'Start', action: 'start', off: 'Start is available once every stress tool is downloaded and verified.' } };
+    case 'error': return { main: { label: 'Start', action: 'start', off: 'The tuner cannot operate until the reason above is fixed.' } };
+    default: return { main: { label: 'Start', action: 'start', off: S.status ? 'The tuner reports a state this page does not know.' : 'Waiting for the tuner…' } };
   }
 }
 
 function renderControls() {
   const st = daemonState();
-  const p = primaryModel(), gate = generalGate();
-  const primary = $('#primary'), stop = $('#stop');
-  setText($('#primary-label'), p.label);
-  setAttr(primary, 'data-hold', p.hold && !gate && !p.off ? '' : null);
-  primary.disabled = !!gate || !!p.off || busy;
-  const canStop = !!session() && !sessionStopped() && ['running', 'waiting', 'paused', 'quarantined'].includes(st);
-  stop.disabled = !!gate || !canStop || busy;
-  setAttr(stop, 'title', canStop ? null : 'There is no active session to stop.');
-  setWhy($('#ctl-why'), gate === 'unpaired' ? 'unpaired' : gate || p.off || `${p.hint}${canStop ? '' : ' Stop needs an active session.'}`);
+  const m = controlsModel(), gate = generalGate();
+  const slot = (btn, link, x) => {
+    show(btn, !!x?.action);
+    show(link, !!x?.href);
+    if (x?.action) {
+      setText(btn.querySelector('.btn__label') ?? btn, x.label);
+      btn.dataset.action = x.action;
+      btn.disabled = !!gate || !!x.off || busy;
+    } else if (x?.href) {
+      setText(link, x.label);
+      setAttr(link, 'href', x.href);
+    }
+  };
+  slot($('#primary'), $('#primary-link'), m.main);
+  slot($('#secondary'), $('#secondary-link'), m.side);
+  // Stop exists only while there is a session to stop: no dead button in the other states.
+  const canStop = !!session() && !sessionStopped() && ['running', 'waiting', 'paused', 'quarantined'].includes(st) && !powerOffGrace();
+  const stop = $('#stop');
+  show(stop, canStop);
+  stop.disabled = !!gate || busy;
+  setAttr($('#hero-buttons'), 'data-stack', m.stack ? 'true' : null);
+  setWhy($('#ctl-why'), gate || m.main.off || m.side?.off || m.hint || '');
   renderPowerToggle();
 }
 
-async function runPrimary() {
-  const p = primaryModel();
-  if (busy || generalGate() || p.off) return;
+async function runAction(action) {
+  const m = controlsModel();
+  const x = [m.main, m.side].find((c) => c?.action === action);
+  if (busy || generalGate() || !x || x.off) return;
   busy = true;
   renderControls();
-  if (p.action === 'cancel-poweroff') await command('POST', '/api/session/options', { poweroff_when_done: false }, 'Power off cancelled. The machine stays on.');
-  else await command('POST', `/api/session/${p.action}`, {}, DONE[p.action]);
+  if (action === 'cancel-poweroff') await command('POST', '/api/session/options', { poweroff_when_done: false }, DONE[action]);
+  else await command('POST', `/api/session/${action}`, {}, DONE[action]);
   busy = false;
   renderControls();
   refreshStatus();
@@ -806,7 +886,7 @@ function optionGate() {
   const gate = generalGate();
   if (gate) return gate;
   if (sessionLive() || powerOffGrace()) return '';
-  return 'Needs a running, waiting or paused session.';
+  return 'This switch belongs to a session: it can be set while one runs, waits or is paused.';
 }
 
 function renderPowerToggle() {
@@ -817,7 +897,8 @@ function renderPowerToggle() {
     if (!toggling) el.checked = on;
     el.disabled = !!gate || toggling;
   }
-  setWhy($('#poweroff2-why'), gate === 'unpaired' ? 'unpaired' : gate);
+  setWhy($('#poweroff2-why'), gate);
+  setWhy($('#poweroff-why'), generalGate() ? '' : gate); // the line under the buttons already gives the general reason
 }
 
 let toggling = false;
@@ -833,9 +914,9 @@ async function setPowerOff(value) {
 
 function renderPower() {
   const gate = generalGate();
-  const why = gate || (daemonState() === 'starting' ? 'The daemon is still starting.' : '');
+  const why = gate || (daemonState() === 'starting' ? 'The tuner is still starting.' : '');
   for (const b of $$('[data-power]')) b.disabled = !!why || busy;
-  setWhy($('#power-why'), why === 'unpaired' ? 'unpaired' : why);
+  setWhy($('#power-why'), why);
   cfg?.gate();
 }
 
@@ -876,7 +957,10 @@ function renderTelemetry() {
   setText($('#t-clock'), fmtNum(last?.clk, 0));
   scale($('#t-clock-range'), last?.clk != null, (x) => x.clk, 0);
   const stressed = arr(obj(S.status?.test).stressed);
-  setText($('#t-clock-label'), stressed.length === 1 ? `Core ${str(stressed[0])} clock` : stressed.length ? 'Fastest loaded core' : 'Fastest core');
+  // every label fits the column beside the trace (the longest is "Package power")
+  const clockEl = $('#t-clock-label');
+  setText(clockEl, stressed.length === 1 ? `Core ${str(stressed[0])} clock` : 'Fastest core');
+  setAttr(clockEl, 'title', stressed.length > 1 ? 'The fastest of the cores under load' : null);
   setText($('#t-vcore'), fmtNum(t.vcore_v, 3));
   setText($('#tele-note'), S.stale ? 'no signal' : `last ${span >= 119000 ? '2 min' : fmtDur(span / 1000)}`);
   setText($('#tele-age'), S.stale && S.lastData ? `No signal: these are the values of ${fmtDur((Date.now() - S.lastData) / 1000)} ago.` : '');
@@ -967,6 +1051,7 @@ async function loadSystem() {
 
 function resultsKey(s) {
   if (!isObj(s.session)) return 'none';
+  // (the sheet is fetched again whenever anything it is made of changes)
   return JSON.stringify([s.session.id, s.session.status, obj(s.session.phase).kind, str(obj(s.daemon).state),
     arr(s.cores).map((r) => (isObj(r) ? [r.core, r.best, r.phase, r.provisional] : 0))]);
 }
@@ -976,17 +1061,26 @@ function queueResults(delay = 250) {
   R.timer = setTimeout(refreshResults, delay);
 }
 
+// The last final sheet and the ticks are kept in this browser: the tuner is off while the
+// owner types the values into the BIOS, and the open page is all that is left of it then.
+function readStored(key) {
+  try {
+    const v = JSON.parse(store.get(key) || 'null');
+    return isObj(v) ? v : null;
+  } catch { return null; }
+}
+const ticksKey = (r) => `${str(r.session_id)}|${R.margin}`;
+function saveTicks() {
+  store.set(TICKS_KEY, R.entered.size ? JSON.stringify({ key: R.enteredKey, cores: [...R.entered] }) : null);
+}
+
 async function refreshResults() {
   const seq = ++R.seq;
   if (R.session != null) { // history: a past session's sheet, possibly another machine's
     try {
-      const [d, rec] = await Promise.all([
-        getJSON(`/api/results?margin=${R.margin}&session=${R.session}`),
-        num(R.record?.id) === R.session ? R.record : getJSON(`/api/sessions/${R.session}`).catch(() => null),
-      ]);
+      const d = await getJSON(`/api/results?margin=${R.margin}&session=${R.session}`);
       if (seq !== R.seq) return;
       R.hist = isObj(d) ? d : null;
-      R.record = isObj(rec) ? rec : null;
       R.err = '';
     } catch (e) {
       if (seq !== R.seq) return;
@@ -995,7 +1089,8 @@ async function refreshResults() {
     }
     return renderResults();
   }
-  if (num(session()?.id) == null) {
+  const sid = num(session()?.id);
+  if (sid == null) {
     S.results = null;
     R.err = '';
     return renderResults();
@@ -1007,8 +1102,9 @@ async function refreshResults() {
     R.err = '';
   } catch (e) {
     if (seq !== R.seq) return;
-    S.results = null;
-    R.err = e.status === 404 ? '' : `Could not load the results: ${e.message}`;
+    // unreachable: what was received for this session stays on the sheet
+    if (e.status != null || num(S.results?.session_id) !== sid) S.results = null;
+    R.err = e.status === 404 || S.results ? '' : `Could not load the results: ${e.message}`;
   }
   renderResults();
   scheduleRender(); // "final" is decided by the results
@@ -1016,63 +1112,96 @@ async function refreshResults() {
 
 function renderResults() {
   const hist = R.session != null;
-  const r = hist ? R.hist : S.results, sess = session();
+  const sess = session();
+  let r = hist ? R.hist : S.results, copy = null;
+  if (!hist && !r && S.stale && R.saved && (!sess || num(R.saved.results.session_id) === num(sess.id))) {
+    copy = R.saved; // nothing in memory and no tuner: the copy this browser kept
+    r = copy.results;
+  }
   const state = $('#results-state'), body = $('#results-rows');
-  const text = str(r?.text);
-  setText($('#results-text'), text);
-  $('#copy-results').disabled = !text;
-  show($('#results-text-box'), !!text);
-  show($('#sheet-head'), !!r);
-  show($('#margin-row'), !!r);
+  const rows = arr(r?.cores).filter(isObj);
+  show($('#sheet-head'), rows.length > 0);
+  show($('#margin-row'), rows.length > 0);
   show($('#results-back'), hist);
   setText($('#results-title'), hist ? 'BIOS entry sheet: history' : 'BIOS entry sheet');
-  setText($('#results-sub'), r ? `Curve Optimizer, per core · session ${str(r.session_id)}` : hist ? `Curve Optimizer, per core · session ${R.session}` : 'Curve Optimizer, per core');
+  setText($('#results-sub'), r ? `Curve Optimizer, per core · Session ${str(r.session_id)}` : hist ? `Curve Optimizer, per core · Session ${R.session}` : 'Curve Optimizer, per core');
   if (!r) {
     setAttr(state, 'data-tone', R.err ? 'bad' : 'quiet');
     setText($('#results-head'), R.err ? 'Results unavailable' : sess || hist ? 'Loading the results…' : 'No session yet');
     setText($('#results-why'), R.err || (sess || hist ? '' : 'The sheet fills in once a session runs. Values become final only after every validation stage passed.'));
     body.replaceChildren();
-    show($('#results-entered'), false);
+    R.text = '';
+    $('#copy-results').disabled = true;
+    for (const id of ['#results-entered', '#results-keep', '#results-text-box']) show($(id), false);
     return;
   }
-  const rows = arr(r.cores).filter(isObj);
-  // History: `complete` of that session decides; another machine's values are never "for this BIOS".
-  const rec0 = hist ? R.record : null;
-  const mid = num(rec0?.machine);
+  // History and the kept copy: `complete` of that sheet decides; another machine's values are never "for this BIOS".
+  const mid = num(r.machine);
   const foreign = hist && mid != null && thisMachineId() != null && mid !== thisMachineId();
-  const final = hist ? r.complete === true && rows.length > 0 && rows.every((c) => c.provisional === false) : valuesFinal();
-  const stopped = hist ? str(rec0?.status) === 'stopped' : sessionStopped();
-  const finished = hist ? str(rec0?.status) === 'completed' : str(obj(sess?.phase).kind) === 'complete';
-  const why = (str(sess?.reason) || 'not every core passed every validation stage').replace(/[.\s]+$/, '');
+  const final = hist || copy ? r.complete === true && rows.length > 0 && rows.every((c) => c.provisional === false) : valuesFinal();
+  const stopped = !hist && sessionStopped();
+  const finished = !hist && str(obj(sess?.phase).kind) === 'complete';
   if (foreign) {
-    const m = machineById(mid);
     setAttr(state, 'data-tone', 'bad');
     setText($('#results-head'), 'History of another machine: not for this BIOS');
-    setText($('#results-why'), `Session ${str(r.session_id)} ran on ${machineName(m)}${str(rec0?.cpu_model) ? ` (${str(rec0.cpu_model).replace(/^AMD /, '')})` : ''}, ${fmtDateTime(rec0?.created_at)}. These offsets belong to that CPU: do not enter them in this machine’s BIOS. ${final ? 'They were validated there.' : 'They were not validated there either.'}`);
+    setText($('#results-why'), `Session ${str(r.session_id)} ran on ${machineName(machineById(mid))}. These offsets belong to that machine’s CPU: do not enter them in this machine’s BIOS. ${final ? 'They were validated there.' : 'They were not validated there either.'}`);
   } else if (hist) {
     setAttr(state, 'data-tone', 'warn');
     setText($('#results-head'), `History: earlier session ${str(r.session_id)} of this machine`);
-    setText($('#results-why'), `${fmtDateTime(rec0?.created_at)}, BIOS ${str(rec0?.bios_version) || '?'}. ${final
+    setText($('#results-why'), `${final
       ? 'It completed validation then. A BIOS update or any hardware change since makes these values untested again.'
-      : `It ${stopped ? `was stopped${str(rec0?.status_reason) ? ` (${str(rec0.status_reason)})` : ''}` : 'did not complete validation'}: these values are provisional. Do not enter them in the BIOS.`} This is not the current session’s sheet.`);
+      : 'It did not complete validation: these values are provisional. Do not enter them in the BIOS.'} This is not the current session’s sheet.`);
   } else {
     setAttr(state, 'data-tone', final ? 'ok' : 'warn');
     setText($('#results-head'), final ? 'Final: validated' : stopped ? 'Provisional: the session was stopped' : finished ? 'Not validated: provisional' : 'Provisional: not final yet');
     setText($('#results-why'), final
       ? 'Every validation stage passed in one clean pass. Enter each value in the BIOS Curve Optimizer menu, per core. Tap a row to tick it off.'
       : stopped
-        ? `${str(sess?.status_reason) || 'It was stopped before validation completed'}. Do not enter these values in the BIOS.`
+        ? `${typo(sess?.status_reason) || 'It was stopped before validation completed.'} Do not enter these values in the BIOS.`
         : finished
-          ? `The session finished, but ${why}. Do not enter these values in the BIOS as final values.`
+          ? `The session finished without a complete validation. ${typo(sess?.reason)} Do not enter these values in the BIOS as final values.`
           : 'Values can still change until the session completes every validation stage. Do not enter them in the BIOS yet.');
   }
-  const ek = `${str(r.session_id)}|${R.margin}`;
-  if (ek !== R.enteredKey || !final || hist) { R.enteredKey = ek; R.entered = new Set(); }
+  // What the owner needs before the tuner goes away, and what is on screen once it has.
+  const keep = $('#results-keep');
+  show(keep, !hist && final);
+  if (!hist && final) {
+    setText(keep, S.stale
+      ? `The tuner is unreachable, as it is while the PC is in its BIOS. This is the sheet as it was received${copy ? ` at ${fmtTime(copy.at)}` : ''}; it and your ticks stay here while this page stays open.`
+      : 'Before you restart into the BIOS: copy this sheet or keep this page open. The tuner is off while you are in the BIOS, and a page that is reloaded then shows nothing. An open page keeps the sheet and your ticks.');
+    if (!copy && !S.stale) {
+      R.saved = { at: Date.now(), results: r };
+      store.set(SHEET_KEY, JSON.stringify(R.saved));
+    }
+  }
+  // The text that is copied says what it is in its first line; the tuner marks each provisional value in its own.
+  const sid = str(r.session_id);
+  const head = foreign ? `zencurve, session ${sid}: HISTORY OF ANOTHER MACHINE (${machineName(machineById(mid))}). Do not enter these values in this machine’s BIOS.`
+    : hist ? `zencurve, session ${sid}: HISTORY of this machine, not its current session.${final ? '' : ' Not validated.'}`
+      : final ? `zencurve, session ${sid}: Curve Optimizer offsets per core, margin ${num(r.margin) ?? R.margin} toward 0. Validated.`
+        : `zencurve, session ${sid}: PROVISIONAL, validation is not finished. Do not enter these values in the BIOS as final.`;
+  R.text = rows.length ? `${head}\n${str(r.text)}` : '';
+  setText($('#results-text'), R.text);
+  $('#copy-results').disabled = !R.text;
+  show($('#results-text-box'), !!R.text);
+
+  // Ticks belong to one session at one margin: another margin means other values to enter.
+  const ek = ticksKey(r);
+  if (ek !== R.enteredKey) {
+    const had = R.entered.size, sameSession = R.enteredKey.split('|')[0] === str(r.session_id);
+    const stored = readStored(TICKS_KEY);
+    R.enteredKey = ek;
+    R.entered = new Set(stored?.key === ek ? arr(stored.cores).map(str) : []);
+    R.tickNote = had && sameSession && !R.entered.size ? `The margin changed, so every value changed: the ${had} tick${had === 1 ? ' was' : 's were'} cleared.` : '';
+    if (had && sameSession) saveTicks();
+  }
+  const ticking = final && !hist;
   body.replaceChildren(...(rows.length ? rows.map((c) => {
     const phase = str(c.phase), rec = num(c.recommended_bios), validated = num(c.validated);
     const kind = phase === 'excluded' ? 'excluded' : rec == null ? 'none' : foreign ? 'foreign' : final && c.provisional === false ? (hist ? 'past' : 'final') : 'prov';
     const core = str(c.core);
     const value = kind === 'excluded' || kind === 'none' ? '—' : fmtOff(rec);
+    const done = ticking && R.entered.has(core);
     const cells = [
       h('span', { class: 'sr__core' }, 'Core', h('b', {}, core)),
       h('span', { class: 'sr__num' }, value),
@@ -1080,20 +1209,25 @@ function renderResults() {
         kind === 'prov' ? h('span', { class: 'badge badge--warning' }, 'provisional')
           : kind === 'foreign' ? h('span', { class: 'badge badge--danger' }, 'other machine')
             : kind === 'past' ? h('span', { class: 'badge' }, 'validated then')
-              : kind === 'final' ? h('span', { class: `badge${R.entered.has(core) ? '' : ' badge--accent'}` }, R.entered.has(core) ? 'entered' : 'final')
+              : kind === 'final' ? h('span', { class: `badge${done ? '' : ' badge--accent'}` }, done ? 'entered' : 'final')
                 : h('span', { class: 'sr__note' }, kind === 'excluded' ? 'excluded: stays at stock' : phase === 'not_started' ? 'not started' : `not finished: ${phaseLabel(phase)}`)),
       h('span', { class: 'sr__side' }, validated == null ? '' : fmtOff(validated)),
     ];
     if (kind !== 'final') return h('li', {}, h('div', { class: 'sr', 'data-kind': kind }, cells));
     return h('li', {}, h('button', {
-      type: 'button', class: 'sr', 'data-kind': kind, 'aria-pressed': R.entered.has(core) ? 'true' : 'false',
+      type: 'button', class: 'sr', 'data-kind': kind, 'aria-pressed': done ? 'true' : 'false',
       'aria-label': `Core ${core}: ${value}, final. Mark as entered`,
-      onclick: () => { if (R.entered.has(core)) R.entered.delete(core); else R.entered.add(core); renderResults(); },
+      onclick: () => {
+        if (R.entered.has(core)) R.entered.delete(core); else R.entered.add(core);
+        R.tickNote = '';
+        saveTicks();
+        renderResults();
+      },
     }, cells));
-  }) : [h('li', { class: 'empty' }, 'No cores in this session.')]));
+  }) : [h('li', { class: 'empty' }, 'This session has no cores on its sheet.')]));
   const n = R.entered.size, total = rows.filter((c) => num(c.recommended_bios) != null).length;
-  show($('#results-entered'), final && !hist && n > 0);
-  setText($('#results-entered'), `${n} of ${total} ticked off as entered. The ticks live on this page only.`);
+  show($('#results-entered'), ticking && (n > 0 || !!R.tickNote));
+  setText($('#results-entered'), R.tickNote || `${n} of ${total} ticked off as entered. The ticks are kept in this browser.`);
 }
 
 function clampMargin(v, fallback) {
@@ -1154,25 +1288,28 @@ async function refreshSessions() {
 }
 
 const SESSION_TONE = { running: 'ok', completed: 'ok', paused: 'warn', quarantined: 'bad' };
+const SESSION_WORD = { completed: 'complete' }; // the same word the Status screen uses
 function sessionItem(x, wasOpen) {
   const status = str(x.status) || 'unknown';
+  const done = num(x.cores_done), total = num(x.cores_total);
   const tests = h('div', {});
   const mid = num(x.machine), foreign = mid != null && thisMachineId() != null && mid !== thisMachineId();
   const current = num(x.id) != null && num(x.id) === num(session()?.id);
   const body = h('div', { class: 'sess__body' },
     h('div', { class: 'actions' },
-      num(x.id) != null ? h('a', { class: 'btn btn--sm', href: current ? '#/results' : `#/results/${x.id}` }, current ? 'Results sheet' : 'Results sheet (history)') : '',
+      num(x.id) != null ? h('a', { class: 'btn btn--sm', href: current ? '#/results' : `#/results/${x.id}` }, current ? 'Open the results sheet' : 'Open its sheet (history)') : '',
       foreign ? h('span', { class: 'hint' }, `Ran on ${machineName(machineById(mid))}: history only.`) : ''),
     tests);
-  const det = h('details', { class: 'sess', 'data-id': str(x.id) },
+  const det = h('details', { class: 'sess disc', 'data-id': str(x.id) },
     h('summary', {},
-      h('span', { class: 'sess__id' }, `#${str(x.id)}`),
       h('span', { class: 'sess__main' },
-        h('span', { class: 'status', 'data-tone': SESSION_TONE[status] ?? null }, h('i', { class: 'status__dot' }), h('span', {}, status),
-          foreign ? h('span', { class: 'badge' }, 'other machine') : ''),
-        h('span', { class: 'sess__when' }, `${fmtDateTime(x.created_at)} · ${str(x.cpu_model).replace(/^AMD /, '') || 'CPU unknown'} · BIOS ${str(x.bios_version) || '?'}`)),
-      h('span', { class: 'sess__done' }, `${num(x.cores_done) ?? '?'} / ${num(x.cores_total) ?? '?'} cores`),
-      x.status_reason ? h('span', { class: 'sess__reason' }, `Reason: ${str(x.status_reason)}`) : ''),
+        h('span', { class: 'sess__top' },
+          h('span', { class: 'sess__id' }, `Session ${str(x.id)}`),
+          h('span', { class: 'status', 'data-tone': SESSION_TONE[status] ?? null }, h('i', { class: 'status__dot' }), h('span', {}, SESSION_WORD[status] ?? status)),
+          foreign ? h('span', { class: 'badge' }, 'other machine') : '',
+          done != null && total != null ? h('span', { class: 'sess__done' }, `${done} of ${total} cores finished`) : ''),
+        h('span', { class: 'sess__when' }, `${fmtDateTime(x.created_at)} · ${str(x.cpu_model).replace(/^AMD /, '') || 'CPU unknown'} · BIOS ${str(x.bios_version) || 'unknown'}`),
+        x.status_reason ? h('span', { class: 'sess__reason' }, typo(x.status_reason)) : '')),
     body);
   det.addEventListener('toggle', () => {
     if (!det.open || tests.dataset.loaded) return;
@@ -1194,7 +1331,7 @@ async function loadSession(id, body) {
       return h('li', {},
         h('time', {}, fmtTime(t.ended_at ?? t.started_at)),
         h('span', { class: 'v', 'data-v': v }, v),
-        h('span', { class: 'what' }, str(t.label) || `test ${str(t.id)}`, t.message ? h('small', {}, str(t.message)) : ''));
+        h('span', { class: 'what' }, typo(t.label) || `Test ${str(t.id)}`, t.message ? h('small', {}, typo(t.message)) : ''));
     })) : h('p', { class: 'hint' }, 'No tests recorded.'));
   } catch (e) {
     body.dataset.loaded = '';
@@ -1253,8 +1390,12 @@ function tick() {
   if (stream && Date.now() - stream.at > STREAM_SILENT_MS) stream.ctl.abort(); // half-open: reconnect
   if (stale !== S.stale) {
     S.stale = stale;
-    if (stale) announce('Connection to zencurved lost; retrying');
+    if (stale) {
+      S.stalePerf = performance.now();
+      announce('Connection to the tuner lost; retrying');
+    }
     scheduleRender();
+    renderResults(); // the sheet says whether it is live or what was last received
   }
   renderStale();
   try { renderClock(); tickAdd(); tickCooling(); } catch (e) { console.warn('zencurve: clock skipped', e); }
@@ -1278,20 +1419,21 @@ function init() {
   initDevices();
   initScope($('#scope-canvas'));
 
-  $('#primary').addEventListener('click', () => { if (!$('#primary').hasAttribute('data-hold')) runPrimary(); });
-  $('#primary').addEventListener('hold', runPrimary);
+  for (const id of ['#primary', '#secondary']) $(id).addEventListener('click', (e) => runAction(e.currentTarget.dataset.action));
   $('#stop').addEventListener('hold', runStop);
   for (const id of ['#poweroff', '#poweroff2']) $(id).addEventListener('change', (e) => setPowerOff(e.target.checked));
   for (const b of $$('[data-power]')) b.addEventListener('hold', () => runPower(b.dataset.power));
 
   R.margin = clampMargin(store.get(MARGIN_KEY), 2);
+  const kept = readStored(SHEET_KEY);
+  R.saved = isObj(kept?.results) && num(kept.at) != null ? kept : null;
   setText($('#margin'), String(R.margin));
   $('#margin-dec').addEventListener('click', () => setMargin(R.margin - 1));
   $('#margin-inc').addEventListener('click', () => setMargin(R.margin + 1));
   $('#margin-dec').disabled = R.margin <= 0;
   $('#margin-inc').disabled = R.margin >= 10;
   $('#copy-results').addEventListener('click', () => {
-    const text = str(S.results?.text);
+    const text = str(R.text);
     if (!text) return;
     const ok = copyText(text);
     setText($('#copy-msg'), ok ? 'Copied' : 'Copy blocked: select the text below');
@@ -1315,8 +1457,10 @@ function init() {
   segmented($('#log-level'), 'level', (v) => { L.level = v; L.rows = LOG_PAGE; renderLogFull(); });
   $('#log-core').addEventListener('change', (e) => { L.core = e.target.value; L.rows = LOG_PAGE; renderLogFull(); });
   segmented($('#log-seg'), 'seg', (v) => {
+    logSeg = v;
     show($('#log-events'), v === 'events');
     show($('#log-sessions'), v === 'sessions');
+    renderLogSub();
     if (v === 'sessions') refreshSessions();
   });
   $('#sess-machine').addEventListener('change', (e) => { sessionFilter = e.target.value; allSessions = false; refreshSessions(); });
@@ -1332,10 +1476,9 @@ function init() {
     renderDevices();
     scheduleRender();
     renderCooling();
-    if (why === 'revoked') { // revoked from another device, or its key expired after 30 idle days
-      setPairNotice('This device was unpaired or its pairing expired. It can still watch; pair it again to use the controls.');
-      location.hash = '#/pair';
-    }
+    // 'refused': the tuner answered "not paired" to this device's key. Nothing is deleted and
+    // nothing navigates: the Status notice and the Devices pane say what the owner can do.
+    if (why === 'refused') announce('The tuner did not accept this device');
     if (S.view === 'pair') renderPairView();
     if (why === 'paired' && S.view === 'settings' && S.sub === 'devices') loadDevices();
   });

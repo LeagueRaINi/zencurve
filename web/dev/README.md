@@ -32,17 +32,36 @@ not an IP literal, `zencurve` or `zencurve.local`: use `127.0.0.1`, not `localho
 
 `check_vectors.mjs` runs `web/crypto.js` (SHA-256, HMAC-SHA256, pairing derivation,
 request signing, code wrapping) against known answers and every row of the test vector
-table in `docs/api.md`, then the retry rule of `web/auth.js` against scripted answers (one
-request may meet `stale_counter` and `stale_time` in either order; each is retried once on
-that request, never twice). With `--mock` the retry rule also runs against a running mock,
-which is told through `/dev/stale` to answer both in sequence:
+table in `docs/api.md`, then the client rules of `web/auth.js` against scripted answers:
+one request may meet `stale_counter` and `stale_time` in either order, each is retried
+once on that request, never twice; a forged `last_counter` is not followed; an `unpaired`
+answer never deletes the stored key, and one about an older key leaves a newer pairing
+alone. With `--mock` the same rules also run against a running mock, which is told through
+`/dev/stale` what to answer:
 
 ```sh
 bun web/dev/check_vectors.mjs      # or: node web/dev/check_vectors.mjs
 bun web/dev/check_vectors.mjs --mock http://127.0.0.1:8090
 ```
 
+## Checking the stylesheet
+
+`check_style.mjs` proves that `web/style.css` uses nothing beside its three scales: every
+padding, margin and gap is a step of the spacing scale (4 / 8 / 12 / 16 / 20 / 24 / 32),
+every font size a step of the type scale, every radius one of 6 / 8 / 10 / 14 (or 50 % for
+a circle):
+
+```sh
+bun web/dev/check_style.mjs
+```
+
 ## What it simulates
+
+Labels, log lines and reasons are the real daemon's wording (taken from a `--simulate`
+run and from `crates/zc-tuner/src/engine.rs`): `core 2: fine search at -22`, `validation
+stage 4: load/idle transitions, all cores`, `Paused by the owner.`. Validation answers of
+`PUT /api/config` and `PUT /api/fans` have the contract's shape (`errors: [{ field,
+message }]`, `[{ header, field, message }]`).
 
 From boot: `starting`, then `fetching_tools` (mprime and y-cruncher download with progress;
 y-cruncher fails its checksum once and retries), then `idle`. **Start** runs a session:
@@ -64,7 +83,7 @@ Everything signed behaves as `docs/api.md` describes, error codes included: sess
 start/pause/resume/stop, core exclude/include/retest (the plan is rebuilt, results become
 provisional again), `poweroff_when_done` with its grace countdown (`--grace`), reboot and
 power off (the API goes dark and comes back; with `--simulate-flag` only the log line),
-config PUT with `TunerConfig::validate()`, devices (rename, revoke, add-device codes with
+config PUT with `TunerConfig::validate()` (`errors: [{ field, message }]`), devices (rename, revoke, add-device codes with
 their 5 minute life, at most 4 pending, 16 devices), key expiry. `/api/pair` has no attempt
 limit, as in the contract.
 
@@ -114,15 +133,15 @@ Mock only, unsigned. All answer JSON.
 | `curve` | Curve hardening tier (frequency cap set) |
 | `validating` | Validation stage 4 of 7 |
 | `hunting` | Crash hunt after a failed validation stage |
-| `paused` | Paused by the tuner: preflight failed, "fix RAM/EXPO first" |
-| `paused_owner` | Paused from a paired device |
-| `stalled` | The pump stopped: paused with `Pump stopped (0 RPM for 10 s at <n> %)`, header `stalled` |
+| `paused` | Paused by the tuner: the system is unstable at stock settings ("Fix the memory profile (EXPO/XMP)…") |
+| `paused_owner` | `Paused by the owner.` |
+| `stalled` | The pump stopped: paused with `Fan Pump stopped (0 RPM for 10 s at <n> %).`, header `stalled` |
 | `undecided` | `machine.undecided`: a paused session and the CPU question |
-| `quarantined` | Quarantined with a reason |
+| `quarantined` | Quarantined: the PC crashed 3 times in a row right after resuming |
 | `stopped` | A stopped session (stays in status, daemon idle) |
 | `foreign` | A session this machine cannot load: stopped, `phase` null, no cores |
 | `complete` | Session complete, results final |
-| `complete_unvalidated` | Session finished without validation (`auto_validate` off): values stay provisional |
+| `complete_unvalidated` | Session finished without validation (switched off in the settings): values stay provisional |
 | `grace` | Complete with power off when finished: the grace countdown |
 | `error` | Daemon cannot operate (Secure Boot on) |
 | `crash` | Crash the running test now (API dark for `--downtime` seconds) |
@@ -132,10 +151,11 @@ Mock only, unsigned. All answer JSON.
 | `GET /dev/console` | The current console pairing code and link |
 | `POST /dev/devices` | Add three fake paired devices (a populated list) |
 | `POST /dev/expire` | Every add-device code expires now; `?keys=1` also expires every device key |
-| `POST /dev/stale?seq=counter,time` | The next signed requests are answered 401 `stale_counter` / `stale_time` in that order, whatever they carry (the retry rule: one retry for each on one request) |
+| `POST /dev/stale?seq=counter,time` | The next signed requests are answered 401 `stale_counter` / `stale_time` in that order, whatever they carry (the retry rule: one retry for each on one request). `unpaired` in the list answers 401 `unpaired`: the UI keeps its key and shows "not accepted" |
 | `GET /dev/tty` | A page that stands in for the tuner's own screen: the console code as QR and text |
 | `POST /dev/fan?id=<header>&stuck=1` | The header's rotor stops (stalls after 10 s; `&now=1` at once); `stuck=0` frees it |
 | `POST /dev/fan?blind=<sensor ids>` | Those sensors cannot be read (a curve on only them goes to failsafe after 10 s; `&now=1` at the next tick); `blind=` clears |
+| `POST /dev/fan?id=<header>&fallback=1` | The header carries a `reason` while it stays controllable (its BIOS mode was lost, it runs at full speed when not driven); `fallback=0` clears |
 | `POST /dev/streams?max=N` | At most N event streams; more get 503 with `Retry-After: 5` |
 
 ```sh

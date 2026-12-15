@@ -1,21 +1,23 @@
 // Tuner config editor: a form for the common TunerConfig fields (crates/zc-tuner/src/config.rs)
 // plus a raw JSON editor for everything. Fields the form does not know stay in the model
-// untouched, so a save never drops them.
-import { $, h, isObj, arr, num, str, setText } from './util.js';
+// untouched, so a save never drops them. The tuner validates; its answer names the fields
+// (`errors: [{ field, message }]`, docs/api.md) and each message is shown at its field.
+import { $, h, isObj, arr, num, str, setText, setAttr, typo } from './util.js';
 import { S, getJSON, failText, generalGate, setWhy } from './state.js';
 import { signed, isPaired } from './auth.js';
 
 const ENUMS = {
-  direction: [[-1, 'negative (undervolt)'], [1, 'positive']],
-  test_order: [['sequential', 'sequential'], ['round_robin', 'round robin'], ['weakest_first', 'weakest first'],
+  direction: [[-1, 'Negative (undervolt)'], [1, 'Positive']],
+  test_order: [['sequential', 'Sequential'], ['round_robin', 'Round robin'], ['weakest_first', 'Weakest first'],
     ['ccd_alternating', 'CCD alternating'], ['ccd_round_robin', 'CCD round robin']],
   backend: [['mprime', 'mprime'], ['y_cruncher', 'y-cruncher'], ['stressapptest', 'stressapptest']],
   stress_mode: [['sse', 'SSE'], ['avx', 'AVX'], ['avx2', 'AVX2'], ['avx512', 'AVX-512']],
-  fft_preset: [['smallest', 'smallest'], ['small', 'small'], ['large', 'large'], ['huge', 'huge'], ['all', 'all'],
-    ['moderate', 'moderate'], ['heavy', 'heavy'], ['heavy_short', 'heavy short']],
-  profile: [['sustained', 'sustained'], ['spectrum', 'spectrum'], ['curve', 'curve']],
+  fft_preset: [['smallest', 'Smallest'], ['small', 'Small'], ['large', 'Large'], ['huge', 'Huge'], ['all', 'All'],
+    ['moderate', 'Moderate'], ['heavy', 'Heavy'], ['heavy_short', 'Heavy, short']],
+  profile: [['sustained', 'Sustained'], ['spectrum', 'Spectrum'], ['curve', 'Curve']],
 };
 
+// [key, label, type, help, unit]: a unit stands behind its field, as everywhere else.
 const GROUPS = [
   ['Search', [
     ['start_offset', 'Start offset', 'int'],
@@ -24,13 +26,13 @@ const GROUPS = [
     ['fine_step', 'Fine step', 'int'],
     ['direction', 'Direction', 'enum'],
     ['test_order', 'Test order', 'enum'],
-    ['cores_to_test', 'Cores to test', 'cores', 'Empty = every core. BIOS core numbers, e.g. 0-3, 6'],
+    ['cores_to_test', 'Cores to test', 'cores', 'Empty: every core. BIOS core numbers, for example 0-3, 6.'],
   ]],
-  ['Durations, seconds', [
-    ['search_duration_seconds', 'Search test', 'int'],
-    ['confirm_duration_seconds', 'Confirm test', 'int'],
-    ['validate_duration_seconds', 'Validation test', 'int'],
-    ['soak_duration_seconds', 'Soak (stage 7)', 'int'],
+  ['Durations', [
+    ['search_duration_seconds', 'Search test', 'int', '', 's'],
+    ['confirm_duration_seconds', 'Confirm test', 'int', '', 's'],
+    ['validate_duration_seconds', 'Validation test', 'int', '', 's'],
+    ['soak_duration_seconds', 'Soak (stage 7)', 'int', '', 's'],
   ]],
   ['Stress', [
     ['backend', 'Backend', 'enum'],
@@ -38,8 +40,8 @@ const GROUPS = [
     ['fft_preset', 'FFT preset', 'enum'],
   ]],
   ['Thermal', [
-    ['max_temperature_c', 'Max temperature, °C', 'float'],
-    ['thermal_cooldown_seconds', 'Cooldown after a thermal stop, s', 'float'],
+    ['max_temperature_c', 'Max temperature', 'float', '', '°C'],
+    ['thermal_cooldown_seconds', 'Cooldown after a thermal stop', 'float', '', 's'],
   ]],
   ['Validation', [
     ['auto_validate', 'Validate automatically after the search', 'bool', 'Off: the session finishes without validation and every value stays provisional.'],
@@ -50,6 +52,8 @@ const GROUPS = [
     ['inherit_current', 'Start from the offsets the CPU already holds', 'bool'],
   ]],
 ];
+const LABELS = Object.fromEntries(GROUPS.flatMap(([, fields]) => fields.map(([key, label]) => [key, label])));
+const TIER_FIELDS = [['backend', 'backend'], ['stress_mode', 'instruction set'], ['fft_preset', 'FFT preset'], ['profile', 'profile']];
 
 const NEW_TIER = { backend: 'mprime', stress_mode: 'sse', fft_preset: 'small', profile: 'sustained' };
 const ICONS = { up: 'm6 14 6-6 6 6', down: 'm6 10 6 6 6-6', remove: 'M6 6l12 12M18 6 6 18' };
@@ -72,9 +76,9 @@ function parseCores(text) {
   const out = [];
   for (const part of t.split(/[\s,]+/).filter(Boolean)) {
     const m = /^(\d+)(?:\s*[-–]\s*(\d+))?$/.exec(part);
-    if (!m) throw new Error(`“${part}” is not a core number or range`);
+    if (!m) throw new Error(`“${part}” is not a core number or a range.`);
     const a = Number(m[1]), b = m[2] == null ? a : Number(m[2]);
-    if (b < a || b - a > 1024) throw new Error(`bad range “${part}”`);
+    if (b < a || b - a > 1024) throw new Error(`“${part}” is not a range that counts up.`);
     for (let c = a; c <= b; c++) if (!out.includes(c)) out.push(c);
   }
   return out;
@@ -82,7 +86,7 @@ function parseCores(text) {
 
 const fmtCores = (v) => (Array.isArray(v) ? v.join(', ') : '');
 
-function fmtDefault(v, type, key) {
+function fmtDefault(v, type, key, unit) {
   if (v === undefined) return '';
   if (type === 'bool') return v === true ? 'on' : v === false ? 'off' : str(v);
   if (type === 'cores') return Array.isArray(v) ? v.join(', ') : 'every core';
@@ -90,7 +94,7 @@ function fmtDefault(v, type, key) {
     const hit = (ENUMS[key] || []).find(([val]) => val === v);
     return hit ? hit[1] : str(v);
   }
-  return str(v);
+  return unit ? `${str(v)} ${unit}` : str(v);
 }
 
 function select(options, value, onchange, attrs) {
@@ -105,12 +109,34 @@ export function initConfig() {
   const form = $('#config-form');
   const raw = $('#config-raw');
   const rawBox = $('#config-raw-box');
-  const msg = $('#config-msg');
-  let model = null, defaults = {}, saved = '', invalid = new Set(), busy = false;
+  let model = null, defaults = {}, saved = '', busy = false;
+  let local = new Map(); // key -> what is wrong with what was typed (never sent)
+  let marks = new Map(); // key or `hardening_tiers.<n>` -> { input, err }
+  let bar = { tone: '', text: '', list: [] };
 
+  /** The result of a save or a reset: in the bar that holds the buttons, so it is seen where it was asked for. */
   function say(tone, text, list) {
-    msg.dataset.tone = tone;
-    msg.replaceChildren(text ? h('p', {}, text) : '', arr(list).length ? h('ul', {}, arr(list).map((e) => h('li', {}, str(e)))) : '');
+    bar = { tone, text: text || '', list: arr(list) };
+    const el = $('#config-bar-msg');
+    if (!el) return;
+    el.dataset.tone = tone;
+    el.replaceChildren(text ? h('p', {}, text) : '', bar.list.length ? h('ul', {}, bar.list.map((e) => h('li', {}, e))) : '');
+  }
+  function sayRaw(tone, text) {
+    const el = $('#config-raw-msg');
+    el.dataset.tone = tone;
+    setText(el, text);
+  }
+
+  function mark(key, message) {
+    const m = marks.get(key);
+    if (!m) return false;
+    setAttr(m.input, 'aria-invalid', message ? 'true' : null);
+    setText(m.err, message || '');
+    return true;
+  }
+  function clearMarks() {
+    for (const key of marks.keys()) mark(key, local.get(key) || '');
   }
 
   function changed() {
@@ -119,32 +145,31 @@ export function initConfig() {
     setText($('#config-dirty'), dirty ? 'Unsaved changes' : '');
   }
 
-  function field(key, label, type, help) {
+  function field(key, label, type, help, unit) {
     const id = `cfg-${key}`;
-    const def = fmtDefault(defaults[key], type, key);
+    const def = fmtDefault(defaults[key], type, key, unit);
+    const err = h('span', { class: 'field__err', role: 'alert' });
     let input;
     if (type === 'bool') {
       input = h('input', { type: 'checkbox', id, class: 'switch__input', checked: model[key] === true });
-      input.addEventListener('change', () => { model[key] = input.checked; changed(); });
-      return h('label', { class: 'switch' },
+      input.addEventListener('change', () => { model[key] = input.checked; mark(key, ''); changed(); });
+      marks.set(key, { input, err });
+      return h('div', { class: 'field' }, h('label', { class: 'switch' },
         h('span', { class: 'switch__text' }, h('span', { class: 'switch__label' }, label),
-          h('span', { class: 'switch__desc' }, [help, def && `Default ${def}.`].filter(Boolean).join(' '))),
-        input, h('span', { class: 'switch__track' }, h('span', { class: 'switch__thumb' })));
+          h('span', { class: 'switch__desc' }, [help, def && `Default: ${def}.`].filter(Boolean).join(' '))),
+        input, h('span', { class: 'switch__track' }, h('span', { class: 'switch__thumb' }))), err);
     }
+    const typed = (value, problem) => {
+      if (problem) local.set(key, problem); else { local.delete(key); model[key] = value; }
+      mark(key, problem);
+      changed();
+    };
     if (type === 'enum') {
-      input = select(ENUMS[key], model[key], (v) => { model[key] = v; changed(); }, { id });
+      input = select(ENUMS[key], model[key], (v) => typed(v, ''), { id });
     } else if (type === 'cores') {
       input = h('input', { type: 'text', id, class: 'input', value: fmtCores(model[key]), placeholder: 'every core', autocomplete: 'off', spellcheck: false });
       input.addEventListener('input', () => {
-        try {
-          model[key] = parseCores(input.value);
-          invalid.delete(key);
-          input.removeAttribute('aria-invalid');
-        } catch {
-          invalid.add(key);
-          input.setAttribute('aria-invalid', 'true');
-        }
-        changed();
+        try { typed(parseCores(input.value), ''); } catch (e) { typed(null, e.message); }
       });
     } else {
       const int = type === 'int';
@@ -152,58 +177,72 @@ export function initConfig() {
       input.addEventListener('input', () => {
         const t = input.value.trim(), n = Number(t);
         const ok = t !== '' && Number.isFinite(n) && (!int || Number.isInteger(n));
-        if (ok) { model[key] = n; invalid.delete(key); input.removeAttribute('aria-invalid'); }
-        else { invalid.add(key); input.setAttribute('aria-invalid', 'true'); }
-        changed();
+        typed(n, ok ? '' : int ? 'A whole number is needed here.' : 'A number is needed here.');
       });
     }
-    return h('div', { class: `field${type === 'cores' ? ' field--wide' : ''}` }, h('label', { class: 'field__label', for: id }, label), input,
-      (help || def) && h('span', { class: 'field__def' }, [help, def && `Default ${def}`].filter(Boolean).join(' ')));
+    marks.set(key, { input, err });
+    return h('div', { class: `field${type === 'cores' ? ' field--wide' : ''}` }, h('label', { class: 'field__label', for: id }, label),
+      unit ? h('span', { class: 'field__unit' }, input, h('span', {}, unit)) : input, err,
+      (help || def) && h('span', { class: 'field__def' }, [help, def && `Default: ${def}.`].filter(Boolean).join(' ')));
   }
 
   function tiers() {
     if (!Array.isArray(model.hardening_tiers)) model.hardening_tiers = [];
     const list = model.hardening_tiers;
     const box = h('ol', { class: 'tiers' });
-    const redraw = () => { box.replaceWith(tiers()); changed(); };
+    const redraw = () => {
+      for (const key of [...marks.keys()]) if (key.startsWith('hardening_tiers.')) marks.delete(key);
+      box.replaceWith(tiers());
+      changed();
+    };
     list.forEach((t, i) => {
       const tier = isObj(t) ? t : (list[i] = { ...NEW_TIER });
       const n = i + 1;
-      const pick = (key, label) => select(ENUMS[key], tier[key], (v) => { tier[key] = v; changed(); }, { 'aria-label': `Tier ${n} ${label}` });
+      const err = h('span', { class: 'field__err', role: 'alert' });
+      const picks = TIER_FIELDS.map(([key, label]) => {
+        const el = select(ENUMS[key], tier[key], (v) => { tier[key] = v; mark(`hardening_tiers.${i}.${key}`, ''); mark(`hardening_tiers.${i}`, ''); changed(); }, { 'aria-label': `Tier ${n}: ${label}` });
+        marks.set(`hardening_tiers.${i}.${key}`, { input: el, err });
+        return el;
+      });
+      marks.set(`hardening_tiers.${i}`, { input: picks[0], err });
       box.append(h('li', { class: 'tier' },
-        h('span', { class: 'tier__n' }, String(n)),
-        pick('backend', 'backend'), pick('stress_mode', 'instruction set'), pick('fft_preset', 'FFT preset'), pick('profile', 'profile'),
+        h('span', { class: 'tier__n' }, `Tier ${n}`),
+        picks,
         h('span', { class: 'tier__btns' },
           h('button', { type: 'button', class: 'btn btn--ghost btn--icon', title: 'Move up', 'aria-label': `Move tier ${n} up`, disabled: i === 0,
             onclick: () => { [list[i - 1], list[i]] = [list[i], list[i - 1]]; redraw(); } }, icon('up')),
           h('button', { type: 'button', class: 'btn btn--ghost btn--icon', title: 'Move down', 'aria-label': `Move tier ${n} down`, disabled: i === list.length - 1,
             onclick: () => { [list[i + 1], list[i]] = [list[i], list[i + 1]]; redraw(); } }, icon('down')),
           h('button', { type: 'button', class: 'btn btn--ghost btn--icon', title: 'Remove', 'aria-label': `Remove tier ${n}`,
-            onclick: () => { list.splice(i, 1); redraw(); } }, icon('remove')))));
+            onclick: () => { list.splice(i, 1); redraw(); } }, icon('remove'))),
+        err));
     });
     box.append(h('li', {}, h('button', { type: 'button', class: 'btn btn--sm', onclick: () => { list.push({ ...NEW_TIER }); redraw(); } }, 'Add tier')));
     return box;
   }
 
   function render() {
-    invalid = new Set();
+    local = new Map();
+    marks = new Map();
     if (!model) {
-      form.replaceChildren(h('p', { class: 'empty' }, 'Config not loaded.'),
-        h('button', { type: 'button', class: 'btn', onclick: load }, 'Retry'));
+      form.replaceChildren(h('p', { class: 'empty' }, 'The config is not loaded.'),
+        h('button', { type: 'button', class: 'btn', onclick: load }, 'Try again'));
       return;
     }
     const groups = GROUPS.map(([title, fields]) => h('fieldset', { class: 'cfg-group' },
       h('legend', {}, title),
       h('div', { class: fields[0][2] === 'bool' ? 'cfg-bools' : 'cfg-grid' }, fields.map((f) => field(...f)))));
     groups.push(h('fieldset', { class: 'cfg-group cfg-group--wide' }, h('legend', {}, 'Hardening tiers'),
-      h('p', { class: 'hint' }, 'Run in order on every confirmed core: backend, instruction set, FFT preset, profile. Spectrum = light load (bursts, idle watch); curve = frequency-capped tests below the top of the voltage/frequency curve.'),
+      h('p', { class: 'hint' }, 'Run in order on every confirmed core. Each tier names a backend, an instruction set, an FFT preset and a profile. Spectrum is light load (bursts, idle watch); curve runs frequency-capped tests below the top of the voltage/frequency curve.'),
       tiers()));
     form.replaceChildren(h('div', { class: 'cfg-groups' }, groups),
       h('div', { class: 'cfg-bar' },
+        h('div', { class: 'form-msg cfg-bar__msg', id: 'config-bar-msg', role: 'status' }),
         h('button', { type: 'submit', class: 'btn btn--primary', id: 'config-save' }, 'Save config'),
         h('button', { type: 'button', class: 'btn', onclick: resetDefaults }, 'Reset to defaults'),
         h('button', { type: 'button', class: 'btn btn--ghost', onclick: load }, 'Reload'),
         h('span', { id: 'config-dirty', class: 'hint' })));
+    say(bar.tone, bar.text, bar.list);
     changed();
     gate();
   }
@@ -212,7 +251,7 @@ export function initConfig() {
   function gate() {
     const why = generalGate();
     for (const b of [$('#config-save'), $('#config-save-raw')]) if (b) b.disabled = !!why || busy;
-    setWhy($('#config-why'), why === 'unpaired' ? 'unpaired' : why);
+    setWhy($('#config-why'), why);
   }
 
   function adopt(cfg) {
@@ -227,8 +266,8 @@ export function initConfig() {
       const d = await getJSON('/api/config');
       S.cfg = isObj(d) ? d : null;
       defaults = isObj(d?.defaults) ? d.defaults : {};
+      bar = { tone: '', text: '', list: [] };
       adopt(d?.config);
-      say('', '');
     } catch (e) {
       if (!model) render();
       say('bad', `Could not load the config: ${e.message}`);
@@ -236,31 +275,72 @@ export function initConfig() {
   }
 
   function resetDefaults() {
-    if (!isObj(defaults) || !Object.keys(defaults).length) return say('bad', 'No defaults known yet.');
+    if (!isObj(defaults) || !Object.keys(defaults).length) return say('bad', 'No defaults are known yet.');
     model = clone(defaults);
+    bar = { tone: '', text: 'The form shows the defaults. Not saved yet.', list: [] };
     render();
-    say('', 'Form reset to the defaults. Not saved yet.');
   }
 
-  async function save(body) {
+  /** The label a field path is known by on this page. */
+  function labelOf(path) {
+    const tier = /^hardening_tiers\.(\d+)(?:\.(\w+))?$/.exec(path);
+    if (tier) {
+      const sub = TIER_FIELDS.find(([key]) => key === tier[2]);
+      return `Tier ${Number(tier[1]) + 1}${sub ? `, ${sub[1]}` : ''}`;
+    }
+    return Object.hasOwn(LABELS, path) ? LABELS[path] : '';
+  }
+
+  /**
+   * Shows `[{ field, message }]` at the fields. Returns the messages that have no field on
+   * this form (they go into the bar) and the first field that was marked.
+   */
+  function place(issues) {
+    const loose = [];
+    let first = null;
+    for (const x of arr(issues).filter(isObj)) {
+      const path = str(x.field), message = typo(x.message) || 'Not accepted.';
+      const key = marks.has(path) ? path : (/^(hardening_tiers\.\d+)\./.exec(path)?.[1] ?? '');
+      if (key && mark(key, message)) first ??= marks.get(key).input;
+      else loose.push(labelOf(path) ? `${labelOf(path)}: ${message}` : message);
+    }
+    return { loose, first };
+  }
+
+  function reveal(input) {
+    if (!input) return;
+    (input.closest('.field, .tier') ?? input).scrollIntoView({ block: 'center' });
+    input.focus({ preventScroll: true });
+  }
+
+  async function save(body, fromRaw) {
     if (busy) return;
-    if (!isPaired()) return say('bad', 'Not saved: this device is read-only. Pair it first.');
+    const tell = fromRaw ? (tone, text) => sayRaw(tone, text) : say;
+    if (!isPaired()) return tell('bad', 'Not saved: this device is read-only. Pair it first.');
     busy = true;
     gate();
-    say('', 'Saving…');
+    tell('', 'Saving…');
     try {
       const r = await signed('PUT', '/api/config', body);
       if (r.ok) {
         S.cfg = { config: r.data?.config ?? body, defaults };
+        bar = { tone: 'ok', text: 'Saved. It applies to the next session.', list: [] };
         adopt(r.data?.config ?? body);
-        say('ok', 'Saved. It applies to the next session.', r.data?.warnings);
-      } else if (r.code === 'unpaired') {
-        say('bad', 'Not saved: this device is no longer paired.');
+        const notes = place(r.data?.warnings); // warnings come in the same shape: shown where they belong
+        if (arr(r.data?.warnings).length) say('ok', 'Saved, with notes from the tuner. It applies to the next session.', notes.loose);
+        if (fromRaw) sayRaw('ok', 'Saved. The form above shows it.');
+      } else if (r.status === 400 && arr(r.data?.errors).some(isObj)) {
+        clearMarks();
+        const { loose, first } = place(r.data.errors);
+        const n = arr(r.data.errors).filter(isObj).length;
+        say('bad', `Not saved: the tuner did not accept ${n === 1 ? 'one value' : `${n} values`}.${first ? ' Each is marked at its field.' : ''}`, loose);
+        if (fromRaw) sayRaw('bad', 'Not saved: the tuner did not accept every value. The form above marks them.');
+        else reveal(first);
       } else {
-        say('bad', r.status === 400 ? `The daemon rejected the config: ${str(r.data?.error) || 'no details'}` : `Not saved. ${failText(r)}`, r.data?.errors);
+        tell('bad', `Not saved. ${failText(r)}`);
       }
     } catch (e) {
-      say('bad', `Not saved: ${e.message}`);
+      tell('bad', `Not saved: ${e.message}`);
     } finally {
       busy = false;
       gate();
@@ -269,26 +349,32 @@ export function initConfig() {
 
   function parseRaw() {
     let v;
-    try { v = JSON.parse(raw.value); } catch (e) { say('bad', `The JSON does not parse: ${e.message}`); return null; }
-    if (!isObj(v)) { say('bad', 'The config must be a JSON object.'); return null; }
+    try { v = JSON.parse(raw.value); } catch (e) { sayRaw('bad', `The JSON does not parse: ${e.message}`); return null; }
+    if (!isObj(v)) { sayRaw('bad', 'The config must be a JSON object.'); return null; }
     return v;
   }
 
   form.addEventListener('submit', (e) => {
     e.preventDefault();
     if (!model) return;
-    if (invalid.size) return say('bad', 'Fix the highlighted fields first.', [...invalid]);
-    save(model);
+    if (local.size) {
+      const first = [...local.keys()][0];
+      say('bad', `Not saved: ${local.size === 1 ? 'one field needs' : `${local.size} fields need`} another value. ${local.size === 1 ? 'It is' : 'They are'} marked.`);
+      return reveal(marks.get(first)?.input);
+    }
+    clearMarks();
+    save(model, false);
   });
   rawBox.addEventListener('toggle', () => { if (rawBox.open && model) raw.value = JSON.stringify(model, null, 2); });
   $('#config-raw-to-form').addEventListener('click', () => {
     const v = parseRaw();
     if (!v) return;
     model = v;
+    bar = { tone: '', text: 'The JSON is loaded into the form. Not saved yet.', list: [] };
     render();
-    say('', 'Loaded into the form. Not saved yet.');
+    sayRaw('', 'Loaded into the form above. Not saved yet.');
   });
-  $('#config-save-raw').addEventListener('click', () => { const v = parseRaw(); if (v) save(v); });
+  $('#config-save-raw').addEventListener('click', () => { const v = parseRaw(); if (v) save(v, true); });
   load();
   return { gate, reload: load };
 }
