@@ -39,6 +39,11 @@ all = { level = "warn", priority = -1 }
 wildcard_enum_match_arm = "warn"
 unwrap_used = "warn"
 
+# The kernels are loops over intrinsics that only optimised code inlines: the tests check
+# them built the way they ship, and the debug binary is the one the contained tests run.
+[profile.dev.package.zc-torture]
+opt-level = 3
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

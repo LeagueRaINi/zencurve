@@ -1,0 +1,809 @@
+//! The program: one pinned worker per CPU following the schedule, and a reporter that
+//! prints the records, watches the workers and ends the run.
+//!
+//! The reporter sleeps between heartbeats and wakes for events only: a thread that polled
+//! would keep waking a core that the schedule wants deep asleep.
+
+use std::io::{self, Write as _};
+use std::ops::ControlFlow;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex};
+use std::thread::{self, Thread};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use rustix::time::{ClockId, clock_gettime};
+use signal_hook::consts::{SIGINT, SIGTERM};
+use signal_hook::iterator::Signals;
+
+use crate::cpus::{self, Slot};
+use crate::kernels::{self, Arena, Path};
+use crate::protocol::{EXIT_CLEAN, EXIT_FAULT, EXIT_INTERNAL, Fault, Reason, Record};
+use crate::schedule::{Pattern, SPIN_BELOW, Schedule, Step};
+use crate::spec::{Kernel, SEEDS};
+
+pub const USAGE: &str = "\
+usage: zc-torture [options]
+  --duration <seconds>         end cleanly after this long (default: run until SIGTERM)
+  --seed <n>                   schedule seed (default: from the clock; the start line names it)
+  --cpus <list>                use only these CPUs of the affinity mask, e.g. 0,2-3
+  --patterns <list>            boot,chatter,ramp (default: all three)
+  --inject-fault <kernel>@<n>  flip one bit in the result of the n-th block of that kernel
+  --inject-stall <n>           the worker that completes the n-th burst stops for good
+  --heartbeat <ms>             heartbeat interval (default 1000)
+  --stall-timeout <ms>         a worker without progress for this long is a stall (default 10000)
+  --self-test                  run every block of every path once and compare, then exit
+exit codes: 0 clean at the duration, 10 stopped by a signal, 11 fault, 12 stall, 13 error";
+
+/// Blocks per path at startup; the fastest is the path's calibrated block time.
+const CALIBRATION_BLOCKS: u32 = 4;
+/// Between the last worker's calibration and the first phase.
+const START_DELAY: Duration = Duration::from_millis(2);
+/// A burst whose slot is further gone than its own length and this is dropped: running it
+/// now would eat the idle that follows.
+const LATE_LIMIT: Duration = Duration::from_micros(500);
+/// A burst is slow when it took this many times the calibrated time of its blocks and at
+/// least `SLOW_EXCESS` more: the first blocks after a deep idle run at a fraction of the
+/// calibrated speed by design, and that is not what the `slow` record is for.
+const SLOW_RATIO: u32 = 8;
+const SLOW_EXCESS: Duration = Duration::from_millis(5);
+/// At most one `slow` record per worker in this time; all are counted.
+const SLOW_REPORT_EVERY: Duration = Duration::from_secs(1);
+/// How long the end of a run waits for every worker to answer the stop. A worker answers
+/// after the block it is in or as soon as it is woken; one that does not is not running.
+const STOP_PATIENCE: Duration = Duration::from_millis(200);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Options {
+    /// `None`: until stopped by a signal.
+    pub duration: Option<Duration>,
+    pub seed: u64,
+    /// `None`: every CPU of the affinity mask.
+    pub cpus: Option<Vec<u32>>,
+    pub patterns: Vec<Pattern>,
+    pub inject_fault: Option<(Kernel, u64)>,
+    pub inject_stall: Option<u64>,
+    pub heartbeat: Duration,
+    pub stall_timeout: Duration,
+    pub self_test: bool,
+}
+
+impl Options {
+    /// The command line after the program name; `Err` says what is wrong with it.
+    pub fn parse(args: impl IntoIterator<Item = String>) -> Result<Self, String> {
+        let clock = SystemTime::now().duration_since(UNIX_EPOCH);
+        let mut options = Self {
+            duration: None,
+            seed: clock.map_or(0, |since| since.as_nanos() as u64),
+            cpus: None,
+            patterns: Pattern::ALL.to_vec(),
+            inject_fault: None,
+            inject_stall: None,
+            heartbeat: Duration::from_secs(1),
+            stall_timeout: Duration::from_secs(10),
+            self_test: false,
+        };
+        let mut args = args.into_iter();
+        while let Some(flag) = args.next() {
+            if flag == "--self-test" {
+                options.self_test = true;
+                continue;
+            }
+            let value = args.next().ok_or_else(|| format!("{flag} needs a value"))?;
+            let bad = || format!("{flag} {value}: not understood");
+            let count = || value.parse::<u64>().ok().filter(|n| *n > 0).ok_or_else(bad);
+            match flag.as_str() {
+                "--duration" => {
+                    let seconds = value.parse().ok().filter(|s| *s > 0.0).ok_or_else(bad)?;
+                    let duration = Duration::try_from_secs_f64(seconds).map_err(|_| bad())?;
+                    options.duration = Some(duration);
+                }
+                "--seed" => options.seed = value.parse().map_err(|_| bad())?,
+                "--cpus" => options.cpus = Some(cpus::parse_list(&value).ok_or_else(bad)?),
+                "--patterns" => {
+                    options.patterns = value
+                        .split(',')
+                        .map(|name| Pattern::from_name(name).ok_or_else(bad))
+                        .collect::<Result<_, _>>()?;
+                }
+                "--inject-fault" => {
+                    let (kernel, nth) = value.split_once('@').ok_or_else(bad)?;
+                    let nth = nth.parse().ok().filter(|n| *n > 0).ok_or_else(bad)?;
+                    options.inject_fault = Some((Kernel::from_name(kernel).ok_or_else(bad)?, nth));
+                }
+                "--inject-stall" => options.inject_stall = Some(count()?),
+                "--heartbeat" => options.heartbeat = Duration::from_millis(count()?),
+                "--stall-timeout" => {
+                    // below a second an idle of the schedule would count as a stall
+                    let millis = count().ok().filter(|ms| *ms >= 1000).ok_or_else(bad)?;
+                    options.stall_timeout = Duration::from_millis(millis);
+                }
+                _ => return Err(format!("unknown option {flag}")),
+            }
+        }
+        Ok(options)
+    }
+}
+
+fn nanos(duration: Duration) -> u64 {
+    u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+fn millis(duration: Duration) -> u64 {
+    u64::try_from(duration.as_millis()).unwrap_or(u64::MAX)
+}
+
+/// One record, one `write`.
+fn emit(record: &Record) -> bool {
+    let line = format!("{record}\n");
+    let mut out = io::stdout().lock();
+    out.write_all(line.as_bytes())
+        .and_then(|()| out.flush())
+        .is_ok()
+}
+
+/// A run that cannot be carried out: the `error` record and the exit code for it.
+pub fn fail(message: &str) -> i32 {
+    emit(&Record::Error {
+        message: message.to_owned(),
+    });
+    EXIT_INTERNAL
+}
+
+/// Only its own worker writes a counter: a plain load and store, no locked instruction
+/// in the worker's loop.
+fn bump(counter: &AtomicU64, by: u64) {
+    counter.store(counter.load(Relaxed).wrapping_add(by), Relaxed);
+}
+
+/// A worker's time in one pattern.
+#[derive(Default)]
+struct PatternTime {
+    bursts: AtomicU64,
+    burst_ns: AtomicU64,
+    /// The calibrated time of the blocks the bursts ran.
+    expected_ns: AtomicU64,
+    spin_ns: AtomicU64,
+    sleep_ns: AtomicU64,
+}
+
+/// What a worker tells the reporter without a message; a cache line pair of its own.
+#[derive(Default)]
+#[repr(align(128))]
+struct Counters {
+    bursts: AtomicU64,
+    blocks: AtomicU64,
+    slow: AtomicU64,
+    skipped: AtomicU64,
+    /// Moves at every verified block and every finished idle: a worker whose count
+    /// stands still is not running.
+    progress: AtomicU64,
+    /// The worker has returned: it answered the stop, or gave up with an event.
+    done: AtomicBool,
+    patterns: [PatternTime; Pattern::ALL.len()],
+}
+
+enum Event {
+    /// The worker with this index is calibrated.
+    Ready(usize),
+    Fault(Fault),
+    Slow(Record),
+    /// The run cannot go on, and it is not the core's doing.
+    Failed(String),
+    Signal,
+}
+
+struct Shared {
+    schedule: Schedule,
+    paths: Vec<Path>,
+    stop: AtomicBool,
+    /// When the schedule starts: set once every worker is calibrated.
+    start: Mutex<Option<Instant>>,
+    started: Condvar,
+    inject_fault: Option<(Kernel, u64)>,
+    /// Blocks of the kernel named by `inject_fault` so far, all workers.
+    injectable_blocks: AtomicU64,
+    inject_stall: Option<u64>,
+    /// Bursts so far, all workers; counted only for `inject_stall`.
+    stallable_bursts: AtomicU64,
+    workers: Vec<Counters>,
+}
+
+impl Shared {
+    fn begin(&self, at: Instant) {
+        if let Ok(mut start) = self.start.lock() {
+            *start = Some(at);
+        }
+        self.started.notify_all();
+    }
+
+    /// `None` when the run ended before it began.
+    fn wait_for_start(&self) -> Option<Instant> {
+        let mut start = self.start.lock().ok()?;
+        loop {
+            if self.stop.load(Relaxed) {
+                return None;
+            }
+            if let Some(at) = *start {
+                return Some(at);
+            }
+            start = self.started.wait(start).ok()?;
+        }
+    }
+
+    fn halt(&self) {
+        self.stop.store(true, Relaxed);
+        // taken so that a worker between its check and its wait cannot miss the wake-up
+        drop(self.start.lock());
+        self.started.notify_all();
+    }
+}
+
+struct Worker {
+    shared: Arc<Shared>,
+    /// This worker's place in `shared.workers`.
+    index: usize,
+    slot: Slot,
+    events: Sender<Event>,
+    arena: Arena,
+    /// Calibrated time of one block of each path.
+    block_ns: Vec<u64>,
+    /// The paths (indices into `shared.paths`) of each kernel that has any.
+    by_kernel: Vec<Vec<usize>>,
+    /// Bursts started; 0 during calibration.
+    bursts: u64,
+    last_slow_record: Option<Instant>,
+}
+
+fn work(shared: Arc<Shared>, index: usize, slot: Slot, events: Sender<Event>) {
+    run_worker(Arc::clone(&shared), index, slot, events);
+    shared.workers[index].done.store(true, Relaxed);
+}
+
+fn run_worker(shared: Arc<Shared>, index: usize, slot: Slot, events: Sender<Event>) {
+    if let Err(e) = cpus::pin(slot.cpu) {
+        let why = format!("cannot pin a worker to CPU {}: {e}", slot.cpu);
+        let _ = events.send(Event::Failed(why));
+        return;
+    }
+    let by_kernel = Kernel::ALL
+        .iter()
+        .map(|kernel| {
+            let of_kernel = |(i, path): (usize, &Path)| (path.kernel == *kernel).then_some(i);
+            shared
+                .paths
+                .iter()
+                .enumerate()
+                .filter_map(of_kernel)
+                .collect()
+        })
+        .filter(|paths: &Vec<usize>| !paths.is_empty())
+        .collect();
+    let mut worker = Worker {
+        block_ns: vec![1; shared.paths.len()],
+        shared,
+        index,
+        slot,
+        events,
+        // after the pin: the pages are first touched on this CPU
+        arena: Arena::new(),
+        by_kernel,
+        bursts: 0,
+        last_slow_record: None,
+    };
+    if worker.calibrate().is_break() {
+        return;
+    }
+    worker.send(Event::Ready(index));
+    if let Some(start) = worker.shared.wait_for_start() {
+        let _ = worker.follow(start);
+    }
+}
+
+impl Worker {
+    fn counters(&self) -> &Counters {
+        &self.shared.workers[self.index]
+    }
+
+    fn send(&self, event: Event) {
+        // the reporter outlives every worker; a send can only fail while the process exits
+        let _ = self.events.send(event);
+    }
+
+    fn stopped(&self) -> ControlFlow<()> {
+        if self.shared.stop.load(Relaxed) {
+            ControlFlow::Break(())
+        } else {
+            ControlFlow::Continue(())
+        }
+    }
+
+    /// Run every path a few times: the results are verified like any other block, the
+    /// fastest time of each path is what its bursts are measured against (until a burst
+    /// shows a faster one).
+    fn calibrate(&mut self) -> ControlFlow<()> {
+        for path in 0..self.shared.paths.len() {
+            let mut fastest = u64::MAX;
+            for seed in 0..CALIBRATION_BLOCKS {
+                let started = Instant::now();
+                self.block(path, seed, u64::from(seed))?;
+                fastest = fastest.min(nanos(started.elapsed()));
+                self.stopped()?;
+            }
+            self.block_ns[path] = fastest.max(1);
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// The schedule from `start` on, until the run stops.
+    fn follow(&mut self, start: Instant) -> ControlFlow<()> {
+        let shared = Arc::clone(&self.shared);
+        for phase in shared.schedule.phases() {
+            let begin = start + phase.start;
+            for step in shared.schedule.steps(&phase, self.slot) {
+                let at = begin + step.at;
+                self.idle_until(at, phase.pattern)?;
+                let late = Instant::now().saturating_duration_since(at);
+                if late > step.burst.max(LATE_LIMIT) {
+                    bump(&self.counters().skipped, 1);
+                    continue;
+                }
+                self.burst(&step, phase.pattern)?;
+            }
+            self.idle_until(begin + phase.len, phase.pattern)?;
+        }
+        ControlFlow::Continue(())
+    }
+
+    /// Idle until `deadline`: a short gap spins, a long one sleeps in one piece (waking
+    /// in between would keep the core out of its deep idle states). The sleep is a park,
+    /// which the end of the run cuts short.
+    fn idle_until(&self, deadline: Instant, pattern: Pattern) -> ControlFlow<()> {
+        let now = Instant::now();
+        let gap = deadline.saturating_duration_since(now);
+        let time = &self.counters().patterns[pattern.index()];
+        if gap >= SPIN_BELOW {
+            let mut left = gap;
+            while !left.is_zero() && self.stopped().is_continue() {
+                thread::park_timeout(left);
+                left = deadline.saturating_duration_since(Instant::now());
+            }
+            bump(&time.sleep_ns, nanos(now.elapsed()));
+        } else if !gap.is_zero() {
+            while Instant::now() < deadline {
+                for _ in 0..8 {
+                    std::hint::spin_loop();
+                }
+            }
+            bump(&time.spin_ns, nanos(now.elapsed()));
+        }
+        bump(&self.counters().progress, 1);
+        self.stopped()
+    }
+
+    /// One burst: blocks of one kernel until the step's time is up. Half of the bursts
+    /// stay on one path; the other half change path with every block, so that vector
+    /// widths (and with them the current the core draws) alternate back to back.
+    fn burst(&mut self, step: &Step, pattern: Pattern) -> ControlFlow<()> {
+        let pick = step.pick;
+        let kernel = (pick % self.by_kernel.len() as u64) as usize;
+        let choices = self.by_kernel[kernel].len() as u64;
+        let first_path = (pick >> 16) % choices;
+        let alternate = (pick >> 8) & 1 == 1;
+        let first_seed = (pick >> 32) % u64::from(SEEDS);
+
+        self.bursts += 1;
+        let started = Instant::now();
+        let until = started + step.burst;
+        let (mut blocks, mut expected_ns) = (0u64, 0u64);
+        let flow = loop {
+            let turn = if alternate { blocks } else { 0 };
+            let path = self.by_kernel[kernel][((first_path + turn) % choices) as usize];
+            let seed = ((first_seed + blocks) % u64::from(SEEDS)) as u32;
+            if self.block(path, seed, blocks).is_break() {
+                break ControlFlow::Break(());
+            }
+            blocks += 1;
+            expected_ns += self.block_ns[path];
+            if self.stopped().is_break() || Instant::now() >= until {
+                break self.stopped();
+            }
+        };
+        let actual = started.elapsed();
+        // Calibration at startup has every worker loaded at once. A burst on one path
+        // that ran faster than that is the better measure of the path at full speed.
+        if !alternate && blocks >= CALIBRATION_BLOCKS.into() {
+            let path = self.by_kernel[kernel][first_path as usize];
+            self.block_ns[path] = self.block_ns[path].min(nanos(actual) / blocks).max(1);
+        }
+        let counters = self.counters();
+        let time = &counters.patterns[pattern.index()];
+        bump(&time.bursts, 1);
+        bump(&time.burst_ns, nanos(actual));
+        bump(&time.expected_ns, expected_ns);
+        bump(&counters.bursts, 1);
+        let expected = Duration::from_nanos(expected_ns);
+        if actual > expected.saturating_mul(SLOW_RATIO) && actual - expected > SLOW_EXCESS {
+            bump(&counters.slow, 1);
+            let now = Instant::now();
+            let quiet = |last: Instant| now.duration_since(last) < SLOW_REPORT_EVERY;
+            if !self.last_slow_record.is_some_and(quiet) {
+                self.last_slow_record = Some(now);
+                let path = &self.shared.paths[self.by_kernel[kernel][first_path as usize]];
+                self.send(Event::Slow(Record::Slow {
+                    cpu: self.slot.cpu,
+                    kernel: path.kernel.name().into(),
+                    path: path.name.into(),
+                    blocks,
+                    expected_us: expected_ns / 1000,
+                    actual_us: nanos(actual) / 1000,
+                }));
+            }
+        }
+        if let Some(nth) = self.shared.inject_stall
+            && self.shared.stallable_bursts.fetch_add(1, Relaxed) + 1 == nth
+        {
+            loop {
+                thread::park();
+            }
+        }
+        flow
+    }
+
+    /// One block: run it and compare with the embedded answer.
+    fn block(&mut self, path: usize, seed: u32, position: u64) -> ControlFlow<()> {
+        let path = self.shared.paths[path];
+        let mut actual = path.run(&mut self.arena, seed);
+        if let Some((kernel, nth)) = self.shared.inject_fault
+            && kernel == path.kernel
+            && self.shared.injectable_blocks.fetch_add(1, Relaxed) + 1 == nth
+        {
+            actual ^= 1;
+        }
+        bump(&self.counters().progress, 1);
+        match crate::expected(path.kernel, seed) {
+            Some(expected) if expected == actual => {
+                bump(&self.counters().blocks, 1);
+                ControlFlow::Continue(())
+            }
+            Some(expected) => {
+                // the same block again: did the error repeat?
+                let recheck = path.run(&mut self.arena, seed);
+                self.send(Event::Fault(Fault {
+                    cpu: self.slot.cpu,
+                    kernel: path.kernel.name().into(),
+                    path: path.name.into(),
+                    seed,
+                    burst: self.bursts,
+                    block: position,
+                    expected,
+                    actual,
+                    recheck,
+                }));
+                ControlFlow::Break(())
+            }
+            None => {
+                let kernel = path.kernel.name();
+                self.send(Event::Failed(format!(
+                    "no embedded answer for seed {seed} of {kernel}"
+                )));
+                ControlFlow::Break(())
+            }
+        }
+    }
+}
+
+/// SIGTERM and SIGINT become events: the run ends with its summary instead of dying.
+fn watch_signals(events: Sender<Event>) -> Result<(), String> {
+    let mut signals =
+        Signals::new([SIGTERM, SIGINT]).map_err(|e| format!("cannot watch for signals: {e}"))?;
+    thread::Builder::new()
+        .name("signals".into())
+        .spawn(move || {
+            for _ in signals.forever() {
+                if events.send(Event::Signal).is_err() {
+                    break;
+                }
+            }
+        })
+        .map(drop)
+        .map_err(|e| format!("cannot start the signal thread: {e}"))
+}
+
+struct Reporter {
+    shared: Arc<Shared>,
+    /// The workers' threads, to wake them at the end.
+    threads: Vec<Thread>,
+    cpus: Vec<u32>,
+    patterns: Vec<Pattern>,
+    events: Receiver<Event>,
+    origin: Instant,
+    duration: Option<Duration>,
+    heartbeat: Duration,
+    stall_timeout: Duration,
+    faults: u64,
+    /// A record could not be written: nobody is reading.
+    deaf: bool,
+}
+
+impl Reporter {
+    fn say(&mut self, record: &Record) {
+        self.deaf |= !emit(record);
+    }
+
+    fn per_cpu(&self, count: impl Fn(&Counters) -> &AtomicU64) -> Vec<(u32, u64)> {
+        let counts = self.shared.workers.iter().map(|w| count(w).load(Relaxed));
+        self.cpus.iter().copied().zip(counts).collect()
+    }
+
+    fn total(&self, count: impl Fn(&Counters) -> &AtomicU64) -> u64 {
+        self.per_cpu(count).iter().map(|(_, n)| n).sum()
+    }
+
+    /// The first worker that made no progress for the stall timeout. `waiting` workers
+    /// are calibrated and wait for the others: they are silent by design.
+    fn stalled(
+        &self,
+        seen: &mut [(u64, Instant)],
+        waiting: &[bool],
+        now: Instant,
+    ) -> Option<Record> {
+        let workers = self.shared.workers.iter().zip(&self.cpus);
+        for (((counters, cpu), (count, since)), waiting) in workers.zip(seen).zip(waiting) {
+            let progress = counters.progress.load(Relaxed);
+            if progress != *count || *waiting {
+                (*count, *since) = (progress, now);
+            } else if now.duration_since(*since) >= self.stall_timeout {
+                return Some(Record::Stall {
+                    cpu: *cpu,
+                    silent_ms: millis(now.duration_since(*since)),
+                });
+            }
+        }
+        None
+    }
+
+    /// Print what happens until the run has a reason to end, then end it.
+    fn watch(mut self) -> i32 {
+        let workers = self.shared.workers.len();
+        let mut ready = vec![false; workers];
+        let mut seen = vec![(0, self.origin); workers];
+        let mut seq = 0;
+        let mut next_beat = self.origin + self.heartbeat;
+        let deadline = self.duration.map(|duration| self.origin + duration);
+        let reason = loop {
+            let wake = deadline.map_or(next_beat, |deadline| deadline.min(next_beat));
+            let wait = wake.saturating_duration_since(Instant::now());
+            match self.events.recv_timeout(wait) {
+                Ok(Event::Ready(index)) => {
+                    if let Some(flag) = ready.get_mut(index) {
+                        *flag = true;
+                    }
+                    if ready.iter().all(|r| *r) {
+                        self.shared.begin(Instant::now() + START_DELAY);
+                        ready.fill(false);
+                    }
+                }
+                Ok(Event::Slow(record)) => self.say(&record),
+                Ok(Event::Fault(fault)) => {
+                    self.faults += 1;
+                    self.say(&Record::Fault(fault));
+                    break Reason::Fault;
+                }
+                Ok(Event::Failed(message)) => {
+                    self.say(&Record::Error { message });
+                    break Reason::Error;
+                }
+                Ok(Event::Signal) => break Reason::Signal,
+                Err(RecvTimeoutError::Disconnected) => {
+                    let message = "every event source is gone".into();
+                    self.say(&Record::Error { message });
+                    break Reason::Error;
+                }
+                Err(RecvTimeoutError::Timeout) => {
+                    let now = Instant::now();
+                    if deadline.is_some_and(|deadline| now >= deadline) {
+                        break Reason::Duration;
+                    }
+                    seq += 1;
+                    next_beat += self.heartbeat;
+                    let beat = Record::Heartbeat {
+                        seq,
+                        t_ms: millis(now.duration_since(self.origin)),
+                        bursts: self.per_cpu(|w| &w.bursts),
+                        blocks: self.total(|w| &w.blocks),
+                        slow: self.total(|w| &w.slow),
+                        skipped: self.total(|w| &w.skipped),
+                    };
+                    self.say(&beat);
+                    if let Some(stall) = self.stalled(&mut seen, &ready, now) {
+                        self.say(&stall);
+                        break Reason::Stall;
+                    }
+                }
+            }
+            if self.deaf {
+                break Reason::Error;
+            }
+        };
+        self.finish(reason)
+    }
+
+    /// Stop the workers, report what they still had to say, and summarise. A run that
+    /// would end clean ends as a stall instead when a worker does not answer the stop:
+    /// the summary of a clean run says that every worker was alive to the end.
+    fn finish(mut self, mut reason: Reason) -> i32 {
+        self.shared.halt();
+        self.threads.iter().for_each(Thread::unpark);
+        let asked = Instant::now();
+        let silent = loop {
+            let done = |worker: &Counters| worker.done.load(Relaxed);
+            let silent = self.shared.workers.iter().position(|w| !done(w));
+            if silent.is_none() || asked.elapsed() >= STOP_PATIENCE {
+                break silent;
+            }
+            thread::sleep(Duration::from_millis(1));
+        };
+        if let Some(cpu) = silent.and_then(|index| self.cpus.get(index).copied())
+            && matches!(reason, Reason::Duration | Reason::Signal)
+        {
+            let silent_ms = millis(asked.elapsed());
+            self.say(&Record::Stall { cpu, silent_ms });
+            reason = Reason::Stall;
+        }
+        while let Ok(event) = self.events.try_recv() {
+            match event {
+                Event::Fault(fault) => {
+                    self.faults += 1;
+                    self.say(&Record::Fault(fault));
+                }
+                Event::Failed(message) => {
+                    self.say(&Record::Error { message });
+                    reason = Reason::Error;
+                }
+                Event::Ready(_) | Event::Slow(_) | Event::Signal => {}
+            }
+        }
+        if self.faults > 0 {
+            reason = Reason::Fault;
+        }
+        for pattern in self.patterns.clone() {
+            let sum = |field: fn(&PatternTime) -> &AtomicU64| {
+                let times = self
+                    .shared
+                    .workers
+                    .iter()
+                    .map(|w| &w.patterns[pattern.index()]);
+                times.map(|time| field(time).load(Relaxed)).sum::<u64>()
+            };
+            let record = Record::Pattern {
+                name: pattern.name().into(),
+                bursts: sum(|t| &t.bursts),
+                burst_us: sum(|t| &t.burst_ns) / 1000,
+                expected_us: sum(|t| &t.expected_ns) / 1000,
+                spin_us: sum(|t| &t.spin_ns) / 1000,
+                sleep_us: sum(|t| &t.sleep_ns) / 1000,
+            };
+            self.say(&record);
+        }
+        let cpu_time = clock_gettime(ClockId::ProcessCPUTime);
+        let end = Record::End {
+            reason,
+            t_ms: millis(self.origin.elapsed()),
+            bursts: self.per_cpu(|w| &w.bursts),
+            blocks: self.per_cpu(|w| &w.blocks),
+            faults: self.faults,
+            slow: self.total(|w| &w.slow),
+            skipped: self.total(|w| &w.skipped),
+            cpu_ms: u64::try_from(cpu_time.tv_sec).unwrap_or(0) * 1000
+                + u64::try_from(cpu_time.tv_nsec).unwrap_or(0) / 1_000_000,
+        };
+        self.say(&end);
+        reason.exit_code()
+    }
+}
+
+/// Start the workers and report until the run ends; `Err` when it cannot start.
+fn execute(options: &Options) -> Result<i32, String> {
+    let origin = Instant::now();
+    let (sender, events) = mpsc::channel();
+    watch_signals(sender.clone())?;
+    let allowed = cpus::allowed().map_err(|e| format!("cannot read the affinity mask: {e}"))?;
+    let chosen = match &options.cpus {
+        Some(wanted) => {
+            if let Some(outside) = wanted.iter().find(|cpu| !allowed.contains(cpu)) {
+                return Err(format!("CPU {outside} is not in the affinity mask"));
+            }
+            wanted.clone()
+        }
+        None => allowed,
+    };
+    if chosen.is_empty() || options.patterns.is_empty() {
+        return Err("no CPU or no pattern to run".into());
+    }
+    let paths = kernels::paths();
+    let mut isa: Vec<String> = Vec::new();
+    for name in paths.iter().flat_map(|path| path.isa) {
+        if !isa.iter().any(|known| known == name) {
+            isa.push((*name).to_owned());
+        }
+    }
+    let start = Record::Start {
+        version: env!("CARGO_PKG_VERSION").into(),
+        seed: options.seed,
+        cpus: chosen.clone(),
+        isa,
+        paths: paths.iter().map(Path::label).collect(),
+        patterns: options.patterns.iter().map(|p| p.name().into()).collect(),
+        duration_ms: options.duration.map_or(0, millis),
+        heartbeat_ms: millis(options.heartbeat),
+    };
+    // The workers sleep, the process exits under them: they are never joined.
+    let shared = Arc::new(Shared {
+        schedule: Schedule::new(options.seed, &options.patterns),
+        paths,
+        stop: AtomicBool::new(false),
+        start: Mutex::new(None),
+        started: Condvar::new(),
+        inject_fault: options.inject_fault,
+        injectable_blocks: AtomicU64::new(0),
+        inject_stall: options.inject_stall,
+        stallable_bursts: AtomicU64::new(0),
+        workers: chosen.iter().map(|_| Counters::default()).collect(),
+    });
+    let deaf = !emit(&start);
+    let mut threads = Vec::with_capacity(chosen.len());
+    for (index, slot) in cpus::slots(&chosen).into_iter().enumerate() {
+        let (shared, events) = (Arc::clone(&shared), sender.clone());
+        let worker = thread::Builder::new()
+            .name(format!("cpu{}", slot.cpu))
+            .spawn(move || work(shared, index, slot, events))
+            .map_err(|e| format!("cannot start the worker for CPU {}: {e}", slot.cpu))?;
+        threads.push(worker.thread().clone());
+    }
+    let reporter = Reporter {
+        shared,
+        threads,
+        cpus: chosen,
+        patterns: options.patterns.clone(),
+        events,
+        origin,
+        duration: options.duration,
+        heartbeat: options.heartbeat,
+        stall_timeout: options.stall_timeout,
+        faults: 0,
+        deaf,
+    };
+    Ok(reporter.watch())
+}
+
+/// Every block of every path this CPU has, once, against the embedded answers.
+fn self_test() -> i32 {
+    let mut arena = Arena::new();
+    let mut code = EXIT_CLEAN;
+    for path in kernels::paths() {
+        let started = Instant::now();
+        let wrong = (0..SEEDS)
+            .filter(|seed| crate::expected(path.kernel, *seed) != Some(path.run(&mut arena, *seed)))
+            .count();
+        let per_block = started.elapsed() / SEEDS;
+        if wrong == 0 {
+            println!(
+                "{}: {SEEDS} blocks match, {per_block:.1?} each",
+                path.label()
+            );
+        } else {
+            println!("{}: {wrong} of {SEEDS} blocks WRONG", path.label());
+            code = EXIT_FAULT;
+        }
+    }
+    code
+}
+
+/// The whole program after its command line; the return value is the exit code.
+pub fn run(options: &Options) -> i32 {
+    if options.self_test {
+        return self_test();
+    }
+    execute(options).unwrap_or_else(|why| fail(&why))
+}

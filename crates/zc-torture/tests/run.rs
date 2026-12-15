@@ -1,0 +1,234 @@
+//! The binary from the outside: what it prints and how it exits.
+
+use std::process::Command;
+use std::time::{Duration, Instant};
+
+use zc_torture::cpus;
+use zc_torture::protocol::{
+    self, EXIT_CLEAN, EXIT_FAULT, EXIT_INTERNAL, EXIT_STALL, Reason, Record,
+};
+use zc_torture::spec::Kernel;
+
+struct Ran {
+    code: Option<i32>,
+    records: Vec<Record>,
+    wall: Duration,
+}
+
+fn torture(args: &[&str]) -> Ran {
+    let started = Instant::now();
+    let output = Command::new(env!("CARGO_BIN_EXE_zc-torture"))
+        .args(args)
+        .output()
+        .expect("zc-torture starts");
+    let wall = started.elapsed();
+    let stdout = String::from_utf8(output.stdout).expect("stdout is text");
+    let records =
+        protocol::parse(&stdout).unwrap_or_else(|(line, why)| panic!("{why} in {line:?}"));
+    Ran {
+        code: output.status.code(),
+        records,
+        wall,
+    }
+}
+
+/// The CPUs this test process may use; each test takes its own from the end or the
+/// start, so that the tests disturb each other's timing as little as possible.
+fn allowed() -> Vec<u32> {
+    cpus::allowed().expect("affinity mask")
+}
+
+fn list(cpus: &[u32]) -> String {
+    let cpus: Vec<String> = cpus.iter().map(u32::to_string).collect();
+    cpus.join(",")
+}
+
+#[test]
+fn an_injected_fault_is_reported_with_its_block_and_ends_the_run() {
+    let cpu = *allowed().last().expect("a CPU");
+    let cpu_arg = cpu.to_string();
+    let ran = torture(&[
+        "--cpus",
+        &cpu_arg,
+        "--seed",
+        "5",
+        "--duration",
+        "30",
+        "--inject-fault",
+        "clmul@300",
+    ]);
+    assert_eq!(ran.code, Some(EXIT_FAULT));
+    assert!(ran.wall < Duration::from_secs(10), "{:?}", ran.wall);
+    let mut faults = Vec::new();
+    for record in &ran.records {
+        if let Record::Fault(fault) = record {
+            faults.push(fault);
+        }
+    }
+    let [fault] = faults.as_slice() else {
+        panic!("one fault expected: {faults:?}");
+    };
+    let answer = zc_torture::expected(Kernel::Clmul, fault.seed).expect("an answer");
+    assert_eq!(
+        (
+            fault.cpu,
+            fault.kernel.as_str(),
+            fault.expected,
+            fault.actual
+        ),
+        (cpu, "clmul", answer, answer ^ 1),
+        "{fault:?}"
+    );
+    // the bit was flipped in the result, not in the core: computed again, it is right
+    assert_eq!(fault.recheck, answer);
+    assert!(fault.burst > 0 && fault.path.contains("clmul"), "{fault:?}");
+    assert!(
+        matches!(
+            ran.records.last(),
+            Some(Record::End {
+                reason: Reason::Fault,
+                faults: 1,
+                ..
+            })
+        ),
+        "{:?}",
+        ran.records.last()
+    );
+}
+
+#[test]
+fn a_run_on_one_cpu_and_on_an_smt_pair_ends_cleanly_at_its_duration() {
+    let allowed = allowed();
+    let slots = cpus::slots(&allowed);
+    let pair = slots.iter().find_map(|second| {
+        let first = slots
+            .iter()
+            .find(|s| s.core == second.core && s.sibling == 0)?;
+        (second.sibling == 1).then_some(vec![first.cpu, second.cpu])
+    });
+    if pair.is_none() {
+        eprintln!("NOT TESTED: no SMT pair in the affinity mask");
+    }
+    for cpus in [Some(vec![allowed[0]]), pair].into_iter().flatten() {
+        let ran = torture(&["--duration", "2", "--seed", "11", "--cpus", &list(&cpus)]);
+        assert_eq!(ran.code, Some(EXIT_CLEAN), "{cpus:?}");
+        let Some(Record::End {
+            reason: Reason::Duration,
+            t_ms,
+            bursts,
+            blocks,
+            faults: 0,
+            ..
+        }) = ran.records.last()
+        else {
+            panic!("{cpus:?}: {:?}", ran.records.last());
+        };
+        assert!((2000..2500).contains(t_ms), "{cpus:?}: ended at {t_ms} ms");
+        assert!(ran.wall < Duration::from_secs(3), "{:?}", ran.wall);
+        // every CPU worked, and only the CPUs asked for
+        let worked: Vec<u32> = bursts.iter().map(|(cpu, _)| *cpu).collect();
+        assert_eq!(worked, cpus);
+        assert!(
+            bursts.iter().chain(blocks).all(|(_, n)| *n > 0),
+            "{bursts:?} {blocks:?}"
+        );
+        let Some(Record::Start {
+            cpus: started,
+            seed: 11,
+            ..
+        }) = ran.records.first()
+        else {
+            panic!("{:?}", ran.records.first());
+        };
+        assert_eq!(*started, cpus);
+        assert!(
+            ran.records
+                .iter()
+                .any(|r| matches!(r, Record::Heartbeat { seq: 1, .. }))
+        );
+    }
+}
+
+/// The share of the run's CPU time in its wall time, per CPU.
+fn busy_share(pattern: &str, cpus: &[u32]) -> f64 {
+    let ran = torture(&[
+        "--duration",
+        "3",
+        "--patterns",
+        pattern,
+        "--cpus",
+        &list(cpus),
+    ]);
+    let Some(Record::End { t_ms, cpu_ms, .. }) = ran.records.last() else {
+        panic!("{pattern}: {:?}", ran.records.last());
+    };
+    assert_eq!(ran.code, Some(EXIT_CLEAN), "{pattern}");
+    *cpu_ms as f64 / (*t_ms as f64 * cpus.len() as f64)
+}
+
+#[test]
+fn the_mostly_idle_pattern_idles_and_the_busy_one_works() {
+    let allowed = allowed();
+    let cpus = &allowed[allowed.len() / 2..][..2.min(allowed.len() / 2).max(1)];
+    // CPU time is the kernel's account of the process, not the program's own estimate
+    let boot = busy_share("boot", cpus);
+    assert!(boot < 0.05, "boot kept its CPUs {:.1} % busy", 100.0 * boot);
+    let chatter = busy_share("chatter", cpus);
+    assert!(
+        chatter > 0.10,
+        "chatter kept its CPUs only {:.1} % busy",
+        100.0 * chatter
+    );
+}
+
+#[test]
+fn a_worker_that_stops_making_progress_is_a_stall() {
+    let cpu = allowed()[0].to_string();
+    let ran = torture(&[
+        "--cpus",
+        &cpu,
+        "--patterns",
+        "chatter",
+        "--inject-stall",
+        "20",
+        "--stall-timeout",
+        "1000",
+        "--heartbeat",
+        "200",
+        "--duration",
+        "30",
+    ]);
+    assert_eq!(ran.code, Some(EXIT_STALL));
+    assert!(ran.wall < Duration::from_secs(10), "{:?}", ran.wall);
+    let stalled = ran
+        .records
+        .iter()
+        .any(|r| matches!(r, Record::Stall { .. }));
+    let ended = matches!(
+        ran.records.last(),
+        Some(Record::End {
+            reason: Reason::Stall,
+            ..
+        })
+    );
+    assert!(stalled && ended, "{:?}", ran.records);
+}
+
+#[test]
+fn a_run_that_cannot_start_says_why_and_exits_with_the_error_code() {
+    for args in [
+        &["--cpus", "1000"][..],
+        &["--patterns", "plateau"],
+        &["--inject-fault", "aes"],
+        &["--stall-timeout", "5"],
+        &["--frobnicate", "1"],
+    ] {
+        let ran = torture(args);
+        assert_eq!(ran.code, Some(EXIT_INTERNAL), "{args:?}");
+        assert!(
+            matches!(ran.records.as_slice(), [Record::Error { .. }]),
+            "{args:?}: {:?}",
+            ran.records
+        );
+    }
+}

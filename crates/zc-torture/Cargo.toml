@@ -1,0 +1,16 @@
+[package]
+name = "zc-torture"
+description = "zencurve's own stress workload: load transitions with embedded known answers"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+# pinning (sched_setaffinity) and the process CPU clock, both without unsafe code here
+rustix = { version = "1.1.6", features = ["thread", "time"] }
+# SIGTERM/SIGINT as a blocking iterator: the final summary needs a graceful stop
+signal-hook = { version = "0.3.18", default-features = false, features = ["iterator"] }
+
+[lints]
+workspace = true

@@ -13,6 +13,14 @@ hmac and sha2 of RustCrypto (https://github.com/RustCrypto) and getrandom
 unicode-general-category (https://github.com/yeslogic/unicode-general-category),
 Apache-2.0.
 
+zc-torture (crates/zc-torture) is original to zencurve. Its SHA-NI path follows the
+instruction sequence Intel published for SHA-256 (as in Jeffrey Walton's public-domain
+sha256-x86.c). It links the Rust crates rustix and linux-raw-sys
+(https://github.com/bytecodealliance/rustix, https://github.com/sunfishcode/linux-raw-sys;
+Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT), and signal-hook and
+signal-hook-registry (https://github.com/vorner/signal-hook), bitflags, errno and libc,
+each MIT OR Apache-2.0.
+
 The web UI embeds Geist Mono (web/fonts/GeistMono.woff2, the Latin subset of the variable
 font), Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font),
 under the SIL Open Font License 1.1 (web/fonts/GeistMono-OFL.txt).
