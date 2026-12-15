@@ -7,6 +7,7 @@
 pub mod mprime;
 pub mod stressapptest;
 pub mod ycruncher;
+pub mod zencurve;
 
 use std::ffi::OsString;
 use std::fmt;
@@ -72,6 +73,10 @@ pub enum Parsed {
     /// The tool could not produce a verdict (upstream "verdict unavailable"): an
     /// environment fault, never a stability verdict.
     Unavailable(String),
+    /// The tool ran, and what it left behind cannot be judged (unreadable output, a
+    /// stalled worker, an end without proof of a clean run): the step is retried without
+    /// a verdict.
+    Apparatus(String),
 }
 
 /// Per-lane tool configuration (upstream `StressConfig` minus the custom FFT range).

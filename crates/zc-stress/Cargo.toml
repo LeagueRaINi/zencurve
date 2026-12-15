@@ -12,6 +12,8 @@ path = "src/bin/zc-contain.rs"
 
 [dependencies]
 zc-core.workspace = true
+# the line protocol and exit codes of the `zencurve` backend's tool
+zc-torture.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -28,6 +30,8 @@ xz4rust = { version = "0.2.3", default-features = false, features = ["std", "crc
 
 [dev-dependencies]
 tempfile.workspace = true
+# cargo's build messages: where the zc-torture binary for the contained tests is
+serde_json.workspace = true
 # xz encoder for the fetcher test
 lzma-rs = "0.3.0"
 

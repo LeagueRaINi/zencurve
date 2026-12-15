@@ -1,14 +1,16 @@
 //! Every exit path of a stress test, through the real runner, real cgroup v2 containment
 //! and fake backend binaries (shell scripts standing in for mprime, y-cruncher and
-//! stressapptest). Needs root and a cgroup2 mount with the cpuset controller (the WSL
-//! builder has both); elsewhere the tests say so and return.
+//! stressapptest). The `zencurve` backend runs its real tool, `zc-torture`, which can
+//! inject its own faults. Needs root and a cgroup2 mount with the cpuset controller (the
+//! WSL builder has both); elsewhere the tests say so and return.
 
 use std::collections::BTreeMap;
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{LazyLock, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -150,13 +152,36 @@ trap 'echo "[Worker #1] Torture Test completed 1 tests in 0 minutes - 0 errors, 
 burn() { while :; do :; done; }
 "#;
 
-fn write_script(path: &Path, body: &str) {
+fn write_script(path: &Path, prelude: &str, body: &str) {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).expect("script dir");
     }
-    fs::write(path, format!("{PRELUDE}{body}\n")).expect("script");
+    fs::write(path, format!("{prelude}{body}\n")).expect("script");
     fs::set_permissions(path, fs::Permissions::from_mode(0o755)).expect("chmod");
 }
+
+/// The real `zc-torture` of this workspace and profile. Cargo builds another package's
+/// binary for nobody's tests, so the first scenario that needs it asks cargo for it.
+static TORTURE_BINARY: LazyLock<PathBuf> = LazyLock::new(|| {
+    let mut build = Command::new(env!("CARGO"));
+    build.args(["build", "--package", "zc-torture", "--bin", "zc-torture"]);
+    build.args(["--message-format", "json"]);
+    if !cfg!(debug_assertions) {
+        build.arg("--release");
+    }
+    let output = build.output().expect("cargo runs");
+    assert!(
+        output.status.success(),
+        "building zc-torture failed:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| serde_json::from_str::<serde_json::Value>(line).ok())
+        .filter(|message| message["target"]["name"] == "zc-torture")
+        .find_map(|message| message["executable"].as_str().map(PathBuf::from))
+        .expect("cargo names the zc-torture executable")
+});
 
 fn spec(backend: Backend) -> StressSpec {
     StressSpec {
@@ -291,18 +316,26 @@ impl Scenario {
         let bin = dir.path().join("bin");
         let script = |path: &Path| {
             if let Some(body) = &self.script {
-                write_script(path, body);
+                write_script(path, PRELUDE, body);
             }
         };
         let binaries = Binaries {
             mprime: bin.join("mprime"),
             y_cruncher: bin.join("y-cruncher"),
             stressapptest: bin.join("stressapptest"),
+            zc_torture: bin.join("zc-torture"),
         };
         match self.backend {
             Backend::Mprime => script(&binaries.mprime),
             Backend::YCruncher => script(&binaries.y_cruncher.join("Binaries/22-ZN4 ~ Kizuna")),
             Backend::Stressapptest => script(&binaries.stressapptest),
+            // a wrapper around the real tool, `$T`: it adds arguments and sends signals
+            Backend::Zencurve => {
+                if let Some(body) = &self.script {
+                    let real = format!("#!/bin/sh\nT='{}'\n", TORTURE_BINARY.display());
+                    write_script(&binaries.zc_torture, &real, body);
+                }
+            }
         }
         let sys = dir.path().join("sys");
         for cpu in (0..8).filter(|_| self.cpufreq) {
@@ -937,6 +970,216 @@ fn multi_core_workloads_give_per_core_verdicts() {
     ];
     run_all(cases);
 }
+
+/// `zc-torture` on core 3 (CPUs 6 and 7), away from the fake tools of the other tests.
+fn torture(name: &'static str, body: &str) -> Scenario {
+    Scenario {
+        backend: Backend::Zencurve,
+        workload: Workload::Single {
+            spec: spec(Backend::Zencurve),
+            spectrum: false,
+        },
+        stressed: vec![3],
+        ..scenario(name, body)
+    }
+}
+
+/// A wrong result charged to `core`, its message naming the kernel and one of `cpus`.
+fn wrong_result(core: u16, kernel: &'static str, cpus: [u32; 2]) -> Check {
+    Box::new(move |ran| {
+        let named = |message: &str| {
+            message.contains(&format!("kernel {kernel}"))
+                && cpus
+                    .iter()
+                    .any(|cpu| message.contains(&format!("on CPU {cpu} ")))
+        };
+        let charged = matches!(
+            &ran.report.verdict,
+            Verdict::Fail {
+                core: charged,
+                class: FailClass::Computation,
+                message,
+            } if *charged == CoreId(core) && named(message)
+        );
+        ensure(
+            charged,
+            &format!("expected a wrong {kernel} result on core {core}"),
+        )
+    })
+}
+
+#[test]
+fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
+    if !contained_runs_possible() {
+        return;
+    }
+    let early = ms(3600); // detected before the 4 s deadline
+    let run = r#"exec "$T""#;
+    let signal = |name: &str| format!(r#"(sleep 1; kill -{name} $$) & exec "$T""#);
+    // Rust's runtime handles SIGSEGV to tell a stack overflow from other faults; for any
+    // other it steps aside and lets the faulting instruction fault again. A SIGSEGV that
+    // was sent has no such instruction: the first is consumed, the second kills.
+    let segv = r#"(sleep 1; kill -SEGV $$; sleep 0.3; kill -SEGV $$) & exec "$T""#;
+    let multi = |workload: Workload, stressed: Vec<u16>, name, body: &str| Scenario {
+        workload,
+        stressed,
+        ..torture(name, body)
+    };
+    let cases: Vec<(Scenario, Check)> = vec![
+        // ran to the deadline and answered the runner's SIGTERM with a clean summary
+        (
+            torture("zc_pass", run),
+            Box::new(|ran: &Ran| {
+                expect(Expect::Pass)(ran)?;
+                ensure(ran.wall >= ms(4000), "ended before the deadline")
+            }),
+        ),
+        // a wrong result: the tool names it and ends, at startup or later
+        (
+            torture("zc_fault", r#"sleep 1; exec "$T" --inject-fault clmul@1"#),
+            Box::new(|ran: &Ran| {
+                within(Expect::Computation, ms(3600))(ran)?;
+                wrong_result(3, "clmul", [6, 7])(ran)
+            }),
+        ),
+        (
+            torture("zc_instant_fault", r#"exec "$T" --inject-fault sha@1"#),
+            within(Expect::Computation, early),
+        ),
+        (
+            torture("zc_sigsegv", segv),
+            within(Expect::Crashed(11), early),
+        ),
+        (
+            torture("zc_sigill", &signal("ILL")),
+            within(Expect::Crashed(4), early),
+        ),
+        // an end before the deadline is never a pass: its own duration, a SIGTERM from outside
+        (
+            torture("zc_own_duration", r#"exec "$T" --duration 1"#),
+            within(Expect::Apparatus("exited on its own"), early),
+        ),
+        (
+            torture("zc_external_sigterm", &signal("TERM")),
+            within(Expect::Apparatus("exited on its own"), early),
+        ),
+        // frozen: it cannot answer the SIGTERM at the deadline, and a run killed without
+        // its summary proves nothing
+        (
+            torture("zc_no_summary", &signal("STOP")),
+            within(
+                Expect::Apparatus("without proof of a clean run"),
+                ms(4000 + 300 + 1500),
+            ),
+        ),
+        // no CPU time on the lane: the runner's stall
+        (
+            Scenario {
+                idle_cpus: true,
+                timings: Timings {
+                    stall_timeout: ms(300),
+                    ..fast()
+                },
+                ..torture("zc_runner_stall", run)
+            },
+            within(Expect::Apparatus("stalled"), early),
+        ),
+        // one worker stops while the process lives: the tool's own heartbeat
+        (
+            torture(
+                "zc_worker_stall",
+                r#"exec "$T" --inject-stall 5 --stall-timeout 1000 --heartbeat 200"#,
+            ),
+            within(Expect::Apparatus("stopped making progress"), early),
+        ),
+        // anything on stdout that is not a record, however clean the rest
+        (
+            torture(
+                "zc_unparsable",
+                r#"echo 'Torture Test completed 1 tests - 0 errors'; exec "$T""#,
+            ),
+            expect(Expect::Apparatus("not parsable")),
+        ),
+        // the tool refusing its command line is an environment fault, and so is one
+        // that is gone at once without a word
+        (
+            torture("zc_bad_arguments", r#"exec "$T" --cpus 63"#),
+            within(Expect::Startup("could not run"), early),
+        ),
+        (
+            torture("zc_instant_exit", "exit 7"),
+            within(Expect::Startup("with no work done"), early),
+        ),
+        (
+            Scenario {
+                script: None,
+                ..torture("zc_missing_binary", "")
+            },
+            within(Expect::Startup("binary not found"), early),
+        ),
+        (
+            Scenario {
+                cancel_after: Some(ms(800)),
+                ..torture("zc_cancel", run)
+            },
+            within(Expect::Cancelled, early),
+        ),
+        // a stopped test is a stopped test, whatever the tool could still say: here
+        // nothing (the same happens to a lane stopped in its first milliseconds)
+        (
+            Scenario {
+                cancel_after: Some(ms(800)),
+                ..torture(
+                    "zc_cancel_frozen",
+                    r#"(sleep 0.3; kill -STOP $$) & exec "$T""#,
+                )
+            },
+            within(Expect::Cancelled, early),
+        ),
+        // one process per core: the wrong result is charged to the core it happened on,
+        // the others are stopped without an invented verdict
+        (
+            multi(
+                Workload::Parallel {
+                    spec: spec(Backend::Zencurve),
+                },
+                vec![1, 2, 3],
+                "zc_parallel_fault",
+                r#"case "$PWD" in */core2) sleep 1; exec "$T" --inject-fault aes@1 ;; *) exec "$T" ;; esac"#,
+            ),
+            Box::new(|ran: &Ran| {
+                wrong_result(2, "aes", [4, 5])(ran)?;
+                let judged: Vec<u16> = lanes(ran).into_keys().collect();
+                ensure(judged == [2], "a lane without a fault got a verdict")
+            }),
+        ),
+        // relaunched for every load segment and stopped at the end of each: all pass
+        (
+            multi(
+                Workload::Transitions {
+                    spec: spec(Backend::Zencurve),
+                },
+                vec![2, 3],
+                "zc_transitions_pass",
+                &format!("{COUNT_LAUNCH_HERE}; {run}"),
+            ),
+            Box::new(|ran: &Ran| {
+                let cycles = (
+                    launches(ran, "transitions", 2),
+                    launches(ran, "transitions", 3),
+                );
+                let all_pass = lanes(ran).values().filter(|v| **v == Verdict::Pass).count() == 2;
+                (ran.report.verdict == Verdict::Pass && all_pass && cycles.0 >= 2 && cycles.1 >= 2)
+                    .then_some(())
+                    .ok_or_else(|| format!("launches {cycles:?}"))
+            }),
+        ),
+    ];
+    run_all(cases);
+}
+
+/// [`COUNT_LAUNCH`] for a payload that is not handed its work directory: it starts in it.
+const COUNT_LAUNCH_HERE: &str = "echo x >> launches";
 
 #[test]
 fn a_soak_watches_the_kernel_without_load() {

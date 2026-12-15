@@ -107,7 +107,8 @@ Every slice upholds these; each is backed by a test where it can be.
 | `zc-core` | Shared types and capability traits (`CoControl`, `TelemetrySource`, `KernelEvents`, `WorkloadRunner`) | - |
 | `zc-hw` | SMN debugfs access; topology (CoreId <-> CPUs); telemetry (k10temp, hwmon, cpufreq, RAPL); kernel event reader (journal/kmsg MCE decode, previous-boot forensics); boot id | core |
 | `zc-smu` | SMU mailbox over SMN; per-generation command tables; CO get/set; core-slot map (harvested cores); CO range | core, hw |
-| `zc-stress` | Backends (mprime, y-cruncher, stressapptest): config, launch, output parsing, error classes; runner with cgroup containment, thermal guard, MCE watch, stall detection, spectrum/transition/soak profiles; tool fetcher (pinned URL + sha256) | core |
+| `zc-stress` | Backends (mprime, y-cruncher, stressapptest, and `zencurve` for zc-torture): config, launch, output parsing, error classes; runner with cgroup containment, thermal guard, MCE watch, stall detection, spectrum/transition/soak profiles; tool fetcher (pinned URL + sha256) | core, torture |
+| `zc-torture` | zencurve's own workload (binary `zc-torture`, opt-in backend `zencurve`): one pinned worker per CPU on a seeded schedule of bursts and idles (boot, chatter, ramp patterns; SMT siblings in and out of phase); burst kernels of different electrical character at every vector width the CPU has; every block compared with an answer embedded at build time; line protocol and exit codes for the backend | - |
 | `zc-tuner` | Port of linux-corecycler's tuner: config, per-core state machine, test order, crash penalty and attribution, apparatus breaker, hardening tiers, validation stages 1-7, crash hunt, quarantine | core |
 | `zc-store` | SQLite schema + migrations, write-ahead pending row, test log, events, sessions, results | core, tuner |
 | `zc-sim` | Simulated CPU for tests and `zencurved --simulate`: `CoControl`, `TelemetrySource`, `KernelEvents`, `WorkloadRunner` with hidden per-core limits and crash injection | core |
@@ -275,7 +276,11 @@ Cold cycle: hold power 6 s (forced off), wait 5 s, press 0.5 s, confirm via powe
 - zc-hw / zc-smu: fake SMN backend emulating the mailbox; fixtures captured from a real
   7700X (sysfs topology, MCE lines).
 - zc-stress: fixtures of backend output; fake binaries for exit codes, signals, stalls,
-  instant exits.
+  instant exits; the `zencurve` backend against the real zc-torture with injected faults.
+- zc-torture: every path of every kernel against the embedded answers; the reference
+  regenerates the checked-in table; schedule reproducible from its seed; the binary's
+  exits (clean at its duration, injected fault, injected stall, bad arguments) and its
+  idle share.
 - zencurved: `--simulate` end to end (crash = process exit + restart with a new simulated
   boot id).
 - Hardware: boot the image on the 7700X.

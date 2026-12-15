@@ -1525,6 +1525,7 @@ dependencies = [
  "rustix",
  "rustls",
  "serde",
+ "serde_json",
  "sha2",
  "tar",
  "tempfile",
@@ -1533,6 +1534,7 @@ dependencies = [
  "ureq",
  "xz4rust",
  "zc-core",
+ "zc-torture",
 ]
 
 [[package]]

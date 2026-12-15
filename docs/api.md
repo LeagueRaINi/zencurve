@@ -260,9 +260,11 @@ fine) and loads nothing from other origins.
   or `Validation stage 4: load/idle transitions, all cores`.
 - `test`: null unless a test runs. `workload.kind`: `single` (+ `spectrum` bool) |
   `parallel` | `transitions` | `memory` (+ `mb_per_core`) | `soak`; `spec` as shown
-  (`backend`: `mprime` | `y_cruncher` | `stressapptest`; `mode`: `sse` | `avx` | `avx2` |
-  `avx512`; `fft`: `smallest` | `small` | `large` | `huge` | `all` | `moderate` | `heavy` |
-  `heavy_short`).
+  (`backend`: `mprime` | `y_cruncher` | `stressapptest` | `zencurve`; `mode`: `sse` | `avx` |
+  `avx2` | `avx512`; `fft`: `smallest` | `small` | `large` | `huge` | `all` | `moderate` |
+  `heavy` | `heavy_short`). `zencurve` is zencurve's own load-transition workload
+  (`zc-torture`); no default configuration uses it, and it ignores `mode` and `fft` (it runs
+  every instruction set the CPU has).
 - `wait`: `{ "reason": "...", "until_at": ms }` during a cooldown, else null.
 - `cores`: empty when `session` is null.
 - `cores[].hardening_tier`: 0-based index into the session's `hardening_tiers` while the

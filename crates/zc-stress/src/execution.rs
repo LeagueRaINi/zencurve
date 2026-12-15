@@ -192,6 +192,7 @@ impl LaneVerdict {
                 message,
             },
             Parsed::Unavailable(message) => Self::Startup(message),
+            Parsed::Apparatus(message) => Self::Apparatus(message),
         }
     }
 
@@ -813,7 +814,8 @@ fn judge_instant_exit(
         }
         // The backend names the environment fault itself.
         Parsed::Unavailable(message) => LaneVerdict::Startup(message),
-        Parsed::Pass | Parsed::Exited { .. } => {
+        // Nothing to judge this early is a tool that never worked, whatever it printed.
+        Parsed::Pass | Parsed::Exited { .. } | Parsed::Apparatus(_) => {
             tracing::warn!(
                 "{}: stress exited {:.1}s after launch (code {rc}): binary missing or misconfigured?",
                 run.lane.core,
@@ -989,8 +991,17 @@ fn final_verdict(
         &run.stderr,
         rc,
     ));
-    // A stopped lane earned no pass: an invented one would become a proven offset.
-    (!(interrupted && verdict == LaneVerdict::Pass)).then_some(verdict)
+    match verdict {
+        // A stopped lane earned no pass: an invented one would become a proven offset.
+        // Nor does it matter that the backend cannot judge what such a lane left behind
+        // (`Parsed::Apparatus`: the tool was stopped before it had anything to show).
+        LaneVerdict::Pass | LaneVerdict::Apparatus(_) if interrupted => None,
+        LaneVerdict::Pass
+        | LaneVerdict::Apparatus(_)
+        | LaneVerdict::Fail { .. }
+        | LaneVerdict::Thermal { .. }
+        | LaneVerdict::Startup(_) => Some(verdict),
+    }
 }
 
 /// How an unloaded watch ended: per-core failures and test-level stops.

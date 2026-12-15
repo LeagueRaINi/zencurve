@@ -6,7 +6,7 @@
 //! | Exit path | Verdict |
 //! |---|---|
 //! | ran to the deadline, killed by us, no error | `Pass` |
-//! | backend error file / parsed wrong result | `Fail { Computation }` |
+//! | backend error file / parsed wrong result (`zencurve`: a fault record or its exit code) | `Fail { Computation }` |
 //! | unexplained nonzero exit after the startup window | `Fail { Computation }` (upstream "unknown") |
 //! | death by SIGILL/SIGTRAP/SIGABRT/SIGBUS/SIGFPE/SIGSEGV (or 128+N) | `Fail { Crashed }` |
 //! | machine check on a stressed core | `Fail { Mce }` |
@@ -15,6 +15,7 @@
 //! | missing binary, bad config, no cgroup/cpuset, no temperature sensor | `Startup` |
 //! | temperature over the limit (grace / hard ceiling) | `Thermal` |
 //! | stall, external SIGKILL/SIGTERM, containment escape, unattributed MCE, sensor lost | `Apparatus` |
+//! | `zencurve`: unparsable output, a stalled worker, an end without its clean summary | `Apparatus` |
 //! | owner cancel | `Cancelled` |
 //! | kernel journal unreadable during the test | `Apparatus` |
 //! | `freq_cap_mhz` cannot be written and read back | `Startup` |
@@ -34,6 +35,7 @@ use crate::backend::StressBackend;
 use crate::backend::mprime::Mprime;
 use crate::backend::stressapptest::{self, Stressapptest};
 use crate::backend::ycruncher::YCruncher;
+use crate::backend::zencurve::Zencurve;
 use crate::containment::{Cgroups, ContainHelper};
 use crate::execution::{CpuTimes, Env, LaneVerdict, ProcStat, TestCtx, Timings, WatchEnd, watch};
 use crate::freq::{self, FreqCap};
@@ -51,15 +53,22 @@ pub struct Binaries {
     pub y_cruncher: PathBuf,
     /// The `stressapptest` executable.
     pub stressapptest: PathBuf,
+    /// The `zc-torture` executable (the `zencurve` backend).
+    pub zc_torture: PathBuf,
 }
 
 impl Binaries {
-    /// The pinned installs managed by `tools` plus Debian's stressapptest.
+    /// The pinned installs managed by `tools`, Debian's stressapptest, and `zc-torture`
+    /// next to the running executable.
     pub fn installed(tools: &Tools) -> Self {
+        let beside_us = std::env::current_exe()
+            .ok()
+            .and_then(|exe| Some(exe.parent()?.join("zc-torture")));
         Self {
             mprime: tools.install_dir(&tools::mprime()).join("mprime"),
             y_cruncher: tools.install_dir(&tools::y_cruncher()),
             stressapptest: stressapptest::DEFAULT_BINARY.into(),
+            zc_torture: beside_us.unwrap_or_else(|| "/usr/bin/zc-torture".into()),
         }
     }
 }
@@ -164,6 +173,7 @@ impl StressRunner {
                 Box::new(YCruncher::new(&self.binaries.y_cruncher, topo.generation))
             }
             Backend::Stressapptest => Box::new(Stressapptest::new(&self.binaries.stressapptest)),
+            Backend::Zencurve => Box::new(Zencurve::new(&self.binaries.zc_torture)),
         }
     }
 

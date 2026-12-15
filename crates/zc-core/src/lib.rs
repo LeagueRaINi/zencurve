@@ -142,6 +142,9 @@ pub enum Backend {
     Mprime,
     YCruncher,
     Stressapptest,
+    /// zencurve's own load-transition workload (`zc-torture`). It uses every instruction
+    /// set the CPU has: `mode` and `fft` of the [`StressSpec`] do not apply.
+    Zencurve,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]

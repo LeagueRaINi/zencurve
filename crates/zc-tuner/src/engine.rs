@@ -479,6 +479,7 @@ fn spec_label(spec: &StressSpec) -> String {
         (Backend::Mprime, _) => format!("{mode} {fft} FFT"),
         (Backend::YCruncher, _) => format!("y-cruncher {mode} {fft}"),
         (Backend::Stressapptest, _) => format!("stressapptest {mode} {fft}"),
+        (Backend::Zencurve, _) => "zencurve load transitions".to_owned(),
     }
 }
 

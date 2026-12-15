@@ -212,7 +212,9 @@ mod tests {
             Parsed::Pass => Kind::Pass,
             Parsed::Computation(_) => Kind::Computation,
             Parsed::Crashed { signal, .. } => Kind::Crashed(*signal),
-            Parsed::Exited { .. } | Parsed::Unavailable(_) => Kind::Unavailable,
+            Parsed::Exited { .. } | Parsed::Unavailable(_) | Parsed::Apparatus(_) => {
+                Kind::Unavailable
+            }
         }
     }
 
