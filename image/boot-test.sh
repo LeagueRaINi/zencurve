@@ -103,6 +103,22 @@ echo "zc-torture self-test exit $st_rc"
 run_rc=0; zc-torture --duration 10 >/run/zc-torture-run.log 2>&1 || run_rc=$?
 grep -E '^zct (start|end)' /run/zc-torture-run.log | cut -c1-300
 echo "zc-torture run exit $run_rc"
+# The benchmark (Workload::Bench): a bench record with a rate for every CPU; a CPU count
+# other than the expected one is refused (exit 13).
+ncpu=$(nproc)
+bench_rc=0; zc-torture --bench --duration 12 --expect-cpus "$ncpu" >/run/zc-bench.log 2>&1 || bench_rc=$?
+grep -E '^zct (bench|end)' /run/zc-bench.log | cut -c1-400
+echo "zc-torture bench exit $bench_rc (nproc $ncpu)"
+wrong_rc=0; zc-torture --bench --duration 2 --expect-cpus $((ncpu + 1)) >/run/zc-bench-wrong.log 2>&1 || wrong_rc=$?
+echo "zc-torture wrong --expect-cpus exit $wrong_rc: $(head -n 1 /run/zc-bench-wrong.log | cut -c1-200)"
+# Diagnostics are signed: an unsigned request is refused.
+echo "diagnostics unsigned: $(http /api/diagnostics | head -n 1)"
+# The tool fetcher downloads only once there is a network: no download warning before the
+# DHCP lease (monotonic journal times).
+lease=$(journalctl -b -o short-monotonic -u systemd-networkd --no-pager | grep -m1 'DHCPv4 address' | sed -nE 's/^\[ *([0-9.]+)\].*/\1/p')
+first_warn=$(journalctl -b -o short-monotonic -u zencurved --no-pager | grep -m1 -E 'WARN .*fetching ' | sed -nE 's/^\[ *([0-9.]+)\].*/\1/p')
+echo "fetcher: DHCP lease at ${lease:-none} s, first download warning at ${first_warn:-none} s"
+journalctl -b -o short-monotonic -u zencurved --no-pager | grep -E 'stress tools: (waiting for the network|the network is up)' | cut -c1-200
 help_rc=0; help=$(zencurved --help 2>&1) || help_rc=$?
 echo "help: $(printf '%s\n' "$help" | head -n 1) (exit $help_rc)"
 # Per-boot state the daemon keeps in /run/zencurve must survive its restarts (no
@@ -513,12 +529,15 @@ if not b or b[1] != 1 or b[2] != p[2] or b[3] != p[3]:
     sys.exit(f"backup GPT at LBA {p[1]} invalid or not matching")
 print(f"primary GPT valid, backup at LBA {p[1]} valid")
 print(f"disk ends at LBA {os.path.getsize(sys.argv[1]) // 512 - 1}")
-for e in p[5]:
-    if e[56:128].decode("utf-16-le").rstrip("\0") == "zencurve-data":
-        start, end = struct.unpack("<QQ", e[32:48])
-        size, free = (end - start + 1) * 512, (p[4] + 1 - start) * 512
-        print(f"zencurve-data: {size} bytes, free from its start {free} bytes, "
-              f"expected min(free, {cap}) = {min(free, cap)} bytes")
+parts = {e[56:128].decode("utf-16-le").rstrip("\0"): struct.unpack("<QQ", e[32:48]) for e in p[5]}
+if "zencurve-data" in parts and "zencurve-root" in parts:
+    # The data partition is made from the free space behind the root partition. With the
+    # cap reached, repart leaves the rest between the two: the data partition ends up at
+    # the end of the disk.
+    start, end = parts["zencurve-data"]
+    size, free = (end - start + 1) * 512, (p[4] - parts["zencurve-root"][1]) * 512
+    print(f"zencurve-data: {size} bytes at LBA {start}, free behind the root {free} bytes, "
+          f"expected min(free, {cap}) = {min(free, cap)} bytes")
 EOF
 }
 gpt_audit() { # name, disk file: the tools' view, for the evidence
@@ -841,6 +860,24 @@ check "zc-torture installed in /usr/bin"                  probe-1.txt '^-rwxr-xr
 check "zc-torture --self-test exits 0"                    probe-1.txt '^zc-torture self-test exit 0$'
 check "zc-torture 10 s run ends at its duration"          probe-1.txt '^zct end reason=duration '
 check "zc-torture 10 s run exits 0"                       probe-1.txt '^zc-torture run exit 0$'
+check "zc-torture --bench exits 0"                        probe-1.txt '^zc-torture bench exit 0 \(nproc [0-9]+\)$'
+check_py "zc-torture bench record covers every CPU" probe-1.txt "
+import re, sys
+t = open(sys.argv[1] + '/probe-1.txt').read()
+n = int(re.search(r'^zc-torture bench exit \d+ \(nproc (\d+)\)$', t, re.M).group(1))
+rate = re.search(r'^zct bench .*\brate=(\S+)', t, re.M).group(1)
+rates = {int(c): float(r) for c, r in (x.split(':') for x in rate.split(','))}
+print(f'{n} CPUs, rates {rates}')
+sys.exit(not (sorted(rates) == list(range(n)) and all(r > 0 for r in rates.values())))"
+check "zc-torture wrong --expect-cpus exits 13"           probe-1.txt '^zc-torture wrong --expect-cpus exit 13: '
+check "diagnostics unsigned: 401"                         probe-1.txt '^diagnostics unsigned: HTTP/1\.[01] 401'
+check_py "fetcher: no download warning before DHCP" probe-1.txt "
+import re, sys
+t = open(sys.argv[1] + '/probe-1.txt').read()
+lease, warn = re.search(r'^fetcher: DHCP lease at (\S+) s, first download warning at (\S+) s$', t, re.M).groups()
+waited = 'waited for the network' if 'stress tools: waiting for the network' in t else 'did not need to wait'
+print(f'lease {lease} s, first download warning {warn}; fetcher {waited}')
+sys.exit(lease == 'none' or (warn != 'none' and float(warn) < float(lease)))"
 check "release-fans exits 0 after a SIGKILL"              probe-1.txt '^release-fans after SIGKILL: code=exited ; status=0'
 check "release-fans exits 0 after a clean stop"           probe-1.txt '^release-fans after stop: code=exited ; status=0'
 check "unit has no RuntimeDirectory="                     probe-1.txt '^unit RuntimeDirectory: \[\]$'
@@ -865,7 +902,7 @@ data_size_check() { # label, gpt evidence name
     check_py "$1: data partition = min(free, 16 GiB), backup GPT at the end" "gpt-$2.txt" "
 import re, sys
 t = open(sys.argv[1] + '/gpt-$2.txt').read()
-z, f, e = map(int, re.search(r'^zencurve-data: (\d+) bytes, free from its start (\d+) bytes, expected min\(free, \d+\) = (\d+) bytes$', t, re.M).groups())
+z, f, e = map(int, re.search(r'^zencurve-data: (\d+) bytes at LBA \d+, free behind the root (\d+) bytes, expected min\(free, \d+\) = (\d+) bytes$', t, re.M).groups())
 b = int(re.search(r'^primary GPT valid, backup at LBA (\d+) valid$', t, re.M).group(1))
 d = int(re.search(r'^disk ends at LBA (\d+)$', t, re.M).group(1))
 print(f'{z / 2**30:.3f} GiB of {f / 2**30:.3f} GiB free; backup GPT LBA {b}, last LBA {d}')
@@ -883,7 +920,7 @@ check "repart discarded nothing (boot 1)"                 probe-1.txt '^repart l
 check "big NVMe: repart ran with --discard=no"            probe-big.txt '^repart ExecStart: .*argv\[\]=systemd-repart --dry-run=no --discard=no ;.*code=exited ; status=0'
 check "big NVMe: data partition created"                  probe-big.txt '^Adding new partition [0-9]+ to partition table\.$'
 check "big NVMe: no discard although the disk supports it" probe-big.txt '^repart lines mentioning discard: 0$'
-check "big NVMe: data partition exactly 16 GiB"           gpt-big.txt '^zencurve-data: 17179869184 bytes,'
+check "big NVMe: data partition exactly 16 GiB"           gpt-big.txt '^zencurve-data: 17179869184 bytes '
 check "big NVMe: sgdisk finds no problems"                gpt-big.txt '^No problems found'
 check "big NVMe: data mounted from the NVMe disk"         probe-big.txt '^data: /dev/nvme0n1p3 ext4$'
 check "big NVMe: zencurved active"                        probe-big.txt '^zencurved: active$'

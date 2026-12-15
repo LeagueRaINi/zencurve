@@ -113,7 +113,9 @@ only basic data partitions, and the image has none (ESP, Linux root, Linux data)
 the stick.
 
 The first boot adds the data partition in the free space behind the image (up to 16 GiB;
-the rest of a larger disk stays unused) and moves the backup GPT to the disk's end. If a
+on a larger disk the rest stays unused: systemd-repart leaves it between the root and the
+data partition, which then sits at the disk's end) and moves the backup GPT to the disk's
+end. If a
 used stick is cloned onto a bigger one, the next boot grows the partition and its
 filesystem, up to 16 GiB. `systemd-repart` runs with `--discard=no` (drop-in
 `systemd-repart.service.d/50-zencurve.conf`): by default it discards the new partition and
