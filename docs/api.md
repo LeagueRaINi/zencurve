@@ -597,8 +597,10 @@ keep their setting; `name` null clears it; `hysteresis_c` and `ramp_pct_per_s` m
 omitted. Any field left out of a header's object keeps its value, so `{ "name": "Pump" }`
 or `{ "mode": "fixed" }` alone are valid (the stored `fixed_pct` and `curve` survive a
 mode change). 400 `{ "error": "invalid fan settings", "errors": [ { "header": "<id>",
-"field": "curve.points" | "curve.sources" | "curve.hysteresis_c" | "curve.ramp_pct_per_s"
-| "fixed_pct" | "mode" | "name" | null, "message": "..." } ] }` for an unknown header or
+"field": "curve.points" | "curve.points.<i>" | "curve.sources" | "curve.sources.<i>" |
+"curve.hysteresis_c" | "curve.ramp_pct_per_s" | "fixed_pct" | "mode" | "name" | null,
+"message": "..." } ] }` (`<i>` is the 0-based entry the message is about; `message` is a
+sentence that does not repeat the key) for an unknown header or
 sensor id, a mode other than `bios` on a header that is not controllable, or values
 outside the ranges above; 412 when not `available` or when the daemon runs without its
 store (no machine profile). Takes effect at once. Stored in this machine's profile

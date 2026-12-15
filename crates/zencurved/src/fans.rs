@@ -374,18 +374,6 @@ fn invalid(errors: Vec<FieldError>) -> ApiError {
     ApiError::new(400, "invalid fan settings").with_errors(errors)
 }
 
-/// The contract's field name of a `validate_curve` message (`points[1]: …`).
-fn curve_field(message: &str) -> Option<&'static str> {
-    [
-        ("sources", "curve.sources"),
-        ("points", "curve.points"),
-        ("hysteresis_c", "curve.hysteresis_c"),
-        ("ramp_pct_per_s", "curve.ramp_pct_per_s"),
-    ]
-    .into_iter()
-    .find_map(|(prefix, field)| message.starts_with(prefix).then_some(field))
-}
-
 impl Fans {
     /// Gives back whatever a previous process left set (it may have died), discovers,
     /// loads this machine's settings from `dir` (`None`: no profile, every header on
@@ -934,15 +922,15 @@ impl Fans {
         let mut errors: Vec<FieldError> = Vec::new();
         let mut next: Vec<(usize, Setting)> = Vec::new();
         for (id, c) in &put.headers {
-            let mut error = |field: Option<&'static str>, message: String| {
+            let mut error = |field: Option<&str>, message: String| {
                 errors.push(FieldError {
                     header: id.clone(),
-                    field,
+                    field: field.map(str::to_owned),
                     message,
                 });
             };
             let Some(i) = st.headers.iter().position(|h| h.info.id == *id) else {
-                error(None, format!("unknown fan header {id}"));
+                error(None, "This board has no such fan header.".into());
                 continue;
             };
             let h = &st.headers[i];
@@ -956,7 +944,7 @@ impl Fans {
                     Ok(p) if in_range(p) => s.fixed_pct = Some(p),
                     Ok(_) | Err(_) => error(
                         Some("fixed_pct"),
-                        format!("fixed_pct must be {MIN_FIXED_PCT}-100, got {p}"),
+                        format!("Must be between {MIN_FIXED_PCT} and 100, not {p}."),
                     ),
                 }
             }
@@ -973,7 +961,12 @@ impl Fans {
                     None | Some("") => s.name = None,
                     Some(n) => match crate::auth::valid_name(n, MAX_NAME) {
                         Ok(n) => s.name = Some(n),
-                        Err(e) => error(Some("name"), e.message),
+                        Err(_) => error(
+                            Some("name"),
+                            format!(
+                                "Use 1 to {MAX_NAME} characters, none of them invisible or a control character."
+                            ),
+                        ),
                     },
                 }
             }
@@ -981,7 +974,10 @@ impl Fans {
                 Mode::Bios => {}
                 Mode::Fixed | Mode::Curve => {
                     if let Err(r) = &h.info.control {
-                        error(Some("mode"), format!("{id} is not controllable: {r}"));
+                        error(
+                            Some("mode"),
+                            sentence(format!("This header cannot be controlled: {r}")),
+                        );
                     }
                 }
             }
@@ -992,17 +988,17 @@ impl Fans {
                     if c.fixed_pct.is_none() && !s.fixed_pct.is_some_and(in_range) {
                         error(
                             Some("fixed_pct"),
-                            format!("fixed mode needs a fixed_pct of {MIN_FIXED_PCT}-100"),
+                            format!("A fixed duty between {MIN_FIXED_PCT} and 100 is needed."),
                         );
                     }
                 }
                 Mode::Curve => match &s.curve {
                     Some(curve) => {
-                        for e in validate_curve(&curve.spec(), &sensor_refs) {
-                            error(curve_field(&e), e);
+                        for (field, message) in validate_curve(&curve.spec(), &sensor_refs) {
+                            error(Some(&format!("curve.{field}")), message);
                         }
                     }
-                    None => error(Some("mode"), "curve mode needs a curve".into()),
+                    None => error(Some("mode"), "A curve is needed for this mode.".into()),
                 },
             }
             next.push((i, s));

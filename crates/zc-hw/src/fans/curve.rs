@@ -19,57 +19,72 @@ pub const DEFAULT_RAMP_PCT_PER_S: f32 = 8.0;
 pub const FAILSAFE_AFTER: Duration = Duration::from_secs(10);
 const FAILSAFE_PCT: f32 = 100.0;
 
-/// Every problem with `spec` (empty = valid). `sensor_ids`: the sensors that exist.
-pub fn validate_curve(spec: &CurveSpec, sensor_ids: &[&str]) -> Vec<String> {
+/// Every problem with `spec` (empty = valid), each as `(field, message)`. `field` is the
+/// place within the curve: a key (`hysteresis_c`), or a key and the 0-based index of the
+/// entry (`points.1`, `sources.0`). `message` is a sentence for the owner that keeps the
+/// offending numbers and names no key. `sensor_ids`: the sensors that exist.
+pub fn validate_curve(spec: &CurveSpec, sensor_ids: &[&str]) -> Vec<(String, String)> {
     let mut errors = Vec::new();
     if !(1..=4).contains(&spec.sources.len()) {
-        errors.push(format!("sources: 1-4 sensors, got {}", spec.sources.len()));
+        errors.push((
+            "sources".to_owned(),
+            format!("Choose 1 to 4 sensors, not {}.", spec.sources.len()),
+        ));
     }
     for (i, s) in spec.sources.iter().enumerate() {
         if !sensor_ids.contains(&s.as_str()) {
-            errors.push(format!("sources[{i}]: unknown sensor {s:?}"));
+            errors.push((format!("sources.{i}"), format!("There is no sensor {s:?}.")));
         }
         if spec
             .sources
             .get(..i)
             .is_some_and(|before| before.contains(s))
         {
-            errors.push(format!("sources[{i}]: {s:?} is listed twice"));
+            errors.push((
+                format!("sources.{i}"),
+                format!("The sensor {s:?} is listed twice."),
+            ));
         }
     }
     if !(2..=8).contains(&spec.points.len()) {
-        errors.push(format!("points: 2-8 points, got {}", spec.points.len()));
+        errors.push((
+            "points".to_owned(),
+            format!("A curve has 2 to 8 points, not {}.", spec.points.len()),
+        ));
     }
     let mut prev: Option<(f32, f32)> = None;
     for (i, &(t, d)) in spec.points.iter().enumerate() {
+        let mut error = |message: String| errors.push((format!("points.{i}"), message));
         if !(t.is_finite() && (0.0..=120.0).contains(&t)) {
-            errors.push(format!("points[{i}]: temperature {t} is outside 0-120"));
+            error(format!("The temperature ({t}) must be between 0 and 120."));
         }
         if !(d.is_finite() && (0.0..=100.0).contains(&d)) {
-            errors.push(format!("points[{i}]: duty {d} is outside 0-100"));
+            error(format!("The duty ({d}) must be between 0 and 100."));
         }
         if let Some((pt, pd)) = prev {
             if t <= pt {
-                errors.push(format!(
-                    "points[{i}]: temperature {t} is not above the previous {pt}"
+                error(format!(
+                    "The temperature ({t}) must be higher than the previous point's ({pt})."
                 ));
             }
             if d < pd {
-                errors.push(format!("points[{i}]: duty {d} is below the previous {pd}"));
+                error(format!(
+                    "The duty ({d}) must not be lower than the previous point's ({pd})."
+                ));
             }
         }
         prev = Some((t, d));
     }
     if !(spec.hysteresis_c.is_finite() && (0.0..=10.0).contains(&spec.hysteresis_c)) {
-        errors.push(format!(
-            "hysteresis_c: {} is outside 0-10",
-            spec.hysteresis_c
+        errors.push((
+            "hysteresis_c".to_owned(),
+            format!("Must be between 0 and 10, not {}.", spec.hysteresis_c),
         ));
     }
     if !(spec.ramp_pct_per_s.is_finite() && (1.0..=100.0).contains(&spec.ramp_pct_per_s)) {
-        errors.push(format!(
-            "ramp_pct_per_s: {} is outside 1-100",
-            spec.ramp_pct_per_s
+        errors.push((
+            "ramp_pct_per_s".to_owned(),
+            format!("Must be between 1 and 100, not {}.", spec.ramp_pct_per_s),
         ));
     }
     errors
@@ -371,7 +386,35 @@ mod tests {
             ramp_pct_per_s: 0.0,
         };
         let errors = validate_curve(&bad, &["cpu"]);
-        assert_eq!(errors.len(), 8, "{errors:#?}");
+        let fields: Vec<&str> = errors.iter().map(|(field, _)| field.as_str()).collect();
+        assert_eq!(
+            fields,
+            [
+                "sources.1",
+                "sources.2",
+                "points.1",
+                "points.1",
+                "points.2",
+                "points.2",
+                "hysteresis_c",
+                "ramp_pct_per_s"
+            ],
+            "{errors:#?}"
+        );
+        // The message is shown at the field: a sentence with the numbers, without the key.
+        assert!(
+            errors.contains(&(
+                "points.1".into(),
+                "The temperature (40) must be higher than the previous point's (50).".into()
+            )),
+            "{errors:#?}"
+        );
+        assert!(
+            errors
+                .iter()
+                .all(|(_, m)| m.ends_with('.') && !m.contains('[') && !m.contains('_')),
+            "{errors:#?}"
+        );
         assert!(validate_curve(&spec(), &["cpu", "nvme-0000-02-00-0-temp1"]).is_empty());
     }
 }

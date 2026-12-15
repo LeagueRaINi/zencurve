@@ -1650,15 +1650,27 @@ fn fans_follow_their_settings_and_a_stall_pauses_only_a_running_session() {
     let bad = r#"{"headers":{"sim-pwm2":{"mode":"curve","fixed_pct":300,"curve":{"sources":["gpu"],"points":[[60,50]]}}}}"#;
     let (status, body) = phone.call(&d, "PUT", "/api/fans", bad);
     assert_eq!(status, 400, "{body}");
-    let errors = body["errors"].as_array().unwrap();
-    for field in ["curve.sources", "curve.points", "fixed_pct"] {
-        assert!(
-            errors.iter().any(|e| e["header"] == json!("sim-pwm2")
-                && e["field"] == json!(field)
-                && e["message"].is_string()),
-            "no error for {field}: {body}"
-        );
-    }
+    // Each error names its place (an entry of a list by index) and says in a sentence
+    // what is wrong there, with the numbers and without repeating the key.
+    let mut errors: Vec<(&str, &str)> = body["errors"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| {
+            assert_eq!(e["header"], json!("sim-pwm2"), "{body}");
+            (e["field"].as_str().unwrap(), e["message"].as_str().unwrap())
+        })
+        .collect();
+    errors.sort_unstable();
+    assert_eq!(
+        errors,
+        [
+            ("curve.points", "A curve has 2 to 8 points, not 1."),
+            ("curve.sources.0", "There is no sensor \"gpu\"."),
+            ("fixed_pct", "Must be between 20 and 100, not 300."),
+        ],
+        "{body}"
+    );
 
     // No session: a stall is flagged and logged, nothing pauses.
     std::fs::write(dir.join("sim-fans-stalled"), "sim-pwm2\n").unwrap();

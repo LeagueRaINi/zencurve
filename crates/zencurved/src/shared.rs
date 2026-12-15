@@ -108,8 +108,10 @@ pub struct ErrorDetail {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct FieldError {
     pub header: String,
-    /// The offending field of that header's object; `None`: the header itself.
-    pub field: Option<&'static str>,
+    /// The offending place in that header's object: a key, or a path where an entry of a
+    /// list is meant (`curve.points.1`, 0-based); `None`: the header itself.
+    pub field: Option<String>,
+    /// A sentence for the owner, shown at the field: it does not repeat the key.
     pub message: String,
 }
 
