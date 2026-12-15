@@ -1,9 +1,109 @@
-# zencurve
+<p align="center">
+  <img src="assets/banner.svg" alt="zencurve: unattended Curve Optimizer tuning for AMD Ryzen, from a USB stick" width="100%">
+</p>
 
-Bootable USB image that tunes AMD Zen 3/4/5 per-core Curve Optimizer offsets unattended,
-validates them as a set, and tells you what to enter in the BIOS. Status and control in a
-web UI on your LAN.
+zencurve is a bootable USB image that finds stable per-core Curve Optimizer offsets for an
+AMD Ryzen CPU, unattended. It tests each core, survives the crashes that testing causes,
+validates the result as a set, and tells you what to enter in the BIOS. You watch and
+control it from a phone or another PC on your LAN.
 
-Requirements: AMD Ryzen with per-core Curve Optimizer, Secure Boot disabled, wired network.
+> [!WARNING]
+> **Pre-release.** Developed on a Ryzen 7 7700X. Every component is tested in simulation
+> and in a virtual machine, but no build has completed a tuning session on real hardware
+> yet. Undervolting crashes a PC by design: do not run this on a machine with unsaved work.
 
-Design: [DESIGN.md](DESIGN.md). License: GPL-3.0-or-later ([NOTICE](NOTICE)).
+## What it does
+
+- **Searches per core**, coarse then fine, then confirms and hardens each offset with
+  different workloads: SSE, AVX2, light bursts, and frequency-capped points along the curve.
+- **Recovers from crashes on its own.** The test that was running is recorded before any
+  offset is applied, so after a reboot the tool knows what failed, backs that core off and
+  continues.
+- **Checks the machine first.** A stock-settings stress pass comes before tuning; if the
+  PC is unstable without any offset, it stops and says to fix RAM or EXPO first.
+- **Validates everything together.** Results stay marked provisional until all cores pass
+  the all-core, load-transition, memory and soak stages with every offset applied.
+- **Writes nothing permanent.** Offsets are applied through the CPU's SMU and are gone
+  after a reboot. You enter the final values in the BIOS yourself.
+- **Web UI on your LAN.** Live status, per-core history, results sheet, and controls.
+  Phones pair by scanning a QR code on the tuner's screen.
+- **Optional cooling control.** Fan and pump headers can follow a fixed duty or a
+  temperature curve while it runs.
+- **Remembers machines.** Sessions, settings and results are kept per board and CPU, so
+  one stick can serve several PCs.
+
+## Requirements
+
+- An AMD Ryzen CPU with per-core Curve Optimizer (see the table below) on a UEFI board
+- Secure Boot disabled (the image is not signed)
+- A USB stick of 2 GB or more and a wired network connection with DHCP
+- Internet access on the first boot: the stress tools are downloaded and verified then
+
+| Family | Parts |
+|---|---|
+| Zen 3 | Ryzen 5000 desktop, 5800X3D, 5000 and 6000 APUs, Threadripper 5000 |
+| Zen 4 | Ryzen 7000 desktop and mobile HX, 7040/8040 APUs, Threadripper 7000 |
+| Zen 5 | Ryzen 9000 desktop and mobile HX, Ryzen AI 300 and AI Max, Threadripper 9000 |
+
+The SMU commands for these come from ZenStates-Core and linux-corecycler. Only the 7700X
+path has been cross-checked against a working tool on the same chip. zencurve refuses to
+start on a CPU or core layout it does not recognise instead of guessing. Zen 2 and older
+have no Curve Optimizer.
+
+## Quick start
+
+1. Download `zencurve-<version>.img` and its `.sha256` from the release and check the hash.
+2. Write the image to a USB stick with [Rufus](https://rufus.ie), balenaEtcher or `dd`.
+   Everything on the stick is erased. If Windows offers to format it afterwards, cancel.
+3. In the BIOS, set Curve Optimizer to 0 on all cores and turn Secure Boot off.
+4. Boot the stick. The screen shows the tuner's address and a pairing QR code.
+5. Scan the code, or open the address and type the code, then press **Start**.
+6. When the session is complete and validated, enter the values from the Results sheet in
+   the BIOS. A safety margin of 2 toward zero is already applied; you can change it.
+
+A full run takes many hours and reboots the PC whenever a core proves unstable.
+Flashing, BIOS settings and the console are described in [image/README.md](image/README.md).
+
+## Remote control and security
+
+The UI is served over plain HTTP on your LAN, because no certificate can be trusted for a
+LAN address. Status is readable by anyone on that network. Control needs a paired device:
+the pairing code travels by QR code or keyboard, never over the network, and every command
+is signed. This protects against other devices on the LAN and against sniffing. It does
+not protect against someone who can alter traffic in transit. Details and limits are in
+[DESIGN.md §5](DESIGN.md#5-http-api-zencurved-port-80).
+
+## Optional hardware
+
+An ESP32-S3 wired to the power and reset headers can power-cycle a PC that hangs so hard
+that the built-in watchdog cannot reset it. Wiring, parts and firmware:
+[firmware/esp32-supervisor](firmware/esp32-supervisor/README.md).
+
+## Building
+
+```sh
+cargo test --workspace          # Linux; some tests need root and cgroup v2
+bash image/build.sh             # builds the USB image with mkosi on Debian or WSL
+cargo run -p zencurved -- --simulate /tmp/zc-sim --listen 127.0.0.1:8080
+```
+
+The last line runs the daemon against a simulated CPU and prints a pairing link, so the
+UI can be tried without any hardware.
+
+## Documentation
+
+| Document | Content |
+|---|---|
+| [DESIGN.md](DESIGN.md) | Architecture, invariants, persistence, recovery |
+| [docs/api.md](docs/api.md) | HTTP API, pairing and request signing |
+| [image/README.md](image/README.md) | Building, flashing, BIOS requirements, partitions, boot test |
+| [firmware/esp32-supervisor](firmware/esp32-supervisor/README.md) | The optional hardware supervisor |
+| [web/dev/README.md](web/dev/README.md) | Working on the web UI against a mock server |
+
+## License and credits
+
+GPL-3.0-or-later, see [LICENSE](LICENSE) and [NOTICE](NOTICE). The tuner logic, stress
+backends and SMU command tables are ports of
+[linux-corecycler](https://github.com/Daaboulex/linux-corecycler) by Daaboulex, which
+builds on CoreCycler, ryzen_smu and ZenStates-Core. Prime95 and y-cruncher are downloaded
+from their authors at first boot and are not part of this repository.
