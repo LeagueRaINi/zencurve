@@ -3,7 +3,7 @@
 # TCG, no KVM needed). Run as root in the WSL builder after build.sh:
 #   wsl.exe -d co-builder -u root -e bash /mnt/c/Users/RaINi/zencurve/image/boot-test.sh [image]
 #
-# Scenarios (ZC_SCENARIOS="main stale min nvme second" selects; default all):
+# Scenarios (ZC_SCENARIOS="main stale min nvme second machines" selects; default all):
 #   main    a 4 GiB USB stick booted twice (grown to 5 GiB in between), the full probe;
 #           then mprime in a chroot of the image's root; then a boot with the data
 #           partition wiped
@@ -11,6 +11,7 @@
 #   min     the minimum stick size, and a stick with no room for the data partition
 #   nvme    the image on an NVMe disk, booted twice
 #   second  the stick plus a second SATA disk that must stay byte-identical
+#   machines  the stick booted as PC A, PC B (other SMBIOS UUID and board), PC A again
 # Test-only additions come in through SMBIOS (io.systemd.stub.kernel-cmdline-extra,
 # honoured by systemd-stub with Secure Boot off): the serial console on ttyS0 and a debug
 # shell on ttyS1, which the probes drive. The image itself is unchanged.
@@ -31,7 +32,7 @@ die() { printf 'boot-test.sh: %s\n' "$*" >&2; exit 1; }
 [[ $(id -u) == 0 ]] || die "must run as root"
 [[ -f $img ]] || die "no image at $img (run build.sh first)"
 missing=()
-for p in qemu-system-x86 ovmf python3 curl gdisk fdisk dosfstools e2fsprogs ntfs-3g; do
+for p in qemu-system-x86 ovmf python3 curl gdisk fdisk dosfstools e2fsprogs ntfs-3g zbar-tools; do
     dpkg-query -W -f '${Status}' "$p" 2>/dev/null | grep -q 'ok installed' || missing+=("$p")
 done
 if ((${#missing[@]})); then
@@ -87,6 +88,16 @@ in_ctl() { echo "$1 cgroup $(sed -n 's/^0:://p' "/proc/$(main_pid)/cgroup")"; }
 for i in $(seq 120); do [ "$(systemctl is-active zencurved)" = active ] && break; sleep 1; done
 echo "zencurved $(systemctl is-active zencurved), NRestarts=$(systemctl show zencurved -p NRestarts --value) before the kill"
 api_status boot
+help_rc=0; help=$(zencurved --help 2>&1) || help_rc=$?
+echo "help: $(printf '%s\n' "$help" | head -n 1) (exit $help_rc)"
+# Per-boot state the daemon keeps in /run/zencurve must survive its restarts (no
+# RuntimeDirectory=), and the kernel-option tool is asked once per boot, not per start.
+echo "unit RuntimeDirectory: [$(systemctl show zencurved -p RuntimeDirectory --value)]"
+echo "kernel-option cache: $(cat /run/zencurve/kernel-option.state 2>&1)"
+ko_calls() { journalctl -b -t zencurve-kernel-option -o cat | grep -c '^status' || true; }
+ko_before=$(ko_calls)
+touch /run/zencurve/boot-test-marker
+stop_post() { systemctl show zencurved -p ExecStopPost --value | grep -o 'code=[a-z]* ; status=[0-9A-Za-z/]*'; }
 # Fan control (I10): the Super I/O drivers the daemon modprobes itself must ship in the
 # image; in QEMU none binds, so /api/fans is unavailable with a reason and nothing fails.
 for m in nct6775 nct6775-core it87 nct6683 asus-ec-sensors; do
@@ -124,6 +135,9 @@ echo "after 80 s: pid $pid -> $(main_pid), $(systemctl is-active zencurved), wat
 echo "## zencurved-restart"
 before=$(systemctl show zencurved -p NRestarts --value)
 systemctl kill -s KILL zencurved
+# Between the kill and the restart (RestartSec=5s) ExecStopPost (release-fans) has run.
+for i in $(seq 100); do [ "$(systemctl show zencurved -p SubState --value)" = auto-restart ] && break; sleep 0.1; done
+echo "release-fans after SIGKILL: $(stop_post)"
 t=0; while [ $t -lt 20 ]; do
     sleep 1; t=$((t + 1))
     [ "$(systemctl is-active zencurved)" = active ] && [ "$(main_pid)" != "$pid" ] && [ "$(main_pid)" != 0 ] && break
@@ -137,9 +151,12 @@ since=$(date +%s)
 t0=$(date +%s%N); systemctl stop zencurved; t1=$(date +%s%N)
 echo "stop took $(( (t1 - t0) / 1000000 )) ms: $(systemctl show zencurved -p Result -p ExecMainCode -p ExecMainStatus | tr '\n' ' ')"
 echo "SIGKILL lines since stop: $(journalctl -u zencurved --since "@$since" -o cat | grep -c SIGKILL)"
+echo "release-fans after stop: $(stop_post)"
 systemctl start zencurved
 echo "started again: $(systemctl is-active zencurved)"
 api_status start
+echo "marker after restarts: $(ls /run/zencurve/boot-test-marker 2>&1)"
+echo "kernel-option status calls: $ko_before at start, $(ko_calls) after kill, restart, stop and start"
 journalctl -b -u zencurved --no-pager -o short-monotonic | tail -n 15
 echo "## getty"; for t in tty1 tty2; do echo "getty@$t $(systemctl is-active getty@$t)"; done
 systemctl show getty@tty2 -p ExecStart
@@ -249,8 +266,8 @@ EOF
 # shell on ttyS1, then powers the VM off from inside.
 drive() {
     python3 - "$@" <<'EOF'
-import os, re, socket, sys, time
-serial, shell, probe, out, timeout, qemu, settle = sys.argv[1:8]
+import json, os, re, socket, sys, time
+serial, shell, probe, out, timeout, qemu, settle, qmp, png = sys.argv[1:10]
 deadline = time.monotonic() + int(timeout)
 ansi = re.compile(rb"\x1b\[[0-9;?]*[A-Za-z]")
 def booted():
@@ -281,6 +298,20 @@ while b"ZC-PROBE-42-END" not in buf:
         sys.exit("debug shell closed")
     buf += chunk
 open(out, "wb").write(ansi.sub(b"", buf).replace(b"\r", b""))
+# What tty1 shows (the zencurved console), as the owner's screen would.
+q = socket.socket(socket.AF_UNIX)
+q.connect(qmp)
+f = q.makefile("rwb")
+f.readline()
+for cmd in ({"execute": "qmp_capabilities"},
+            {"execute": "screendump", "arguments": {"filename": png, "format": "png"}}):
+    f.write(json.dumps(cmd).encode() + b"\n")
+    f.flush()
+    while True:
+        reply = json.loads(f.readline())
+        if "return" in reply or "error" in reply:
+            break
+q.close()
 # Keep the connection until QEMU closes it at power-off; ask again if nothing happens
 # (input sent just before the client disconnects can get lost).
 s.settimeout(60)
@@ -312,7 +343,8 @@ boot() { # name [probe script [settle seconds [qemu disk arguments...]]]
     log "boot $n"
     qemu-system-x86_64 \
         -machine q35 -accel tcg -cpu max -smp 4 -m 2048 \
-        -uuid 7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00 \
+        -uuid "$vm_uuid" "${vm_smbios[@]}" \
+        -qmp unix:"$work/qmp-$n.sock",server=on,wait=off \
         -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
         -drive if=pflash,format=raw,file="$work/vars.fd" \
         "${disks[@]}" \
@@ -324,7 +356,7 @@ boot() { # name [probe script [settle seconds [qemu disk arguments...]]]
         -serial unix:"$work/shell-$n.sock",server=on,wait=off &
     local qemu=$!
     if ! drive "$work/serial-$n.log" "$work/shell-$n.sock" "$probe" "$work/probe-$n.txt" \
-        "$boot_timeout" "$qemu" "$settle"; then
+        "$boot_timeout" "$qemu" "$settle" "$work/qmp-$n.sock" "$work/tty1-$n.png"; then
         kill "$qemu" 2>/dev/null || true
         sed 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$work/serial-$n.log" >"$evidence/serial-$n.log" || true
         die "boot $n failed, serial log in $evidence/serial-$n.log"
@@ -332,7 +364,11 @@ boot() { # name [probe script [settle seconds [qemu disk arguments...]]]
     timeout 300 tail --pid="$qemu" -f /dev/null || { kill "$qemu"; die "boot $n: no power-off"; }
     sed 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$work/serial-$n.log" >"$evidence/serial-$n.log"
     cp "$work/probe-$n.txt" "$evidence/"
+    cp "$work/tty1-$n.png" "$evidence/" 2>/dev/null || true
 }
+# The VM's SMBIOS identity (system UUID, board): the machine-profile scenario changes it.
+vm_uuid=7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00
+vm_smbios=()
 
 # mprime is fetched by zencurved at first boot (URL and sha256 pinned in
 # crates/zc-stress/src/tools.rs). Run that build in a chroot of the image's root: its shared
@@ -368,11 +404,13 @@ EOF
 }
 
 # ZC_SCENARIOS selects scenarios (default: all); checks of skipped ones print SKIP.
-scenarios=" ${ZC_SCENARIOS:-main stale min nvme second} "
+scenarios=" ${ZC_SCENARIOS:-main stale min nvme second machines} "
 want() { [[ $scenarios == *" $1 "* ]]; }
 
 if want main; then
 boot 1
+# The pairing QR on tty1, decoded from the screendump as a phone camera would.
+zbarimg --raw -q "$evidence/tty1-1.png" >"$evidence/qr-1.txt" 2>&1 || true
 # The same stick contents on a bigger stick: repart must grow the data partition and
 # x-systemd.growfs the ext4 inside it.
 truncate -s 5G "$work/disk.img"
@@ -514,6 +552,56 @@ after=$(sha256sum <"$other" | cut -d' ' -f1)
 } >"$evidence/other-disk.txt"
 fi
 
+# Machine profiles (I11): the same stick in a PC with another SMBIOS system UUID and board
+# gets a second profile without the first one's settings; the first PC gets its own back.
+# The setting: the next session's config of profile A (coarse_step 3; the default is 5),
+# written into A's profile directory while the daemon is stopped.
+cat >"$work/machine.sh" <<'EOF'
+export SYSTEMD_PAGER= SYSTEMD_COLORS=0
+cat >/run/zc-http.sh <<'HTTP'
+exec 3<>/dev/tcp/127.0.0.1/80
+printf 'GET %s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$1" >&3
+cat <&3
+HTTP
+body() { timeout 10 bash /run/zc-http.sh "$1" | tr -d '\r' | sed '1,/^$/d' | tr -d '\n'; }
+active() { for i in $(seq 120); do [ "$(systemctl is-active zencurved)" = active ] && sleep 2 && return; sleep 1; done; }
+active
+echo "api-machines: $(body /api/machines)"
+echo "api-config: $(body /api/config)"
+echo "profiles on the stick: $(ls /var/lib/zencurve/machines | tr '\n' ' ')"
+if [ "$label" = A1 ]; then
+    # The profile's directory is created only when something is saved, and its key (16
+    # random hex digits) is not served. With the daemon stopped (store checkpointed), every
+    # 16-hex-digit run in the store file is a candidate; the profile is the only machine.
+    systemctl stop zencurved
+    ls -la /var/lib/zencurve
+    keys=$(cat /var/lib/zencurve/zencurve.db /var/lib/zencurve/zencurve.db-wal 2>/dev/null |
+        grep -aoE '[0-9a-f]{16,}' | awk 'length == 16' | sort -u)
+    echo "profile key candidates: $(echo $keys)"
+    for k in $keys; do
+        mkdir -p "/var/lib/zencurve/machines/$k"
+        printf '{"coarse_step": 3}\n' >"/var/lib/zencurve/machines/$k/config.json"
+    done
+    systemctl start zencurved
+    active
+    echo "api-config after: $(body /api/config)"
+fi
+EOF
+if want machines; then
+log "scenario: machine profiles"
+cp "$img" "$work/machines.img"
+truncate -s 4G "$work/machines.img"
+for b in A1:7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00:ZC-BOARD-A B:3b9d47a2-61c8-4e0f-8d25-5a7f90c1e6b4:ZC-BOARD-B \
+    A2:7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00:ZC-BOARD-A; do
+    IFS=: read -r label vm_uuid board <<<"$b"
+    vm_smbios=(-smbios "type=2,manufacturer=zencurve-test,product=$board")
+    { echo "label=$label"; cat "$work/machine.sh" "$work/end.sh"; } >"$work/probe-m$label.sh"
+    boot "m$label" "$work/probe-m$label.sh" 5 $(usb_stick "$work/machines.img")
+done
+vm_uuid=7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00
+vm_smbios=()
+fi
+
 fails=0
 check() { # description, file, extended regex
     if [[ ! -f $evidence/$2 ]]; then
@@ -579,7 +667,9 @@ for line in open(sys.argv[1] + "/probe-1.txt"):
         d = json.loads(line.split(": ", 1)[1])
         available, reason, headers = d.get("available"), d.get("reason"), d.get("headers")
         print(f"available={available} reason={reason} headers={headers}")
-        sys.exit(0 if available is False and reason and headers == [] else 1)
+        sensors = d.get("sensors")
+        print(f"sensors={sensors}")
+        sys.exit(0 if available is False and reason and headers == [] and isinstance(sensors, list) else 1)
 sys.exit("no api-fans line")'
 check "no failed units after the daemon started"          probe-1.txt '^failed units after daemon start: \[\]$'
 check "zencurved probe exits 0 (boot 1)"                  probe-1.txt '^probe exit 0$'
@@ -614,6 +704,50 @@ check "clean stop: no SIGKILL"                            probe-1.txt '^SIGKILL 
 check "started again after the stop"                      probe-1.txt '^started again: active$'
 check_py "started daemon answers /api/status"              probe-1.txt "$(status_error probe-1.txt start)"
 check "one binary: zencurved, no separate helper"         probe-1.txt '^zencurve binaries: zencurved $'
+check "zencurved --help runs"                             probe-1.txt '^help: usage: zencurved .*\(exit 0\)$'
+check "release-fans exits 0 after a SIGKILL"              probe-1.txt '^release-fans after SIGKILL: code=exited ; status=0'
+check "release-fans exits 0 after a clean stop"           probe-1.txt '^release-fans after stop: code=exited ; status=0'
+check "unit has no RuntimeDirectory="                     probe-1.txt '^unit RuntimeDirectory: \[\]$'
+check "/run/zencurve survives daemon restarts"            probe-1.txt '^marker after restarts: /run/zencurve/boot-test-marker$'
+check "kernel-option status cached for the boot"          probe-1.txt '^kernel-option cache: (allowed|denied)$'
+check "kernel-option not asked again on restarts"         probe-1.txt '^kernel-option status calls: ([1-9]) at start, \1 after'
+check "tty1 pairing QR decodes to a pairing URL"          qr-1.txt '^http://[0-9.]+/#pair=[^ ]{20}$'
+check_py "machines: one machine, current, on first boot" probe-mA1.txt '
+import json, sys
+m = [json.loads(l.split(": ", 1)[1]) for l in open(sys.argv[1] + "/probe-mA1.txt") if l.startswith("api-machines: ")][0]["machines"]
+print([(x["id"], x["current"], x["board"]["name"]) for x in m])
+sys.exit(not (len(m) == 1 and m[0]["current"] is True))'
+check_py "machines: A's setting applied on A" probe-mA1.txt '
+import json, sys
+c = [json.loads(l.split(": ", 1)[1]) for l in open(sys.argv[1] + "/probe-mA1.txt") if l.startswith("api-config after: ")][0]["config"]
+print("coarse_step", c["coarse_step"])
+sys.exit(c["coarse_step"] != 3)'
+check_py "machines: other board gets a second profile" probe-mB.txt '
+import json, sys
+d = sys.argv[1]
+def machines(f):
+    return [json.loads(l.split(": ", 1)[1]) for l in open(d + f) if l.startswith("api-machines: ")][0]["machines"]
+a = [x["id"] for x in machines("/probe-mA1.txt") if x["current"]][0]
+m = machines("/probe-mB.txt")
+cur = [x["id"] for x in m if x["current"]]
+print("A", a, "machines", [(x["id"], x["current"]) for x in m])
+sys.exit(not (len(m) == 2 and cur and cur[0] != a))'
+check_py "machines: A's setting not applied on B" probe-mB.txt '
+import json, sys
+c = [json.loads(l.split(": ", 1)[1]) for l in open(sys.argv[1] + "/probe-mB.txt") if l.startswith("api-config: ")][0]["config"]
+print("coarse_step", c["coarse_step"])
+sys.exit(c["coarse_step"] == 3)'
+check_py "machines: back on A, A's profile and setting" probe-mA2.txt '
+import json, sys
+d = sys.argv[1]
+def lines(f, p):
+    return [json.loads(l.split(": ", 1)[1]) for l in open(d + f) if l.startswith(p)][0]
+a = [x["id"] for x in lines("/probe-mA1.txt", "api-machines: ")["machines"] if x["current"]][0]
+m = lines("/probe-mA2.txt", "api-machines: ")["machines"]
+cur = [x["id"] for x in m if x["current"]]
+c = lines("/probe-mA2.txt", "api-config: ")["config"]
+print("A", a, "current", cur, "machines", len(m), "coarse_step", c["coarse_step"])
+sys.exit(not (len(m) == 2 and cur == [a] and c["coarse_step"] == 3))'
 check "boot 3: wiped data partition is not mounted"       probe-3.txt '^mountpoint: not mounted$'
 check "boot 3: zencurved does not start"                  probe-3.txt '^zencurved: inactive$'
 check "boot 3: data-partition message in the journal"     probe-3.txt '^journal: zencurve: the data partition could not be mounted: var-lib-zencurve\.mount .*the tuner cannot run\. Re-flash the stick or check it in another PC\.$'

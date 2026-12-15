@@ -23,7 +23,12 @@ RUN=/run/zencurve
 MNT=$RUN/esp
 ESP_TYPE=c12a7328-f81f-11d2-ba4b-00a0c93ec93b
 
-die() { echo "kernel-option: $*" >&2; exit 1; }
+# Every call is logged (tag zencurve-kernel-option): it mounts, and may write, the ESP.
+die() {
+    echo "kernel-option: $*" >&2
+    logger -t zencurve-kernel-option "${action:-?}: failed: $*" 2>/dev/null || true
+    exit 1
+}
 
 [ $# -eq 1 ] || die "usage: kernel-option allow|deny|status"
 case $1 in
@@ -75,4 +80,5 @@ esac
 
 trap - EXIT HUP INT TERM
 umount "$MNT" || die "cannot unmount $MNT"
+logger -t zencurve-kernel-option "$action: $state" 2>/dev/null || true
 echo "$state"
