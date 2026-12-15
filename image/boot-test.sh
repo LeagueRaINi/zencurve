@@ -430,7 +430,7 @@ store_check() {
 }
 
 # ZC_SCENARIOS selects scenarios (default: all); checks of skipped ones print SKIP.
-scenarios=" ${ZC_SCENARIOS:-main stale min nvme second machines} "
+scenarios=" ${ZC_SCENARIOS:-main stale min nvme second machines sizes} "
 want() { [[ $scenarios == *" $1 "* ]]; }
 
 if want main; then
@@ -614,6 +614,56 @@ if [ "$label" = A1 ]; then
     echo "api-config after: $(body /api/config)"
 fi
 EOF
+# Stick sizes: is there room for the stress tools (fetched and unpacked on the data
+# partition), with space left for the database and journal? The daemon fetches them at
+# every start until they verify; here the install is redone from scratch with the daemon
+# stopped, while the free space is sampled every 0.2 s.
+cat >"$work/size.sh" <<'EOF'
+export SYSTEMD_PAGER= SYSTEMD_COLORS=0
+cat >/run/zc-http.sh <<'HTTP'
+exec 3<>/dev/tcp/127.0.0.1/80
+printf 'GET %s HTTP/1.0\r\nHost: 127.0.0.1\r\n\r\n' "$1" >&3
+cat <&3
+HTTP
+body() { timeout 10 bash /run/zc-http.sh "$1" | tr -d '\r' | sed '1,/^$/d' | tr -d '\n'; }
+avail() { df -B1 --output=avail /var/lib/zencurve | tail -n 1 | tr -d ' '; }
+for i in $(seq 120); do [ "$(systemctl is-active zencurved)" = active ] && break; sleep 1; done
+echo "data partition: $(df -B1 --output=size /var/lib/zencurve | tail -n 1 | tr -d ' ') bytes"
+systemctl stop zencurved
+rm -rf /var/lib/zencurve/tools
+sync
+echo "avail before: $(avail)"
+(while :; do avail; sleep 0.2; done) >/run/zc-avail.log &
+sampler=$!
+systemctl start zencurved
+t=0
+while [ $t -lt 600 ]; do
+    n=$(body /api/status | grep -o '"state":"verified"' | wc -l)
+    [ "$n" -ge 3 ] && break
+    sleep 2; t=$((t + 2))
+done
+sleep 1
+kill $sampler
+echo "tools verified: $n after ${t}s"
+echo "tools: $(body /api/status | grep -o '"tools":\[[^]]*\]')"
+echo "avail minimum: $(sort -n /run/zc-avail.log | head -n 1)"
+sync
+echo "avail after: $(avail)"
+du -sb /var/lib/zencurve/tools /var/lib/zencurve/tools/* /var/lib/zencurve/journal /var/lib/zencurve/zencurve.db* 2>/dev/null
+echo "journald: $(journalctl -b -u systemd-journald -o cat | grep 'System Journal' | tail -n 1)"
+EOF
+if want sizes; then
+# 1GB: a stick sold as 1 GB (10^9 bytes, the smallest size the README names).
+for s in 1GB:1000000000 1GiB:1073741824 1.5GiB:1610612736 2GiB:2147483648; do
+    IFS=: read -r label bytes <<<"$s"
+    log "scenario: a $label stick, stress tool install"
+    cp "$img" "$work/size.img"
+    truncate -s "$bytes" "$work/size.img"
+    cat "$work/size.sh" "$work/end.sh" >"$work/probe-size$label.sh"
+    boot "size$label" "$work/probe-size$label.sh" 5 $(usb_stick "$work/size.img")
+done
+fi
+
 if want machines; then
 log "scenario: machine profiles"
 cp "$img" "$work/machines.img"
@@ -749,6 +799,15 @@ events, machines = len(json.loads(m.group(1))['events']), len(json.loads(m.group
 db = [l for l in open(d + '/store-integrity.txt') if l.startswith('$s: ')][0].split()
 print(f'api: {events} events, {machines} machines; fresh sqlite: {db[1]}, {db[2]} events, {db[3]} machines')
 sys.exit(not (db[1] == 'ok' and int(db[2]) >= events and int(db[3]) == machines))"
+done
+for label in 1GB 1GiB 1.5GiB 2GiB; do
+    check "$label stick: all three tools verified"        "probe-size$label.txt" '^tools verified: 3 '
+    check_py "$label stick: 200 MB left after the tools" "probe-size$label.txt" "
+import sys
+lines = dict(l.split(': ', 1) for l in open(sys.argv[1] + '/probe-size$label.txt') if ': ' in l)
+before, low, after = (int(lines[k]) for k in ('avail before', 'avail minimum', 'avail after'))
+print(f'free before {before / 1e6:.0f} MB, at peak {low / 1e6:.0f} MB, after {after / 1e6:.0f} MB')
+sys.exit(after < 200e6)"
 done
 check_py "machines: one machine, current, on first boot" probe-mA1.txt '
 import json, sys

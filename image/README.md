@@ -39,7 +39,7 @@ wsl.exe -d co-builder -u root -e bash /mnt/c/Users/RaINi/zencurve/image/boot-tes
 
 Boots the image in QEMU + OVMF (Secure Boot off, software emulation, no KVM needed),
 inspects the running system through a debug shell on a second serial port, and prints
-PASS/FAIL per check (about 20 minutes). Scenarios:
+PASS/FAIL per check (about 25 minutes). Scenarios:
 
 - a 4 GiB USB stick, booted twice (then grown to 5 GiB): boot, partitions, journal,
   watchdog, network, the daemon (API, restart, stop, watchdog), its cgroup layout with a
@@ -51,7 +51,11 @@ PASS/FAIL per check (about 20 minutes). Scenarios:
 - a stick of the minimum size, and one with no room for the data partition;
 - an internal NVMe disk instead of USB (booted twice, add-on round trip on its ESP);
 - the USB stick plus a second SATA disk with an ESP, an NTFS partition and a partition even
-  named `zencurve-data`: hashed before and after two boots.
+  named `zencurve-data`: hashed before and after two boots;
+- the stick booted as one PC, as another (different SMBIOS system UUID and board), and as
+  the first again: machine profiles;
+- sticks of 1 GB (10⁹ bytes), 1, 1.5 and 2 GiB: the stress tool download and install from
+  scratch, with the free space on the data partition sampled throughout.
 
 The serial console and the debug shell are enabled only through QEMU's SMBIOS
 (`io.systemd.stub.kernel-cmdline-extra`); the image is not modified. Serial logs, probe
@@ -59,10 +63,27 @@ output, partition table dumps (`gpt-*.txt`) and the mprime check land in `out/bo
 
 ## Flashing
 
-Any stick (or SSD) of **1 GB or more**: the image needs 722 MiB (466 MiB image + 256 MiB
-minimum data partition). Everything on the target disk is erased, whatever partition table
-it had before. Two files are published with a `.sha256` each: `zencurve-<version>.img`
-(raw) and `zencurve-<version>.img.xz` (same image, xz-compressed, about half the download).
+Any stick (or SSD) of **1 GB or more**. Everything on the target disk is erased, whatever
+partition table it had before. What the space goes to: the image is 466 MiB; the rest
+becomes the data partition, which holds the downloaded stress tools (203 MB installed,
+240 MB at the peak of the install while an archive is unpacked), the database and the
+journal (systemd-journald keeps it to at most 10 % of the partition and leaves 15 % free).
+Measured in the boot test, free space on the data partition before / at the peak of /
+after the tool install:
+
+| Stick | Data partition | Before | At peak | After |
+|---|---|---|---|---|
+| 1 GB (10⁹ bytes) | 486 MB | 470 MB | 230 MB | 266 MB |
+| 1 GiB | 559 MB | 540 MB | 300 MB | 336 MB |
+| 1.5 GiB | 1068 MB | 1043 MB | 803 MB | 839 MB |
+| 2 GiB | 1595 MB | 1569 MB | 1330 MB | 1366 MB |
+
+At least 200 MB stay free for the database and journal from about 935 MB of stick size on,
+so 1 GB is the smallest stick that works. The image itself would boot from 722 MiB (image +
+the data partition's 256 MiB minimum), but then the tools do not fit.
+
+Two files are published with a `.sha256` each: `zencurve-<version>.img` (raw) and
+`zencurve-<version>.img.xz` (same image, xz-compressed, about half the download).
 
 | Tool | File | What to pick |
 |---|---|---|

@@ -45,7 +45,7 @@ control it from a phone or another PC on your LAN.
 
 - An AMD Ryzen CPU with per-core Curve Optimizer (see the table below) on a UEFI board
 - Secure Boot disabled (the image is not signed)
-- A USB stick of 2 GB or more (an internal or USB-attached SSD works too) and a wired
+- A USB stick of 1 GB or more (an internal or USB-attached SSD works too) and a wired
   network connection with DHCP
 - Internet access on the first boot: the stress tools are downloaded and verified then
 
