@@ -454,12 +454,10 @@ pub struct Tuner {
     topo: Topology,
 }
 
+/// The workload in words for test labels, which the UI shows verbatim and the test log
+/// keeps: `AVX2 small FFT`, `y-cruncher AVX2 heavy`. Labels never carry identifiers
+/// (phase names, tier numbers).
 fn spec_label(spec: &StressSpec) -> String {
-    let backend = match spec.backend {
-        Backend::Mprime => "mprime",
-        Backend::YCruncher => "y-cruncher",
-        Backend::Stressapptest => "stressapptest",
-    };
     let mode = match spec.mode {
         StressMode::Sse => "SSE",
         StressMode::Avx => "AVX",
@@ -476,7 +474,12 @@ fn spec_label(spec: &StressSpec) -> String {
         FftPreset::Heavy => "heavy",
         FftPreset::HeavyShort => "heavy-short",
     };
-    format!("{backend} {mode} {fft}")
+    match (spec.backend, spec.fft) {
+        (Backend::Mprime, FftPreset::All) => format!("{mode} all FFT sizes"),
+        (Backend::Mprime, _) => format!("{mode} {fft} FFT"),
+        (Backend::YCruncher, _) => format!("y-cruncher {mode} {fft}"),
+        (Backend::Stressapptest, _) => format!("stressapptest {mode} {fft}"),
+    }
 }
 
 fn secs_f64(secs: f64) -> Duration {
@@ -1201,26 +1204,48 @@ impl Tuner {
             | Phase::Hardened
             | Phase::Excluded => u64::from(cfg.search_duration_seconds),
         };
-        let (spec, spectrum, secs, cap, extra) = match self.tier_of(&cs) {
-            None => (cfg.base_spec(), false, secs, None, String::new()),
+        let offset = cs.current_offset;
+        let (spec, spectrum, secs, cap, what) = match self.tier_of(&cs) {
+            None => {
+                let what = match cs.phase {
+                    Phase::NotStarted | Phase::CoarseSearch => {
+                        format!("coarse search at {offset}")
+                    }
+                    Phase::FineSearch => format!("fine search at {offset}"),
+                    Phase::BackoffPreconfirm => format!("backing off, checking {offset}"),
+                    Phase::BackoffConfirming => format!("backing off, confirming {offset}"),
+                    Phase::Settled
+                    | Phase::Confirming
+                    | Phase::Confirmed
+                    | Phase::FailedConfirm
+                    | Phase::HardeningT1
+                    | Phase::HardeningT2
+                    | Phase::Hardened
+                    | Phase::Excluded => format!("confirming {offset}"),
+                };
+                (cfg.base_spec(), false, secs, None, what)
+            }
             Some(tier) => match tier.profile {
-                TierProfile::Sustained => (tier.spec(), false, secs, None, String::new()),
-                TierProfile::Spectrum => (
-                    tier.spec(),
-                    true,
-                    spectrum_total_secs(secs),
-                    None,
-                    ", spectrum".into(),
-                ),
+                TierProfile::Sustained => {
+                    let spec = tier.spec();
+                    let what = format!("hardening, {}, at {offset}", spec_label(&spec));
+                    (spec, false, secs, None, what)
+                }
+                TierProfile::Spectrum => {
+                    let spec = tier.spec();
+                    let what = format!(
+                        "hardening, {} with varying load, at {offset}",
+                        spec_label(&spec)
+                    );
+                    (spec, true, spectrum_total_secs(secs), None, what)
+                }
                 TierProfile::Curve => {
-                    let n = tier.points_pct.len();
                     let pct = tier.points_pct.get(cs.curve_point).copied().unwrap_or(100);
                     let cap = self.curve_cap(core, pct);
-                    let what = format!(
-                        ", curve point {}/{n}: {pct}% = {} MHz",
-                        cs.curve_point + 1,
-                        cap.map_or_else(|| "?".into(), |c| c.to_string())
-                    );
+                    let what = match cap {
+                        Some(mhz) => format!("curve point {mhz} MHz at {offset}"),
+                        None => format!("curve point {pct} % of maximum frequency at {offset}"),
+                    };
                     (
                         tier.spec(),
                         false,
@@ -1231,19 +1256,8 @@ impl Tuner {
                 }
             },
         };
-        let offset = cs.current_offset;
-        self.info(
-            Some(core),
-            format!(
-                "Testing {core} at offset {offset} (phase: {}{extra})",
-                cs.phase.as_str()
-            ),
-        );
-        let label = format!(
-            "{core} {} at {offset} ({}{extra})",
-            cs.phase.as_str(),
-            spec_label(&spec)
-        );
+        let label = format!("{core}: {what}");
+        self.info(Some(core), format!("Testing {label}"));
         let co = self.isolation_co(core, offset);
         let plan = Planned {
             label,
@@ -1287,7 +1301,7 @@ impl Tuner {
                 mode: StressMode::Sse,
                 fft: FftPreset::Large,
             };
-            let what = format!("all-core CPU stress ({})", spec_label(&spec));
+            let what = format!("all-core CPU stress, {}", spec_label(&spec));
             (
                 Workload::Parallel { spec },
                 self.st.cfg.preflight_cpu_seconds,
@@ -1297,12 +1311,12 @@ impl Tuner {
         self.info(
             None,
             format!(
-                "Preflight {}/2: {what} on all {n} cores at baseline CO",
+                "Preflight {} of 2: {what} on all {n} cores at their baseline offsets",
                 step + 1
             ),
         );
         let label = format!(
-            "preflight {}/2: {what} on {n} cores at baseline CO",
+            "preflight {} of 2: {what}, all cores at baseline offsets",
             step + 1
         );
         let plan = Planned {
@@ -1570,16 +1584,15 @@ impl Tuner {
         self.st.cursors.last_tested = Some(core);
         self.mark_under_stress(&[core]);
         let spec = self.st.cfg.base_spec();
-        let what = if requeue { "re-test" } else { "slot" };
         let secs = if spectrum {
             spectrum_total_secs(u64::from(secs))
         } else {
             u64::from(secs)
         };
         let label = format!(
-            "validation stage {stage} {what}: {core} at {offset}, all offsets live ({}{})",
-            spec_label(&spec),
-            if spectrum { ", spectrum" } else { "" }
+            "validation stage {stage}: {}{core} at {offset}{}",
+            if requeue { "re-testing " } else { "" },
+            if spectrum { ", varying load" } else { "" }
         );
         let plan = Planned {
             label,
@@ -1599,6 +1612,7 @@ impl Tuner {
         )
     }
 
+    /// `what` is the rest of the label: the load in words and which cores carry it.
     fn val_multi(
         &mut self,
         stage: u8,
@@ -1616,10 +1630,7 @@ impl Tuner {
         let co = self.validation_co(None, 0);
         self.st.cursors.last_tested = Some(first);
         self.mark_under_stress(&cores);
-        let label = format!(
-            "validation stage {stage}: {what} on {} cores, all offsets live",
-            cores.len()
-        );
+        let label = format!("validation stage {stage}: {what}");
         let ctx = if matches!(workload, Workload::Soak) {
             TestCtx::Soak
         } else {
@@ -1711,7 +1722,7 @@ impl Tuner {
                     cores,
                     Workload::Parallel { spec },
                     validate_secs,
-                    "all-core stress",
+                    "sustained load, all cores",
                 )
             }
             3 => {
@@ -1736,7 +1747,7 @@ impl Tuner {
                     half,
                     Workload::Parallel { spec },
                     validate_secs,
-                    "half-core stress",
+                    &format!("sustained load, cores {}, the others idle", list.join(", ")),
                 )
             }
             4 => {
@@ -1755,7 +1766,7 @@ impl Tuner {
                     cores,
                     Workload::Transitions { spec },
                     validate_secs,
-                    "rapid transitions",
+                    "load/idle transitions, all cores",
                 )
             }
             5 => {
@@ -1799,7 +1810,7 @@ impl Tuner {
                     cores,
                     Workload::Memory { mb_per_core: None },
                     validate_secs,
-                    "memory-load stress",
+                    "memory load, all cores",
                 )
             }
             7 => {
@@ -1816,7 +1827,13 @@ impl Tuner {
                         "Validation stage 7: real-world soak — watching the kernel error stream for {soak_secs}s with no synthetic load"
                     ),
                 );
-                self.val_multi(7, cores, Workload::Soak, soak_secs, "soak")
+                self.val_multi(
+                    7,
+                    cores,
+                    Workload::Soak,
+                    soak_secs,
+                    "soak, no synthetic load, watching for hardware errors",
+                )
             }
             8 => {
                 if self.st.val.dirty {
@@ -2062,10 +2079,7 @@ impl Tuner {
             .collect();
         let spec = self.st.cfg.base_spec();
         let secs = spectrum_total_secs(u64::from(self.st.cfg.hunt_slot_seconds));
-        let label = format!(
-            "crash hunt: {core} at {target}, others at stock ({}, spectrum)",
-            spec_label(&spec)
-        );
+        let label = format!("crash hunt: {core} at {target}, the other cores at stock");
         let plan = Planned {
             label,
             co,

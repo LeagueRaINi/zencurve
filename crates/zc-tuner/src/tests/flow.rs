@@ -693,3 +693,67 @@ fn owner_actions_keep_engine_decisions() {
     assert_eq!(t.st.resume_crash_streak, 1);
     assert_eq!(run(&mut t).stressed.len(), 1, "the hunt slot runs");
 }
+
+/// Labels are shown verbatim in the UI and kept in the test log: plain language, never a
+/// phase identifier (`fine_search`, `hardening_t1`). Walks preflight, search, a failed
+/// confirmation, every hardening tier, all validation stages with a re-test, and a hunt.
+#[test]
+fn every_label_of_a_session_is_plain_language() {
+    let topo = topo_single_ccd();
+    let mut t = tuner(&topo, cfg_with(|c| c.preflight = true));
+    let limit = |core: CoreId| -12 - 3 * CoOffset::from(core.0);
+    let (mut labels, mut failed_stage) = (Vec::new(), false);
+    loop {
+        let req = match t.next() {
+            Command::Run(req) => req,
+            Command::Complete { .. } => break,
+            other => panic!("{other:?}"),
+        };
+        assert!(labels.len() < 2000, "no end: {:?}", labels.last());
+        labels.push(req.label.clone());
+        let report = match req.stressed.as_slice() {
+            [core] if req.co[core] < limit(*core) => fail(req.id, *core),
+            // Core 0 passes the search at its limit but never confirms there: it backs off.
+            [core] if *core == c(0) && req.label == "core 0: confirming -12" => fail(req.id, *core),
+            _ if !failed_stage && req.label.contains("validation stage 2") => {
+                failed_stage = true;
+                fail(req.id, c(1))
+            }
+            _ => pass(req.id),
+        };
+        t.record(&report);
+    }
+    let mut hunting = tuner(&topo_dual_ccd(), base());
+    seed_validating(&mut hunting, 2);
+    hunting.start_hunt();
+    labels.push(run(&mut hunting).label);
+
+    for label in &labels {
+        assert!(!label.contains('_'), "identifier in a label: {label:?}");
+        assert!(!label.contains("T1") && !label.contains("T2"), "{label:?}");
+    }
+    for part in [
+        "preflight 1 of 2: memory stress",
+        "preflight 2 of 2: all-core CPU stress, SSE large FFT",
+        ": coarse search at ",
+        ": fine search at ",
+        ": confirming ",
+        ": backing off, ",
+        ": hardening, AVX2 small FFT, at ",
+        " with varying load, at ",
+        ": curve point 4860 MHz at ",
+        "validation stage 1: core ",
+        "validation stage 2: re-testing core 1 at ",
+        "validation stage 3: sustained load, cores ",
+        "validation stage 4: load/idle transitions, all cores",
+        "validation stage 5: core ",
+        "validation stage 6: memory load, all cores",
+        "validation stage 7: soak",
+        "crash hunt: core ",
+    ] {
+        assert!(
+            labels.iter().any(|l| l.contains(part)),
+            "no label with {part:?} in {labels:#?}"
+        );
+    }
+}

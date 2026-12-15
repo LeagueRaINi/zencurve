@@ -75,6 +75,9 @@ pub struct SessionJson {
     pub reason: Option<String>,
     pub validation_dirty: bool,
     pub poweroff_when_done: bool,
+    /// The session's own search limit and direction; null when it cannot be loaded here.
+    pub max_offset: Option<CoOffset>,
+    pub direction: Option<&'static str>,
 }
 
 #[derive(Debug, Serialize)]
@@ -171,7 +174,7 @@ pub fn daemon_state(
         Activity::Waiting { .. } => ("waiting", None),
         Activity::Paused(r) => ("paused", Some(r.clone())),
         Activity::Quarantined(r) => ("quarantined", Some(r.clone())),
-        Activity::Complete => ("complete", None),
+        Activity::Complete | Activity::PoweringOff { .. } => ("complete", None),
     }
 }
 
@@ -208,6 +211,10 @@ pub fn status(shared: &Shared) -> StatusJson {
         reason: s.tuner.as_ref().and_then(|t| t.reason.clone()),
         validation_dirty: s.tuner.as_ref().is_some_and(|t| t.validation_dirty),
         poweroff_when_done: s.poweroff_when_done,
+        max_offset: s.search.map(|(max, _)| max),
+        direction: s
+            .search
+            .map(|(_, d)| if d < 0 { "negative" } else { "positive" }),
     });
     let tuner = view.session.as_ref().and_then(|s| s.tuner.as_ref());
     let test = match (&view.activity, tuner, view.test_started_at) {
@@ -220,6 +227,10 @@ pub fn status(shared: &Shared) -> StatusJson {
     let wait = match &view.activity {
         Activity::Waiting { reason, until_at } => Some(WaitJson {
             reason: reason.clone(),
+            until_at: *until_at,
+        }),
+        Activity::PoweringOff { until_at } => Some(WaitJson {
+            reason: "powering off".into(),
             until_at: *until_at,
         }),
         Activity::Starting
@@ -278,6 +289,8 @@ pub struct ResultCore {
 #[derive(Debug, Serialize)]
 pub struct ResultsJson {
     pub session_id: i64,
+    /// The machine profile the session belongs to.
+    pub machine: i64,
     pub complete: bool,
     pub margin: u32,
     pub cores: Vec<ResultCore>,
@@ -299,6 +312,7 @@ pub fn results(session: &SessionView, margin: u32) -> Option<ResultsJson> {
         .collect();
     Some(results_json(
         session.id.0,
+        session.machine,
         tuner.phase == SessionPhase::Complete,
         cores,
         margin,
@@ -306,12 +320,18 @@ pub fn results(session: &SessionView, margin: u32) -> Option<ResultsJson> {
 }
 
 /// Any stored session's results (`?session=`, history of any machine).
-pub fn stored_results(id: i64, r: zc_tuner::ResultSummary, margin: u32) -> ResultsJson {
-    results_json(id, r.completed, r.cores, margin)
+pub fn stored_results(
+    id: i64,
+    machine: zc_store::MachineId,
+    r: zc_tuner::ResultSummary,
+    margin: u32,
+) -> ResultsJson {
+    results_json(id, machine, r.completed, r.cores, margin)
 }
 
 fn results_json(
     session_id: i64,
+    machine: zc_store::MachineId,
     completed: bool,
     cores: Vec<zc_tuner::CoreResult>,
     margin: u32,
@@ -338,6 +358,7 @@ fn results_json(
         .join("\n");
     ResultsJson {
         session_id,
+        machine: machine.0,
         // A completed session whose validation did not (fully) run stays provisional: its
         // values are not final (I9).
         complete: completed && cores.iter().all(|c| !c.provisional),
@@ -568,6 +589,8 @@ mod tests {
         };
         let view = |phase, provisional| SessionView {
             id: zc_store::SessionId(1),
+            machine: zc_store::MachineId(1),
+            search: None,
             created_at: UnixMillis(0),
             status: zc_store::SessionStatus::Completed,
             status_reason: None,

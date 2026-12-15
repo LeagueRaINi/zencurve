@@ -86,7 +86,14 @@ const COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 const MAX_CONNECTIONS: usize = 96;
 /// A client must send each request's headers within this, idle keep-alive included.
 const HEADER_TIMEOUT: Duration = Duration::from_secs(10);
-/// Connections from one address at once: one LAN host cannot take every slot.
+/// A client must take some of a response within this (N4): one that asks and never reads
+/// loses its connection, event streams included.
+pub const WRITE_IDLE: Duration = Duration::from_secs(30);
+/// Connections from one address at once. Together with the header, body and write-idle
+/// timeouts a silent connection is closed within 30 s, so one address holds at most this
+/// many slots, and only with connections it keeps using. Several addresses together can
+/// still fill `MAX_CONNECTIONS`: the limits bound the daemon's resources, they are no
+/// defence against a LAN that wants the UI unreachable.
 const MAX_PER_PEER: usize = 16;
 /// Open event streams. They never end by themselves, so they get their own, smaller cap
 /// (N2): control requests always find a connection slot.
@@ -170,9 +177,94 @@ impl Drop for StreamSlot {
     }
 }
 
+/// The connection's I/O with a write-idle deadline: a write the peer has not taken any
+/// byte of for `idle` fails with `TimedOut`, which ends the connection.
+#[derive(Debug)]
+struct WriteIdle<S> {
+    inner: S,
+    idle: Duration,
+    /// Runs while a write is pending.
+    stalled: Option<std::pin::Pin<Box<tokio::time::Sleep>>>,
+}
+
+impl<S> WriteIdle<S> {
+    fn watch<T>(
+        &mut self,
+        cx: &mut std::task::Context<'_>,
+        written: std::task::Poll<std::io::Result<T>>,
+    ) -> std::task::Poll<std::io::Result<T>> {
+        use std::task::Poll;
+        if written.is_ready() {
+            self.stalled = None;
+            return written;
+        }
+        let idle = self.idle;
+        let stalled = self
+            .stalled
+            .get_or_insert_with(|| Box::pin(tokio::time::sleep(idle)));
+        match stalled.as_mut().poll(cx) {
+            Poll::Ready(()) => Poll::Ready(Err(std::io::ErrorKind::TimedOut.into())),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+}
+
+impl<S: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for WriteIdle<S> {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_read(cx, buf)
+    }
+}
+
+impl<S: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for WriteIdle<S> {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let written = std::pin::Pin::new(&mut self.inner).poll_write(cx, buf);
+        self.watch(cx, written)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        let written = std::pin::Pin::new(&mut self.inner).poll_write_vectored(cx, bufs);
+        self.watch(cx, written)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.inner.is_write_vectored()
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        let flushed = std::pin::Pin::new(&mut self.inner).poll_flush(cx);
+        self.watch(cx, flushed)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.inner).poll_shutdown(cx)
+    }
+}
+
 /// Serves `app` on `listener`: at most `MAX_CONNECTIONS` at a time, `MAX_PER_PEER` per
-/// client address (more are closed at once).
-pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::Result<()> {
+/// client address (more are closed at once). `write_idle`: `WRITE_IDLE`.
+pub async fn serve(
+    listener: tokio::net::TcpListener,
+    app: Router,
+    write_idle: Duration,
+) -> std::io::Result<()> {
     let slots = Arc::new(tokio::sync::Semaphore::new(MAX_CONNECTIONS));
     loop {
         let Ok(permit) = Arc::clone(&slots).acquire_owned().await else {
@@ -204,7 +296,12 @@ pub async fn serve(listener: tokio::net::TcpListener, app: Router) -> std::io::R
             builder
                 .timer(hyper_util::rt::TokioTimer::new())
                 .header_read_timeout(HEADER_TIMEOUT);
-            let conn = builder.serve_connection(hyper_util::rt::TokioIo::new(stream), service);
+            let io = WriteIdle {
+                inner: stream,
+                idle: write_idle,
+                stalled: None,
+            };
+            let conn = builder.serve_connection(hyper_util::rt::TokioIo::new(io), service);
             if let Err(e) = conn.await {
                 tracing::debug!("connection: {e}");
             }
@@ -385,7 +482,12 @@ async fn results(State(shared): AppState, Query(q): Query<HashMap<String, String
         let results = stored.results.ok_or_else(|| {
             ApiError::new(404, format!("session {id}: its saved state cannot be read"))
         })?;
-        return json_ok(api::stored_results(id, results, margin));
+        return json_ok(api::stored_results(
+            id,
+            stored.summary.machine,
+            results,
+            margin,
+        ));
     }
     // This machine's latest: the loaded session.
     let view = lock(&shared.view).clone();
@@ -1055,6 +1157,7 @@ fn content_type(path: &str) -> Option<&'static str> {
         "png" => "image/png",
         "woff2" => "font/woff2",
         "webmanifest" => "application/manifest+json",
+        "txt" => "text/plain; charset=utf-8",
         _ => return None,
     })
 }
@@ -1074,5 +1177,53 @@ async fn static_file(uri: Uri) -> Response {
             ([(CONTENT_TYPE, ct), (CACHE_CONTROL, "no-cache")], bytes).into_response()
         }
         None => (StatusCode::NOT_FOUND, "not found").into_response(),
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::io::{Read as _, Write as _};
+
+    /// N4: a client that asks for a large response and never reads it is disconnected
+    /// once nothing was taken for the write-idle time (30 s; shortened here), instead of
+    /// holding its connection for as long as it likes.
+    #[test]
+    fn a_client_that_reads_nothing_of_a_response_is_disconnected() {
+        // Far more than the socket buffers of both ends hold.
+        const BODY: usize = 32 << 20;
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        let listener = rt
+            .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
+            .unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = Router::new().route("/big", get(|| async { vec![0u8; BODY] }));
+        rt.spawn(serve(listener, app, Duration::from_millis(500)));
+
+        let mut client = std::net::TcpStream::connect(addr).unwrap();
+        client
+            .write_all(b"GET /big HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+            .unwrap();
+        std::thread::sleep(Duration::from_millis(1500));
+        // Only now the client looks: what the kernel had buffered, then the end.
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut got = 0;
+        let mut buf = vec![0u8; 1 << 16];
+        let closed = loop {
+            match client.read(&mut buf) {
+                Ok(0) => break true,
+                Ok(n) => got += n,
+                Err(e) => break e.kind() == std::io::ErrorKind::ConnectionReset,
+            }
+        };
+        assert!(closed, "the connection is still open after {got} bytes");
+        assert!(got < BODY, "the whole response was still delivered");
     }
 }

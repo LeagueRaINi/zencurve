@@ -39,11 +39,17 @@ pub enum Activity {
     Paused(String),
     Quarantined(String),
     Complete,
+    /// Complete with "power off when done": the 60 s before the power-off.
+    PoweringOff {
+        until_at: UnixMillis,
+    },
 }
 
 #[derive(Debug, Clone)]
 pub struct SessionView {
     pub id: SessionId,
+    /// The machine profile it belongs to (I11).
+    pub machine: zc_store::MachineId,
     pub created_at: UnixMillis,
     /// The persisted status and its reason (I8).
     pub status: SessionStatus,
@@ -51,6 +57,8 @@ pub struct SessionView {
     /// `None`: the session's saved state cannot be loaded here (shown, never run).
     pub tuner: Option<TunerStatus>,
     pub phase: Option<PhaseJson>,
+    /// The session's own `max_offset` and `direction` (its config); `None` like `tuner`.
+    pub search: Option<(zc_core::CoOffset, i32)>,
     pub poweroff_when_done: bool,
 }
 
@@ -93,7 +101,16 @@ pub struct ErrorDetail {
     /// The daemon's clock (`stale_time`).
     pub clock: Option<crate::auth::Clock>,
     /// Every validation error (`errors`).
-    pub errors: Option<Vec<String>>,
+    pub errors: Option<Vec<FieldError>>,
+}
+
+/// One entry of a 400's `errors` (docs/api.md, PUT /api/fans).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct FieldError {
+    pub header: String,
+    /// The offending field of that header's object; `None`: the header itself.
+    pub field: Option<&'static str>,
+    pub message: String,
 }
 
 impl ApiError {
@@ -110,7 +127,7 @@ impl ApiError {
         self.more.get_or_insert_with(Box::default)
     }
 
-    pub fn with_errors(mut self, errors: Vec<String>) -> Self {
+    pub fn with_errors(mut self, errors: Vec<FieldError>) -> Self {
         self.detail().errors = Some(errors);
         self
     }
@@ -147,7 +164,7 @@ impl ApiError {
         self.more.as_ref().and_then(|m| m.clock.as_ref())
     }
 
-    pub fn errors(&self) -> Option<&[String]> {
+    pub fn errors(&self) -> Option<&[FieldError]> {
         self.more.as_ref().and_then(|m| m.errors.as_deref())
     }
 }

@@ -248,10 +248,24 @@ fn no_discovery(dir: &Path) -> Discovery {
     }
 }
 
+/// A sysfs tree under `dir` in which `sim`'s pty is an Espressif USB device: every open
+/// checks the vendor id there.
+fn espressif(dir: &Path, sim: &Sim) -> Discovery {
+    let name = sim
+        .path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .expect("pts name");
+    fake_usb(dir, name, "7-2", "303a", "1001");
+    no_discovery(dir)
+}
+
 #[test]
 fn full_protocol_session() {
     let sim = Sim::spawn();
-    let mut sup = Supervisor::open(&sim.path).expect("open");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let disc = espressif(dir.path(), &sim);
+    let mut sup = Supervisor::open_with(&sim.path, &disc).expect("open");
     assert_eq!(sup.info().fw_version, FW);
     assert_eq!(sup.info().power, Power::On);
     assert_eq!(sup.last().expect("LAST"), None);
@@ -299,8 +313,10 @@ fn full_protocol_session() {
 #[test]
 fn lost_heartbeat_cold_cycles_and_the_rebooted_host_finds_out() {
     let sim = Sim::spawn();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let disc = espressif(dir.path(), &sim);
     let t0 = unix_now();
-    let mut sup = Supervisor::open(&sim.path).expect("open");
+    let mut sup = Supervisor::open_with(&sim.path, &disc).expect("open");
     sup.arm(Duration::from_secs(10), Duration::from_secs(60))
         .expect("ARM");
     drop(sup); // the host hangs
@@ -314,7 +330,7 @@ fn lost_heartbeat_cold_cycles_and_the_rebooted_host_finds_out() {
     }
 
     // The host comes back up: HELLO ends the grace, LAST explains the reboot.
-    let mut sup = Supervisor::open(&sim.path).expect("reopen");
+    let mut sup = Supervisor::open_with(&sim.path, &disc).expect("reopen");
     assert_eq!(sim.state(), State::Armed);
     let last = sup.last().expect("LAST").expect("cycle recorded");
     assert_eq!(
@@ -330,7 +346,9 @@ fn lost_heartbeat_cold_cycles_and_the_rebooted_host_finds_out() {
 #[test]
 fn stale_replies_and_boot_noise_are_skipped() {
     let sim = Sim::spawn();
-    let mut sup = Supervisor::open(&sim.path).expect("open");
+    let dir = tempfile::tempdir().expect("tempdir");
+    let disc = espressif(dir.path(), &sim);
+    let mut sup = Supervisor::open_with(&sim.path, &disc).expect("open");
     sup.arm(Duration::from_secs(60), Duration::from_secs(60))
         .expect("ARM");
     sim.lock().noise_before_reply =
@@ -343,8 +361,9 @@ fn stale_replies_and_boot_noise_are_skipped() {
 fn heartbeat_rearms_a_device_that_reset() {
     let dir = tempfile::tempdir().expect("tempdir");
     let sim = Sim::spawn();
-    let sup = Supervisor::open(&sim.path).expect("open");
-    let mut hb = Heartbeat::arm(sup, no_discovery(dir.path()), fast_beats()).expect("arm");
+    let disc = espressif(dir.path(), &sim);
+    let sup = Supervisor::open_with(&sim.path, &disc).expect("open");
+    let mut hb = Heartbeat::arm(sup, disc.clone(), fast_beats()).expect("arm");
     assert_eq!(sim.state(), State::Armed);
     hb.beat().expect("beat");
 
@@ -366,8 +385,10 @@ fn heartbeat_survives_unplug_and_replug() {
     let sim = Sim::spawn();
     std::os::unix::fs::symlink(&sim.path, &link).expect("symlink");
 
-    let sup = Supervisor::open(&link).expect("open");
-    let mut hb = Heartbeat::arm(sup, no_discovery(dir.path()), fast_beats()).expect("arm");
+    fake_usb(dir.path(), "ttyACM0", "7-2", "303a", "1001");
+    let disc = no_discovery(dir.path());
+    let sup = Supervisor::open_with(&link, &disc).expect("open");
+    let mut hb = Heartbeat::arm(sup, disc, fast_beats()).expect("arm");
     hb.beat().expect("beat");
 
     sim.unplug();
@@ -455,5 +476,67 @@ fn discovery_finds_the_supervisor_with_and_without_udev_metadata() {
     assert!(
         !fds[0].revents().contains(PollFlags::IN),
         "the non-Espressif ttyACM was written to"
+    );
+}
+
+/// The owner's MicroPython board (vendor 2e8a) parses every line it receives. When it
+/// takes the `ttyACM` name the supervisor had, neither a reopen of the remembered path nor
+/// the heartbeat's reconnect may write a single byte to it.
+#[test]
+fn a_remembered_port_taken_by_another_device_gets_no_byte() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let root = dir.path();
+    std::fs::create_dir(root.join("dev")).expect("mkdir");
+    let link = root.join("dev/ttyACM0");
+    let disc = no_discovery(root);
+    let sim = Sim::spawn();
+    std::os::unix::fs::symlink(&sim.path, &link).expect("symlink");
+    fake_usb(root, "ttyACM0", "7-2", "303a", "1001");
+
+    let sup = Supervisor::open_with(&link, &disc).expect("open");
+    let mut hb = Heartbeat::arm(sup, disc.clone(), fast_beats()).expect("arm");
+    hb.beat().expect("beat");
+
+    // Unplugged; the name goes to the other board.
+    sim.unplug();
+    let (pico, pico_tty) = pty();
+    std::fs::remove_file(&link).expect("rm link");
+    std::os::unix::fs::symlink(&pico_tty, &link).expect("symlink");
+    std::fs::remove_dir_all(root.join("sys/ttyACM0")).expect("rm sysfs");
+    fake_usb(root, "ttyACM0", "7-1", "2e8a", "0005");
+
+    match Supervisor::open_with(&link, &disc) {
+        Err(SupervisorError::NotEspressif {
+            vendor: Some(0x2e8a),
+            ..
+        }) => {}
+        other => panic!("reopen of a foreign port: {other:?}"),
+    }
+    for _ in 0..3 {
+        assert!(hb.beat().expect_err("no supervisor").is_link_failure());
+    }
+    assert!(!hb.status().connected);
+    // A port without USB metadata (and the system's sysfs knows no pty) is refused too.
+    std::fs::remove_dir_all(root.join("sys/ttyACM0")).expect("rm sysfs");
+    assert!(matches!(
+        Supervisor::open_with(&link, &disc),
+        Err(SupervisorError::NotEspressif { vendor: None, .. })
+    ));
+    assert!(matches!(
+        Supervisor::open(&pico_tty),
+        Err(SupervisorError::NotEspressif { .. })
+    ));
+
+    let mut fds = [PollFd::new(&pico, PollFlags::IN)];
+    let _ = rustix::event::poll(
+        &mut fds,
+        Some(&Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        }),
+    );
+    assert!(
+        !fds[0].revents().contains(PollFlags::IN),
+        "the non-Espressif port was written to"
     );
 }

@@ -175,7 +175,7 @@ impl Heartbeat {
     /// The live connection, reopening and re-arming if the link was lost.
     fn connected(&mut self) -> Result<&mut Supervisor> {
         if self.sup.is_none() {
-            let mut sup = match Supervisor::open(&self.path) {
+            let mut sup = match Supervisor::open_with(&self.path, &self.discovery) {
                 Ok(sup) => sup,
                 Err(_) => {
                     Supervisor::connect_with(&self.discovery)?.ok_or(SupervisorError::NoDevice)?

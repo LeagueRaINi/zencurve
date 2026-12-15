@@ -53,15 +53,17 @@ impl Discovery {
             if espressif.contains(&path) {
                 continue;
             }
-            let is_esp = path
-                .file_name()
-                .and_then(|n| usb_vendor(&self.sys_class_tty.join(n)))
-                .is_some_and(|vid| vid == ESPRESSIF_VID);
-            if is_esp {
+            if self.vendor_of(&path) == Some(ESPRESSIF_VID) {
                 espressif.push(path);
             }
         }
         Ok(espressif)
+    }
+
+    /// USB vendor id of the device currently behind the tty named like `path`'s last
+    /// component; `None` without readable USB metadata.
+    pub(crate) fn vendor_of(&self, path: &Path) -> Option<u16> {
+        usb_vendor(&self.sys_class_tty.join(path.file_name()?))
     }
 }
 

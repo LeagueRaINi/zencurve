@@ -46,6 +46,15 @@ pub enum SupervisorError {
     },
     #[error("supervisor: {0}")]
     InvalidArgument(String),
+    /// The tty is not (or no longer) an Espressif USB device. Nothing was sent to it.
+    #[error(
+        "supervisor {path}: not an Espressif USB device ({}), left alone",
+        match .vendor {
+            Some(vid) => format!("vendor {vid:04x}"),
+            None => "no USB vendor id".to_owned(),
+        }
+    )]
+    NotEspressif { path: PathBuf, vendor: Option<u16> },
     #[error("supervisor: no device found")]
     NoDevice,
     #[error("supervisor heartbeat thread: {0}")]
@@ -58,6 +67,7 @@ impl SupervisorError {
         match self {
             SupervisorError::Io { .. }
             | SupervisorError::Timeout { .. }
+            | SupervisorError::NotEspressif { .. }
             | SupervisorError::NoDevice => true,
             SupervisorError::Rejected { .. }
             | SupervisorError::InvalidArgument(_)
@@ -102,7 +112,7 @@ impl Supervisor {
                 source,
             })?;
         for path in candidates {
-            match Self::open_with_timeout(&path, discovery.probe_timeout) {
+            match Self::open_checked(&path, discovery, discovery.probe_timeout) {
                 Ok(sup) => return Ok(Some(sup)),
                 Err(e) => debug!(path = %path.display(), error = %e, "not a supervisor"),
             }
@@ -110,16 +120,38 @@ impl Supervisor {
         Ok(None)
     }
 
-    /// Opens a known tty and says `HELLO`.
+    /// Opens a known tty and says `HELLO`, if it is an Espressif USB device right now:
+    /// a remembered `ttyACMn` name may have been taken by something else, which gets
+    /// [`SupervisorError::NotEspressif`] and not a single byte.
     pub fn open(path: &Path) -> Result<Supervisor> {
-        Self::open_with_timeout(path, REPLY_TIMEOUT)
+        Self::open_with(path, &Discovery::system())
     }
 
-    fn open_with_timeout(path: &Path, probe_timeout: Duration) -> Result<Supervisor> {
+    /// [`Self::open`] with the USB metadata looked up in `discovery`'s sysfs tree.
+    pub fn open_with(path: &Path, discovery: &Discovery) -> Result<Supervisor> {
+        Self::open_checked(path, discovery, REPLY_TIMEOUT)
+    }
+
+    /// The only way to a [`Port`]: every open passes the vendor check.
+    fn open_checked(
+        path: &Path,
+        discovery: &Discovery,
+        probe_timeout: Duration,
+    ) -> Result<Supervisor> {
+        let check = || match discovery.vendor_of(path) {
+            Some(ESPRESSIF_VID) => Ok(()),
+            vendor => Err(SupervisorError::NotEspressif {
+                path: path.to_owned(),
+                vendor,
+            }),
+        };
+        check()?;
         let port = Port::open(path).map_err(|source| SupervisorError::Io {
             path: path.to_owned(),
             source,
         })?;
+        // Again with the tty held open: the name may have changed hands in between.
+        check()?;
         let mut sup = Supervisor {
             port,
             path: path.to_owned(),

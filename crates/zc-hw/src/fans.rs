@@ -20,7 +20,11 @@
 //!   it was manual mode, `1`), then deletes the record; it needs nothing but the record,
 //!   so a restarted process restores the true BIOS mode. `pwmN_enable` values mean
 //!   different things per driver (nct6775: 0 full speed, 1 manual, 2-5 automatic modes;
-//!   it87: 0 full speed, 1 manual, 2 automatic): only `1` is ever written as a new mode.
+//!   it87: 0 full speed, 1 manual, 2 automatic): only `1` is ever written as a new mode,
+//!   with one exception. A record that cannot be parsed no longer says what the BIOS mode
+//!   was; release then writes `0` (full speed, the same in both drivers) rather than leave
+//!   the header in manual mode at its last duty, and deletes the record
+//!   ([`Released::FullSpeed`]).
 //! - **Drivers are loaded** by [`load_drivers`] (`modprobe -q`), called once by the daemon
 //!   at startup: Super I/O chips have no modalias, nothing loads them automatically.
 //! - **Curves** ([`curve_step`]) and **temperature sources** ([`Sensors`]) live in the
@@ -58,6 +62,8 @@ pub const CANDIDATE_MODULES: [&str; 3] = ["nct6775", "nct6683", "it87"];
 pub const SENSOR_MODULES: [&str; 1] = ["spd5118"];
 /// `pwmN_enable` value for manual control (hwmon sysfs ABI).
 const MANUAL: &str = "1";
+/// `pwmN_enable` value for "no control, full speed" (hwmon sysfs ABI).
+const FULL_SPEED: &str = "0";
 /// Read-back tolerance in raw units: some chips keep fewer than 8 duty bits.
 const READBACK_TOLERANCE: u8 = 2;
 
@@ -154,6 +160,33 @@ pub struct FanReading {
     pub rpm: Rpm,
     /// `pwmN` read back, 0-100.
     pub duty_pct: Option<u8>,
+    /// Whether `pwmN_enable` reads manual mode (`1`); `None` if it cannot be read.
+    pub manual: Option<bool>,
+}
+
+/// What releasing a header did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Released {
+    /// No saved record: the header was not taken over, nothing was written.
+    NotTaken,
+    /// Back in the mode it was taken from.
+    Restored,
+    /// The saved record was unreadable, so the BIOS mode of `header` is unknown. The
+    /// header was switched to the driver's full-speed mode and the record removed.
+    FullSpeed { header: String },
+}
+
+impl Released {
+    /// What the user has to be told, if anything.
+    pub fn notice(&self) -> Option<String> {
+        match self {
+            Released::NotTaken | Released::Restored => None,
+            Released::FullSpeed { header } => Some(format!(
+                "fan header {header}: the saved BIOS mode was unreadable, so its BIOS mode is \
+                 unknown; the header now runs at full speed"
+            )),
+        }
+    }
 }
 
 /// Where a header lives: found again by chip name and platform device on every access.
@@ -570,7 +603,14 @@ impl Fans {
             .ok()
             .and_then(|v| v.parse::<u8>().ok())
             .map(raw_to_pct);
-        Ok(FanReading { rpm, duty_pct })
+        let manual = read_attr(&dir.join(format!("pwm{}_enable", loc.pwm)))
+            .ok()
+            .map(|mode| mode == MANUAL);
+        Ok(FanReading {
+            rpm,
+            duty_pct,
+            manual,
+        })
     }
 
     /// Drives `id` at `pct` (0-100) in manual mode, saving its original mode first.
@@ -598,8 +638,14 @@ impl Fans {
         );
         let record = record_path(&self.runtime_dir, id);
         let saved = match load_record(&record)? {
-            Some(saved) => saved,
-            None => {
+            Record::Valid(saved) => saved,
+            Record::Corrupt => {
+                return Err(HwError::Other(format!(
+                    "{}: malformed saved fan state",
+                    record.display()
+                )));
+            }
+            Record::Missing => {
                 let saved = Saved {
                     loc: entry.loc.clone(),
                     enable: read_attr(&enable)?,
@@ -638,21 +684,30 @@ impl Fans {
         Err(HwError::Unsupported(reason))
     }
 
-    /// Gives `id` back to the mode it was taken from. Without a saved record: nothing to do.
-    pub fn release(&self, id: &str) -> Result<(), HwError> {
-        let _entries = lock(&self.entries);
+    /// Gives `id` back to the mode it was taken from. Without a saved record: nothing to
+    /// do. With an unreadable record: full speed, see [`Released::FullSpeed`].
+    pub fn release(&self, id: &str) -> Result<Released, HwError> {
+        let entries = lock(&self.entries);
         release_record(
             &self.root,
             self.writer.as_ref(),
             &record_path(&self.runtime_dir, id),
+            id,
+            || {
+                entries
+                    .iter()
+                    .find(|e| e.header.id == id)
+                    .map(|e| e.loc.clone())
+            },
         )
     }
 
-    /// Restores every header saved under `runtime_dir` (a fresh process, no discovery).
+    /// Releases every header saved under `runtime_dir` (a fresh process; the headers are
+    /// only looked up when a record is unreadable).
     pub fn release_all_saved(
         root: &Path,
         runtime_dir: &Path,
-    ) -> Vec<(String, Result<(), HwError>)> {
+    ) -> Vec<(String, Result<Released, HwError>)> {
         release_all_with(root, runtime_dir, &FsWriter)
     }
 }
@@ -661,12 +716,21 @@ fn release_all_with(
     root: &Path,
     runtime_dir: &Path,
     writer: &dyn Writer,
-) -> Vec<(String, Result<(), HwError>)> {
+) -> Vec<(String, Result<Released, HwError>)> {
     sorted_entries(runtime_dir)
         .into_iter()
         .filter_map(|p| {
             let id = p.file_name()?.to_str()?.strip_suffix(".saved")?.to_owned();
-            Some((id, release_record(root, writer, &p)))
+            let released = release_record(root, writer, &p, &id, || {
+                // Discovery never writes; its ids are the record names.
+                let found = Fans::discover(root, runtime_dir);
+                let entries = lock(&found.entries);
+                entries
+                    .iter()
+                    .find(|e| e.header.id == id)
+                    .map(|e| e.loc.clone())
+            });
+            Some((id, released))
         })
         .collect()
 }
@@ -675,13 +739,22 @@ fn record_path(runtime_dir: &Path, id: &str) -> PathBuf {
     runtime_dir.join(format!("{id}.saved"))
 }
 
-fn load_record(path: &Path) -> Result<Option<Saved>, HwError> {
-    match std::fs::read_to_string(path) {
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+#[derive(Debug)]
+enum Record {
+    Missing,
+    Valid(Saved),
+    /// The file is there but does not parse.
+    Corrupt,
+}
+
+fn load_record(path: &Path) -> Result<Record, HwError> {
+    match std::fs::read(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(Record::Missing),
         Err(e) => Err(sysfs_io(e, path)),
-        Ok(text) => Saved::parse(&text).map(Some).ok_or_else(|| {
-            HwError::Other(format!("{}: malformed saved fan state", path.display()))
-        }),
+        Ok(bytes) => Ok(std::str::from_utf8(&bytes)
+            .ok()
+            .and_then(Saved::parse)
+            .map_or(Record::Corrupt, Record::Valid)),
     }
 }
 
@@ -736,13 +809,47 @@ fn restore(writer: &dyn Writer, dir: &Path, saved: &Saved) -> Result<(), HwError
     }
 }
 
-fn release_record(root: &Path, writer: &dyn Writer, record: &Path) -> Result<(), HwError> {
-    let Some(saved) = load_record(record)? else {
-        return Ok(());
-    };
-    let dir = resolve(root, &saved.loc)?;
-    restore(writer, &dir, &saved)?;
-    remove_record(record)
+/// Releases the header behind `record`. `locate` finds header `id` when the record cannot
+/// say where it is.
+fn release_record(
+    root: &Path,
+    writer: &dyn Writer,
+    record: &Path,
+    id: &str,
+    locate: impl FnOnce() -> Option<Location>,
+) -> Result<Released, HwError> {
+    match load_record(record)? {
+        Record::Missing => Ok(Released::NotTaken),
+        Record::Valid(saved) => {
+            let dir = resolve(root, &saved.loc)?;
+            restore(writer, &dir, &saved)?;
+            remove_record(record)?;
+            Ok(Released::Restored)
+        }
+        Record::Corrupt => {
+            let loc = locate().ok_or_else(|| {
+                HwError::Other(format!(
+                    "{}: malformed saved fan state, and no fan header {id:?} to set to full speed",
+                    record.display()
+                ))
+            })?;
+            let enable = resolve(root, &loc)?.join(format!("pwm{}_enable", loc.pwm));
+            writer
+                .write(&enable, FULL_SPEED)
+                .map_err(|e| sysfs_io(e, &enable))?;
+            let now = read_attr(&enable)?;
+            if now != FULL_SPEED {
+                return Err(HwError::Other(format!(
+                    "pwm{}_enable reads {now:?} after writing {FULL_SPEED:?} (full speed)",
+                    loc.pwm
+                )));
+            }
+            remove_record(record)?;
+            Ok(Released::FullSpeed {
+                header: id.to_owned(),
+            })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -899,10 +1006,12 @@ mod tests {
             r.fans.read("nct6799-pwm2")?,
             FanReading {
                 rpm: Rpm::Rpm(1401),
-                duty_pct: Some(52)
+                duty_pct: Some(52),
+                manual: Some(false)
             }
         );
         assert_eq!(r.fans.read("it8728-pwm2")?.rpm, Rpm::Rpm(0));
+        assert_eq!(r.fans.read("it8728-pwm2")?.manual, Some(true));
         assert_eq!(r.fans.read("it8728-pwm3")?.rpm, Rpm::NoTach);
         // A header left in BIOS mode is never written: not by discovery, reads or release.
         r.fans.release("nct6799-pwm1")?;
@@ -963,6 +1072,64 @@ mod tests {
         assert_eq!(file(root, "sys/class/hwmon/hwmon4/pwm2"), "128\n");
         assert_eq!(file(root, "sys/class/hwmon/hwmon4/pwm2_enable"), "1\n");
         assert!(release_all_with(root, r.run.path(), &r.log.clone()).is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_record_releases_to_full_speed_and_says_so() -> Result<(), HwError> {
+        let r = rig(None)?;
+        let root = r.root.path();
+        for id in ["nct6799-pwm1", "nct6799-pwm2", "it8728-pwm2"] {
+            r.fans.set_fixed(id, 50)?;
+        }
+        std::fs::write(r.run.path().join("nct6799-pwm1.saved"), b"")?;
+        std::fs::write(
+            r.run.path().join("nct6799-pwm2.saved"),
+            b"chip=\xff\npwm=x\n",
+        )?;
+        lock(&r.log.log).clear();
+
+        // The running daemon's release.
+        assert_eq!(
+            r.fans.release("nct6799-pwm1")?,
+            Released::FullSpeed {
+                header: "nct6799-pwm1".to_owned()
+            }
+        );
+        assert_eq!(file(root, "sys/class/hwmon/hwmon3/pwm1_enable"), "0\n");
+        // A missing record is still "not taken over": nothing is written.
+        assert_eq!(r.fans.release("nct6799-pwm3")?, Released::NotTaken);
+        assert_eq!(lock(&r.log.log).len(), 1, "only pwm1_enable was written");
+        lock(&r.log.log).clear();
+        drop(r.fans);
+
+        // `release-fans`: a fresh process with one bad and one good record.
+        let results = release_all_with(root, r.run.path(), &r.log.clone());
+        let full_speed = Released::FullSpeed {
+            header: "nct6799-pwm2".to_owned(),
+        };
+        assert!(
+            full_speed
+                .notice()
+                .is_some_and(|n| n.contains("nct6799-pwm2") && n.contains("full speed"))
+        );
+        assert!(
+            matches!(
+                results.as_slice(),
+                [(good, Ok(Released::Restored)), (bad, Ok(fs))]
+                    if good == "it8728-pwm2" && bad == "nct6799-pwm2" && *fs == full_speed
+            ),
+            "{results:?}"
+        );
+        assert_eq!(file(root, "sys/class/hwmon/hwmon3/pwm2_enable"), "0\n");
+        assert_eq!(
+            file(root, "sys/class/hwmon/hwmon3/pwm2"),
+            "128\n",
+            "nothing but the mode is written"
+        );
+        assert_eq!(file(root, "sys/class/hwmon/hwmon4/pwm2_enable"), "1\n");
+        assert_eq!(file(root, "sys/class/hwmon/hwmon4/pwm2"), "128\n");
+        assert!(sorted_entries(r.run.path()).is_empty(), "records removed");
         Ok(())
     }
 

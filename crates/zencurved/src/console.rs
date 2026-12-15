@@ -421,6 +421,8 @@ mod tests {
                 reason: None,
                 validation_dirty: false,
                 poweroff_when_done: false,
+                max_offset: None,
+                direction: None,
             }),
             test: None,
             wait: Some(WaitJson {

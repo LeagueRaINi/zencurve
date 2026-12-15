@@ -4,6 +4,7 @@
 //! zencurved                                   serve on 0.0.0.0:80 (the image's service)
 //! zencurved --simulate <dir> [--listen A] [--seed N]   zc-sim instead of hardware
 //! zencurved probe                             read-only hardware report
+//! zencurved --help                            every flag and every simulate trigger file
 //! ```
 
 mod api;
@@ -67,9 +68,43 @@ enum Mode {
     ReleaseFans(Option<PathBuf>),
     /// Every paired device removed (recovery at the machine).
     ForgetDevices(Option<PathBuf>),
+    Help,
 }
 
-const USAGE: &str = "usage: zencurved [--listen ADDR] | zencurved --simulate DIR [--listen ADDR] [--seed N] [--pace-ms N] [--poweroff-grace-ms N] [--sim-board NAME] [--sim-cpu-serial HEX] [--sim-ratings N] | zencurved probe | zencurved release-fans [--simulate DIR] | zencurved forget-devices [--simulate DIR]";
+/// Everything `--simulate` understands, flags and trigger files, is documented here and
+/// nowhere else.
+const USAGE: &str = "\
+usage: zencurved [--listen ADDR]              serve (default 0.0.0.0:80)
+       zencurved --simulate DIR [options]     a simulated machine, state kept in DIR
+       zencurved probe                        read-only hardware report
+       zencurved release-fans [--simulate DIR]    every fan header back to its BIOS mode
+       zencurved forget-devices [--simulate DIR]  remove every paired device
+       zencurved --help
+
+--simulate options:
+  --listen ADDR            default 127.0.0.1:8080
+  --seed N                 the simulated CPU's stability limits (default 1)
+  --pace-ms N              wall time of every simulated test (default 0)
+  --poweroff-grace-ms N    the \"power off when done\" countdown (default 60000)
+  --sim-board NAME         another board: another machine profile (default A)
+  --sim-cpu-serial HEX     the CPU has a serial number (PPIN); default: none
+  --sim-ratings N          per-core ratings, the fingerprint without a serial (default 166)
+
+--simulate trigger files in DIR (read while the daemon runs unless noted):
+  sim-fans-stalled         header ids, one per line (sim-pwm1, sim-pwm2): they read 0 RPM
+  sim-fans-hang            while it exists every fan chip read blocks (a hung chip)
+  sim-fans-access-needed   read at start: the firmware reserves the fan controller, so
+                           there are no headers and access.needed is true; after
+                           POST /api/fans/access {\"allow\":true} the next daemon start is
+                           the reboot that makes it active
+  sim-temps.json           {\"cpu\": 70.5, \"sim-temp1\": null}: sensor readings, null =
+                           unreadable (all sources of a curve null: failsafe after 10 s)
+  sim-fans.json            the chip's registers, {\"sim-pwm2\":{\"manual\":true,\"duty\":50}};
+                           edit it to change a header behind the daemon's back
+  sim-kernel-option        present: the fan kernel option is on the stick
+  sim-state.json           the simulated machine (boot number, offsets, crash evidence)
+  run/                     what /run/zencurve holds on hardware: delete it to simulate a
+                           reboot's loss of per-boot state";
 const SIM_BOARD: &str = "A";
 const SIM_RATINGS: u32 = 166;
 
@@ -101,6 +136,9 @@ fn parse_args(args: Vec<OsString>) -> Result<Mode, String> {
         let arg = arg
             .into_string()
             .map_err(|a| format!("argument {a:?} is not UTF-8"))?;
+        if arg == "--help" || arg == "-h" {
+            return Ok(Mode::Help);
+        }
         if first && arg == "probe" {
             return match it.next() {
                 None => Ok(Mode::Probe),
@@ -186,6 +224,10 @@ fn main() -> ExitCode {
         Ok(Mode::Serve(opts)) => serve(opts),
         Ok(Mode::ReleaseFans(sim)) => release_fans(sim.as_deref()),
         Ok(Mode::ForgetDevices(sim)) => forget_devices(sim.as_deref()),
+        Ok(Mode::Help) => {
+            println!("{USAGE}");
+            ExitCode::SUCCESS
+        }
         Err(e) => {
             eprintln!("zencurved: {e}\n{USAGE}");
             ExitCode::from(2)
@@ -193,18 +235,22 @@ fn main() -> ExitCode {
     }
 }
 
-/// `zencurved release-fans`: 0 when every saved header is back (or there was none).
+/// `zencurved release-fans`: 0 when every saved header is back, or at full speed because
+/// its saved BIOS mode was unreadable (or there was none).
 fn release_fans(sim: Option<&Path>) -> ExitCode {
     let run_dir = sim.map(|d| d.join("run"));
-    let failures = platform::release_saved_fans(sim.zip(run_dir.as_deref()));
-    for (id, e) in &failures {
-        eprintln!("zencurved: fan {id}: cannot return it to its BIOS mode: {e}");
+    let mut code = ExitCode::SUCCESS;
+    for (id, released) in platform::release_saved_fans(sim.zip(run_dir.as_deref())) {
+        match released {
+            Ok(None) => {}
+            Ok(Some(notice)) => eprintln!("zencurved: {notice}"),
+            Err(e) => {
+                eprintln!("zencurved: fan {id}: cannot return it to its BIOS mode: {e}");
+                code = ExitCode::FAILURE;
+            }
+        }
     }
-    if failures.is_empty() {
-        ExitCode::SUCCESS
-    } else {
-        ExitCode::FAILURE
-    }
+    code
 }
 
 /// `zencurved forget-devices`: every paired device must pair again.
@@ -513,7 +559,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
     // The fan kernel option on the stick follows this machine's choice.
     let driver_note = profile.as_ref().and_then(|p| {
         fans::reconcile_kernel_option(
-            &|allow| platform::kernel_option(simulate, &data_dir, allow),
+            &|allow| platform::kernel_option(simulate, &data_dir, &run_dir, allow),
             &p.dir,
         )
     });
@@ -680,7 +726,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
             tracing::warn!("sd_notify READY=1: {e}");
         }
         tokio::select! {
-            r = http::serve(listener, app) => r,
+            r = http::serve(listener, app, http::WRITE_IDLE) => r,
             () = terminated() => Ok(()),
         }
     });

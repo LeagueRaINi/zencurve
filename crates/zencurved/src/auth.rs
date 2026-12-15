@@ -1236,6 +1236,26 @@ mod tests {
         );
     }
 
+    /// Rotation is lazy: nobody may have looked for more than a whole period. The code
+    /// shown before is then more than one rotation old and gets no grace, however soon
+    /// after the last rotation boundary it is tried.
+    #[test]
+    fn a_code_more_than_one_rotation_old_gets_no_grace() {
+        let dir = tempfile::tempdir().unwrap();
+        let auth = Auth::open(dir.path()).unwrap();
+        let t0 = Instant::now();
+        let shown = auth.console_code();
+        let late = t0 + CONSOLE_ROTATE * 2 + Duration::from_secs(1);
+        assert_eq!(
+            pair(&auth, &shown, "Old", late).unwrap_err().code,
+            Some("bad_pairing"),
+            "inside the grace of a rotation it was not replaced by"
+        );
+        let current = lock(&auth.state).console.code;
+        assert_ne!(current, shown);
+        pair(&auth, &current, "New", late).unwrap();
+    }
+
     #[test]
     fn the_seventeenth_device_and_an_expired_one_are_refused() {
         let dir = tempfile::tempdir().unwrap();

@@ -72,7 +72,25 @@ pub fn empty_topology() -> Topology {
 
 /// The image's tool for the `acpi_enforce_resources=lax` add-on on the stick's ESP.
 const KERNEL_OPTION: &str = "/usr/lib/zencurve/kernel-option";
-const KERNEL_OPTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long the tool may take, and how long after SIGTERM it gets before SIGKILL.
+const KERNEL_OPTION_LIMITS: HelperLimits = HelperLimits {
+    timeout: std::time::Duration::from_secs(30),
+    kill_after: std::time::Duration::from_secs(3),
+};
+/// What the tool last answered in this boot, under the runtime directory: the EFI
+/// partition is not mounted again for a question whose answer is known (F7).
+const KERNEL_OPTION_CACHE: &str = "kernel-option.state";
+
+#[derive(Debug, Clone, Copy)]
+struct HelperLimits {
+    timeout: std::time::Duration,
+    kill_after: std::time::Duration,
+}
+
+/// What `zc_hw` says a release did, as the daemon's `Released`.
+fn released(r: Result<zc_hw::fans::Released, HwError>) -> crate::fans::Released {
+    r.map(|done| done.notice()).map_err(|e| e.to_string())
+}
 
 /// The board's fan controller and sensors (I10). Hardware: drivers loaded (not when
 /// `load_driver` is false: another machine's kernel option is active, I11), whatever a
@@ -96,9 +114,9 @@ pub fn fans(
     }
     let root = Path::new("/");
     let runtime = Path::new(zc_hw::fans::DEFAULT_RUNTIME_DIR);
-    let released: Vec<(String, Result<(), String>)> = zc_hw::Fans::release_all_saved(root, runtime)
+    let saved: Vec<(String, crate::fans::Released)> = zc_hw::Fans::release_all_saved(root, runtime)
         .into_iter()
-        .map(|(id, r)| (id, r.map_err(|e| e.to_string())))
+        .map(|(id, r)| (id, released(r)))
         .collect();
     let access = zc_hw::fans::firmware_access(root);
     if let Some(detail) = &access.detail {
@@ -108,14 +126,17 @@ pub fn fans(
         fans: zc_hw::Fans::discover(root, runtime),
         sensors: zc_hw::fans::Sensors::discover(root),
         access,
-        released: std::sync::Mutex::new(released),
+        run_dir: run_dir.to_owned(),
+        released: std::sync::Mutex::new(saved),
     })
 }
 
 /// `zencurved release-fans`: every header a daemon took over back to its BIOS mode, from
-/// the saved records alone. Returns the failures.
-pub fn release_saved_fans(simulate: Option<(&Path, &Path)>) -> Vec<(String, String)> {
-    let released = match simulate {
+/// the saved records alone. What that did, per header.
+pub fn release_saved_fans(
+    simulate: Option<(&Path, &Path)>,
+) -> Vec<(String, crate::fans::Released)> {
+    match simulate {
         Some((data_dir, run_dir)) => {
             crate::fans::FanHw::release_saved(&crate::fans::SimFans::new(data_dir, run_dir))
         }
@@ -124,38 +145,80 @@ pub fn release_saved_fans(simulate: Option<(&Path, &Path)>) -> Vec<(String, Stri
             Path::new(zc_hw::fans::DEFAULT_RUNTIME_DIR),
         )
         .into_iter()
-        .map(|(id, r)| (id, r.map_err(|e| e.to_string())))
+        .map(|(id, r)| (id, released(r)))
         .collect(),
-    };
-    released
-        .into_iter()
-        .filter_map(|(id, r)| r.err().map(|e| (id, e)))
-        .collect()
+    }
 }
 
 /// The fan kernel option on the stick: `Some(allow)` sets it, `None` reads it; whether it
-/// is on the stick afterwards. Blocking.
-pub fn kernel_option(simulate: bool, data_dir: &Path, allow: Option<bool>) -> Result<bool, String> {
+/// is on the stick afterwards. Blocking. Reading asks the tool once per boot (the answer
+/// is kept under `run_dir`).
+pub fn kernel_option(
+    simulate: bool,
+    data_dir: &Path,
+    run_dir: &Path,
+    allow: Option<bool>,
+) -> Result<bool, String> {
     if simulate {
         return crate::fans::sim_kernel_option(data_dir, allow);
     }
-    kernel_option_tool(match allow {
+    kernel_option_cached(
+        Path::new(KERNEL_OPTION),
+        run_dir,
+        allow,
+        KERNEL_OPTION_LIMITS,
+    )
+}
+
+/// `allow`/`deny` always run the tool and their answer becomes the cached one; `status`
+/// runs it only when this boot has no answer yet (every daemon start asks).
+fn kernel_option_cached(
+    tool: &Path,
+    run_dir: &Path,
+    allow: Option<bool>,
+    limits: HelperLimits,
+) -> Result<bool, String> {
+    let cache = run_dir.join(KERNEL_OPTION_CACHE);
+    let arg = match allow {
         Some(true) => "allow",
         Some(false) => "deny",
-        None => "status",
-    })
+        None => match std::fs::read_to_string(&cache).as_deref().map(str::trim) {
+            Ok("allowed") => return Ok(true),
+            Ok("denied") => return Ok(false),
+            Ok(_) | Err(_) => "status",
+        },
+    };
+    let answer = kernel_option_tool(tool, arg, limits);
+    let kept = match &answer {
+        Ok(allowed) => std::fs::create_dir_all(run_dir)
+            .and_then(|()| std::fs::write(&cache, if *allowed { "allowed\n" } else { "denied\n" })),
+        // What is on the stick now is unknown: the next question goes to the tool.
+        Err(_) => match std::fs::remove_file(&cache) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            other => other,
+        },
+    };
+    if let Err(e) = kept {
+        tracing::warn!("{}: {e}", cache.display());
+    }
+    answer
 }
 
 /// `kernel-option allow|deny|status`: exactly one stdout line, `allowed` or `denied`.
-fn kernel_option_tool(arg: &str) -> Result<bool, String> {
-    let mut child = std::process::Command::new(KERNEL_OPTION)
+/// The tool runs in a process group of its own; one that does not finish in time is
+/// stopped as a group (`stop_group`).
+fn kernel_option_tool(tool: &Path, arg: &str, limits: HelperLimits) -> Result<bool, String> {
+    use std::os::unix::process::CommandExt as _;
+    let name = tool.display();
+    let mut child = std::process::Command::new(tool)
         .arg(arg)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
+        .process_group(0)
         .spawn()
-        .map_err(|e| format!("{KERNEL_OPTION}: {e}"))?;
-    let until = std::time::Instant::now() + KERNEL_OPTION_TIMEOUT;
+        .map_err(|e| format!("{name}: {e}"))?;
+    let until = std::time::Instant::now() + limits.timeout;
     loop {
         match child.try_wait() {
             Ok(Some(_)) => break,
@@ -163,25 +226,50 @@ fn kernel_option_tool(arg: &str) -> Result<bool, String> {
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
             Ok(None) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("{KERNEL_OPTION} {arg} did not finish within 30 s"));
+                stop_group(&mut child, limits.kill_after);
+                return Err(format!(
+                    "{name} {arg} did not finish within {} s",
+                    limits.timeout.as_secs()
+                ));
             }
-            Err(e) => return Err(format!("{KERNEL_OPTION}: {e}")),
+            Err(e) => return Err(format!("{name}: {e}")),
         }
     }
     let out = child
         .wait_with_output()
-        .map_err(|e| format!("{KERNEL_OPTION}: {e}"))?;
+        .map_err(|e| format!("{name}: {e}"))?;
     let stdout = String::from_utf8_lossy(&out.stdout);
     match (out.status.success(), stdout.trim()) {
         (true, "allowed") => Ok(true),
         (true, "denied") => Ok(false),
-        (true, other) => Err(format!(
-            "{KERNEL_OPTION} {arg}: unexpected answer {other:?}"
-        )),
+        (true, other) => Err(format!("{name} {arg}: unexpected answer {other:?}")),
         (false, _) => Err(String::from_utf8_lossy(&out.stderr).trim().to_owned()),
     }
+}
+
+/// SIGTERM to the whole process group of `child` (the tool's traps unmount the EFI
+/// partition and release its lock), then SIGKILL to whatever of the group is left after
+/// `kill_after`, and the leader is reaped.
+fn stop_group(child: &mut std::process::Child, kill_after: std::time::Duration) {
+    use rustix::process::{Pid, Signal, kill_process_group};
+    let group = i32::try_from(child.id()).ok().and_then(Pid::from_raw);
+    let signal = |signal: Signal| {
+        if let Some(group) = group
+            && let Err(e) = kill_process_group(group, signal)
+            && e != rustix::io::Errno::SRCH
+        {
+            tracing::warn!("signalling process group {}: {e}", group.as_raw_pid());
+        }
+    };
+    signal(Signal::TERM);
+    let until = std::time::Instant::now() + kill_after;
+    while std::time::Instant::now() < until && matches!(child.try_wait(), Ok(None)) {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    // Also when the leader went on SIGTERM: a member that ignored it must not live on
+    // holding the lock or the mount.
+    signal(Signal::KILL);
+    let _ = child.wait();
 }
 
 /// `zc_hw::fans` as the daemon's `FanHw`.
@@ -190,8 +278,10 @@ struct HwFans {
     fans: zc_hw::Fans,
     sensors: zc_hw::fans::Sensors,
     access: zc_hw::fans::FirmwareAccess,
+    /// The daemon's runtime directory (the kernel option's cached answer).
+    run_dir: std::path::PathBuf,
     /// What the startup release did (reported once by `release_saved`).
-    released: std::sync::Mutex<Vec<(String, Result<(), String>)>>,
+    released: std::sync::Mutex<Vec<(String, crate::fans::Released)>>,
 }
 
 impl crate::fans::FanHw for HwFans {
@@ -229,7 +319,7 @@ impl crate::fans::FanHw for HwFans {
     }
 
     fn kernel_option(&self, allow: Option<bool>) -> Result<bool, String> {
-        kernel_option(false, Path::new("/"), allow)
+        kernel_option(false, Path::new("/"), &self.run_dir, allow)
     }
     fn headers(&self) -> Vec<crate::fans::HeaderInfo> {
         self.fans
@@ -253,6 +343,7 @@ impl crate::fans::FanHw for HwFans {
             Ok(r) => crate::fans::Reading {
                 rpm: r.rpm.value(),
                 duty_pct: r.duty_pct,
+                manual: r.manual,
             },
             Err(_) => crate::fans::Reading::default(),
         }
@@ -262,11 +353,11 @@ impl crate::fans::FanHw for HwFans {
         self.fans.set_fixed(id, pct).map_err(|e| e.to_string())
     }
 
-    fn release(&self, id: &str) -> Result<(), String> {
-        self.fans.release(id).map_err(|e| e.to_string())
+    fn release(&self, id: &str) -> crate::fans::Released {
+        released(self.fans.release(id))
     }
 
-    fn release_saved(&self) -> Vec<(String, Result<(), String>)> {
+    fn release_saved(&self) -> Vec<(String, crate::fans::Released)> {
         std::mem::take(&mut *crate::shared::lock(&self.released))
     }
 }
@@ -481,5 +572,81 @@ pub fn apply(co: &dyn CoControl, targets: &BTreeMap<CoreId, CoOffset>) -> Result
         Ok(())
     } else {
         Err(CoFault::Other(failures.join("; ")))
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::time::{Duration, Instant};
+
+    fn script(dir: &Path, body: &str) -> std::path::PathBuf {
+        let path = dir.join("kernel-option");
+        std::fs::write(&path, format!("#!/bin/sh\n{body}")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// Gone, or a zombie nobody reaped yet.
+    fn dead(pid: &str) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).map_or(true, |stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, rest)| rest.starts_with('Z'))
+        })
+    }
+
+    /// F7: a tool that hangs, ignores SIGTERM and has a child of its own leaves no process
+    /// behind after the timeout (a survivor would keep the EFI partition's lock).
+    #[test]
+    fn a_hung_kernel_option_tool_is_killed_with_its_children() {
+        let dir = tempfile::tempdir().unwrap();
+        let pids = dir.path().join("pids");
+        let tool = script(
+            dir.path(),
+            &format!(
+                "trap '' TERM\nsleep 300 &\necho $$ $! > {0}.tmp\nmv {0}.tmp {0}\nwait\n",
+                pids.display()
+            ),
+        );
+        let limits = HelperLimits {
+            timeout: Duration::from_millis(500),
+            kill_after: Duration::from_millis(300),
+        };
+        let e = kernel_option_cached(&tool, &dir.path().join("run"), None, limits).unwrap_err();
+        assert!(e.contains("did not finish"), "{e}");
+        let pids = std::fs::read_to_string(&pids).expect("the tool ran");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        for pid in pids.split_whitespace() {
+            while !dead(pid) {
+                assert!(Instant::now() < deadline, "process {pid} survived");
+                std::thread::sleep(Duration::from_millis(20));
+            }
+        }
+    }
+
+    /// F7: the stick is asked once per boot; later starts read the answer kept under the
+    /// runtime directory, which `allow` and `deny` keep current.
+    #[test]
+    fn the_kernel_option_is_read_from_the_stick_once_per_boot() {
+        let dir = tempfile::tempdir().unwrap();
+        let calls = dir.path().join("calls");
+        let tool = script(
+            dir.path(),
+            &format!(
+                "echo \"$1\" >> {}\ncase $1 in allow) echo allowed ;; *) echo denied ;; esac\n",
+                calls.display()
+            ),
+        );
+        let run = dir.path().join("run");
+        let ask = |allow| kernel_option_cached(&tool, &run, allow, KERNEL_OPTION_LIMITS);
+        let calls = || std::fs::read_to_string(&calls).unwrap();
+        assert_eq!(ask(None), Ok(false));
+        assert_eq!(ask(None), Ok(false), "the second daemon start");
+        assert_eq!(calls(), "status\n", "the tool ran again");
+        assert_eq!(ask(Some(true)), Ok(true));
+        assert_eq!(ask(None), Ok(true), "the cached answer is stale");
+        assert_eq!(calls(), "status\nallow\n");
     }
 }

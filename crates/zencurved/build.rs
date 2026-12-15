@@ -6,7 +6,16 @@ use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 
 /// Keep in step with `http::content_type`.
-const SERVED: &[&str] = &["html", "js", "css", "svg", "png", "woff2", "webmanifest"];
+const SERVED: &[&str] = &[
+    "html",
+    "js",
+    "css",
+    "svg",
+    "png",
+    "woff2",
+    "webmanifest",
+    "txt",
+];
 
 fn collect(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {
     let Ok(entries) = std::fs::read_dir(dir) else {

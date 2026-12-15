@@ -539,6 +539,40 @@ fn control_needs_a_paired_device() {
     let mut resp = String::new();
     s.read_to_string(&mut resp).unwrap();
     assert!(resp.starts_with("HTTP/1.1 421"), "{resp}");
+    // Pairing takes JSON only (so a browser must preflight it), and never from a page of
+    // another origin.
+    let pair_status = |headers: &str| {
+        let mut s = TcpStream::connect(("127.0.0.1", d.port)).unwrap();
+        s.write_all(
+            format!(
+                "POST /api/pair HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: close\r\n{headers}Content-Length: 2\r\n\r\n{{}}",
+                d.port
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        let mut resp = String::new();
+        s.read_to_string(&mut resp).unwrap();
+        resp.split_whitespace()
+            .nth(1)
+            .unwrap_or_default()
+            .to_owned()
+    };
+    assert_eq!(pair_status("Content-Type: text/plain\r\n"), "415");
+    assert_eq!(
+        pair_status("Content-Type: application/json\r\nOrigin: http://evil.example\r\n"),
+        "403"
+    );
+    assert_eq!(
+        pair_status(&format!(
+            "Content-Type: application/json\r\nOrigin: http://127.0.0.1:{}\r\n",
+            d.port
+        )),
+        "400",
+        "the UI's own origin gets as far as the body"
+    );
+    // The font's licence text ships with the UI.
+    assert_eq!(d.call("GET", "/fonts/GeistMono-OFL.txt", None, "").0, 200);
     let (status, body) = phone.call(&d, "GET", "/api/devices", "");
     assert_eq!(status, 200, "{body}");
     assert_eq!(body["devices"][0]["name"], json!("Pixel 8"));
@@ -606,6 +640,7 @@ fn a_paired_phone_drives_a_session_to_power_off() {
     loop {
         let (_, s) = d.call("GET", "/api/status", None, "");
         if s["wait"]["reason"] == json!("powering off") {
+            assert_eq!(s["daemon"]["state"], json!("complete"), "{s}");
             break;
         }
         // (`paused` until the orchestrator picks the resumed session up.)
@@ -1027,6 +1062,37 @@ fn a_dead_pump_pauses_any_session_also_after_a_restart() {
     paused_by_stall(&d);
 }
 
+/// A stick that no longer takes the request counter: every signed route refuses (500,
+/// nothing acted on), except pause and stop, which must never wait for a dying stick.
+#[test]
+fn only_pause_and_stop_act_when_the_counter_cannot_be_stored() {
+    let (_t, dir) = tmp();
+    let d = Daemon::start_with(&dir, &["--pace-ms", "60000"]);
+    let phone = d.pair("Pixel 8");
+    let cfg = json!({ "config": { "cores_to_test": [0], "preflight": false } });
+    let (status, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
+    assert_eq!(status, 200, "{body}");
+    // A directory where `devices.json` goes: its replacement fails from now on.
+    std::fs::remove_file(dir.join("devices.json")).unwrap();
+    std::fs::create_dir(dir.join("devices.json")).unwrap();
+    let acts_anyway = ["/api/session/pause", "/api/session/stop"];
+    for (method, path) in CONTROL {
+        if acts_anyway.contains(&path) {
+            continue;
+        }
+        let (status, body) = phone.call(&d, method, path, "{}");
+        assert_eq!(status, 500, "{method} {path}: {body}");
+    }
+    let (_, s) = d.call("GET", "/api/status", None, "");
+    assert_eq!(s["session"]["status"], json!("running"), "{s}");
+    for path in acts_anyway {
+        let (status, body) = phone.call(&d, "POST", path, "{}");
+        assert_eq!(status, 200, "{path}: {body}");
+    }
+    let (_, s) = d.call("GET", "/api/status", None, "");
+    assert_eq!(s["session"]["status"], json!("stopped"), "{s}");
+}
+
 /// The recovery at the machine works on the running daemon: after `forget-devices` the
 /// device is unpaired at once and stays so, whatever it keeps sending.
 #[test]
@@ -1251,6 +1317,65 @@ fn a_store_that_keeps_failing_ends_in_error_not_a_restart_loop() {
     );
 }
 
+/// F3: a test the daemon gave up on because the store kept failing (two exits, then it
+/// stays up in `error` with the test's row still there) is no crash once the owner has
+/// rebooted: the row is from another boot then, but the machine never died in that test.
+/// Read as a crash it would fail the system check ("the machine crashed during the
+/// memory stress") and, while tuning, cost its cores a step.
+#[test]
+fn a_test_abandoned_over_a_store_failure_is_no_crash_after_the_reboot() {
+    let (_t, dir) = tmp();
+    let (sim, session, _) = interrupted_session(&dir, &[0]);
+    let sql = |statement: &str| {
+        rusqlite::Connection::open(dir.join("zencurve.db"))
+            .unwrap()
+            .execute_batch(statement)
+            .unwrap();
+    };
+    // The store reads, but the interrupted test cannot be recorded.
+    sql("CREATE TRIGGER broken BEFORE INSERT ON test_log
+         BEGIN SELECT RAISE(ABORT, 'disk I/O error'); END");
+    let d = Daemon::start(&dir);
+    eventually("never settled in error", 20, || {
+        let (_, s) = d.call("GET", "/api/status", None, "");
+        (s["daemon"]["state"] == json!("error"), s)
+    });
+    assert_eq!(d.store_exits.load(Ordering::SeqCst), 2);
+    drop(d);
+
+    // The reboot (`/api/power` works in that state), after which the stick works again:
+    // another boot id, `/run` empty.
+    sql("DROP TRIGGER broken");
+    let state = dir.join("sim-state.json");
+    if !state.exists() {
+        sim.persist(&dir).unwrap();
+    }
+    let mut machine: Value = serde_json::from_slice(&std::fs::read(&state).unwrap()).unwrap();
+    assert_eq!(machine["state"]["boot"], json!(1), "{machine}");
+    machine["state"]["boot"] = json!(2);
+    std::fs::write(&state, machine.to_string()).unwrap();
+    std::fs::remove_dir_all(dir.join("run")).unwrap();
+    let d = Daemon::start_with(&dir, &["--pace-ms", "60000"]);
+    let s = started(&d);
+    assert_eq!(s["session"]["status"], json!("running"), "{s}");
+    let (_, detail) = d.call("GET", &format!("/api/sessions/{}", session.0), None, "");
+    let verdicts: Vec<&str> = detail["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["verdict"].as_str())
+        .collect();
+    assert_eq!(verdicts, ["interrupted"], "{detail}");
+    assert!(
+        detail["cores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|c| c["crash_count"] == json!(0)),
+        "a crash was charged: {detail}"
+    );
+}
+
 /// Polls `f` until it holds (`what` names it in the failure).
 fn eventually(what: &str, secs: u64, mut f: impl FnMut() -> (bool, Value)) -> Value {
     let deadline = Instant::now() + Duration::from_secs(secs);
@@ -1310,22 +1435,108 @@ fn fans_follow_their_settings_and_a_stall_pauses_only_a_running_session() {
         (driven, s)
     });
 
+    // F6: `release-fans` while the daemon runs takes the pump away behind its back. The
+    // daemon sets it again within 3 s, and `/api/fans` never shows a duty the header does
+    // not have for longer than that.
+    let register = || -> Option<Value> {
+        let regs: Value =
+            serde_json::from_slice(&std::fs::read(dir.join("sim-fans.json")).ok()?).ok()?;
+        Some(regs["sim-pwm2"].clone())
+    };
+    let release_fans = || {
+        Command::new(env!("CARGO_BIN_EXE_zencurved"))
+            .arg("release-fans")
+            .arg("--simulate")
+            .arg(&dir)
+            .output()
+            .unwrap()
+    };
+    let out = release_fans();
+    assert!(out.status.success(), "{out:?}");
+    let taken = Instant::now();
+    let (mut back, mut wrong_since) = (None, None::<Instant>);
+    while taken.elapsed() < Duration::from_secs(5) {
+        let (_, f) = d.call("GET", "/api/fans", None, "");
+        if let Some(reg) = register() {
+            if back.is_none() && reg == json!({ "manual": true, "duty": 100 }) {
+                back = Some(taken.elapsed());
+            }
+            if pump(&f)["duty_pct"] == reg["duty"] {
+                wrong_since = None;
+            } else {
+                let since = *wrong_since.get_or_insert_with(Instant::now);
+                assert!(
+                    since.elapsed() < Duration::from_secs(3),
+                    "/api/fans shows {} while the header has {reg}",
+                    pump(&f)
+                );
+            }
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        back.is_some_and(|t| t < Duration::from_secs(3)),
+        "the pump was not set again in time: {back:?}"
+    );
+    let (_, log) = d.call("GET", "/api/events?tail=50", None, "");
+    assert_eq!(
+        log.to_string().matches("something else changed it").count(),
+        1,
+        "{log}"
+    );
+
     // A curve: CPU 55 C between (40, 30 %) and (60, 100 %) asks for 82.5, rounded 83 %.
-    let curve = r#"{"headers":{"sim-pwm2":{"mode":"curve","curve":{"sources":["cpu"],"points":[[40,30],[60,100]]}}}}"#;
+    let curve = r#"{"headers":{"sim-pwm2":{"mode":"curve","curve":{"sources":["cpu","sim-temp1"],"points":[[40,30],[60,100]]}}}}"#;
     let (status, f) = phone.call(&d, "PUT", "/api/fans", curve);
     assert_eq!(status, 200, "{f}");
-    eventually("the curve does not drive the pump", 15, || {
+    let on_the_curve = |what: &str| {
+        eventually(what, 15, || {
+            let (_, f) = d.call("GET", "/api/fans", None, "");
+            let p = pump(&f);
+            (
+                p["failsafe"] == json!(false)
+                    && p["target_pct"] == json!(83)
+                    && p["duty_pct"] == json!(83),
+                f,
+            )
+        });
+    };
+    on_the_curve("the curve does not drive the pump");
+    // No sensor of the curve readable: 100 % within 12 s; back on the curve as soon as
+    // one of them reads again.
+    std::fs::write(
+        dir.join("sim-temps.json"),
+        r#"{"cpu":null,"sim-temp1":null}"#,
+    )
+    .unwrap();
+    eventually("no failsafe without a readable sensor", 12, || {
         let (_, f) = d.call("GET", "/api/fans", None, "");
         let p = pump(&f);
         (
-            p["target_pct"] == json!(83) && p["duty_pct"] == json!(83),
+            p["failsafe"] == json!(true) && p["duty_pct"] == json!(100),
             f,
         )
     });
-    let bad = r#"{"headers":{"sim-pwm2":{"mode":"curve","curve":{"sources":["gpu"],"points":[[60,50]]}}}}"#;
+    std::fs::write(
+        dir.join("sim-temps.json"),
+        r#"{"cpu":null,"sim-temp1":55.0}"#,
+    )
+    .unwrap();
+    on_the_curve("the curve did not resume when one sensor read again");
+    std::fs::remove_file(dir.join("sim-temps.json")).unwrap();
+
+    let bad = r#"{"headers":{"sim-pwm2":{"mode":"curve","fixed_pct":300,"curve":{"sources":["gpu"],"points":[[60,50]]}}}}"#;
     let (status, body) = phone.call(&d, "PUT", "/api/fans", bad);
     assert_eq!(status, 400, "{body}");
-    assert!(body["errors"].as_array().unwrap().len() >= 2, "{body}");
+    let errors = body["errors"].as_array().unwrap();
+    for field in ["curve.sources", "curve.points", "fixed_pct"] {
+        assert!(
+            errors.iter().any(|e| e["header"] == json!("sim-pwm2")
+                && e["field"] == json!(field)
+                && e["message"].is_string()),
+            "no error for {field}: {body}"
+        );
+    }
 
     // No session: a stall is flagged and logged, nothing pauses.
     std::fs::write(dir.join("sim-fans-stalled"), "sim-pwm2\n").unwrap();
@@ -1375,18 +1586,53 @@ fn fans_follow_their_settings_and_a_stall_pauses_only_a_running_session() {
         serde_json::from_slice(&std::fs::read(dir.join("sim-fans.json")).unwrap()).unwrap()
     };
     assert_eq!(regs()["sim-pwm2"]["manual"], json!(true), "{}", regs());
-    let out = Command::new(env!("CARGO_BIN_EXE_zencurved"))
-        .arg("release-fans")
-        .arg("--simulate")
-        .arg(&dir)
-        .output()
-        .unwrap();
+    let out = release_fans();
     assert!(out.status.success(), "{out:?}");
     assert_eq!(
         regs()["sim-pwm2"],
         json!({ "manual": false, "duty": 60 }),
         "back to the BIOS mode"
     );
+}
+
+/// The `sim-fans-access-needed` trigger walks the firmware-access flow the UI has to show:
+/// no fan control until the kernel option is allowed, which takes a reboot to be active.
+#[test]
+fn the_access_trigger_needs_the_kernel_option_and_a_restart() {
+    let (_t, dir) = tmp();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("sim-fans-access-needed"), "").unwrap();
+    let d = Daemon::start(&dir);
+    let phone = d.pair("Pixel 8");
+    let (_, f) = d.call("GET", "/api/fans", None, "");
+    assert_eq!(
+        (&f["available"], &f["access"], &f["headers"]),
+        (
+            &json!(false),
+            &json!({ "needed": true, "allowed": false, "active": false }),
+            &json!([])
+        ),
+        "{f}"
+    );
+    let (status, access) = phone.call(&d, "POST", "/api/fans/access", r#"{"allow":true}"#);
+    assert_eq!(
+        (status, access),
+        (
+            200,
+            json!({ "needed": true, "allowed": true, "active": false })
+        )
+    );
+    d.restart();
+    let (_, f) = d.call("GET", "/api/fans", None, "");
+    assert_eq!(
+        (&f["available"], &f["access"]),
+        (
+            &json!(true),
+            &json!({ "needed": false, "allowed": true, "active": true })
+        ),
+        "{f}"
+    );
+    assert_eq!(f["headers"].as_array().unwrap().len(), 3, "{f}");
 }
 
 /// N7: "power off when done" survives a daemon restart inside its countdown (same boot)

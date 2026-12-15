@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zc_core::{
-    CancelFlag, CoControl, CoOffset, CoreId, CrashEvidence, TestReport, TestRequest, Topology,
-    UnixMillis, Verdict,
+    BootId, CancelFlag, CoControl, CoOffset, CoreId, CrashEvidence, TestReport, TestRequest,
+    Topology, UnixMillis, Verdict,
 };
 use zc_store::{
     CpuAnswer, MachineId, MachineInfo, PendingTest, SessionId, SessionStatus, SessionSummary, Store,
@@ -45,6 +45,10 @@ const STORE_FAILURE_EXIT: i32 = 70;
 const OFFSETS_MARKER: &str = "offsets-maybe-applied";
 /// N7: "power off when done" was counting down in this boot.
 const POWEROFF_MARKER: &str = "poweroff-pending";
+/// F3: the test whose write-ahead row the daemon left behind when it exited over a store
+/// failure. It lives in the data directory, not under `/run`: after the reboot `recover`
+/// must still know that the daemon abandoned that test, the machine did not crash in it.
+const ABANDONED_MARKER: &str = "abandoned-test";
 /// I11 case 5, as the contract words it.
 const UNDECIDED: &str = "the CPU's per-core ratings differ from when this session was saved: the CPU was replaced or a BIOS update changed them";
 
@@ -53,6 +57,13 @@ struct PoweroffPending {
     boot: String,
     session: i64,
     until: UnixMillis,
+}
+
+/// The write-ahead row of test `test`, begun in boot `boot`.
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct AbandonedTest {
+    boot: String,
+    test: u64,
 }
 
 fn write_marker(run_dir: &std::path::Path, name: &str, text: &str) {
@@ -197,8 +208,22 @@ impl std::fmt::Debug for Orchestrator {
 /// What a store failure may still do on its way out (N1).
 struct Failsafe {
     run_dir: PathBuf,
+    data_dir: PathBuf,
     co: Option<Arc<dyn CoControl>>,
     cores: Vec<CoreId>,
+    /// The test of this boot whose write-ahead row exists right now.
+    pending: Option<AbandonedTest>,
+}
+
+/// Which test of this boot has its write-ahead row in the store now (`None`: none), for a
+/// store failure on the way out.
+fn failsafe_pending(test: Option<(&BootId, u64)>) {
+    if let Some(f) = lock(&FAILSAFE).as_mut() {
+        f.pending = test.map(|(boot, test)| AbandonedTest {
+            boot: boot.0.clone(),
+            test,
+        });
+    }
 }
 
 static FAILSAFE: Mutex<Option<Failsafe>> = Mutex::new(None);
@@ -225,6 +250,15 @@ pub(crate) fn store_failed(e: impl std::fmt::Display) -> ! {
                 OFFSETS_MARKER,
                 "the data store failed and the cores could not be put at stock: test offsets may still be applied, reboot to clear them",
             );
+        }
+        // F3: the row of the test this exit abandons may never be recovered in this boot
+        // (after `STICKY_AFTER` exits no orchestrator runs). The next boot must not read
+        // it as a crash.
+        if let Some(p) = &f.pending
+            && let Ok(text) = serde_json::to_vec(p)
+            && let Err(e) = crate::auth::write_durably(&f.data_dir.join(ABANDONED_MARKER), &text)
+        {
+            tracing::error!("noting the abandoned test {}: {e}", p.test);
         }
         store_failures::record(&f.run_dir, &e.to_string());
     }
@@ -353,8 +387,10 @@ impl Orchestrator {
     ) -> Self {
         *lock(&FAILSAFE) = Some(Failsafe {
             run_dir: shared.run_dir.clone(),
+            data_dir: shared.data_dir.clone(),
             co: co.clone(),
             cores: shared.topo.cores.iter().map(|c| c.id).collect(),
+            pending: None,
         });
         Self {
             topo: shared.topo.clone(),
@@ -402,7 +438,16 @@ impl Orchestrator {
     /// Crash recovery first (I2), before anything else touches the SMU; then the latest
     /// session.
     fn startup(&mut self) -> Result<(), String> {
-        match self.store.pending(self.machine_id) {
+        let pending = self.store.pending(self.machine_id);
+        // A row of this boot is the daemon's own doing (no reboot in between): a store
+        // failure while it is recovered leaves it abandoned (F3). A row of an earlier
+        // boot is a crash until proven otherwise.
+        if let Ok(Some(p)) = &pending
+            && self.shared.boot.as_ref() == Some(&p.boot)
+        {
+            failsafe_pending(Some((&p.boot, p.request.id)));
+        }
+        match pending {
             Ok(Some(p)) if self.machine.is_some() => self.recover(p)?,
             Ok(Some(p)) => self.record_interruption(p)?,
             Ok(None) => {}
@@ -415,6 +460,7 @@ impl Orchestrator {
             )),
             Err(e) => store_failed(e),
         }
+        failsafe_pending(None);
         // No CO write here: an active session's first test sets every core, a quarantined
         // one is forced to stock by `settle`, paused/complete ones keep the BIOS values.
         self.load_latest();
@@ -489,16 +535,26 @@ impl Orchestrator {
         })
     }
 
+    /// F3: the daemon itself abandoned `p` when it exited over a store failure.
+    fn abandoned(&self, p: &PendingTest) -> bool {
+        std::fs::read(self.shared.data_dir.join(ABANDONED_MARKER))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<AbandonedTest>(&b).ok())
+            .is_some_and(|a| a.boot == p.boot.0 && a.test == p.request.id)
+    }
+
     fn recover(&mut self, p: PendingTest) -> Result<(), String> {
         let Some(machine) = &self.machine else {
             return Ok(());
         };
-        let current = machine.kernel.current_boot();
-        let rebooted = current != p.boot;
+        let same_boot = machine.kernel.current_boot() == p.boot;
+        let abandoned = self.abandoned(&p);
+        // A reboot after a test the daemon had already abandoned proves no crash (F3).
+        let rebooted = !same_boot && !abandoned;
         let mut tuner = match self.load_tuner(p.session)? {
             Load::Tuner(t) => *t,
             Load::Unloadable(reason) => {
-                if !rebooted {
+                if same_boot {
                     self.revert_to_stock(p.request.co.keys().copied())?;
                 }
                 return self.stop_unloadable(p.session, &reason);
@@ -512,9 +568,14 @@ impl Orchestrator {
                     "Recovering from a crash: test {} ({}) never finished and the machine rebooted",
                     p.request.id, p.request.label
                 )
-            } else {
+            } else if same_boot {
                 format!(
                     "Test {} ({}) was interrupted: the daemon restarted without a reboot",
+                    p.request.id, p.request.label
+                )
+            } else {
+                format!(
+                    "Test {} ({}) was interrupted: the daemon had stopped it after a data store failure before the machine was rebooted",
                     p.request.id, p.request.label
                 )
             },
@@ -526,14 +587,17 @@ impl Orchestrator {
                 message,
             });
         };
-        if !rebooted {
+        if same_boot {
             // Same boot: the test's offsets may still be live.
             apply(machine.co.as_ref(), &tuner.resting_co()).map_err(|f| rest_error(&f))?;
         }
         // After a reboot: the crashed boot's machine checks and kernel errors, plus what
         // the next (this) boot logged about it early on (MCA banks survive a warm reset).
-        // Without one: what this boot logged since the test began.
-        let (mce, kernel_errors) = if rebooted {
+        // Without one: what this boot logged since the test began. An abandoned test of
+        // an earlier boot was no longer running when that boot ended: nothing to gather.
+        let (mce, kernel_errors) = if !same_boot && abandoned {
+            (Vec::new(), Vec::new())
+        } else if rebooted {
             machine.kernel.previous_boot(&p.boot).unwrap_or_else(|e| {
                 warn(format!(
                     "The kernel log of the crashed boot is unreadable ({e}); attributing without it"
@@ -574,6 +638,9 @@ impl Orchestrator {
             &outcome,
             UnixMillis::now(),
         ));
+        if abandoned {
+            clear_marker(&self.shared.data_dir, ABANDONED_MARKER);
+        }
         self.shared.bump_events();
         self.adopt(p.session, tuner);
         Ok(())
@@ -630,6 +697,7 @@ impl Orchestrator {
         }];
         narrative.append(&mut outcome.narrative);
         outcome.narrative = narrative;
+        let abandoned = self.abandoned(&p);
         must(self.store.finish_recovery(
             p.session,
             &evidence,
@@ -637,6 +705,9 @@ impl Orchestrator {
             &outcome,
             UnixMillis::now(),
         ));
+        if abandoned {
+            clear_marker(&self.shared.data_dir, ABANDONED_MARKER);
+        }
         self.shared.bump_events();
         self.adopt(p.session, tuner);
         Ok(())
@@ -746,11 +817,13 @@ impl Orchestrator {
     fn show_unloadable(&mut self, session: SessionId) {
         self.unloadable = self.summary(session).map(|s| SessionView {
             id: s.id,
+            machine: s.machine,
             created_at: s.created_at,
             status: s.status,
             status_reason: s.status_reason,
             tuner: None,
             phase: None,
+            search: None,
             poweroff_when_done: s.poweroff_when_done,
         });
     }
@@ -947,12 +1020,15 @@ impl Orchestrator {
         let session = match &self.session {
             Some(s) => {
                 let tuner = s.tuner.status();
+                let cfg = s.tuner.config();
                 Some(SessionView {
                     id: s.id,
+                    machine: self.machine_id,
                     created_at: s.created_at,
                     status: s.status,
                     status_reason: s.status_reason.clone(),
-                    phase: Some(phase_json(tuner.phase, s.tuner.config())),
+                    phase: Some(phase_json(tuner.phase, cfg)),
+                    search: Some((cfg.max_offset, cfg.direction)),
                     tuner: Some(tuner),
                     poweroff_when_done: s.poweroff_when_done,
                 })
@@ -1105,13 +1181,7 @@ impl Orchestrator {
             }
         }
         self.grace = true;
-        self.publish(
-            Activity::Waiting {
-                reason: "powering off".into(),
-                until_at,
-            },
-            None,
-        );
+        self.publish(Activity::PoweringOff { until_at }, None);
         let mut elapsed = false;
         while still(self) && !self.shared.shutdown.is_cancelled() {
             self.shared.tick();
@@ -1224,6 +1294,7 @@ impl Orchestrator {
             self.store
                 .begin_test(session, &req, &boot, UnixMillis::now()),
         );
+        failsafe_pending(Some((&boot, req.id)));
         self.supervisor.arm();
         let cancel = CancelFlag::new();
         {
@@ -1281,6 +1352,7 @@ impl Orchestrator {
             &narrative,
             UnixMillis::now(),
         ));
+        failsafe_pending(None);
         self.shared.bump_events();
     }
 
@@ -1902,10 +1974,12 @@ mod tests {
                 })
                 .into()
         }
-        fn read(&self, _: &str) -> crate::fans::Reading {
+        fn read(&self, id: &str) -> crate::fans::Reading {
+            let fixed = lock(&self.fixed).get(id).copied();
             crate::fans::Reading {
                 rpm: Some(1000),
-                duty_pct: Some(50),
+                duty_pct: Some(fixed.unwrap_or(50)),
+                manual: Some(fixed.is_some()),
             }
         }
         fn set_fixed(&self, id: &str, pct: u8) -> Result<(), String> {
@@ -1913,13 +1987,13 @@ mod tests {
             lock(&self.fixed).insert(id.into(), pct);
             Ok(())
         }
-        fn release(&self, id: &str) -> Result<(), String> {
+        fn release(&self, id: &str) -> crate::fans::Released {
             if lock(&self.fixed).remove(id).is_some() {
                 lock(&self.writes).push((id.into(), None));
             }
-            Ok(())
+            Ok(None)
         }
-        fn release_saved(&self) -> Vec<(String, Result<(), String>)> {
+        fn release_saved(&self) -> Vec<(String, crate::fans::Released)> {
             let ids: Vec<String> = lock(&self.fixed).keys().cloned().collect();
             ids.into_iter()
                 .map(|id| {

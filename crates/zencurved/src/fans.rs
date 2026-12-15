@@ -19,7 +19,7 @@ use zc_tuner::Level;
 
 use zc_store::SessionStatus;
 
-use crate::shared::{Activity, ApiError, Owner, OwnerMsg, Shared, lock};
+use crate::shared::{Activity, ApiError, FieldError, Owner, OwnerMsg, Shared, lock};
 
 /// A spinning header that reads 0 for this long, commanded to `STALL_MIN_PCT` or more,
 /// has stalled.
@@ -31,6 +31,13 @@ const MAX_NAME: usize = 24;
 pub const FILE: &str = "fans.json";
 const TICK: Duration = Duration::from_secs(1);
 const STALL_RESEND: Duration = Duration::from_secs(5);
+/// How far a read-back duty may be from the commanded one (chips with fewer duty bits).
+const DUTY_TOLERANCE: u8 = 1;
+/// A header that keeps being changed behind the daemon's back is set again every tick,
+/// but said only this often.
+const TAKEN_BACK_LOG_EVERY: Duration = Duration::from_secs(600);
+/// A header's `reason` once its saved BIOS mode was lost (F5).
+const FULL_SPEED_REASON: &str = "the saved BIOS mode of this header was unreadable: it cannot be given back to the BIOS in this boot and runs at full speed whenever zencurve does not drive it";
 
 /// A header as discovered, nothing written.
 #[derive(Debug, Clone)]
@@ -46,7 +53,26 @@ pub struct HeaderInfo {
 pub struct Reading {
     pub rpm: Option<u32>,
     pub duty_pct: Option<u8>,
+    /// The header is in manual mode (`pwmN_enable` 1); `None`: unreadable.
+    pub manual: Option<bool>,
 }
+
+impl Reading {
+    /// A header commanded to `duty` in manual mode reads as something else.
+    fn differs_from(self, duty: u8) -> bool {
+        self.manual == Some(false)
+            || self
+                .duty_pct
+                .is_some_and(|d| d.abs_diff(duty) > DUTY_TOLERANCE)
+    }
+}
+
+/// What giving a header back did: `Ok(None)` it is in its BIOS mode (or was never taken
+/// over); `Ok(Some(notice))` its saved BIOS mode was unreadable, so it was switched to
+/// full speed instead (`notice` says so); `Err` it could not be given back.
+pub type Released = Result<Option<String>, String>;
+/// A write's outcome: a failed one with its error and what giving the header back did.
+type Written = Result<(), (String, Released)>;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SensorInfo {
@@ -71,9 +97,9 @@ pub trait FanHw: Send + Sync {
     /// read back (the header is then back in its BIOS mode).
     fn set_fixed(&self, id: &str, pct: u8) -> Result<(), String>;
     /// Back to the saved BIOS mode; writes nothing for a header never taken over.
-    fn release(&self, id: &str) -> Result<(), String>;
+    fn release(&self, id: &str) -> Released;
     /// Every header a previous process took over (and did not give back): released.
-    fn release_saved(&self) -> Vec<(String, Result<(), String>)>;
+    fn release_saved(&self) -> Vec<(String, Released)>;
     fn sensors(&self) -> Vec<SensorInfo>;
     fn read_temp(&self, id: &str) -> Option<f32>;
     fn access(&self) -> BootAccess;
@@ -148,6 +174,11 @@ struct Header {
     setting: Setting,
     /// A write did not read back: not controllable for the rest of this run.
     write_failed: Option<String>,
+    /// Its saved BIOS mode was lost and it fell back to full speed (F5): shown as
+    /// `reason` for the rest of this run.
+    full_speed: bool,
+    /// When "something else changed it" was last logged (F6).
+    taken_back_logged: Option<Instant>,
     /// Written by us since the last release.
     taken: bool,
     /// The duty last written.
@@ -175,6 +206,16 @@ impl Header {
     fn controllable(&self) -> Result<(), String> {
         self.info.control.clone()?;
         self.write_failed.clone().map_or(Ok(()), Err)
+    }
+
+    /// The api's `reason`: why it is not controllable, and a lost BIOS mode.
+    fn reason(&self) -> Option<String> {
+        match (self.controllable().err(), self.full_speed) {
+            (Some(e), true) => Some(format!("{e}; {FULL_SPEED_REASON}")),
+            (Some(e), false) => Some(e),
+            (None, true) => Some(FULL_SPEED_REASON.to_owned()),
+            (None, false) => None,
+        }
     }
 
     fn display_name(&self) -> String {
@@ -219,6 +260,8 @@ struct State {
     dir: Option<PathBuf>,
     /// A header's `spun` was just learnt: the settings file is to be written.
     dirty: bool,
+    /// Lines the next tick logs (what the startup release had to say).
+    notes: Vec<(Level, String)>,
 }
 
 /// What readers get, published by every change and every tick: `/api/fans` and
@@ -293,7 +336,9 @@ pub struct FanTelemetry {
 #[derive(Debug, Deserialize)]
 pub struct Change {
     pub mode: Option<Mode>,
-    pub fixed_pct: Option<u8>,
+    /// Wider than the stored value: an out-of-range number is a validation error with
+    /// its field, not an unreadable body.
+    pub fixed_pct: Option<i64>,
     pub curve: Option<Curve>,
     /// Absent: unchanged; null: cleared.
     #[serde(default, deserialize_with = "present")]
@@ -316,8 +361,20 @@ pub struct Tick {
     pub stall: Option<String>,
 }
 
-fn invalid(errors: Vec<String>) -> ApiError {
+fn invalid(errors: Vec<FieldError>) -> ApiError {
     ApiError::new(400, "invalid fan settings").with_errors(errors)
+}
+
+/// The contract's field name of a `validate_curve` message (`points[1]: …`).
+fn curve_field(message: &str) -> Option<&'static str> {
+    [
+        ("sources", "curve.sources"),
+        ("points", "curve.points"),
+        ("hysteresis_c", "curve.hysteresis_c"),
+        ("ramp_pct_per_s", "curve.ramp_pct_per_s"),
+    ]
+    .into_iter()
+    .find_map(|(prefix, field)| message.starts_with(prefix).then_some(field))
 }
 
 impl Fans {
@@ -325,9 +382,15 @@ impl Fans {
     /// loads this machine's settings from `dir` (`None`: no profile, every header on
     /// `bios`). `note`: why the fan driver was not loaded in this boot.
     pub fn new(hw: Arc<dyn FanHw>, dir: Option<&Path>, note: Option<String>) -> Fans {
+        let mut full_speed = Vec::new();
+        let mut notes = Vec::new();
         for (id, r) in hw.release_saved() {
             match r {
-                Ok(()) => tracing::info!("fan {id}: back to its BIOS mode after a restart"),
+                Ok(None) => tracing::info!("fan {id}: back to its BIOS mode after a restart"),
+                Ok(Some(notice)) => {
+                    notes.push((Level::Warn, format!("Fans: {notice}")));
+                    full_speed.push(id);
+                }
                 Err(e) => tracing::error!("fan {id}: cannot return it to its BIOS mode: {e}"),
             }
         }
@@ -337,6 +400,8 @@ impl Fans {
             .into_iter()
             .map(|info| Header {
                 setting: saved.remove(&info.id).unwrap_or_default(),
+                full_speed: full_speed.contains(&info.id),
+                taken_back_logged: None,
                 info,
                 write_failed: None,
                 taken: false,
@@ -366,6 +431,7 @@ impl Fans {
                 allowed: dir.is_some_and(|d| d.join(KERNEL_OPTION_FILE).exists()),
                 dir: dir.map(Path::to_owned),
                 dirty: false,
+                notes,
             }),
             published: Mutex::new(None),
             io: Mutex::new(()),
@@ -486,10 +552,23 @@ impl Fans {
             self.publish(&st);
             st.headers.iter().map(|h| h.info.id.clone()).collect()
         };
+        let mut full_speed = Vec::new();
         for id in ids {
-            if let Err(e) = self.hw.release(&id) {
-                tracing::error!("fan {id}: cannot return it to its BIOS mode: {e}");
+            match self.hw.release(&id) {
+                Ok(None) => {}
+                Ok(Some(notice)) => {
+                    tracing::warn!("{notice}");
+                    full_speed.push(id);
+                }
+                Err(e) => tracing::error!("fan {id}: cannot return it to its BIOS mode: {e}"),
             }
+        }
+        if !full_speed.is_empty() {
+            let mut st = lock(&self.st);
+            for h in &mut st.headers {
+                h.full_speed |= full_speed.contains(&h.info.id);
+            }
+            self.publish(&st);
         }
     }
 
@@ -498,8 +577,8 @@ impl Fans {
         lock(&self.st).halted = false;
     }
 
-    /// One control step (once a second): sensors, every set header to its setting, stall
-    /// detection.
+    /// One control step (once a second): sensors, every set header to its setting (set
+    /// again if something else changed it meanwhile), stall detection.
     ///
     /// No hardware I/O happens under the state lock: readings are taken first, the
     /// writes decided under the lock and done after it, their results applied under it
@@ -510,6 +589,7 @@ impl Fans {
         // Queued releases and what to read.
         let (ids, releases) = {
             let mut st = lock(&self.st);
+            out.lines.append(&mut st.notes);
             let releases: Vec<String> = st
                 .headers
                 .iter_mut()
@@ -518,9 +598,15 @@ impl Fans {
             let ids: Vec<String> = st.headers.iter().map(|h| h.info.id.clone()).collect();
             (ids, releases)
         };
+        let mut full_speed: Vec<&str> = Vec::new();
         for id in &releases {
-            if let Err(e) = self.hw.release(id) {
-                tracing::error!("fan {id}: cannot return it to its BIOS mode: {e}");
+            match self.hw.release(id) {
+                Ok(None) => {}
+                Ok(Some(notice)) => {
+                    out.lines.push((Level::Warn, format!("Fans: {notice}")));
+                    full_speed.push(id);
+                }
+                Err(e) => tracing::error!("fan {id}: cannot return it to its BIOS mode: {e}"),
             }
         }
         let sensors = self.sensor_list();
@@ -537,6 +623,7 @@ impl Fans {
             let halted = st.halted;
             for (i, (h, reading)) in st.headers.iter_mut().zip(readings).enumerate() {
                 h.last = reading;
+                h.full_speed |= full_speed.contains(&h.info.id.as_str());
                 if h.identifying && !halted && !h.identify_sent {
                     h.identify_sent = true;
                     writes.push((i, 100));
@@ -595,17 +682,46 @@ impl Fans {
                 }
                 if h.written != Some(duty) {
                     writes.push((i, duty));
+                } else if h.last.differs_from(duty) {
+                    // F6: written and read back earlier, and now it reads otherwise:
+                    // something else wrote the header (`release-fans`, another daemon).
+                    if h.taken_back_logged
+                        .is_none_or(|t| now.duration_since(t) >= TAKEN_BACK_LOG_EVERY)
+                    {
+                        h.taken_back_logged = Some(now);
+                        out.lines.push((
+                            Level::Warn,
+                            format!(
+                                "Fan {}: something else changed it (it read {}{}, zencurve had set {duty} %); set again",
+                                h.display_name(),
+                                h.last
+                                    .duty_pct
+                                    .map_or_else(|| "an unreadable duty".to_owned(), |d| format!("{d} %")),
+                                if h.last.manual == Some(false) {
+                                    " under BIOS control"
+                                } else {
+                                    ""
+                                },
+                            ),
+                        ));
+                    }
+                    writes.push((i, duty));
                 } else {
                     watch.push(i);
                 }
             }
         }
 
-        // Write outside the lock.
-        let results: Vec<(usize, u8, Result<(), String>)> = writes
+        // Write outside the lock. A header that could not be set is given back: only
+        // what that did says where it is now.
+        let results: Vec<(usize, u8, Written)> = writes
             .into_iter()
             .map(|(i, duty)| {
-                let r = ids.get(i).map_or(Ok(()), |id| self.hw.set_fixed(id, duty));
+                let r = ids.get(i).map_or(Ok(()), |id| {
+                    self.hw
+                        .set_fixed(id, duty)
+                        .map_err(|e| (e, self.hw.release(id)))
+                });
                 (i, duty, r)
             })
             .collect();
@@ -628,17 +744,38 @@ impl Fans {
                         h.taken = true;
                     }
                     h.written = Some(duty);
+                    // The write was read back by the chip layer.
+                    h.last.duty_pct = Some(duty);
+                    h.last.manual = Some(true);
                     watch.push(i);
                 }
-                Err(e) => {
-                    out.lines.push((
-                        Level::Error,
-                        format!(
-                            "Fan {}: {duty} % did not read back ({e}); left to the BIOS",
-                            h.display_name()
+                Err((e, back)) => {
+                    let name = h.display_name();
+                    let (line, reason) = match back {
+                        Ok(None) => (
+                            format!(
+                                "Fan {name}: {duty} % did not read back ({e}); left to the BIOS"
+                            ),
+                            format!("a write did not read back: {e}"),
                         ),
-                    ));
-                    h.write_failed = Some(format!("a write did not read back: {e}"));
+                        Ok(Some(notice)) => {
+                            h.full_speed = true;
+                            (
+                                format!("Fan {name}: {duty} % could not be set ({e}); {notice}"),
+                                format!("a write failed: {e}"),
+                            )
+                        }
+                        Err(stuck) => (
+                            format!(
+                                "Fan {name}: {duty} % could not be set ({e}), and the header could not be given back to the BIOS ({stuck})"
+                            ),
+                            format!(
+                                "a write failed: {e}; the header could not be given back to the BIOS: {stuck}"
+                            ),
+                        ),
+                    };
+                    out.lines.push((Level::Error, line));
+                    h.write_failed = Some(reason);
                     h.forget_control();
                 }
             }
@@ -716,7 +853,7 @@ impl Fans {
                         duty_pct: h.last.duty_pct,
                         target_pct: h.target,
                         controllable: control.is_ok(),
-                        reason: control.err(),
+                        reason: h.reason(),
                         mode: h.setting.mode,
                         fixed_pct: h.setting.fixed_pct,
                         curve: h.setting.curve.clone(),
@@ -759,11 +896,18 @@ impl Fans {
         }
         let sensor_ids: Vec<String> = st.sensors.iter().map(|s| s.id.clone()).collect();
         let sensor_refs: Vec<&str> = sensor_ids.iter().map(String::as_str).collect();
-        let mut errors = Vec::new();
+        let mut errors: Vec<FieldError> = Vec::new();
         let mut next: Vec<(usize, Setting)> = Vec::new();
         for (id, c) in &put.headers {
+            let mut error = |field: Option<&'static str>, message: String| {
+                errors.push(FieldError {
+                    header: id.clone(),
+                    field,
+                    message,
+                });
+            };
             let Some(i) = st.headers.iter().position(|h| h.info.id == *id) else {
-                errors.push(format!("unknown fan header {id}"));
+                error(None, format!("unknown fan header {id}"));
                 continue;
             };
             let h = &st.headers[i];
@@ -771,8 +915,15 @@ impl Fans {
             if let Some(m) = c.mode {
                 s.mode = m;
             }
+            let in_range = |p: u8| (MIN_FIXED_PCT..=100).contains(&p);
             if let Some(p) = c.fixed_pct {
-                s.fixed_pct = Some(p);
+                match u8::try_from(p) {
+                    Ok(p) if in_range(p) => s.fixed_pct = Some(p),
+                    Ok(_) | Err(_) => error(
+                        Some("fixed_pct"),
+                        format!("fixed_pct must be {MIN_FIXED_PCT}-100, got {p}"),
+                    ),
+                }
             }
             if let Some(curve) = &c.curve {
                 s.curve = Some(curve.clone());
@@ -782,7 +933,7 @@ impl Fans {
                     None | Some("") => s.name = None,
                     Some(n) => match crate::auth::valid_name(n, MAX_NAME) {
                         Ok(n) => s.name = Some(n),
-                        Err(e) => errors.push(format!("{id}: {}", e.message)),
+                        Err(e) => error(Some("name"), e.message),
                     },
                 }
             }
@@ -790,25 +941,28 @@ impl Fans {
                 Mode::Bios => {}
                 Mode::Fixed | Mode::Curve => {
                     if let Err(r) = &h.info.control {
-                        errors.push(format!("{id} is not controllable: {r}"));
+                        error(Some("mode"), format!("{id} is not controllable: {r}"));
                     }
                 }
             }
             match s.mode {
                 Mode::Bios => {}
-                Mode::Fixed => match s.fixed_pct {
-                    Some(p) if (MIN_FIXED_PCT..=100).contains(&p) => {}
-                    Some(_) | None => {
-                        errors.push(format!("{id}: fixed_pct must be {MIN_FIXED_PCT}-100"));
+                // (A value sent with this request was judged above.)
+                Mode::Fixed => {
+                    if c.fixed_pct.is_none() && !s.fixed_pct.is_some_and(in_range) {
+                        error(
+                            Some("fixed_pct"),
+                            format!("fixed mode needs a fixed_pct of {MIN_FIXED_PCT}-100"),
+                        );
                     }
-                },
+                }
                 Mode::Curve => match &s.curve {
-                    Some(curve) => errors.extend(
-                        validate_curve(&curve.spec(), &sensor_refs)
-                            .into_iter()
-                            .map(|e| format!("{id}: {e}")),
-                    ),
-                    None => errors.push(format!("{id}: curve mode needs a curve")),
+                    Some(curve) => {
+                        for e in validate_curve(&curve.spec(), &sensor_refs) {
+                            error(curve_field(&e), e);
+                        }
+                    }
+                    None => error(Some("mode"), "curve mode needs a curve".into()),
                 },
             }
             next.push((i, s));
@@ -1137,15 +1291,21 @@ pub fn spawn_control(
 /// `--simulate`: a chip with three headers that keeps its registers in
 /// `<data dir>/sim-fans.json` (they survive a daemon restart, as a real chip's do) and its
 /// saved BIOS modes under `<run dir>/fans`. `sim-pwm2` is a pump around 2900 RPM at 100 %.
-/// Header ids listed in `<data dir>/sim-fans-stalled` read 0 RPM. Temperatures come from
-/// `<data dir>/sim-temps.json` (`{"cpu": 55.0}`; `null` = unreadable), the kernel option
-/// from `<data dir>/sim-kernel-option`.
+/// Files in the data directory make it misbehave (stalled or hung headers, unreadable
+/// sensors, a firmware that reserves the chip): all of them are described in one place,
+/// `zencurved --help` (`USAGE` in `main.rs`).
 #[derive(Debug)]
 pub struct SimFans {
     data_dir: PathBuf,
     saved: PathBuf,
     io: Mutex<()>,
+    /// The facts of this start (a boot's facts do not change while it runs).
+    access: BootAccess,
 }
+
+const SIM_BLOCKED: &str = "nct6775: Found NCT6799D-R or compatible chip at 0x2e:0x290, but the firmware (ACPI) reserves its I/O ports: allow firmware access to the fan controller (kernel option acpi_enforce_resources=lax) and reboot";
+/// What the chip layer says when a saved record is unreadable (as `zc_hw` does).
+const SIM_CORRUPT_RECORD: &str = "malformed saved fan state";
 
 /// (id, label, BIOS duty %, RPM at 100 %, controllable)
 const SIM_HEADERS: [(&str, &str, u8, u32, bool); 3] = [
@@ -1168,10 +1328,16 @@ struct SimRegister {
 
 impl SimFans {
     pub fn new(data_dir: &Path, run_dir: &Path) -> SimFans {
+        let reserved = data_dir.join("sim-fans-access-needed").exists();
+        let lax = sim_kernel_option(data_dir, None).unwrap_or(false);
         SimFans {
             data_dir: data_dir.to_owned(),
             saved: run_dir.join("fans"),
             io: Mutex::new(()),
+            access: BootAccess {
+                needed: reserved && !lax,
+                active: reserved && lax,
+            },
         }
     }
 
@@ -1190,9 +1356,15 @@ impl SimFans {
         regs
     }
 
+    /// Replaced in one step: `release-fans` and a test read it while the daemon writes.
     fn write(&self, regs: &BTreeMap<String, SimRegister>) -> Result<(), String> {
         let bytes = serde_json::to_vec(regs).map_err(|e| e.to_string())?;
-        std::fs::write(self.data_dir.join("sim-fans.json"), bytes).map_err(|e| e.to_string())
+        let tmp = self
+            .data_dir
+            .join(format!("sim-fans.json.{}.tmp", std::process::id()));
+        std::fs::write(&tmp, bytes)
+            .and_then(|()| std::fs::rename(&tmp, self.data_dir.join("sim-fans.json")))
+            .map_err(|e| e.to_string())
     }
 
     fn known(id: &str) -> Result<(), String> {
@@ -1203,27 +1375,45 @@ impl SimFans {
             .ok_or_else(|| format!("unknown header {id}"))
     }
 
-    fn restore(&self, id: &str) -> Result<(), String> {
+    /// As the real chip layer: an unreadable record means the BIOS mode is unknown, so
+    /// the header goes to full speed.
+    fn restore(&self, id: &str) -> Released {
         let record = self.saved.join(id);
         let Ok(bytes) = std::fs::read(&record) else {
-            return Ok(());
+            return Ok(None);
         };
-        let original: SimRegister = serde_json::from_slice(&bytes).map_err(|e| e.to_string())?;
+        let saved = serde_json::from_slice::<SimRegister>(&bytes).ok();
         let mut regs = self.registers();
-        regs.insert(id.to_owned(), original);
+        regs.insert(
+            id.to_owned(),
+            saved.unwrap_or(SimRegister {
+                manual: false,
+                duty: 100,
+            }),
+        );
         self.write(&regs)?;
-        std::fs::remove_file(&record).map_err(|e| e.to_string())
+        std::fs::remove_file(&record).map_err(|e| e.to_string())?;
+        Ok(saved.is_none().then(|| {
+            format!(
+                "fan header {id}: the saved BIOS mode was unreadable, so its BIOS mode is unknown; the header now runs at full speed"
+            )
+        }))
     }
 }
 
 impl FanHw for SimFans {
     fn available(&self) -> Result<(), String> {
-        Ok(())
+        if self.access.needed {
+            Err(SIM_BLOCKED.into())
+        } else {
+            Ok(())
+        }
     }
 
     fn headers(&self) -> Vec<HeaderInfo> {
         SIM_HEADERS
             .iter()
+            .filter(|_| !self.access.needed)
             .map(|(id, label, _, _, controllable)| HeaderInfo {
                 id: (*id).to_owned(),
                 chip: "sim".into(),
@@ -1246,7 +1436,8 @@ impl FanHw for SimFans {
         let Some((_, _, _, max, _)) = SIM_HEADERS.iter().find(|h| h.0 == id) else {
             return Reading::default();
         };
-        let duty = self.registers().get(id).map_or(0, |r| r.duty);
+        let reg = self.registers().get(id).copied();
+        let duty = reg.map_or(0, |r| r.duty);
         let stalled = std::fs::read_to_string(self.data_dir.join("sim-fans-stalled"))
             .is_ok_and(|s| s.lines().any(|l| l.trim() == id));
         Reading {
@@ -1256,6 +1447,7 @@ impl FanHw for SimFans {
                 max * u32::from(duty) / 100
             }),
             duty_pct: Some(duty),
+            manual: reg.map(|r| r.manual),
         }
     }
 
@@ -1264,7 +1456,11 @@ impl FanHw for SimFans {
         Self::known(id)?;
         let mut regs = self.registers();
         let record = self.saved.join(id);
-        if !record.exists() {
+        if let Ok(bytes) = std::fs::read(&record) {
+            if serde_json::from_slice::<SimRegister>(&bytes).is_err() {
+                return Err(format!("{}: {SIM_CORRUPT_RECORD}", record.display()));
+            }
+        } else {
             let original = regs.get(id).copied().ok_or("no register")?;
             std::fs::create_dir_all(&self.saved).map_err(|e| e.to_string())?;
             let bytes = serde_json::to_vec(&original).map_err(|e| e.to_string())?;
@@ -1280,13 +1476,13 @@ impl FanHw for SimFans {
         self.write(&regs)
     }
 
-    fn release(&self, id: &str) -> Result<(), String> {
+    fn release(&self, id: &str) -> Released {
         let _io = lock(&self.io);
         Self::known(id)?;
         self.restore(id)
     }
 
-    fn release_saved(&self) -> Vec<(String, Result<(), String>)> {
+    fn release_saved(&self) -> Vec<(String, Released)> {
         let _io = lock(&self.io);
         let Ok(entries) = std::fs::read_dir(&self.saved) else {
             return Vec::new();
@@ -1324,10 +1520,7 @@ impl FanHw for SimFans {
     }
 
     fn access(&self) -> BootAccess {
-        BootAccess {
-            needed: false,
-            active: false,
-        }
+        self.access
     }
 
     fn kernel_option(&self, allow: Option<bool>) -> Result<bool, String> {
