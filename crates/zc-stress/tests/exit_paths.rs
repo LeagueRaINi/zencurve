@@ -1014,12 +1014,12 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
         return;
     }
     let early = ms(3600); // detected before the 4 s deadline
-    let run = r#"exec "$T""#;
-    let signal = |name: &str| format!(r#"(sleep 1; kill -{name} $$) & exec "$T""#);
+    let run = r#"exec "$T" "$@""#;
+    let signal = |name: &str| format!(r#"(sleep 1; kill -{name} $$) & exec "$T" "$@""#);
     // Rust's runtime handles SIGSEGV to tell a stack overflow from other faults; for any
     // other it steps aside and lets the faulting instruction fault again. A SIGSEGV that
     // was sent has no such instruction: the first is consumed, the second kills.
-    let segv = r#"(sleep 1; kill -SEGV $$; sleep 0.3; kill -SEGV $$) & exec "$T""#;
+    let segv = r#"(sleep 1; kill -SEGV $$; sleep 0.3; kill -SEGV $$) & exec "$T" "$@""#;
     let multi = |workload: Workload, stressed: Vec<u16>, name, body: &str| Scenario {
         workload,
         stressed,
@@ -1036,14 +1036,17 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
         ),
         // a wrong result: the tool names it and ends, at startup or later
         (
-            torture("zc_fault", r#"sleep 1; exec "$T" --inject-fault clmul@1"#),
+            torture(
+                "zc_fault",
+                r#"sleep 1; exec "$T" "$@" --inject-fault clmul@1"#,
+            ),
             Box::new(|ran: &Ran| {
                 within(Expect::Computation, ms(3600))(ran)?;
                 wrong_result(3, "clmul", [6, 7])(ran)
             }),
         ),
         (
-            torture("zc_instant_fault", r#"exec "$T" --inject-fault sha@1"#),
+            torture("zc_instant_fault", r#"exec "$T" "$@" --inject-fault sha@1"#),
             within(Expect::Computation, early),
         ),
         (
@@ -1056,7 +1059,7 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
         ),
         // an end before the deadline is never a pass: its own duration, a SIGTERM from outside
         (
-            torture("zc_own_duration", r#"exec "$T" --duration 1"#),
+            torture("zc_own_duration", r#"exec "$T" "$@" --duration 1"#),
             within(Expect::Apparatus("exited on its own"), early),
         ),
         (
@@ -1088,7 +1091,7 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
         (
             torture(
                 "zc_worker_stall",
-                r#"exec "$T" --inject-stall 5 --stall-timeout 1000 --heartbeat 200"#,
+                r#"exec "$T" "$@" --inject-stall 5 --stall-timeout 1000 --heartbeat 200"#,
             ),
             within(Expect::Apparatus("stopped making progress"), early),
         ),
@@ -1096,14 +1099,14 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
         (
             torture(
                 "zc_unparsable",
-                r#"echo 'Torture Test completed 1 tests - 0 errors'; exec "$T""#,
+                r#"echo 'Torture Test completed 1 tests - 0 errors'; exec "$T" "$@""#,
             ),
             expect(Expect::Apparatus("not parsable")),
         ),
         // the tool refusing its command line is an environment fault, and so is one
         // that is gone at once without a word
         (
-            torture("zc_bad_arguments", r#"exec "$T" --cpus 63"#),
+            torture("zc_bad_arguments", r#"exec "$T" "$@" --cpus 63"#),
             within(Expect::Startup("could not run"), early),
         ),
         (
@@ -1131,7 +1134,7 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
                 cancel_after: Some(ms(800)),
                 ..torture(
                     "zc_cancel_frozen",
-                    r#"(sleep 0.3; kill -STOP $$) & exec "$T""#,
+                    r#"(sleep 0.3; kill -STOP $$) & exec "$T" "$@""#,
                 )
             },
             within(Expect::Cancelled, early),
@@ -1145,7 +1148,7 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
                 },
                 vec![1, 2, 3],
                 "zc_parallel_fault",
-                r#"case "$PWD" in */core2) sleep 1; exec "$T" --inject-fault aes@1 ;; *) exec "$T" ;; esac"#,
+                r#"case "$PWD" in */core2) sleep 1; exec "$T" "$@" --inject-fault aes@1 ;; *) exec "$T" "$@" ;; esac"#,
             ),
             Box::new(|ran: &Ran| {
                 wrong_result(2, "aes", [4, 5])(ran)?;
