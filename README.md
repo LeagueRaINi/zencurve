@@ -12,6 +12,15 @@ control it from a phone or another PC on your LAN.
 > and in a virtual machine, but no build has completed a tuning session on real hardware
 > yet. Undervolting crashes a PC by design: do not run this on a machine with unsaved work.
 
+<p align="center">
+  <img src="docs/img/status-desktop.png" alt="Status screen on a desktop browser: the current test, live telemetry and one offset track per core" width="100%">
+</p>
+<p align="center">
+  <img src="docs/img/status-phone.png" alt="Status screen on a phone" width="31%">
+  <img src="docs/img/results-phone.png" alt="BIOS entry sheet with the final value per core" width="31%">
+  <img src="docs/img/cooling-phone.png" alt="Fan curve editor" width="31%">
+</p>
+
 ## What it does
 
 - **Searches per core**, coarse then fine, then confirms and hardens each offset with
@@ -36,7 +45,8 @@ control it from a phone or another PC on your LAN.
 
 - An AMD Ryzen CPU with per-core Curve Optimizer (see the table below) on a UEFI board
 - Secure Boot disabled (the image is not signed)
-- A USB stick of 2 GB or more and a wired network connection with DHCP
+- A USB stick of 2 GB or more (an internal or USB-attached SSD works too) and a wired
+  network connection with DHCP
 - Internet access on the first boot: the stress tools are downloaded and verified then
 
 | Family | Parts |
@@ -52,11 +62,15 @@ have no Curve Optimizer.
 
 ## Quick start
 
-1. Download `zencurve-<version>.img` and its `.sha256` from the release and check the hash.
-2. Write the image to a USB stick with [Rufus](https://rufus.ie), balenaEtcher or `dd`.
-   Everything on the stick is erased. If Windows offers to format it afterwards, cancel.
+1. Download `zencurve-<version>.img.xz` (or the uncompressed `.img`) and its `.sha256`
+   from the release and check the hash.
+2. Write the image to a USB stick with [Rufus](https://rufus.ie), balenaEtcher or Raspberry
+   Pi Imager, which take the `.xz` directly, or with `xzcat … | dd`. Everything on the
+   stick is erased. If Windows offers to format it afterwards, cancel. Multi-boot sticks
+   such as Ventoy do not work: the image needs the stick's own partition table.
 3. In the BIOS, set Curve Optimizer to 0 on all cores and turn Secure Boot off.
-4. Boot the stick. The screen shows the tuner's address and a pairing QR code.
+4. Boot the stick from its UEFI entry. The screen shows the tuner's address and a pairing
+   QR code.
 5. Scan the code, or open the address and type the code, then press **Start**.
 6. When the session is complete and validated, enter the values from the Results sheet in
    the BIOS. A safety margin of 2 toward zero is already applied; you can change it.
