@@ -913,6 +913,7 @@ fn a_hung_fan_thread_stops_the_watchdog_but_not_status() {
         ],
     );
     started(&d);
+    let phone = d.pair("Pixel 8");
     let pets = |window: Duration| {
         let until = Instant::now() + window;
         let mut n = 0;
@@ -937,6 +938,30 @@ fn a_hung_fan_thread_stops_the_watchdog_but_not_status() {
     }
     assert_eq!(d.call("GET", "/api/status", None, "").0, 200);
     assert_eq!(d.call("GET", "/api/fans", None, "").0, 200);
+    // Settings and identify are taken while the chip hangs (queued to the control thread).
+    let asked = Instant::now();
+    let (status, body) = phone.call(
+        &d,
+        "PUT",
+        "/api/fans",
+        r#"{"headers":{"sim-pwm2":{"mode":"fixed","fixed_pct":80}}}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, body) = phone.call(
+        &d,
+        "PUT",
+        "/api/fans",
+        r#"{"headers":{"sim-pwm2":{"mode":"bios"}}}"#,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        phone.call(&d, "POST", "/api/fans/sim-pwm1/identify", "").0,
+        202
+    );
+    assert!(
+        asked.elapsed() < Duration::from_secs(2),
+        "the fan routes waited for the chip"
+    );
     std::fs::remove_file(dir.join("sim-fans-hang")).unwrap();
 }
 

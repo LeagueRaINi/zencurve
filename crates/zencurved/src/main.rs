@@ -660,7 +660,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
     };
     spawn_telemetry(shared.clone(), platform.telemetry);
     // The fans follow their settings whether or not anything else works (I10).
-    fans::spawn_control(shared.clone());
+    let fan_control = fans::spawn_control(shared.clone());
     if !simulate {
         if let Some(t) = platform.tools.filter(|_| store_fault.is_none()) {
             tools::spawn_fetcher(shared.clone(), t);
@@ -694,7 +694,14 @@ fn serve(opts: ServeOpts) -> ExitCode {
     if orchestrator.is_some_and(|h| h.join().is_err()) {
         tracing::error!("the orchestrator panicked");
     }
-    // I10: clean exit, every header back to the BIOS.
+    // The fans follow their settings until the test is torn down; then the control
+    // thread stops, and only then (I10) every header goes back to the BIOS.
+    if let Some((stop, handle)) = fan_control {
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        if handle.join().is_err() {
+            tracing::error!("the fan control thread panicked");
+        }
+    }
     shared.fans.release_all();
     tracing::info!("stopped");
     if served.is_ok() {

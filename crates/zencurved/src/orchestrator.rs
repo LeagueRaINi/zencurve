@@ -1987,7 +1987,8 @@ mod tests {
             "control resumes on a machine that stayed on"
         );
 
-        // Switched to bios: back at once, never written again.
+        // Switched to bios: back by the next tick (the request does no chip I/O), never
+        // written again.
         let put = |mode: &str| {
             let put: crate::fans::Put = serde_json::from_str(&format!(
                 r#"{{"headers":{{"fixed-pwm1":{{"mode":"{mode}","fixed_pct":70}}}}}}"#
@@ -1996,6 +1997,7 @@ mod tests {
             shared.fans.put(&put).unwrap();
         };
         put("bios");
+        tick();
         assert_eq!(fixed(), None, "switched to bios");
         tick();
         assert_eq!(fixed(), None);

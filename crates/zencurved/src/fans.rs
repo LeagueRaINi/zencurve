@@ -159,6 +159,10 @@ struct Header {
     stalled: bool,
     /// Why it is stalled (the pause reason).
     stall_reason: String,
+    /// To be given back to the BIOS by the next tick.
+    release_pending: bool,
+    /// Identify's 100 % was handed to the control thread.
+    identify_sent: bool,
     /// Had a speed above 0 since it was taken over.
     spun: bool,
     commanded_since: Option<Instant>,
@@ -179,6 +183,12 @@ impl Header {
             .clone()
             .or_else(|| self.info.label.clone())
             .unwrap_or_else(|| self.info.id.clone())
+    }
+
+    /// Back to the BIOS at the next tick, nothing written before.
+    fn queue_release(&mut self) {
+        self.forget_control();
+        self.release_pending = true;
     }
 
     fn forget_control(&mut self) {
@@ -336,6 +346,8 @@ impl Fans {
                 failsafe: false,
                 stalled: false,
                 stall_reason: String::new(),
+                release_pending: false,
+                identify_sent: false,
                 spun: false,
                 commanded_since: None,
                 zero_since: None,
@@ -416,10 +428,7 @@ impl Fans {
             h.zero_since = None;
             h.commanded_since = None;
             if h.setting.mode == Mode::Bios && !h.identifying {
-                if let Err(e) = self.hw.release(&h.info.id) {
-                    tracing::error!("fan {}: cannot return it to its BIOS mode: {e}", h.info.id);
-                }
-                h.forget_control();
+                h.queue_release();
                 h.target = None;
             } else {
                 h.written = None;
@@ -449,8 +458,11 @@ impl Fans {
     }
 
     fn read_sensors(&self, st: &mut State) {
-        st.sensors = self
-            .hw
+        st.sensors = self.sensor_list();
+    }
+
+    fn sensor_list(&self) -> Vec<SensorJson> {
+        self.hw
             .sensors()
             .into_iter()
             .map(|s| SensorJson {
@@ -458,20 +470,27 @@ impl Fans {
                 id: s.id,
                 label: s.label,
             })
-            .collect();
+            .collect()
     }
 
     /// Every header back to its BIOS mode and no more writes (clean exit, power action).
+    /// Blocking: the releases happen here, outside the state lock.
     pub fn release_all(&self) {
-        let mut st = lock(&self.st);
-        st.halted = true;
-        for h in &mut st.headers {
-            if let Err(e) = self.hw.release(&h.info.id) {
-                tracing::error!("fan {}: cannot return it to its BIOS mode: {e}", h.info.id);
+        let ids: Vec<String> = {
+            let mut st = lock(&self.st);
+            st.halted = true;
+            for h in &mut st.headers {
+                h.forget_control();
+                h.release_pending = false;
             }
-            h.forget_control();
+            self.publish(&st);
+            st.headers.iter().map(|h| h.info.id.clone()).collect()
+        };
+        for id in ids {
+            if let Err(e) = self.hw.release(&id) {
+                tracing::error!("fan {id}: cannot return it to its BIOS mode: {e}");
+            }
         }
-        self.publish(&st);
     }
 
     /// Control again after `release_all` (a power action that did not happen).
@@ -481,85 +500,155 @@ impl Fans {
 
     /// One control step (once a second): sensors, every set header to its setting, stall
     /// detection.
+    ///
+    /// No hardware I/O happens under the state lock: readings are taken first, the
+    /// writes decided under the lock and done after it, their results applied under it
+    /// again. A hung chip holds up this thread only (the watchdog sees that), never a
+    /// reader, `PUT /api/fans` or identify.
     pub fn tick(&self, now: Instant) -> Tick {
         let mut out = Tick::default();
+        // Queued releases and what to read.
+        let (ids, releases) = {
+            let mut st = lock(&self.st);
+            let releases: Vec<String> = st
+                .headers
+                .iter_mut()
+                .filter_map(|h| std::mem::take(&mut h.release_pending).then(|| h.info.id.clone()))
+                .collect();
+            let ids: Vec<String> = st.headers.iter().map(|h| h.info.id.clone()).collect();
+            (ids, releases)
+        };
+        for id in &releases {
+            if let Err(e) = self.hw.release(id) {
+                tracing::error!("fan {id}: cannot return it to its BIOS mode: {e}");
+            }
+        }
+        let sensors = self.sensor_list();
+        let readings: Vec<Reading> = ids.iter().map(|id| self.hw.read(id)).collect();
+        let temps: BTreeMap<String, Option<f32>> =
+            sensors.iter().map(|s| (s.id.clone(), s.temp_c)).collect();
+
+        // Decide under the lock.
+        let mut writes: Vec<(usize, u8)> = Vec::new();
+        let mut watch: Vec<usize> = Vec::new();
+        {
+            let mut st = lock(&self.st);
+            st.sensors = sensors;
+            let halted = st.halted;
+            for (i, (h, reading)) in st.headers.iter_mut().zip(readings).enumerate() {
+                h.last = reading;
+                if h.identifying && !halted && !h.identify_sent {
+                    h.identify_sent = true;
+                    writes.push((i, 100));
+                }
+                if halted || h.identifying || h.release_pending {
+                    continue;
+                }
+                let desired = match h.setting.mode {
+                    Mode::Bios => None,
+                    Mode::Fixed => h.setting.fixed_pct.map(|p| (p, p)),
+                    Mode::Curve => h.setting.curve.clone().map(|c| {
+                        let spec = c.spec();
+                        let t: Vec<Option<f32>> = spec
+                            .sources
+                            .iter()
+                            .map(|s| temps.get(s).copied().flatten())
+                            .collect();
+                        if !h.taken {
+                            h.curve = h
+                                .last
+                                .duty_pct
+                                .map_or_else(CurveState::new, CurveState::starting_at);
+                        }
+                        let step = curve_step(&spec, &mut h.curve, &t, now);
+                        if step.failsafe_changed {
+                            out.lines.push(if step.failsafe {
+                                (
+                                    Level::Warn,
+                                    format!(
+                                        "Fan {}: no sensor of its curve is readable, running at 100 %",
+                                        h.display_name()
+                                    ),
+                                )
+                            } else {
+                                (
+                                    Level::Info,
+                                    format!(
+                                        "Fan {}: a sensor reads again, back on its curve",
+                                        h.display_name()
+                                    ),
+                                )
+                            });
+                        }
+                        h.failsafe = step.failsafe;
+                        (step.target_pct, step.duty_pct)
+                    }),
+                };
+                let Some((target, duty)) = desired else {
+                    h.target = None;
+                    h.failsafe = false;
+                    continue;
+                };
+                h.target = Some(target);
+                if h.controllable().is_err() {
+                    continue;
+                }
+                if h.written != Some(duty) {
+                    writes.push((i, duty));
+                } else {
+                    watch.push(i);
+                }
+            }
+        }
+
+        // Write outside the lock.
+        let results: Vec<(usize, u8, Result<(), String>)> = writes
+            .into_iter()
+            .map(|(i, duty)| {
+                let r = ids.get(i).map_or(Ok(()), |id| self.hw.set_fixed(id, duty));
+                (i, duty, r)
+            })
+            .collect();
+
+        // Apply, stall detection, publish.
         let mut st = lock(&self.st);
         let mut st_dirty = false;
-        self.read_sensors(&mut st);
         let halted = st.halted;
-        for h in &mut st.headers {
-            h.last = self.hw.read(&h.info.id);
-            if halted || h.identifying {
+        for (i, duty, r) in results {
+            let Some(h) = st.headers.get_mut(i) else {
+                continue;
+            };
+            if h.release_pending || halted {
                 continue;
             }
-            let desired = match h.setting.mode {
-                Mode::Bios => None,
-                Mode::Fixed => h.setting.fixed_pct.map(|p| (p, p)),
-                Mode::Curve => h.setting.curve.clone().map(|c| {
-                    let spec = c.spec();
-                    let temps: Vec<Option<f32>> =
-                        spec.sources.iter().map(|s| self.hw.read_temp(s)).collect();
+            match r {
+                Ok(()) => {
                     if !h.taken {
-                        h.curve = h
-                            .last
-                            .duty_pct
-                            .map_or_else(CurveState::new, CurveState::starting_at);
-                    }
-                    let step = curve_step(&spec, &mut h.curve, &temps, now);
-                    if step.failsafe_changed {
-                        out.lines.push(if step.failsafe {
-                            (
-                                Level::Warn,
-                                format!(
-                                    "Fan {}: no sensor of its curve is readable, running at 100 %",
-                                    h.display_name()
-                                ),
-                            )
-                        } else {
-                            (
-                                Level::Info,
-                                format!(
-                                    "Fan {}: a sensor reads again, back on its curve",
-                                    h.display_name()
-                                ),
-                            )
-                        });
-                    }
-                    h.failsafe = step.failsafe;
-                    (step.target_pct, step.duty_pct)
-                }),
-            };
-            let Some((target, duty)) = desired else {
-                h.target = None;
-                h.failsafe = false;
-                continue;
-            };
-            h.target = Some(target);
-            if h.controllable().is_err() {
-                continue;
-            }
-            if h.written != Some(duty) {
-                match self.hw.set_fixed(&h.info.id, duty) {
-                    Ok(()) => {
-                        if !h.taken {
-                            h.forget_control();
-                            h.taken = true;
-                        }
-                        h.written = Some(duty);
-                    }
-                    Err(e) => {
-                        out.lines.push((
-                            Level::Error,
-                            format!(
-                                "Fan {}: {duty} % did not read back ({e}); left to the BIOS",
-                                h.display_name()
-                            ),
-                        ));
-                        h.write_failed = Some(format!("a write did not read back: {e}"));
                         h.forget_control();
-                        continue;
+                        h.taken = true;
                     }
+                    h.written = Some(duty);
+                    watch.push(i);
                 }
+                Err(e) => {
+                    out.lines.push((
+                        Level::Error,
+                        format!(
+                            "Fan {}: {duty} % did not read back ({e}); left to the BIOS",
+                            h.display_name()
+                        ),
+                    ));
+                    h.write_failed = Some(format!("a write did not read back: {e}"));
+                    h.forget_control();
+                }
+            }
+        }
+        for i in watch {
+            let Some(h) = st.headers.get_mut(i) else {
+                continue;
+            };
+            if halted || st_halted_or_queued(h) {
+                continue;
             }
             let known = h.setting.spun;
             if let Some(reason) = stall(h, now) {
@@ -753,12 +842,10 @@ impl Fans {
                 ),
                 Mode::Curve => format!("Fan {}: temperature curve", h.display_name()),
             });
-            // Back to the BIOS at once; a set header is written by the next tick.
+            // Back to the BIOS by the next tick (no hardware I/O here: a hung chip must
+            // not hold up the request); a set header is written by the next tick.
             if h.setting.mode == Mode::Bios && !h.identifying {
-                if let Err(e) = self.hw.release(&h.info.id) {
-                    tracing::error!("fan {}: cannot return it to its BIOS mode: {e}", h.info.id);
-                }
-                h.forget_control();
+                h.queue_release();
                 h.target = None;
             } else {
                 // Rewritten by the next tick.
@@ -789,12 +876,10 @@ impl Fans {
                     format!("{id} is already being identified"),
                 ));
             }
-            if let Err(e) = self.hw.set_fixed(id, 100) {
-                h.write_failed = Some(format!("a write did not read back: {e}"));
-                h.forget_control();
-                return Err(ApiError::new(400, format!("{id} is not controllable: {e}")));
-            }
+            // Written at 100 % by the next tick.
             h.identifying = true;
+            h.identify_sent = false;
+            h.release_pending = false;
             let name = h.display_name();
             self.publish(&st);
             name
@@ -823,10 +908,7 @@ impl Fans {
         h.identifying = false;
         // A set header is rewritten by the next tick; anything else goes back now.
         if halted || h.setting.mode == Mode::Bios || h.controllable().is_err() {
-            if let Err(e) = self.hw.release(&h.info.id) {
-                tracing::error!("fan {id}: cannot return it to its BIOS mode: {e}");
-            }
-            h.forget_control();
+            h.queue_release();
         } else {
             h.written = None;
             h.spun = false;
@@ -930,6 +1012,11 @@ pub fn reconcile_kernel_option(
     }
 }
 
+/// Changed since its write was decided: identified now, or queued to go back to the BIOS.
+fn st_halted_or_queued(h: &Header) -> bool {
+    h.identifying || h.release_pending
+}
+
 /// A taken header commanded to 20 % or more for 10 s that spun since it was taken over
 /// and has read 0 or nothing for 10 s: the pause reason, once.
 fn stall(h: &mut Header, now: Instant) -> Option<String> {
@@ -966,7 +1053,16 @@ fn stall(h: &mut Header, now: Instant) -> Option<String> {
 
 /// The 1 Hz control thread. A stall pauses a running or waiting session; otherwise it is
 /// only flagged and logged.
-pub fn spawn_control(shared: Arc<Shared>) {
+/// Runs until its stop flag is set (after the orchestrator finished at shutdown, not at
+/// the shutdown signal: a test being torn down still needs its fans).
+pub fn spawn_control(
+    shared: Arc<Shared>,
+) -> Option<(
+    Arc<std::sync::atomic::AtomicBool>,
+    std::thread::JoinHandle<()>,
+)> {
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let stopped = Arc::clone(&stop);
     // Log lines go through a channel: the event log's store connection must never hold
     // the control thread up (a full channel drops lines, never blocks).
     let (log_tx, log_rx) = std::sync::mpsc::sync_channel::<(Level, String)>(256);
@@ -986,7 +1082,7 @@ pub fn spawn_control(shared: Arc<Shared>) {
         .name("fans".into())
         .spawn(move || {
             let mut stall_sent: Option<Instant> = None;
-            while !shared.shutdown.is_cancelled() {
+            while !stopped.load(std::sync::atomic::Ordering::SeqCst) {
                 shared.fans_alive();
                 let tick = shared.fans.tick(Instant::now());
                 shared.fans_alive();
@@ -1025,8 +1121,12 @@ pub fn spawn_control(shared: Arc<Shared>) {
                 std::thread::sleep(TICK);
             }
         });
-    if let Err(e) = spawned {
-        tracing::error!("cannot start the fan control thread: {e}");
+    match spawned {
+        Ok(handle) => Some((stop, handle)),
+        Err(e) => {
+            tracing::error!("cannot start the fan control thread: {e}");
+            None
+        }
     }
 }
 
