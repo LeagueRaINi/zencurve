@@ -32,7 +32,7 @@ die() { printf 'boot-test.sh: %s\n' "$*" >&2; exit 1; }
 [[ $(id -u) == 0 ]] || die "must run as root"
 [[ -f $img ]] || die "no image at $img (run build.sh first)"
 missing=()
-for p in qemu-system-x86 ovmf python3 curl gdisk fdisk dosfstools e2fsprogs ntfs-3g zbar-tools; do
+for p in qemu-system-x86 ovmf python3 curl gdisk fdisk dosfstools e2fsprogs ntfs-3g zbar-tools sqlite3; do
     dpkg-query -W -f '${Status}' "$p" 2>/dev/null | grep -q 'ok installed' || missing+=("$p")
 done
 if ((${#missing[@]})); then
@@ -98,6 +98,12 @@ ko_calls() { journalctl -b -t zencurve-kernel-option -o cat | grep -c '^status' 
 ko_before=$(ko_calls)
 touch /run/zencurve/boot-test-marker
 stop_post() { systemctl show zencurved -p ExecStopPost --value | grep -o 'code=[a-z]* ; status=[0-9A-Za-z/]*'; }
+# The store as a fresh process finds it after a SIGKILL and after a clean stop: the files
+# are copied while no daemon runs (checked on the host after this boot), next to what the
+# API reported just before.
+api_body() { http "$1" | sed '1,/^$/d' | tr -d '\n'; }
+store_api() { echo "store api $1: events $(api_body '/api/events?tail=1000') machines $(api_body /api/machines)"; }
+store_snap() { mkdir -p "/var/lib/zencurve/store-snap/$1" && cp /var/lib/zencurve/zencurve.db* "/var/lib/zencurve/store-snap/$1/"; }
 # Fan control (I10): the Super I/O drivers the daemon modprobes itself must ship in the
 # image; in QEMU none binds, so /api/fans is unavailable with a reason and nothing fails.
 for m in nct6775 nct6775-core it87 nct6683 asus-ec-sensors; do
@@ -134,9 +140,11 @@ while [ $(( $(cut -d' ' -f1 /proc/uptime | tr -d .)0000 - start )) -lt 80000000 
 echo "after 80 s: pid $pid -> $(main_pid), $(systemctl is-active zencurved), watchdog timeouts: $(journalctl -b -u zencurved -o cat | grep -c 'Watchdog timeout')"
 echo "## zencurved-restart"
 before=$(systemctl show zencurved -p NRestarts --value)
+store_api kill
 systemctl kill -s KILL zencurved
 # Between the kill and the restart (RestartSec=5s) ExecStopPost (release-fans) has run.
 for i in $(seq 100); do [ "$(systemctl show zencurved -p SubState --value)" = auto-restart ] && break; sleep 0.1; done
+store_snap kill
 echo "release-fans after SIGKILL: $(stop_post)"
 t=0; while [ $t -lt 20 ]; do
     sleep 1; t=$((t + 1))
@@ -148,7 +156,9 @@ in_ctl restarted
 api_status restart
 echo "## zencurved-stop"
 since=$(date +%s)
+store_api stop
 t0=$(date +%s%N); systemctl stop zencurved; t1=$(date +%s%N)
+store_snap stop
 echo "stop took $(( (t1 - t0) / 1000000 )) ms: $(systemctl show zencurved -p Result -p ExecMainCode -p ExecMainStatus | tr '\n' ' ')"
 echo "SIGKILL lines since stop: $(journalctl -u zencurved --since "@$since" -o cat | grep -c SIGKILL)"
 echo "release-fans after stop: $(stop_post)"
@@ -403,6 +413,22 @@ EOF
     losetup -d "$dev"
 }
 
+# Open the store snapshots of boot 1 with a fresh SQLite (WAL replayed on open).
+store_check() {
+    local dev mnt=$work/datamnt
+    dev=$(losetup --find --show --partscan --read-only "$work/disk.img")
+    mkdir -p "$mnt"
+    mount -o ro,noload "${dev}p3" "$mnt"
+    rm -rf "$work/store-snap"
+    cp -r "$mnt/store-snap" "$work/store-snap"
+    umount "$mnt"
+    losetup -d "$dev"
+    for s in kill stop; do
+        echo "$s: $(sqlite3 "$work/store-snap/$s/zencurve.db" 'PRAGMA integrity_check; SELECT count(*) FROM events; SELECT count(*) FROM machines;' 2>&1 | tr '\n' ' ')"
+        ls -l "$work/store-snap/$s"
+    done >"$evidence/store-integrity.txt"
+}
+
 # ZC_SCENARIOS selects scenarios (default: all); checks of skipped ones print SKIP.
 scenarios=" ${ZC_SCENARIOS:-main stale min nvme second machines} "
 want() { [[ $scenarios == *" $1 "* ]]; }
@@ -411,6 +437,7 @@ if want main; then
 boot 1
 # The pairing QR on tty1, decoded from the screendump as a phone camera would.
 zbarimg --raw -q "$evidence/tty1-1.png" >"$evidence/qr-1.txt" 2>&1 || true
+store_check
 # The same stick contents on a bigger stick: repart must grow the data partition and
 # x-systemd.growfs the ext4 inside it.
 truncate -s 5G "$work/disk.img"
@@ -712,6 +739,17 @@ check "/run/zencurve survives daemon restarts"            probe-1.txt '^marker a
 check "kernel-option status cached for the boot"          probe-1.txt '^kernel-option cache: (allowed|denied)$'
 check "kernel-option not asked again on restarts"         probe-1.txt '^kernel-option status calls: ([1-9]) at start, \1 after'
 check "tty1 pairing QR decodes to a pairing URL"          qr-1.txt '^http://[0-9.]+/#pair=[^ ]{20}$'
+for s in kill stop; do
+    check_py "store after a $s: intact, nothing lost" store-integrity.txt "
+import json, re, sys
+d = sys.argv[1]
+api = [l for l in open(d + '/probe-1.txt') if l.startswith('store api $s: ')][0]
+m = re.match(r'store api $s: events (.*) machines (.*)$', api.strip())
+events, machines = len(json.loads(m.group(1))['events']), len(json.loads(m.group(2))['machines'])
+db = [l for l in open(d + '/store-integrity.txt') if l.startswith('$s: ')][0].split()
+print(f'api: {events} events, {machines} machines; fresh sqlite: {db[1]}, {db[2]} events, {db[3]} machines')
+sys.exit(not (db[1] == 'ok' and int(db[2]) >= events and int(db[3]) == machines))"
+done
 check_py "machines: one machine, current, on first boot" probe-mA1.txt '
 import json, sys
 m = [json.loads(l.split(": ", 1)[1]) for l in open(sys.argv[1] + "/probe-mA1.txt") if l.startswith("api-machines: ")][0]["machines"]
