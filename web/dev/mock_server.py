@@ -265,7 +265,7 @@ class Fans:
                                                   "hysteresis_c": 3, "ramp_pct_per_s": 8}),
             header(3, None, "fixed", 1500, fixed_pct=55),
             header(4, None, "bios", 1200, controllable=False,
-                   reason="The driver exposes no writable pwm4_enable."),
+                   reason="The board's fan controller driver offers no speed control for this header."),
         ]
 
     def boot(self):
@@ -338,7 +338,9 @@ class Fans:
 
     def stall(self, h):
         h["stalled"] = True
-        reason = f"Fan {h['name'] or h['id']} stopped (0 RPM for 10 s at {h['_target']} %)."
+        # the owner's name for the header (first letter capitalised), or "Fan header <id>"
+        subject = h["name"][:1].upper() + h["name"][1:] if h["name"] else f"Fan header {h['id']}"
+        reason = f"{subject} stopped (0 RPM for 10 s at {h['_target']} %)."
         self.sim.log("error", None, reason)
         if self.sim.s and self.sim.act and self.sim.act["kind"] in ("test", "wait"):
             self.sim.pause(reason=reason)
@@ -378,57 +380,65 @@ class Fans:
             err = lambda field, message, hid=hid: errors.append({"header": hid, "field": field, "message": message})
             h = self.find(hid)
             if not h or not isinstance(cfg, dict):
-                err(None, f"unknown fan header {hid}")
+                err(None, "This board has no such fan header.")
                 continue
             mode = cfg.get("mode", h["mode"])
             plan = {"mode": mode}
             if mode not in ("bios", "fixed", "curve"):
-                err("mode", "mode must be bios, fixed or curve")
+                err("mode", "The mode is BIOS, fixed or curve.")
             elif mode != "bios" and not h["controllable"]:
-                err("mode", f"{hid} is not controllable: {h['reason']}")
+                err("mode", f"This header cannot be controlled: {h['reason']}")
             if "fixed_pct" in cfg or mode == "fixed":
                 pct = cfg.get("fixed_pct", h["fixed_pct"])
                 if not is_int(pct) or not 20 <= pct <= 100:
-                    err("fixed_pct", f"fixed_pct must be 20-100, got {pct}" if "fixed_pct" in cfg else "fixed mode needs a fixed_pct of 20-100")
+                    err("fixed_pct", f"Must be between 20 and 100, not {pct}." if "fixed_pct" in cfg else "A fixed duty between 20 and 100 is needed.")
                 plan["fixed_pct"] = pct
             if mode == "curve":
                 c = cfg.get("curve", h["curve"])
                 if not isinstance(c, dict):
-                    err("mode", "curve mode needs a curve")
+                    err("mode", "A curve is needed for this mode.")
                     c = None
                 if c is not None:
+                    # as zc-hw's validate_curve: a field path (with the 0-based entry) and a sentence without the key
                     src, pts = c.get("sources"), c.get("points")
                     hyst, ramp = c.get("hysteresis_c", 3), c.get("ramp_pct_per_s", 8)
-                    if not isinstance(src, list) or not 1 <= len(src) <= 4:
-                        err("curve.sources", "sources: 1-4 sensors are needed")
-                    else:
-                        for i, sid in enumerate(src):
-                            if sid not in known:
-                                err("curve.sources", f'sources[{i}]: unknown sensor "{sid}"')
                     num_ok = lambda v: isinstance(v, (int, float)) and not isinstance(v, bool)
-                    if not isinstance(pts, list) or not 2 <= len(pts) <= 8 or not all(
-                            isinstance(p, list) and len(p) == 2 and num_ok(p[0]) and num_ok(p[1]) for p in pts):
-                        err("curve.points", "points: 2-8 pairs [temp_c, duty_pct] are needed")
-                    else:
-                        for i, (tc, d) in enumerate(pts):
-                            if not 0 <= tc <= 120:
-                                err("curve.points", f"points[{i}]: temperature {tc:g} is outside 0-120")
-                            if not 0 <= d <= 100:
-                                err("curve.points", f"points[{i}]: duty {d:g} is outside 0-100")
-                            if i and tc <= pts[i - 1][0]:
-                                err("curve.points", f"points[{i}]: temperature {tc:g} is not above the previous {pts[i - 1][0]:g}")
-                            if i and d < pts[i - 1][1]:
-                                err("curve.points", f"points[{i}]: duty {d:g} is below the previous {pts[i - 1][1]:g}")
+                    src = src if isinstance(src, list) else []
+                    pts = pts if isinstance(pts, list) and all(isinstance(p, list) and len(p) == 2 and num_ok(p[0]) and num_ok(p[1]) for p in pts) else []
+                    if not 1 <= len(src) <= 4:
+                        err("curve.sources", f"Choose 1 to 4 sensors, not {len(src)}.")
+                    for i, sid in enumerate(src):
+                        if sid not in known:
+                            err(f"curve.sources.{i}", f'There is no sensor "{sid}".')
+                        if sid in src[:i]:
+                            err(f"curve.sources.{i}", f'The sensor "{sid}" is listed twice.')
+                    if not 2 <= len(pts) <= 8:
+                        err("curve.points", f"A curve has 2 to 8 points, not {len(pts)}.")
+                    for i, (tc, d) in enumerate(pts):
+                        if not 0 <= tc <= 120:
+                            err(f"curve.points.{i}", f"The temperature ({tc:g}) must be between 0 and 120.")
+                        if not 0 <= d <= 100:
+                            err(f"curve.points.{i}", f"The duty ({d:g}) must be between 0 and 100.")
+                        if i and tc <= pts[i - 1][0]:
+                            err(f"curve.points.{i}", f"The temperature ({tc:g}) must be higher than the previous point's ({pts[i - 1][0]:g}).")
+                        if i and d < pts[i - 1][1]:
+                            err(f"curve.points.{i}", f"The duty ({d:g}) must not be lower than the previous point's ({pts[i - 1][1]:g}).")
                     if not num_ok(hyst) or not 0 <= hyst <= 10:
-                        err("curve.hysteresis_c", f"hysteresis_c: {hyst} is outside 0-10")
+                        err("curve.hysteresis_c", f"Must be between 0 and 10, not {hyst}.")
                     if not num_ok(ramp) or not 1 <= ramp <= 100:
-                        err("curve.ramp_pct_per_s", f"ramp_pct_per_s: {ramp} is outside 1-100")
+                        err("curve.ramp_pct_per_s", f"Must be between 1 and 100, not {ramp}.")
                     plan["curve"] = {"sources": src, "points": pts, "hysteresis_c": hyst, "ramp_pct_per_s": ramp}
             if "name" in cfg:
                 name = cfg["name"]
                 if name is not None and not name_ok(name, 24):
-                    err("name", "name must be 1-24 characters without control, format, separator, private-use or unassigned characters")
+                    err("name", "Use 1 to 24 characters, none of them invisible or a control character.")
                 plan["name"] = name
+            for field in h.pop("_reject", []):  # POST /dev/fan?reject=…: the next PUT of this header is refused at these fields
+                entry = field.rsplit(".", 1)[0] + ".<i>" if field[-1].isdigit() else field
+                err(field, {"curve.points.<i>": "The temperature (40) must be higher than the previous point's (50).",
+                            "curve.points": "A curve has 2 to 8 points, not 9.",
+                            "curve.sources.<i>": "The sensor \"cpu\" is listed twice.",
+                            "curve.sources": "Choose 1 to 4 sensors, not 5."}.get(entry, "Must be between 0 and 10, not 30."))
             plans.append((h, plan))
         if errors:
             raise ApiError(400, "invalid fan settings", {"errors": errors})
@@ -579,6 +589,10 @@ class Sim:
             self.cond.notify_all()
 
     def log(self, level, core, message):
+        # as the tuner's log: every line a sentence, capital first, full stop last
+        message = message[:1].upper() + message[1:]
+        if not message.endswith((".", "!", "?")):
+            message += "."
         self.events.append({"id": self.next_event, "session": self.s["id"] if self.s else None,
                             "at": now_ms(), "level": level, "core": core, "message": message})
         self.next_event += 1
@@ -969,7 +983,8 @@ class Sim:
 
     # ----------------------------------------------------------------- the tuner script
     def T(self, label, workload, stressed, co, nominal, outcome="pass", cap=None, msg=None):
-        return ("test", {"label": label, "workload": workload, "stressed": list(stressed),
+        # docs/api.md: a label is a heading, capital first and no full stop ("Core 2: fine search at -22")
+        return ("test", {"label": label[:1].upper() + label[1:], "workload": workload, "stressed": list(stressed),
                          "co": {str(k): v for k, v in co.items()}, "freq_cap_mhz": cap,
                          "nominal": nominal, "outcome": outcome, "msg": msg})
 
@@ -1054,7 +1069,7 @@ class Sim:
             fail_at = nxt
             if res == "crash":
                 fail_at = nxt - d * cfg["crash_penalty_steps"] * cfg["fine_step"]
-                self.log("warn", c, f"Resumed after a crash blamed on core(s) {c}.")
+                self.log("warn", c, f"Resumed after a crash blamed on core {c}.")
             break
         if fail_at is not None:
             o = off + d * cfg["fine_step"]
@@ -1079,7 +1094,7 @@ class Sim:
             row["best"] = off
             s["validation_dirty"] = s["validated_once"]
         row["phase"] = "confirmed"
-        self.log("info", None, "Moving 1 confirmed core(s) on to hardening.")
+        self.log("info", None, "Moving 1 confirmed core on to hardening.")
         i = 0
         tiers = cfg["hardening_tiers"]
         while i < len(tiers):
@@ -1525,7 +1540,7 @@ class Sim:
             elif to == "quarantined":
                 c = next(r["core"] for r in rows() if r["phase"] == "coarse_search")
                 item = self._cancel_running("quarantined")
-                self._hold("quarantine", "Quarantined: the PC crashed 3 times in a row right after resuming, so tuning is stopped "
+                self._hold("quarantine", "The PC crashed 3 times in a row right after resuming, so tuning is stopped "
                                          "until you look at it. All cores are back at stock (offset 0). The last offsets are unsafe on "
                                          "this machine: lower the offset limit in the settings, improve the cooling, or check the PBO "
                                          "settings in the BIOS, then resume.", item)
@@ -1845,6 +1860,8 @@ class Handler(BaseHTTPRequestHandler):
             return {}
         if path == "/dev/fan" and method == "POST":  # ?id=<header>&stuck=1|0 (rotor), &now=1 (stall at once); ?blind=<sensor ids>
             h = SIM.fans.find(q.get("id", [""])[0])
+            if "id" in q and not h:  # a wrong id must not look like success
+                raise ApiError(404, f"no fan header {q['id'][0]}", {"headers": [x["id"] for x in SIM.fans.headers]})
             if "stuck" in q and h:
                 h["_stuck"] = q["stuck"][0] == "1"
                 if h["_stuck"] and q.get("now"):
@@ -1852,6 +1869,8 @@ class Handler(BaseHTTPRequestHandler):
                     if h["_target"] is None:
                         h["_target"] = h["fixed_pct"] or 100
                     SIM.fans.stall(h)
+            if "reject" in q and h:  # e.g. reject=curve.points.1,curve.sources.0: what a refused PUT looks like at one entry
+                h["_reject"] = [f for f in q["reject"][0].split(",") if f]
             if "fallback" in q and h:  # a controllable header with a notice: its BIOS mode was lost, it runs at full speed when not driven
                 h["reason"] = ("The saved BIOS mode of this header was unreadable: it cannot be given back to the BIOS in this boot "
                                "and runs at full speed whenever zencurve does not drive it.") if q["fallback"][0] == "1" else None

@@ -1,7 +1,7 @@
 // Pairing (this browser) and the paired-device list with "Add device" (docs/api.md, Auth
 // and Devices). The pairing code only ever arrives optically or typed: it is read from the
 // URL fragment, which browsers do not send, and removed from the address bar at once.
-import { $, $$, h, isObj, obj, arr, num, str, setText, setAttr, show, flash, fmtAgo, fmtClock } from './util.js';
+import { $, $$, h, isObj, obj, arr, num, str, setText, setAttr, show, flash, fmtAgo, fmtClock, fmtTime } from './util.js';
 import { S, serverNow, command, toast, failText } from './state.js';
 import { pair, signed, device, isPaired, isRefused, canStore, forget, suggestName, cleanName, setLocalName } from './auth.js';
 import { normalizeCode, formatCode, randomCode, wrapCode, pairingId, CODE_ALPHABET, CODE_LENGTH } from './crypto.js';
@@ -180,6 +180,16 @@ export async function loadDevices() {
   renderDevices();
 }
 
+/** "Try again" in the not-accepted notice: the answer is written there, also when it is still no. */
+async function tryAgain() {
+  D.checked = 'Asking the tuner…';
+  renderDevices();
+  await loadDevices();
+  if (!isRefused()) return;
+  D.checked = D.error ? `No answer from the tuner, checked ${fmtTime(Date.now())}.` : `Still not accepted, checked ${fmtTime(Date.now())}.`;
+  renderDevices();
+}
+
 function deviceRow(d) {
   const id = str(d.id), mine = d.current === true, name = str(d.name) || 'unnamed device';
   if (D.renaming === id) {
@@ -206,11 +216,11 @@ function deviceRow(d) {
   return h('li', { class: 'device' },
     h('div', { class: 'device__text' },
       h('span', { class: 'device__name' }, h('span', {}, name), mine ? h('span', { class: 'badge badge--accent' }, 'This device') : '',
+        h('button', { type: 'button', class: 'btn btn--ghost btn--inline', 'aria-label': `Rename ${name}`, onclick: () => { D.renaming = id; renderDevices(); } }, 'Rename'),
         D.saved === id ? h('span', { class: 'saved', role: 'status' }, 'Saved') : ''),
       h('span', { class: 'device__meta' }, `${d.last_seen_at == null ? 'Never used' : `Last seen ${fmtAgo(d.last_seen_at, serverNow())}`} · paired ${fmtAgo(d.created_at, serverNow())}`)),
-    h('div', { class: 'device__ctl' },
-      h('button', { type: 'button', class: 'btn btn--sm btn--ghost', onclick: () => { D.renaming = id; renderDevices(); } }, 'Rename'),
-      mine ? '' : h('button', {
+    mine ? '' : h('div', { class: 'device__ctl' },
+      h('button', {
         type: 'button', class: 'btn btn--sm btn--danger', 'data-hold': '', 'aria-label': `Hold to revoke ${name}`,
         onhold: async () => {
           if (!DEVICE_ID.test(id)) return;
@@ -221,16 +231,20 @@ function deviceRow(d) {
 }
 
 export function renderDevices() {
-  const paired = isPaired(), dev = device();
+  const paired = isPaired(), dev = device(), refused = isRefused();
   show($('#dev-unpaired'), !paired);
   show($('#dev-paired'), paired);
-  setText($('#idx-devices'), paired ? `Paired as “${dev.name}”` : 'Read-only: this device is not paired');
+  setText($('#idx-devices'), refused ? 'Not accepted by the tuner' : paired ? `Paired as “${dev.name}”` : 'Read-only: this device is not paired');
   const side = $('#side-pair');
-  setText(side, paired ? `Paired as ${dev.name}` : 'Read-only · pair this device');
-  setAttr(side, 'data-paired', paired ? 'true' : 'false');
+  setText(side, refused ? 'Not accepted · see Devices' : paired ? `Paired as ${dev.name}` : 'Read-only · pair this device');
+  setAttr(side, 'data-paired', refused ? 'refused' : paired ? 'true' : 'false');
   setAttr(side, 'href', paired ? '#/settings/devices' : '#/pair');
   if (!paired) { D.list = null; closeAdd(); return; }
   renderRefused();
+  // Not accepted: this device can neither list nor add nor unpair, so none of that is offered.
+  show($('#dev-list-card'), !refused);
+  show($('#dev-unpair-card'), !refused);
+  if (refused) { closeAdd(); return; }
   const list = D.list ?? [];
   setText($('#dev-count'), D.list ? `${list.length} / ${D.max}` : '');
   sayDev(D.error ? 'bad' : '', D.error || (D.list ? '' : 'Loading…'));
@@ -247,15 +261,17 @@ export function renderDevices() {
 function renderRefused() {
   const box = $('#dev-refused'), on = isRefused();
   show(box, on);
-  if (box.dataset.on === String(on)) return;
+  if (!on) D.checked = '';
+  if (box.dataset.on === String(on)) return setText($('#dev-refused-msg'), D.checked ?? '');
   box.dataset.on = String(on);
   if (!on) return box.replaceChildren();
   box.replaceChildren(
     h('strong', { class: 'notice__head' }, 'The tuner did not accept this device'),
     h('p', { class: 'notice__text' }, 'A control from this device was answered with “not paired”. That happens when this device was revoked from another one, when its pairing was unused for 30 days, or when something other than your tuner answered at this address (another stick, or the PC while it is not running zencurve).'),
     h('p', { class: 'notice__text' }, 'Its key is kept, and the controls are off here until the tuner accepts it again. If the tuner was just restarted or swapped back, try again. If this device really was revoked, pair it again with the code on the tuner’s screen.'),
+    h('p', { class: 'notice__text notice__answer', id: 'dev-refused-msg', role: 'status' }, D.checked ?? ''),
     h('div', { class: 'actions' },
-      h('button', { type: 'button', class: 'btn', onclick: () => loadDevices() }, 'Try again'),
+      h('button', { type: 'button', class: 'btn', onclick: tryAgain }, 'Try again'),
       h('a', { class: 'btn', href: '#/pair' }, 'Pair again'),
       h('button', { type: 'button', class: 'btn btn--danger', 'data-hold': '', onhold: () => { forget('unpaired'); toast('ok', 'This browser forgot its pairing. It can still watch.'); } },
         h('span', { class: 'hold-fill' }), h('span', { class: 'btn__label' }, 'Hold to forget this pairing'))));

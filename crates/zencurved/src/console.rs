@@ -330,7 +330,7 @@ pub fn spawn_auth_watch(shared: Arc<Shared>) {
                 if shared.auth.take_forget_notice() {
                     shared.log_event(
                         zc_tuner::Level::Warn,
-                        "Every paired device was removed (forget-devices at the machine)",
+                        "Every paired device was removed (forget-devices at the machine).",
                     );
                     shared.bump();
                 }
@@ -383,7 +383,7 @@ mod tests {
     /// devices with long and non-ASCII names, long reasons.
     #[test]
     fn the_screen_fits_80_by_25_with_the_whole_qr_code() {
-        let long = "Paused: the machine crashed three times during validation stage 4 and the culprit could not be attributed to one core";
+        let long = "The machine crashed three times during validation stage 4 and the culprit could not be attributed to one core.";
         let cores = (0..16)
             .map(|i| CoreJson {
                 core: CoreId(i),

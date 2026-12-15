@@ -293,7 +293,7 @@ impl crate::fans::FanHw for HwFans {
             Err(self
                 .fans
                 .reason()
-                .unwrap_or_else(|| "no supported fan controller".into()))
+                .unwrap_or_else(|| "The fans stay under BIOS control.".into()))
         }
     }
 

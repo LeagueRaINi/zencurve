@@ -44,12 +44,21 @@ struct Daemon {
     thread: Option<JoinHandle<()>>,
 }
 
+/// A port for one daemon, below the kernel's ephemeral range (32768 and up). A port the
+/// kernel hands out is free only at the moment it is probed: until the daemon binds it
+/// (after two restarts, in the store-failure tests) another test's daemon or any client
+/// connection can be given the same one, and that daemon then exits. Here every test of
+/// this process gets its own, and another test process most likely another block.
 fn free_port() -> u16 {
-    TcpListener::bind("127.0.0.1:0")
-        .unwrap()
-        .local_addr()
-        .unwrap()
-        .port()
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+    loop {
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let slot = std::process::id().wrapping_mul(97).wrapping_add(n) % 10_000;
+        let port = 20_000 + u16::try_from(slot).unwrap();
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            return port;
+        }
+    }
 }
 
 fn spawn(dir: &Path, port: u16, extra: &[String], env: &[(String, String)]) -> Child {
@@ -683,7 +692,7 @@ fn a_paired_phone_drives_a_session_to_power_off() {
             .iter()
             .filter_map(|e| e["message"].as_str())
             .collect();
-        if messages.contains(&"simulated poweroff") {
+        if messages.contains(&"Simulated power-off.") {
             for want in [
                 "Power-off cancelled by a paired device",
                 "Power-off requested from a paired device",
@@ -1710,7 +1719,7 @@ fn fans_follow_their_settings_and_a_stall_pauses_only_a_running_session() {
     });
     assert_eq!(
         s["daemon"]["reason"],
-        json!("Fan Pump stopped (0 RPM for 10 s at 100 %)."),
+        json!("Pump stopped (0 RPM for 10 s at 100 %)."),
         "{s}"
     );
 
@@ -1797,7 +1806,7 @@ fn power_off_when_done_survives_a_restart_and_fires_once() {
             .as_array()
             .unwrap()
             .iter()
-            .filter(|e| e["message"] == json!("simulated poweroff"))
+            .filter(|e| e["message"] == json!("Simulated power-off."))
             .count()
     };
     eventually("the countdown did not go on after the restart", 15, || {

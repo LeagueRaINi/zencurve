@@ -133,7 +133,8 @@ pub struct FanHeader {
     /// `fanN_label`, usually absent.
     pub label: Option<String>,
     pub controllable: bool,
-    /// Why not controllable (no writable control, or a write did not read back).
+    /// Why not controllable (no writable control, or a write did not read back): sentences
+    /// for the owner. The attribute names and values behind it go to the log.
     pub reason: Option<String>,
 }
 
@@ -177,14 +178,16 @@ pub enum Released {
 }
 
 impl Released {
-    /// What the user has to be told, if anything.
+    /// What the owner has to be told about the header, if anything: shown as its reason,
+    /// so it does not name the header itself.
     pub fn notice(&self) -> Option<String> {
         match self {
             Released::NotTaken | Released::Restored => None,
-            Released::FullSpeed { header } => Some(format!(
-                "fan header {header}: the saved BIOS mode was unreadable, so its BIOS mode is \
-                 unknown; the header now runs at full speed"
-            )),
+            Released::FullSpeed { .. } => Some(
+                "The saved BIOS setting for this header could not be read, so it now runs at full \
+                 speed."
+                    .to_owned(),
+            ),
         }
     }
 }
@@ -403,12 +406,18 @@ fn blocked_chip(log: &str) -> Option<String> {
         .map(str::to_owned)
 }
 
-/// Why no fan controller is available, from what the drivers logged.
-fn unavailable_reason(log: &str) -> String {
+/// Why no fan controller is available, from what the drivers logged: sentences for the
+/// owner, and the technical detail for the log.
+fn unavailable_reason(log: &str) -> (String, String) {
     if let Some(found) = blocked_chip(log) {
-        return format!(
-            "{found} but the firmware (ACPI) reserves its I/O ports, so the kernel driver does not bind; \
-             the kernel option acpi_enforce_resources=lax would let it"
+        return (
+            "The board has a fan controller, but its firmware reserves it, so it cannot be used as \
+             things are. Access can be allowed in the fan settings; it takes effect after a restart."
+                .to_owned(),
+            format!(
+                "{found} but ACPI reserves its I/O ports, so the kernel driver does not bind; the \
+                 kernel option acpi_enforce_resources=lax would let it"
+            ),
         );
     }
     let found = log.lines().map(str::trim_start).find(|l| {
@@ -418,13 +427,20 @@ fn unavailable_reason(log: &str) -> String {
             && l.contains("Found ")
     });
     match found {
-        Some(found) => format!(
-            "{found} but no hwmon device appeared (the driver did not bind; see the kernel log)"
+        Some(found) => (
+            "The board has a fan controller, but its driver did not start, so the fans stay under \
+             BIOS control."
+                .to_owned(),
+            format!("{found} but no hwmon device appeared (the driver did not bind)"),
         ),
-        None => "no supported Super I/O fan controller found (looked for Nuvoton NCT67xx and \
-                 NCT6683/6686/6687 with the nct6775 and nct6683 drivers, ITE IT87xx/IT86xx with \
-                 the it87 driver)"
-            .to_owned(),
+        None => (
+            "No supported fan controller was found on this board, so the fans stay under BIOS \
+             control."
+                .to_owned(),
+            "no Super I/O chip found by the nct6775 (Nuvoton NCT67xx), nct6683 (NCT6683/6686/6687) \
+             or it87 (ITE IT87xx/IT86xx) driver"
+                .to_owned(),
+        ),
     }
 }
 
@@ -487,9 +503,14 @@ impl Fans {
                         .unwrap_or("hwmon");
                     (
                         format!("{}-{n}", c.name),
-                        Some(format!(
-                            "two {} chips and no platform device to tell them apart",
-                            c.name
+                        Some((
+                            "The board has two fan controllers of the same type that cannot be told \
+                             apart, so this header is left to the BIOS."
+                                .to_owned(),
+                            format!(
+                                "two {} chips and no platform device to tell them apart",
+                                c.name
+                            ),
                         )),
                     )
                 }
@@ -502,18 +523,28 @@ impl Fans {
             for n in pwms {
                 let pwm = c.dir.join(format!("pwm{n}"));
                 let enable = c.dir.join(format!("pwm{n}_enable"));
-                let reason = if let Some(issue) = &identity_issue {
+                // (what the owner reads, the detail for the log)
+                let issue = if let Some(issue) = &identity_issue {
                     Some(issue.clone())
                 } else if !enable.exists() {
-                    Some(format!(
-                        "no pwm{n}_enable: the {} driver cannot switch this header to manual control",
-                        c.name
+                    Some((
+                        "The board's fan controller driver offers no speed control for this header."
+                            .to_owned(),
+                        format!(
+                            "no pwm{n}_enable: the {} driver cannot switch this header to manual control",
+                            c.name
+                        ),
                     ))
                 } else if !writable(&pwm) || !writable(&enable) {
-                    Some(format!(
-                        "the driver exposes pwm{n} of {} read-only{}",
-                        c.name,
-                        driver.read_only_note()
+                    Some((
+                        "The board's fan controller driver only reports this header's speed; it \
+                         cannot set it."
+                            .to_owned(),
+                        format!(
+                            "the driver exposes pwm{n} of {} read-only{}",
+                            c.name,
+                            driver.read_only_note()
+                        ),
                     ))
                 } else if read_attr(&pwm)
                     .ok()
@@ -521,13 +552,23 @@ impl Fans {
                     .is_none()
                     || read_attr(&enable).is_err()
                 {
-                    Some(format!("pwm{n} of {} is unreadable", c.name))
+                    Some((
+                        "The fan controller does not report this header's current setting, so it \
+                         is left to the BIOS."
+                            .to_owned(),
+                        format!("pwm{n} or pwm{n}_enable of {} is unreadable", c.name),
+                    ))
                 } else {
                     None
                 };
+                let id = format!("{prefix}-pwm{n}");
+                let reason = issue.map(|(reason, detail)| {
+                    tracing::debug!(header = %id, "not controllable: {detail}");
+                    reason
+                });
                 entries.push(Entry {
                     header: FanHeader {
-                        id: format!("{prefix}-pwm{n}"),
+                        id,
                         chip: c.name.clone(),
                         pwm: n,
                         label: read_trim(&c.dir.join(format!("fan{n}_label")))
@@ -547,13 +588,22 @@ impl Fans {
             Some(unavailable_reason(&kernel_log(root)))
         } else if entries.is_empty() {
             let names: Vec<&str> = chips.iter().map(|c| c.name.as_str()).collect();
-            Some(format!(
-                "the fan controller ({}) exposes no PWM outputs",
-                names.join(", ")
+            Some((
+                "The board's fan controller reports no fan headers, so the fans stay under BIOS \
+                 control."
+                    .to_owned(),
+                format!(
+                    "the fan controller ({}) exposes no PWM outputs",
+                    names.join(", ")
+                ),
             ))
         } else {
             None
         };
+        let reason = reason.map(|(reason, detail)| {
+            tracing::debug!("fan control unavailable: {detail}");
+            reason
+        });
         Fans {
             root: root.to_path_buf(),
             runtime_dir: runtime_dir.to_path_buf(),
@@ -676,8 +726,21 @@ impl Fans {
         let restored =
             restore(self.writer.as_ref(), &dir, &saved).and_then(|()| remove_record(&record));
         let reason = match restored {
-            Ok(()) => why,
-            Err(e) => format!("{why}; restoring the original mode failed: {e}"),
+            Ok(()) => {
+                tracing::warn!(header = id, "{why}; the original mode is restored");
+                "The fan controller did not take the speed that was set, so this header was given \
+                 back to the BIOS and is no longer controlled."
+                    .to_owned()
+            }
+            Err(e) => {
+                tracing::warn!(
+                    header = id,
+                    "{why}; restoring the original mode failed: {e}"
+                );
+                "The fan controller did not take the speed that was set, and the header could not \
+                 be given back to the BIOS either. Check that this fan is running."
+                    .to_owned()
+            }
         };
         entry.header.controllable = false;
         entry.header.reason = Some(reason.clone());
@@ -997,11 +1060,9 @@ mod tests {
         );
         assert!(h.iter().all(|h| h.label.is_none()));
         assert_eq!(h.iter().filter(|h| h.controllable).count(), 5);
-        assert!(
-            h[5].reason
-                .as_deref()
-                .is_some_and(|r| r.contains("read-only"))
-        );
+        assert!(h[5].reason.as_deref().is_some_and(|r| r
+            == "The board's fan controller driver only reports this header's speed; it \
+                        cannot set it."));
         assert_eq!(
             r.fans.read("nct6799-pwm2")?,
             FanReading {
@@ -1108,11 +1169,13 @@ mod tests {
         let full_speed = Released::FullSpeed {
             header: "nct6799-pwm2".to_owned(),
         };
-        assert!(
-            full_speed
-                .notice()
-                .is_some_and(|n| n.contains("nct6799-pwm2") && n.contains("full speed"))
+        assert_eq!(
+            full_speed.notice().as_deref(),
+            Some(
+                "The saved BIOS setting for this header could not be read, so it now runs at full speed."
+            )
         );
+        assert_eq!(Released::Restored.notice(), None);
         assert!(
             matches!(
                 results.as_slice(),
@@ -1139,7 +1202,9 @@ mod tests {
         let root = r.root.path();
         let err = r.fans.set_fixed("nct6799-pwm2", 100).err();
         assert!(
-            matches!(&err, Some(HwError::Unsupported(m)) if m.contains("did not read back")),
+            matches!(&err, Some(HwError::Unsupported(m)) if m.starts_with(
+                "The fan controller did not take the speed that was set, so this header was given back"
+            )),
             "{err:?}"
         );
         assert_eq!(file(root, "sys/class/hwmon/hwmon3/pwm2_enable"), "5\n");
@@ -1192,18 +1257,24 @@ mod tests {
         )?;
         let fans = Fans::discover(root.path(), root.path());
         assert!(!fans.available() && fans.headers().is_empty());
-        let reason = fans.reason().unwrap_or_default();
-        assert!(
-            reason.starts_with("nct6775: Found NCT6796D-S/NCT6799D-R"),
-            "{reason}"
+        // The owner reads what is wrong and what can be done; the kernel's line is detail.
+        assert_eq!(
+            fans.reason().as_deref(),
+            Some(
+                "The board has a fan controller, but its firmware reserves it, so it cannot be used \
+                 as things are. Access can be allowed in the fan settings; it takes effect after a \
+                 restart."
+            )
         );
-        assert!(reason.contains("acpi_enforce_resources=lax"), "{reason}");
         assert_eq!(
             firmware_access(root.path()),
             FirmwareAccess {
                 needed: true,
                 active: false,
-                detail: Some(reason.split(" but ").next().unwrap_or_default().to_owned())
+                detail: Some(
+                    "nct6775: Found NCT6796D-S/NCT6799D-R or compatible chip at 0x2e:0x290"
+                        .to_owned()
+                )
             }
         );
         put(
@@ -1224,7 +1295,7 @@ mod tests {
         assert!(
             Fans::discover(other.path(), other.path())
                 .reason()
-                .is_some_and(|r| r.starts_with("no supported"))
+                .is_some_and(|r| r.starts_with("No supported fan controller was found"))
         );
         Ok(())
     }

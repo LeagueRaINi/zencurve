@@ -104,22 +104,12 @@
               <div class="hero__buttons" id="hero-buttons">
                 <button type="button" class="btn btn--primary btn--lg" id="primary" disabled><span class="btn__label" id="primary-label">Start</span></button>
                 <a class="btn btn--primary btn--lg" id="primary-link" href="#/results" hidden>Open the BIOS entry sheet</a>
-                <button type="button" class="btn btn--lg" id="secondary" hidden>Start a new session</button>
-                <a class="btn btn--lg" id="secondary-link" href="#/results" hidden>Open the results sheet</a>
+                <button type="button" class="btn btn--lg" id="secondary" data-hold hidden><span class="hold-fill"></span><span class="btn__label">Hold to start a new session</span></button>
                 <button type="button" class="btn btn--danger btn--lg" id="stop" data-hold hidden><span class="hold-fill"></span><span class="btn__label">Hold to stop</span></button>
               </div>
               <p class="why" id="ctl-why"></p>
             </footer>
-            <!-- What the running test is, in the tuner's words: below the buttons, where its length moves nothing. -->
-            <div class="hero__test" id="hero-test" hidden>
-              <p class="hero__label" id="test-label"></p>
-              <p class="hero__sub" id="test-sub"></p>
-              <p class="hero__cap" id="test-cap" hidden></p>
-              <div class="co" id="test-co-box" hidden>
-                <span class="co__title">Offsets in this test, by core</span>
-                <ul class="co-map" id="test-co"></ul>
-              </div>
-            </div>
+            <!-- The last control of the card sits above everything whose length changes with the test. -->
             <div class="hero__option">
               <label class="switch" id="poweroff-row">
                 <span class="switch__text">
@@ -130,6 +120,16 @@
                 <span class="switch__track"><span class="switch__thumb"></span></span>
               </label>
               <p class="why" id="poweroff-why"></p>
+            </div>
+            <!-- What the running test is, in the tuner's words: read-only text below every control, where its length moves nothing. -->
+            <div class="hero__test" id="hero-test" hidden>
+              <p class="hero__label" id="test-label"></p>
+              <p class="hero__sub" id="test-sub"></p>
+              <p class="hero__cap" id="test-cap" hidden></p>
+              <div class="co" id="test-co-box" hidden>
+                <span class="co__title">Offsets in this test, by core</span>
+                <ul class="co-map" id="test-co"></ul>
+              </div>
             </div>
           </article>
         </div>
@@ -212,7 +212,7 @@
             <p class="notice__text" id="results-why"></p>
             <div class="actions" id="results-back" hidden><a class="btn btn--sm" href="#/results">Show the current session</a></div>
           </div>
-          <p class="keep" id="results-keep" hidden>Before you restart into the BIOS: copy this sheet or keep this page open. The tuner is off while you are in the BIOS, and a reloaded page cannot reach it. The sheet and your ticks stay in this open page.</p>
+          <p class="keep" id="results-keep" hidden>Before you reboot into the BIOS: copy this sheet or keep this page open. The tuner is off while you are in the BIOS, and a reloaded page cannot reach it. The sheet and your ticks stay in this open page.</p>
           <div class="margin" id="margin-row">
             <div class="margin__text">
               <span class="switch__label">Safety margin</span>
@@ -237,7 +237,7 @@
       <!-- ============================== Log ============================== -->
       <section class="view" id="v-log" aria-label="Log">
         <div class="page">
-          <header class="page-header">
+          <header class="page-header page-header--stack">
             <div class="page-header__titles">
               <h2 class="page-title page-title--dup">Log</h2>
               <p class="page-subtitle" id="log-sub">What the tuner did and why</p>
@@ -276,7 +276,7 @@
       <!-- ============================== Settings ============================== -->
       <section class="view" id="v-settings" aria-label="Settings">
         <div class="page">
-          <header class="page-header">
+          <header class="page-header page-header--phone">
             <div class="page-header__titles">
               <a class="back" id="set-back" href="#/settings"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 6-6 6 6 6"/></svg>Settings</a>
               <h2 class="page-title page-title--dup" id="set-title">Settings</h2>
@@ -318,7 +318,7 @@
                   </div>
                 </div>
               </article>
-              <article class="card">
+              <article class="card" id="dev-list-card">
                 <header class="card__header">
                   <h3 class="card__title">Paired devices <span class="num" id="dev-count"></span></h3>
                   <button type="button" class="btn btn--sm" id="dev-add">Add device</button>
@@ -327,7 +327,7 @@
                 <ul class="devices" id="devices"></ul>
                 <p class="card__lede">Two ways to pair another phone or browser: scan the QR code on the tuner’s own screen (the monitor of the PC being tuned always shows the current one, with its 20 characters to type), or press “Add device” here and let the new device scan this one.</p>
               </article>
-              <article class="card">
+              <article class="card" id="dev-unpair-card">
                 <div class="rowline">
                   <div class="switch__text">
                     <span class="switch__label">Unpair this device</span>
@@ -358,7 +358,7 @@
               <div class="rowline">
                 <div class="switch__text">
                   <span class="switch__label">Reboot</span>
-                  <span class="switch__desc">Restarts the tuner. This page reconnects when it is back.</span>
+                  <span class="switch__desc">Reboots the tuner PC. This page reconnects when it is back.</span>
                 </div>
                 <button type="button" class="btn btn--danger" id="pw-reboot" data-hold data-power="reboot" disabled><span class="hold-fill"></span><span class="btn__label">Hold to reboot</span></button>
               </div>

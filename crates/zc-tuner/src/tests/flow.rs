@@ -593,7 +593,7 @@ fn abort_on_consecutive_start_failures() {
         }
     };
     assert!(
-        reason.contains("2 cores in a row failed at the starting offset"),
+        reason.contains("The starting offset 0 failed on 2 cores in a row"),
         "{reason}"
     );
     assert_eq!(tested, BTreeSet::from([c(0), c(1)]));
@@ -869,11 +869,15 @@ fn owner_actions_keep_engine_decisions() {
 /// Everything the owner reads besides test labels: narrative lines, and the reasons of
 /// waits, pauses, quarantines and provisional completions.
 #[derive(Default)]
-struct Prose(Vec<String>);
+struct Prose {
+    /// Narrative lines and reasons.
+    all: Vec<String>,
+    reasons: Vec<String>,
+}
 
 impl Prose {
     fn lines(&mut self, narrative: Vec<Narrative>) {
-        self.0.extend(narrative.into_iter().map(|n| n.message));
+        self.all.extend(narrative.into_iter().map(|n| n.message));
     }
 
     fn next(&mut self, t: &mut Tuner) -> Command {
@@ -882,15 +886,18 @@ impl Prose {
         match &command {
             Command::Wait { reason, .. }
             | Command::Paused { reason }
-            | Command::Quarantined { reason } => self.0.push(reason.clone()),
+            | Command::Quarantined { reason } => self.reasons.push(reason.clone()),
             Command::Run(_) | Command::Complete { .. } => {}
         }
-        self.0.extend(t.status().reason);
+        self.reasons.extend(t.status().reason);
         command
     }
 
     fn has(&self, part: &str) -> bool {
-        self.0.iter().any(|l| l.contains(part))
+        self.all
+            .iter()
+            .chain(&self.reasons)
+            .any(|l| l.contains(part))
     }
 }
 
@@ -923,12 +930,12 @@ fn every_reason_and_narrative_line_is_a_sentence_for_the_owner() {
             // The very first test: the machine is not stable at stock.
             _ if tests == 1 => fail(req.id, c(3)),
             [core] if req.co[core] < limit(*core) => fail(req.id, *core),
-            [core] if req.label == "core 0: confirming -12" => fail(req.id, *core),
+            [core] if req.label == "Core 0: confirming -12" => fail(req.id, *core),
             [_] if !overheated && req.label.contains("fine search") => {
                 overheated = true;
                 report(req.id, Verdict::Thermal { max_c: 97.0 })
             }
-            _ if !failed_stage && req.label.contains("validation stage 2") => {
+            _ if !failed_stage && req.label.contains("Validation stage 2") => {
                 failed_stage = true;
                 fail(req.id, c(1))
             }
@@ -961,7 +968,7 @@ fn every_reason_and_narrative_line_is_a_sentence_for_the_owner() {
         prose.lines(t.recover(&crash_evidence(&req, true, Vec::new())).narrative);
     }
     assert!(matches!(prose.next(&mut t), Command::Quarantined { .. }));
-    assert!(prose.has("Quarantined: the PC crashed 3 times in a row right after resuming"));
+    assert!(prose.has("The PC crashed 3 times in a row right after resuming"));
     t.resume();
     assert!(matches!(prose.next(&mut t), Command::Run(_)));
 
@@ -978,13 +985,25 @@ fn every_reason_and_narrative_line_is_a_sentence_for_the_owner() {
             other => panic!("{other:?}"),
         }
     }
-    assert!(prose.has("The crash hunt found no culprit (1 crash(es) in a row"));
+    assert!(prose.has(
+        "The crash hunt found no culprit (1 crash in a row that could not be pinned on a core)."
+    ));
 
-    for line in &prose.0 {
+    for line in prose.all.iter().chain(&prose.reasons) {
         assert!(!line.contains('_'), "identifier in {line:?}");
         assert!(
             line.starts_with(char::is_uppercase),
             "no capital letter first: {line:?}"
+        );
+        assert!(line.ends_with('.'), "no full stop: {line:?}");
+        assert!(!line.contains("(s)") && !line.contains("(es)"), "{line:?}");
+    }
+    // The state is its own field; a reason never repeats it as a prefix.
+    for reason in &prose.reasons {
+        let first = reason.split([' ', ':']).next().unwrap_or_default();
+        assert!(
+            !["Paused", "Quarantined", "Stopped", "Complete", "Waiting"].contains(&first),
+            "state name first: {reason:?}"
         );
     }
 }
@@ -1009,8 +1028,8 @@ fn every_label_of_a_session_is_plain_language() {
         let report = match req.stressed.as_slice() {
             [core] if req.co[core] < limit(*core) => fail(req.id, *core),
             // Core 0 passes the search at its limit but never confirms there: it backs off.
-            [core] if *core == c(0) && req.label == "core 0: confirming -12" => fail(req.id, *core),
-            _ if !failed_stage && req.label.contains("validation stage 2") => {
+            [core] if *core == c(0) && req.label == "Core 0: confirming -12" => fail(req.id, *core),
+            _ if !failed_stage && req.label.contains("Validation stage 2") => {
                 failed_stage = true;
                 fail(req.id, c(1))
             }
@@ -1026,25 +1045,30 @@ fn every_label_of_a_session_is_plain_language() {
     for label in &labels {
         assert!(!label.contains('_'), "identifier in a label: {label:?}");
         assert!(!label.contains("T1") && !label.contains("T2"), "{label:?}");
+        // A heading: capital letter first, no full stop.
+        assert!(
+            label.starts_with(char::is_uppercase) && !label.ends_with('.'),
+            "{label:?}"
+        );
     }
     for part in [
-        "preflight 1 of 2: memory stress",
-        "preflight 2 of 2: all-core CPU stress, SSE large FFT",
-        ": coarse search at ",
+        "Preflight 1 of 2: memory stress",
+        "Preflight 2 of 2: all-core CPU stress, SSE large FFT",
+        "Core 0: coarse search at ",
         ": fine search at ",
         ": confirming ",
         ": backing off, ",
         ": hardening, AVX2 small FFT, at ",
         " with varying load, at ",
         ": curve point 4860 MHz at ",
-        "validation stage 1: core ",
-        "validation stage 2: re-testing core 1 at ",
-        "validation stage 3: sustained load, cores ",
-        "validation stage 4: load/idle transitions, all cores",
-        "validation stage 5: core ",
-        "validation stage 6: memory load, all cores",
-        "validation stage 7: soak",
-        "crash hunt: core ",
+        "Validation stage 1: core ",
+        "Validation stage 2: re-testing core 1 at ",
+        "Validation stage 3: sustained load, cores ",
+        "Validation stage 4: load/idle transitions, all cores",
+        "Validation stage 5: core ",
+        "Validation stage 6: memory load, all cores",
+        "Validation stage 7: soak",
+        "Crash hunt: core ",
     ] {
         assert!(
             labels.iter().any(|l| l.contains(part)),

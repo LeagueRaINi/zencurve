@@ -928,7 +928,7 @@ async fn pair(State(shared): AppState, req: Request) -> ApiResult {
     let paired = tokio::task::spawn_blocking(move || s.auth.pair(&req, Instant::now()))
         .await
         .map_err(internal)??;
-    note(&shared, "A new device was paired");
+    note(&shared, "A new device was paired.");
     if shared.simulate {
         // The console code was used and replaced.
         crate::console::announce(&shared);
@@ -966,7 +966,7 @@ async fn revoke_device(State(shared): AppState, Path(id): Path<String>, req: Req
     tokio::task::spawn_blocking(move || s.auth.revoke(&id))
         .await
         .map_err(internal)??;
-    note(&shared, "A paired device was removed");
+    note(&shared, "A paired device was removed.");
     shared.bump();
     json_ok(json!({}))
 }
@@ -979,7 +979,7 @@ async fn put_fans(State(shared): AppState, req: Request) -> ApiResult {
     let (_, body) = signed(&shared, req).await?;
     let put: crate::fans::Put = parse_json(&body)?;
     for line in shared.fans.put(&put)? {
-        note(&shared, &format!("{line} (from {BY})"));
+        note(&shared, &format!("{line} (from {BY})."));
     }
     shared.bump();
     json_ok(shared.fans.view())
@@ -990,7 +990,7 @@ async fn identify_fan(State(shared): AppState, Path(id): Path<String>, req: Requ
     let name = shared.fans.identify(&id)?;
     note(
         &shared,
-        &format!("Fan {name}: identify, 100 % for 8 s (from {BY})"),
+        &format!("{name}: identify, 100 % for 8 s (from {BY})."),
     );
     Ok((StatusCode::ACCEPTED, Json(json!({}))).into_response())
 }
@@ -1010,7 +1010,7 @@ async fn fan_access(State(shared): AppState, req: Request) -> ApiResult {
     note(
         &shared,
         &format!(
-            "Fan control firmware access {} for the next boots (from {BY})",
+            "Fan control firmware access {} for the next boots (from {BY}).",
             if access.allowed { "allowed" } else { "denied" }
         ),
     );

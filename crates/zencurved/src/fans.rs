@@ -19,7 +19,9 @@ use zc_tuner::Level;
 
 use zc_store::SessionStatus;
 
-use crate::shared::{Activity, ApiError, FieldError, Owner, OwnerMsg, Shared, lock, sentence};
+use crate::shared::{
+    Activity, ApiError, FieldError, Owner, OwnerMsg, Shared, capitalized, lock, sentence,
+};
 
 /// A spinning header that reads 0 for this long, commanded to `STALL_MIN_PCT` or more,
 /// has stalled.
@@ -36,6 +38,8 @@ const DUTY_TOLERANCE: u8 = 1;
 /// A header that keeps being changed behind the daemon's back is set again every tick,
 /// but said only this often.
 const TAKEN_BACK_LOG_EVERY: Duration = Duration::from_secs(600);
+/// The log line for it, after the header's name.
+const FULL_SPEED_LOG: &str = "its saved BIOS mode was unreadable, so it now runs at full speed";
 /// A header's `reason` once its saved BIOS mode was lost (F5).
 const FULL_SPEED_REASON: &str = "The saved BIOS mode of this header was unreadable: it cannot be given back to the BIOS in this boot and runs at full speed whenever zencurve does not drive it.";
 
@@ -227,12 +231,13 @@ impl Header {
         (!parts.is_empty()).then(|| parts.join(" "))
     }
 
-    fn display_name(&self) -> String {
-        self.setting
-            .name
-            .clone()
-            .or_else(|| self.info.label.clone())
-            .unwrap_or_else(|| self.info.id.clone())
+    /// How a reason or a log line names the header: by the name its owner gave it (first
+    /// letter capitalised: it starts the sentence), else as "Fan header <id>".
+    fn subject(&self) -> String {
+        match &self.setting.name {
+            Some(name) => capitalized(name),
+            None => format!("Fan header {}", self.info.id),
+        }
     }
 
     /// Back to the BIOS at the next tick, nothing written before.
@@ -384,15 +389,12 @@ impl Fans {
         for (id, r) in hw.release_saved() {
             match r {
                 Ok(None) => tracing::info!("fan {id}: back to its BIOS mode after a restart"),
-                Ok(Some(notice)) => {
-                    notes.push((Level::Warn, crate::shared::capitalized(&notice)));
-                    full_speed.push(id);
-                }
+                Ok(Some(_)) => full_speed.push(id),
                 Err(e) => tracing::error!("fan {id}: cannot return it to its BIOS mode: {e}"),
             }
         }
         let mut saved = dir.map(|d| Self::load(&d.join(FILE))).unwrap_or_default();
-        let headers = hw
+        let headers: Vec<Header> = hw
             .headers()
             .into_iter()
             .map(|info| Header {
@@ -418,6 +420,14 @@ impl Fans {
                 last: Reading::default(),
             })
             .collect();
+        for id in full_speed {
+            // (A record of a header this boot does not have is named by its id.)
+            let subject = headers
+                .iter()
+                .find(|h| h.info.id == id)
+                .map_or_else(|| format!("Fan header {id}"), Header::subject);
+            notes.push((Level::Warn, format!("{subject}: {FULL_SPEED_LOG}")));
+        }
         let fans = Fans {
             access: hw.access(),
             hw,
@@ -555,7 +565,7 @@ impl Fans {
             match self.hw.release(&id) {
                 Ok(None) => {}
                 Ok(Some(notice)) => {
-                    tracing::warn!("{notice}");
+                    tracing::warn!("fan {id}: {notice}");
                     full_speed.push(id);
                 }
                 Err(e) => tracing::error!("fan {id}: cannot return it to its BIOS mode: {e}"),
@@ -601,11 +611,7 @@ impl Fans {
         for id in &releases {
             match self.hw.release(id) {
                 Ok(None) => {}
-                Ok(Some(notice)) => {
-                    out.lines
-                        .push((Level::Warn, crate::shared::capitalized(&notice)));
-                    full_speed.push(id);
-                }
+                Ok(Some(_)) => full_speed.push(id),
                 Err(e) => stuck.push((id.as_str(), e)),
             }
         }
@@ -623,7 +629,11 @@ impl Fans {
             let halted = st.halted;
             for (i, (h, reading)) in st.headers.iter_mut().zip(readings).enumerate() {
                 h.last = reading;
-                h.full_speed |= full_speed.contains(&h.info.id.as_str());
+                if full_speed.contains(&h.info.id.as_str()) {
+                    h.full_speed = true;
+                    out.lines
+                        .push((Level::Warn, format!("{}: {FULL_SPEED_LOG}", h.subject())));
+                }
                 if releases.contains(&h.info.id) {
                     match stuck.iter().find(|(id, _)| *id == h.info.id) {
                         None => h.release_failed = None,
@@ -633,8 +643,8 @@ impl Fans {
                                 out.lines.push((
                                     Level::Error,
                                     format!(
-                                        "Fan {}: it could not be given back to the BIOS ({e}); trying again every second",
-                                        h.display_name()
+                                        "{}: it could not be given back to the BIOS ({e}); trying again every second",
+                                        h.subject()
                                     ),
                                 ));
                             }
@@ -675,16 +685,16 @@ impl Fans {
                                 (
                                     Level::Warn,
                                     format!(
-                                        "Fan {}: no sensor of its curve is readable, running at 100 %",
-                                        h.display_name()
+                                        "{}: no sensor of its curve is readable, running at 100 %",
+                                        h.subject()
                                     ),
                                 )
                             } else {
                                 (
                                     Level::Info,
                                     format!(
-                                        "Fan {}: a sensor reads again, back on its curve",
-                                        h.display_name()
+                                        "{}: a sensor reads again, back on its curve",
+                                        h.subject()
                                     ),
                                 )
                             });
@@ -714,8 +724,8 @@ impl Fans {
                         out.lines.push((
                             Level::Warn,
                             format!(
-                                "Fan {}: something else changed it (it read {}{}, zencurve had set {duty} %); set again",
-                                h.display_name(),
+                                "{}: something else changed it (it read {}{}, zencurve had set {duty} %); set again",
+                                h.subject(),
                                 h.last
                                     .duty_pct
                                     .map_or_else(|| "an unreadable duty".to_owned(), |d| format!("{d} %")),
@@ -773,31 +783,26 @@ impl Fans {
                     watch.push(i);
                 }
                 Err((e, back)) => {
-                    let name = h.display_name();
-                    let (line, reason) = match back {
-                        Ok(None) => (
+                    // The chip layer's own sentence says where the header is now (a write
+                    // that did not read back); any other error is detail in brackets.
+                    let said = e.starts_with(char::is_uppercase) && e.ends_with('.');
+                    let reason = match &back {
+                        Ok(None) if said => e,
+                        Ok(None) => {
                             format!(
-                                "Fan {name}: {duty} % did not read back ({e}); left to the BIOS"
-                            ),
-                            sentence(format!("A write did not read back: {e}")),
-                        ),
-                        Ok(Some(notice)) => {
-                            h.full_speed = true;
-                            (
-                                format!("Fan {name}: {duty} % could not be set ({e}); {notice}"),
-                                sentence(format!("A write failed: {e}")),
+                                "A write to this header failed ({e}), so it was left to the BIOS."
                             )
                         }
-                        Err(stuck) => (
-                            format!(
-                                "Fan {name}: {duty} % could not be set ({e}), and the header could not be given back to the BIOS ({stuck})"
-                            ),
-                            sentence(format!(
-                                "{} The header could not be given back to the BIOS: {stuck}",
-                                sentence(format!("A write failed: {e}"))
-                            )),
+                        Ok(Some(_)) => format!("A write to this header failed ({e})."),
+                        Err(stuck) => format!(
+                            "A write to this header failed ({e}), and it could not be given back to the BIOS ({stuck}). Check that this fan is running."
                         ),
                     };
+                    let mut line = format!("{}: {duty} % could not be set. {reason}", h.subject());
+                    if matches!(back, Ok(Some(_))) {
+                        h.full_speed = true;
+                        line = format!("{line} {}.", capitalized(FULL_SPEED_LOG));
+                    }
                     out.lines.push((Level::Error, line));
                     h.write_failed = Some(reason);
                     h.forget_control();
@@ -974,10 +979,8 @@ impl Fans {
                 Mode::Bios => {}
                 Mode::Fixed | Mode::Curve => {
                     if let Err(r) = &h.info.control {
-                        error(
-                            Some("mode"),
-                            sentence(format!("This header cannot be controlled: {r}")),
-                        );
+                        // (Why not is the chip layer's own sentence.)
+                        error(Some("mode"), sentence(capitalized(r)));
                     }
                 }
             }
@@ -1024,13 +1027,13 @@ impl Fans {
                 }
             }
             lines.push(match h.setting.mode {
-                Mode::Bios => format!("Fan {}: BIOS control", h.display_name()),
+                Mode::Bios => format!("{}: BIOS control", h.subject()),
                 Mode::Fixed => format!(
-                    "Fan {}: fixed at {} %",
-                    h.display_name(),
+                    "{}: fixed at {} %",
+                    h.subject(),
                     h.setting.fixed_pct.unwrap_or(100)
                 ),
-                Mode::Curve => format!("Fan {}: temperature curve", h.display_name()),
+                Mode::Curve => format!("{}: temperature curve", h.subject()),
             });
             // Back to the BIOS by the next tick (no hardware I/O here: a hung chip must
             // not hold up the request); a set header is written by the next tick.
@@ -1049,7 +1052,7 @@ impl Fans {
     }
 
     /// `POST /api/fans/{id}/identify`: 100 % for 8 s, then back to what the header was
-    /// doing. Returns the header's display name.
+    /// doing. Returns how the log names the header.
     pub fn identify(self: &Arc<Self>, id: &str) -> Result<String, ApiError> {
         let name = {
             let mut st = lock(&self.st);
@@ -1070,7 +1073,7 @@ impl Fans {
             h.identifying = true;
             h.identify_sent = false;
             h.release_pending = false;
-            let name = h.display_name();
+            let name = h.subject();
             self.publish(&st);
             name
         };
@@ -1233,8 +1236,8 @@ fn stall(h: &mut Header, now: Instant) -> Option<String> {
     }
     h.stalled = true;
     h.stall_reason = format!(
-        "Fan {} stopped (0 RPM for {} s at {} %).",
-        h.display_name(),
+        "{} stopped (0 RPM for {} s at {} %).",
+        h.subject(),
         STALL_AFTER.as_secs(),
         commanded.unwrap_or(0)
     );
@@ -1339,7 +1342,7 @@ pub struct SimFans {
     access: BootAccess,
 }
 
-const SIM_BLOCKED: &str = "A fan controller was found (NCT6799D-R at 0x2e:0x290), but the firmware (ACPI) reserves its I/O ports: allow firmware access to the fan controller and reboot.";
+const SIM_BLOCKED: &str = "The board has a fan controller, but its firmware reserves it, so it cannot be used as things are. Access can be allowed in the fan settings; it takes effect after a restart.";
 /// What the chip layer says when a saved record is unreadable (as `zc_hw` does).
 const SIM_CORRUPT_RECORD: &str = "malformed saved fan state";
 
@@ -1430,9 +1433,8 @@ impl SimFans {
         self.write(&regs)?;
         std::fs::remove_file(&record).map_err(|e| e.to_string())?;
         Ok(saved.is_none().then(|| {
-            format!(
-                "fan header {id}: the saved BIOS mode was unreadable, so its BIOS mode is unknown; the header now runs at full speed"
-            )
+            "The saved BIOS setting for this header could not be read, so it now runs at full speed."
+                .to_owned()
         }))
     }
 }
@@ -1457,7 +1459,10 @@ impl FanHw for SimFans {
                 control: if *controllable {
                     Ok(())
                 } else {
-                    Err("The driver exposes no writable control for this header.".into())
+                    Err(
+                        "The board's fan controller driver offers no speed control for this header."
+                            .into(),
+                    )
                 },
             })
             .collect()

@@ -2,7 +2,7 @@
 // plus a raw JSON editor for everything. Fields the form does not know stay in the model
 // untouched, so a save never drops them. The tuner validates; its answer names the fields
 // (`errors: [{ field, message }]`, docs/api.md) and each message is shown at its field.
-import { $, h, isObj, arr, num, str, setText, setAttr, typo } from './util.js';
+import { $, h, isObj, arr, num, str, setText, setAttr, typo, icon as pathIcon, ICON_CLOSE } from './util.js';
 import { S, getJSON, failText, generalGate, setWhy } from './state.js';
 import { signed, isPaired } from './auth.js';
 
@@ -41,7 +41,7 @@ const GROUPS = [
   ]],
   ['Thermal', [
     ['max_temperature_c', 'Max temperature', 'float', '', '°C'],
-    ['thermal_cooldown_seconds', 'Cooldown after a thermal stop', 'float', '', 's'],
+    ['thermal_cooldown_seconds', 'Thermal-stop cooldown', 'float', '', 's'],
   ]],
   ['Validation', [
     ['auto_validate', 'Validate automatically after the search', 'bool', 'Off: the session finishes without validation and every value stays provisional.'],
@@ -56,18 +56,8 @@ const LABELS = Object.fromEntries(GROUPS.flatMap(([, fields]) => fields.map(([ke
 const TIER_FIELDS = [['backend', 'backend'], ['stress_mode', 'instruction set'], ['fft_preset', 'FFT preset'], ['profile', 'profile']];
 
 const NEW_TIER = { backend: 'mprime', stress_mode: 'sse', fft_preset: 'small', profile: 'sustained' };
-const ICONS = { up: 'm6 14 6-6 6 6', down: 'm6 10 6 6 6-6', remove: 'M6 6l12 12M18 6 6 18' };
-
-function icon(name) {
-  const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
-  svg.setAttribute('viewBox', '0 0 24 24');
-  svg.setAttribute('class', 'ico');
-  svg.setAttribute('aria-hidden', 'true');
-  const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
-  path.setAttribute('d', ICONS[name]);
-  svg.append(path);
-  return svg;
-}
+const ICONS = { up: 'm6 14 6-6 6 6', down: 'm6 10 6 6 6-6', remove: ICON_CLOSE };
+const icon = (name) => pathIcon(ICONS[name]);
 const clone = (v) => JSON.parse(JSON.stringify(v ?? null));
 
 function parseCores(text) {
@@ -94,7 +84,7 @@ function fmtDefault(v, type, key, unit) {
     const hit = (ENUMS[key] || []).find(([val]) => val === v);
     return hit ? hit[1] : str(v);
   }
-  return unit ? `${str(v)} ${unit}` : str(v);
+  return typo(unit ? `${str(v)} ${unit}` : str(v)); // "−50", as every other offset on the page
 }
 
 function select(options, value, onchange, attrs) {

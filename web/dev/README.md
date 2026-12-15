@@ -58,10 +58,12 @@ bun web/dev/check_style.mjs
 ## What it simulates
 
 Labels, log lines and reasons are the real daemon's wording (taken from a `--simulate`
-run and from `crates/zc-tuner/src/engine.rs`): `core 2: fine search at -22`, `validation
-stage 4: load/idle transitions, all cores`, `Paused by the owner.`. Validation answers of
+run and from `crates/zc-tuner/src/engine.rs`): labels are headings (`Core 2: fine search at
+-22`, `Validation stage 4: load/idle transitions, all cores`), log lines and reasons are
+sentences (`Testing core 2: fine search at -22.`, `Paused by the owner.`). Validation answers of
 `PUT /api/config` and `PUT /api/fans` have the contract's shape (`errors: [{ field,
-message }]`, `[{ header, field, message }]`).
+message }]`, `[{ header, field, message }]` with `curve.points.<i>` and `curve.sources.<i>`
+for one entry).
 
 From boot: `starting`, then `fetching_tools` (mprime and y-cruncher download with progress;
 y-cruncher fails its checksum once and retries), then `idle`. **Start** runs a session:
@@ -135,9 +137,9 @@ Mock only, unsigned. All answer JSON.
 | `hunting` | Crash hunt after a failed validation stage |
 | `paused` | Paused by the tuner: the system is unstable at stock settings ("Fix the memory profile (EXPO/XMP)…") |
 | `paused_owner` | `Paused by the owner.` |
-| `stalled` | The pump stopped: paused with `Fan Pump stopped (0 RPM for 10 s at <n> %).`, header `stalled` |
+| `stalled` | The pump stopped: paused with `Pump stopped (0 RPM for 10 s at <n> %).` (`Fan header <id> stopped (…).` for a header without a name), header `stalled` |
 | `undecided` | `machine.undecided`: a paused session and the CPU question |
-| `quarantined` | Quarantined: the PC crashed 3 times in a row right after resuming |
+| `quarantined` | The PC crashed 3 times in a row right after resuming |
 | `stopped` | A stopped session (stays in status, daemon idle) |
 | `foreign` | A session this machine cannot load: stopped, `phase` null, no cores |
 | `complete` | Session complete, results final |
@@ -153,8 +155,9 @@ Mock only, unsigned. All answer JSON.
 | `POST /dev/expire` | Every add-device code expires now; `?keys=1` also expires every device key |
 | `POST /dev/stale?seq=counter,time` | The next signed requests are answered 401 `stale_counter` / `stale_time` in that order, whatever they carry (the retry rule: one retry for each on one request). `unpaired` in the list answers 401 `unpaired`: the UI keeps its key and shows "not accepted" |
 | `GET /dev/tty` | A page that stands in for the tuner's own screen: the console code as QR and text |
-| `POST /dev/fan?id=<header>&stuck=1` | The header's rotor stops (stalls after 10 s; `&now=1` at once); `stuck=0` frees it |
+| `POST /dev/fan?id=<header>&stuck=1` | The header's rotor stops (stalls after 10 s; `&now=1` at once); `stuck=0` frees it. Header ids are `nct6799-pwm1` … `nct6799-pwm4` (as in `/api/fans`); an unknown id answers 404 with the list |
 | `POST /dev/fan?blind=<sensor ids>` | Those sensors cannot be read (a curve on only them goes to failsafe after 10 s; `&now=1` at the next tick); `blind=` clears |
+| `POST /dev/fan?id=<header>&reject=curve.points.1,curve.sources.0` | The next PUT of that header is refused with errors at those fields (the UI cannot send an invalid curve itself: this shows where a refusal lands) |
 | `POST /dev/fan?id=<header>&fallback=1` | The header carries a `reason` while it stays controllable (its BIOS mode was lost, it runs at full speed when not driven); `fallback=0` clears |
 | `POST /dev/streams?max=N` | At most N event streams; more get 503 with `Retry-After: 5` |
 

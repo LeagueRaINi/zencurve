@@ -180,7 +180,7 @@ pub enum PowerAction {
 }
 
 impl PowerAction {
-    /// As in `systemctl <verb>` and the `simulated <verb>` log line.
+    /// As in `systemctl <verb>`.
     pub fn verb(self) -> &'static str {
         match self {
             PowerAction::Reboot => "reboot",
@@ -188,7 +188,7 @@ impl PowerAction {
         }
     }
 
-    /// As in "<noun> requested from <device>".
+    /// As in "<Noun> requested from <device>." and the "Simulated <noun>." log line.
     pub fn noun(self) -> &'static str {
         match self {
             PowerAction::Reboot => "reboot",
@@ -327,6 +327,12 @@ pub fn sentence(mut s: String) -> String {
     s
 }
 
+/// A line of the event log: the UI shows the daemon's lines and the tuner's in one list,
+/// so each is a sentence, with a capital letter and a full stop.
+pub fn log_line(s: &str) -> String {
+    sentence(capitalized(s))
+}
+
 pub fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
@@ -349,6 +355,7 @@ impl Shared {
     /// A narrative line outside the orchestrator (no session), through the HTTP side's
     /// store connection.
     pub fn log_event(&self, level: zc_tuner::Level, message: &str) {
+        let message = &log_line(message);
         match level {
             zc_tuner::Level::Info => tracing::info!("{message}"),
             zc_tuner::Level::Warn => tracing::warn!("{message}"),

@@ -97,9 +97,21 @@ async function putFan(row, x, patch) {
     } else if (r.status === 400 && arr(obj(r.data).errors).some(isObj)) {
       for (const e of arr(r.data.errors).filter(isObj)) {
         if (e.header != null && str(e.header) !== id) continue;
+        const message = typo(e.message) || 'Not accepted.';
+        // `curve.points.<i>`, `curve.sources.<i>`: about one entry of the curve that was sent (0-based)
+        const entry = /^curve\.(points|sources)\.(\d+)$/.exec(str(e.field));
+        if (entry) {
+          const at = row.errors[entry[1] === 'points' ? 'pointAt' : 'sourceAt'] ??= new Map(), i = Number(entry[2]);
+          at.set(i, [...(at.get(i) ?? []), message]);
+          continue;
+        }
         const field = Object.hasOwn(ERR_FIELDS, str(e.field)) ? ERR_FIELDS[str(e.field)] : 'other';
-        (row.errors[field] ??= []).push(typo(e.message) || 'Not accepted.');
+        (row.errors[field] ??= []).push(message);
       }
+      // the sensors as they were sent: an index names one of them, also one that has no chip here
+      if (row.errors.sourceAt) row.errors.sourceIds = arr(patch.curve?.sources).map(str);
+      // the first point a message is about becomes the selected one, so its inputs show it
+      if (row.errors.pointAt) row.graph.select(Math.min(...row.errors.pointAt.keys()));
       toast('bad', 'The tuner did not accept these fan settings. Nothing was changed; see the marked fields.');
     } else {
       toast('bad', failText(r));
@@ -161,7 +173,7 @@ function makeGraph(curve, changed) {
   const liveG = sv('g', { class: 'curve__live' }, liveLine, liveRing, liveDot);
   const ptsG = sv('g', { class: 'curve__pts' });
   const svg = sv('svg', { class: 'curve', role: 'group', 'aria-label': 'Fan curve: temperature across, duty up' }, grid, area, line, liveG, ptsG);
-  const g = { el: svg, sel: 0, w: 0, hgt: 0, lo: 20, hi: 100, domainKey: '', nodes: [], drag: null, liveState: null, onSelect: () => {} };
+  const g = { el: svg, sel: 0, w: 0, hgt: 0, lo: 20, hi: 100, domainKey: '', nodes: [], drag: null, liveState: null, onSelect: () => {}, bad: () => false };
 
   const x = (t) => PAD.l + ((t - g.lo) / (g.hi - g.lo)) * (g.w - PAD.l - PAD.r);
   const y = (d) => PAD.t + (1 - d / 100) * (g.hgt - PAD.t - PAD.b);
@@ -283,7 +295,7 @@ function makeGraph(curve, changed) {
     p.forEach((q, i) => {
       const n = g.nodes[i];
       n.setAttribute('transform', `translate(${x(q[0]).toFixed(1)} ${y(q[1]).toFixed(1)})`);
-      n.setAttribute('class', `curve__pt${i === g.sel ? ' is-sel' : ''}${g.drag === i ? ' is-drag' : ''}`);
+      n.setAttribute('class', `curve__pt${i === g.sel ? ' is-sel' : ''}${g.drag === i ? ' is-drag' : ''}${g.bad(i) ? ' is-bad' : ''}`);
       n.setAttribute('aria-label', `Point ${i + 1} of ${p.length}`);
       n.setAttribute('aria-valuetext', `${q[0]} °C, ${q[1]} %`);
       n.setAttribute('aria-valuenow', String(q[1]));
@@ -344,7 +356,11 @@ function makeRow(x) {
   const id = str(x.id);
   const cur = () => headers().find((y) => y.id === id) ?? x;
   const row = { id, draft: null, dirty: false, wantCurve: false, errors: {}, chips: new Map(), chipKey: null };
-  const mark = () => { row.dirty = !sameCurve(row.draft, cloneCurve(cur().curve)) || str(cur().mode) !== 'curve'; renderCooling(); };
+  const mark = () => {
+    row.dirty = !sameCurve(row.draft, cloneCurve(cur().curve)) || str(cur().mode) !== 'curve';
+    row.errors.pointAt = null; // the points changed: what the tuner said about the old ones no longer applies
+    renderCooling();
+  };
 
   // name, live values, state
   row.name = h('input', { class: 'input fan__name', maxLength: 24, placeholder: 'Name this header', autocomplete: 'off', spellcheck: false, 'aria-label': `Name of header ${id}` });
@@ -423,11 +439,17 @@ function makeRow(x) {
     setText(row.selLabel, `Point ${row.graph.sel + 1} of ${p.length}`);
     if (document.activeElement !== temp.input) { temp.input.value = String(q[0]); temp.say(''); }
     if (document.activeElement !== duty.input) { duty.input.value = String(q[1]); duty.say(''); }
+    // what the tuner said about this very point, at its inputs
+    const refused = row.errors.pointAt?.get(row.graph.sel);
+    setErr(row.errPoint, refused);
+    if (refused) for (const f of [temp, duty]) if (!f.local) setAttr(f.input, 'aria-invalid', 'true');
     show(row.lowHint, p.some((x) => x[1] < LOW_DUTY));
     row.addBtn.disabled = p.length >= MAX_POINTS || row.locked;
     row.delBtn.disabled = p.length <= MIN_POINTS || row.locked;
   }
   row.syncSel = syncSel;
+  row.graph.bad = (i) => !!row.errors.pointAt?.has(i);
+  row.errPoint = h('p', { class: 'field__err curve__pterr', role: 'alert' });
   row.graph.onSelect = syncSel;
   row.temp = temp; row.dutyIn = duty;
   row.errPoints = h('p', { class: 'field__err' });
@@ -449,7 +471,7 @@ function makeRow(x) {
   row.curveBox = h('div', { class: 'fan__panel fan__curve' },
     h('div', { class: 'curve-wrap' }, row.graph.el),
     row.errPoints, row.lowHint,
-    h('div', { class: 'curve__sel' }, row.selLabel, temp.el, duty.el, h('div', { class: 'curve__selbtns' }, row.addBtn, row.delBtn)),
+    h('div', { class: 'curve__sel' }, row.selLabel, temp.el, duty.el, h('div', { class: 'curve__selbtns' }, row.addBtn, row.delBtn), row.errPoint),
     h('div', { class: 'field' }, h('span', { class: 'field__label' }, 'Sensors', h('span', { class: 'field__aside' }, 'the hottest one drives the curve')), row.srcBox, row.errSources),
     h('div', { class: 'curve__opts' }, row.hyst.el, row.ramp.el,
       h('p', { class: 'field__hint' }, 'The duty rises at once and falls only after the temperature dropped by the hysteresis; changes are limited to the ramp.')),
@@ -483,19 +505,22 @@ function renderSources(row, locked) {
         const src = row.draft.sources, at = src.indexOf(id);
         if (at >= 0) { if (src.length > 1) src.splice(at, 1); } else if (src.length < MAX_SOURCES) src.push(id);
         row.dirty = true;
-        row.errors.sources = null;
+        row.errors.sources = row.errors.sourceAt = null;
         renderCooling();
       } }, h('span', {}, str(s.label) || id), val);
       row.chips.set(id, { chip, val });
       return chip;
     }));
   }
+  // the chips the tuner's messages are about (`curve.sources.<i>` of the curve that was sent)
+  const badSources = new Set([...(row.errors.sourceAt?.keys() ?? [])].map((i) => row.errors.sourceIds?.[i]));
   let hottest = null, top = -Infinity;
   for (const id of picked) { const t = sensorTemp(id); if (t != null && t > top) { top = t; hottest = id; } }
   for (const [id, { chip, val }] of row.chips) {
     const on = picked.includes(id), t = sensorTemp(id);
     setAttr(chip, 'aria-pressed', on ? 'true' : 'false');
     setAttr(chip, 'data-hot', on && id === hottest ? 'true' : null);
+    setAttr(chip, 'aria-invalid', badSources.has(id) ? 'true' : null);
     chip.disabled = locked || (on ? picked.length <= 1 : picked.length >= MAX_SOURCES);
     setText(val, t == null ? 'no reading' : `${t.toFixed(1)} °C`);
   }
@@ -503,7 +528,7 @@ function renderSources(row, locked) {
 }
 
 function setErr(el, list) {
-  setText(el, arr(list).join(' · '));
+  setText(el, arr(list).join(' ')); // each is a sentence of its own
   show(el, arr(list).length > 0);
 }
 
@@ -515,7 +540,7 @@ async function setAccess(allow) {
   accessBusy = true;
   F.accessError = '';
   const r = await command('POST', '/api/fans/access', { allow }, allow
-    ? 'Access is allowed. It takes effect after the tuner PC restarts.' : 'Access is withdrawn. That takes effect after the tuner PC restarts.');
+    ? 'Access is allowed. It takes effect after the tuner PC reboots.' : 'Access is withdrawn. That takes effect after the tuner PC reboots.');
   accessBusy = false;
   if (r?.ok && isObj(r.data) && F.data) F.data.access = r.data;
   // a refusal stays in the notice: a toast alone is gone before it is read
@@ -536,7 +561,7 @@ function renderAccess(gate) {
   // Allowing is a hold because it should be meant, not because it destroys anything: no red.
   const holdBtn = (label, onhold, danger) => h('button', { type: 'button', class: `btn${danger ? ' btn--danger' : ''}`, 'data-hold': '', disabled: lock, onhold },
     h('span', { class: 'hold-fill' }), h('span', { class: 'btn__label' }, label));
-  const reboot = () => command('POST', '/api/power', { action: 'reboot' }, 'Restart requested. A running session is paused and stays paused; this page reconnects when the tuner is back.');
+  const reboot = () => command('POST', '/api/power', { action: 'reboot' }, 'Reboot requested. A running session is paused and stays paused; this page reconnects when the tuner is back.');
   const head = (t) => h('strong', { class: 'notice__head' }, t), say = (t) => h('p', { class: 'notice__text' }, t);
   // The plain words lead; port range, driver and option name are for those who ask.
   const tech = h('details', { class: 'tech disc' }, h('summary', {}, 'Technical details'),
@@ -550,25 +575,25 @@ function renderAccess(gate) {
     box.replaceChildren(
       head('The board’s firmware keeps the fan controller to itself'),
       say('So zencurve can neither read nor set the fans and the pump here. The BIOS keeps controlling them, as it does without zencurve.'),
-      say('You can allow access. That is a setting on this stick which takes effect after the tuner PC has restarted, and you can withdraw it here at any time. What could go wrong: the firmware and zencurve then both talk to the same chip, and on a few boards that disturbs the firmware’s own fan control or its sensor readings until access is withdrawn again.'),
+      say('You can allow access. That is a setting on this stick which takes effect after the tuner PC has rebooted, and you can withdraw it here at any time. What could go wrong: the firmware and zencurve then both talk to the same chip, and on a few boards that disturbs the firmware’s own fan control or its sensor readings until access is withdrawn again.'),
       failed, tech,
       h('div', { class: 'actions' }, holdBtn('Hold to allow access', () => setAccess(true), false)), why);
   } else if (mode === 'pending') {
     box.replaceChildren(
-      head('Access is allowed: it takes effect after a restart'),
-      say('Restart the tuner PC to use it. A running session is paused before the restart and stays paused: resume it yourself afterwards.'),
+      head('Access is allowed: it takes effect after a reboot'),
+      say('Reboot the tuner PC to use it. A running session is paused before the reboot and stays paused: resume it yourself afterwards.'),
       failed, tech,
-      h('div', { class: 'actions' }, holdBtn('Hold to restart now', reboot, true), h('button', { type: 'button', class: 'btn', disabled: lock, onclick: () => setAccess(false) }, 'Withdraw access')), why);
+      h('div', { class: 'actions' }, holdBtn('Hold to reboot now', reboot, true), h('button', { type: 'button', class: 'btn', disabled: lock, onclick: () => setAccess(false) }, 'Withdraw access')), why);
   } else if (mode === 'withdrawn') {
     box.replaceChildren(
-      head('Access is withdrawn: that takes effect after a restart'),
-      say('Until the tuner PC restarts, the headers below keep working. After the restart the BIOS controls every fan again.'),
+      head('Access is withdrawn: that takes effect after a reboot'),
+      say('Until the tuner PC reboots, the headers below keep working. After the reboot the BIOS controls every fan again.'),
       failed, tech,
       h('div', { class: 'actions' }, h('button', { type: 'button', class: 'btn', disabled: lock, onclick: () => setAccess(true) }, 'Keep access')), why);
   } else if (mode === 'on') {
     box.replaceChildren(
       head('Fan control runs with the access you allowed'),
-      say('The firmware and zencurve both talk to the fan controller. If the firmware’s own fan control or its readings misbehave, withdraw the access and restart.'),
+      say('The firmware and zencurve both talk to the fan controller. If the firmware’s own fan control or its readings misbehave, withdraw the access and reboot.'),
       failed, tech,
       h('div', { class: 'actions' }, h('button', { type: 'button', class: 'btn', disabled: lock, onclick: () => setAccess(false) }, 'Withdraw access')), why);
   }
@@ -660,7 +685,7 @@ export function renderCooling(force) {
       if (document.activeElement !== row.hyst.input) row.hyst.input.value = String(row.draft.hysteresis_c);
       if (document.activeElement !== row.ramp.input) row.ramp.input.value = String(row.draft.ramp_pct_per_s);
       setErr(row.errPoints, row.errors.points);
-      setErr(row.errSources, row.errors.sources);
+      setErr(row.errSources, [...arr(row.errors.sources), ...[...(row.errors.sourceAt?.values() ?? [])].flat()]);
       for (const [f, list] of [[row.hyst, row.errors.hyst], [row.ramp, row.errors.ramp]]) setErr(f.err, list ?? (f.local ? [f.local] : null));
       row.apply.disabled = lock || !row.dirty;
       row.revert.disabled = lock || !row.dirty;

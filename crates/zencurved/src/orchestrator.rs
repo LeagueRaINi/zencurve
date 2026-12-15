@@ -28,7 +28,7 @@ use crate::isolation::Isolation;
 use crate::platform::{CoFault, Machine, WEDGED, apply, read_all};
 use crate::shared::{
     Activity, ApiError, BY, Owner, OwnerMsg, PowerAction, Profile, Reply, SessionView, Shared,
-    capitalized, lock, sentence,
+    capitalized, lock, log_line, sentence,
 };
 use crate::supervisor::SupervisorCtl;
 use crate::{store_failures, tools};
@@ -99,7 +99,7 @@ pub(crate) fn finish_power(
         log(
             Level::Error,
             &format!(
-                "No {noun}: the supervisor did not confirm DISARM ({e}); an armed supervisor would power the PC back on"
+                "No {noun}: the supervisor did not confirm DISARM ({e}); an armed supervisor would power the PC back on."
             ),
         );
         shared.fans.resume();
@@ -107,7 +107,7 @@ pub(crate) fn finish_power(
         return;
     }
     if shared.simulate {
-        log(Level::Info, &format!("simulated {}", action.verb()));
+        log(Level::Info, &format!("Simulated {noun}."));
         // The simulated machine stays on: its fans go on following their settings.
         shared.fans.resume();
         shared.power_busy.store(false, Ordering::SeqCst);
@@ -121,7 +121,7 @@ pub(crate) fn finish_power(
         Ok(st) => format!("systemctl {} exited with {st}", action.verb()),
         Err(e) => format!("cannot run systemctl {}: {e}", action.verb()),
     };
-    log(Level::Error, &format!("No {noun}: {failure}"));
+    log(Level::Error, &log_line(&format!("No {noun}: {failure}")));
     shared.fans.resume();
     shared.power_busy.store(false, Ordering::SeqCst);
 }
@@ -596,17 +596,17 @@ impl Orchestrator {
             core: None,
             message: if rebooted {
                 format!(
-                    "Recovering from a crash: test {} ({}) never finished and the machine rebooted",
+                    "Recovering from a crash: test {} ({}) never finished and the machine rebooted.",
                     p.request.id, p.request.label
                 )
             } else if same_boot {
                 format!(
-                    "Test {} ({}) was interrupted: the daemon restarted without a reboot",
+                    "Test {} ({}) was interrupted: the daemon restarted without a reboot.",
                     p.request.id, p.request.label
                 )
             } else {
                 format!(
-                    "Test {} ({}) was interrupted: the daemon had stopped it after a data store failure before the machine was rebooted",
+                    "Test {} ({}) was interrupted: the daemon had stopped it after a data store failure before the machine was rebooted.",
                     p.request.id, p.request.label
                 )
             },
@@ -631,13 +631,13 @@ impl Orchestrator {
         } else if rebooted {
             machine.kernel.previous_boot(&p.boot).unwrap_or_else(|e| {
                 warn(format!(
-                    "The kernel log of the crashed boot is unreadable ({e}); attributing without it"
+                    "The kernel log of the crashed boot is unreadable ({e}); attributing without it."
                 ));
                 (Vec::new(), Vec::new())
             })
         } else {
             let mce = machine.kernel.mce_since(p.started_at).unwrap_or_else(|e| {
-                warn(format!("The kernel log of this boot is unreadable ({e})"));
+                warn(format!("The kernel log of this boot is unreadable ({e})."));
                 Vec::new()
             });
             (mce, Vec::new())
@@ -722,7 +722,7 @@ impl Orchestrator {
             level: Level::Warn,
             core: None,
             message: format!(
-                "Test {} ({}) was interrupted: the daemon restarted without a reboot and cannot operate",
+                "Test {} ({}) was interrupted: the daemon restarted without a reboot and cannot operate.",
                 p.request.id, p.request.label
             ),
         }];
@@ -778,7 +778,7 @@ impl Orchestrator {
             level: Level::Error,
             core: None,
             message: format!(
-                "A test was interrupted and its record is unreadable; the record was discarded ({raw_row})"
+                "A test was interrupted and its record is unreadable; the record was discarded ({raw_row})."
             ),
         }];
         narrative.append(&mut outcome.narrative);
@@ -954,7 +954,7 @@ impl Orchestrator {
         self.set_status(SessionStatus::Paused, Some(UNDECIDED));
         self.log(
             Level::Warn,
-            "This CPU cannot be proven to be the one this machine's sessions were tuned on: answer whether it is the same CPU",
+            "This CPU cannot be proven to be the one this machine's sessions were tuned on: answer whether it is the same CPU.",
         );
     }
 
@@ -994,7 +994,7 @@ impl Orchestrator {
             CpuAnswer::Same => {
                 self.log(
                     Level::Info,
-                    &format!("The owner confirmed the same CPU ({BY})"),
+                    &format!("The owner confirmed the same CPU ({BY})."),
                 );
             }
             CpuAnswer::New => {
@@ -1006,7 +1006,7 @@ impl Orchestrator {
                 *lock(&self.shared.next_config) = crate::load_config(&dir);
                 self.log(
                     Level::Info,
-                    &format!("A new CPU: this machine starts a new profile ({BY})"),
+                    &format!("A new CPU: this machine starts a new profile ({BY})."),
                 );
                 self.load_latest();
                 self.publish(Activity::Idle, None);
@@ -1088,6 +1088,7 @@ impl Orchestrator {
     /// One narrative line outside the tuner (owner actions, power), in the loaded
     /// session's log if there is one.
     fn log(&mut self, level: Level, message: &str) {
+        let message = &log_line(message);
         match level {
             Level::Info => tracing::info!("{message}"),
             Level::Warn => tracing::warn!("{message}"),
@@ -1248,7 +1249,7 @@ impl Orchestrator {
             } else {
                 self.log(
                     Level::Warn,
-                    "Power off when done: another power action is already under way",
+                    "Power off when done: another power action is already under way.",
                 );
             }
         }
@@ -1285,6 +1286,7 @@ impl Orchestrator {
         let session = self.session.as_ref().map(|s| s.id);
         let (store, shared) = (&mut self.store, &self.shared);
         let mut log = |level: Level, message: &str| {
+            let message = &log_line(message);
             tracing::info!("{message}");
             must(store.append_event(session, level, None, message, UnixMillis::now()));
             shared.bump_events();
@@ -1563,9 +1565,9 @@ impl Orchestrator {
         );
         s.poweroff_when_done = on;
         let message = match (on, grace) {
-            (true, _) => format!("Power off when done switched on by {BY}"),
-            (false, false) => format!("Power off when done switched off by {BY}"),
-            (false, true) => format!("Power-off cancelled by {BY}"),
+            (true, _) => format!("Power off when done switched on by {BY}."),
+            (false, false) => format!("Power off when done switched off by {BY}."),
+            (false, true) => format!("Power-off cancelled by {BY}."),
         };
         self.log(Level::Info, &message);
         if grace && !on {
@@ -1732,7 +1734,7 @@ impl Orchestrator {
         narrative.push(Narrative {
             level: Level::Info,
             core: None,
-            message: "Session stopped by the owner".into(),
+            message: "Session stopped by the owner.".into(),
         });
         let (id, snapshot) = (s.id, s.tuner.snapshot());
         // I11: while the CPU is undecided the session's resting offsets are not its to
@@ -2115,7 +2117,7 @@ mod tests {
             lines.push(m.to_owned());
         });
         assert_eq!(fixed(), None, "power action");
-        assert_eq!(lines, ["simulated reboot"]);
+        assert_eq!(lines, ["Simulated reboot."]);
         tick();
         assert_eq!(
             fixed(),

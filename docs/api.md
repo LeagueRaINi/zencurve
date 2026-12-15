@@ -255,8 +255,9 @@ fine) and loads nothing from other origins.
   disabled; `index` is the 1-based position among the enabled stages.
 - `session.max_offset`, `session.direction`: the running session's own search limit and
   direction (its config; the saved config under `/api/config` is the next session's).
-- `test.label` is written for people: no internal identifiers, e.g. `core 2: fine search
-  at -22` or `validation stage 4: load/idle transitions, all cores`.
+- `test.label` is written for people and used as a heading: it starts with a capital
+  letter, has no full stop and no internal identifiers, e.g. `Core 2: fine search at -22`
+  or `Validation stage 4: load/idle transitions, all cores`.
 - `test`: null unless a test runs. `workload.kind`: `single` (+ `spectrum` bool) |
   `parallel` | `transitions` | `memory` (+ `mb_per_core`) | `soak`; `spec` as shown
   (`backend`: `mprime` | `y_cruncher` | `stressapptest`; `mode`: `sse` | `avx` | `avx2` |
@@ -280,7 +281,8 @@ fine) and loads nothing from other origins.
 - `machine`: the same object as in `/api/system`, repeated here so an open page learns
   about an undecided CPU, or its answer, from the stream. `id` null without a store.
 - Every `reason` and `status_reason` is one or more sentences for the owner: capital
-  letter, full stop, no configuration key or internal identifier.
+  letter, full stop, no configuration key or internal identifier, and no state name as a
+  prefix (`Quarantined: …`): the state is its own field.
 - `supervisor.armed`: the daemon is heartbeating, or the device may still be armed (a
   disarm is owed). `supervisor.lost`: a device was present and its port vanished.
 - `supervisor.last`: `{ "at": ms|null, "cause": "...", "outcome": "..." }` or null.
@@ -462,7 +464,8 @@ All signed.
   a session is active (running/waiting/paused/quarantined); 412 if tools are not verified
   or the hardware is unsupported.
 - `pause`: 200 `{}`; the running test is cancelled and re-planned on resume; 409 if
-  nothing runs.
+  nothing runs. The reason is exactly `Paused by the owner.`; the UI tells an owner pause
+  from a pause by the tuner by this text.
 - `resume`: 200 `{}`; 409 unless paused or quarantined.
 - `stop`: ends the session (status `stopped`, offsets back to stock); 409 if none.
 
@@ -513,7 +516,8 @@ Body `{ "action": "reboot" | "poweroff" }` → 202 `{}`, then, in this order:
 `start` and `resume` answer 409 during a power action too. It also works when the daemon
 runs without its store (`error` state after a store failure): there is no session to
 pause then, and steps 3 and 4 still run, so the machine can be rebooted from the UI. With
-`--simulate` steps 1-3 run and step 4 only writes the log line `simulated <action>`.
+`--simulate` steps 1-3 run and step 4 only writes the log line `Simulated <reboot|power-off>.`.
+Every line of the event log is a sentence: capital letter, full stop.
 
 ## GET /api/fans, PUT /api/fans, POST /api/fans/{id}/identify, POST /api/fans/access
 
@@ -586,8 +590,10 @@ Fan and pump headers of the board's Super I/O chip, through the kernel's hwmon i
   until one is; one log line when it starts and when it ends.
 - `stalled`: a `fixed` or `curve` header that was commanded to 20 % or more for 10 s, had
   a speed above 0 since zencurve took it over, and has read 0 or nothing for those 10 s.
-  With a session running or waiting this pauses it with the reason `Fan <name or id>
-  stopped (0 RPM for 10 s at <n> %).`; the flag clears on resume or on the next PUT.
+  With a session running or waiting this pauses it with the reason `<Name> stopped (0 RPM
+  for 10 s at <n> %).` for a header the owner named (first letter capitalised), `Fan
+  header <id> stopped (0 RPM for 10 s at <n> %).` otherwise; the flag clears on resume or
+  on the next PUT.
 
 Settings apply for as long as the daemon runs, session or not (I10).
 

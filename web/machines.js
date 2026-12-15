@@ -115,8 +115,8 @@ function machineRow(m, gate) {
   } else {
     title = h('div', { class: 'machine__title' },
       h('span', { class: 'machine__name' }, h('span', {}, machineName(m)), mine ? h('span', { class: 'badge badge--accent' }, 'This machine') : h('span', { class: 'badge' }, 'History'),
-        M.saved === id ? h('span', { class: 'saved', role: 'status' }, 'Saved') : ''),
-      h('button', { type: 'button', class: 'btn btn--sm btn--ghost', disabled: !!gate, onclick: () => { M.renaming = id; renderMachines(); } }, 'Rename'));
+        h('button', { type: 'button', class: 'btn btn--ghost btn--inline', disabled: !!gate, 'aria-label': `Rename ${machineName(m)}`, onclick: () => { M.renaming = id; renderMachines(); } }, 'Rename'),
+        M.saved === id ? h('span', { class: 'saved', role: 'status' }, 'Saved') : ''));
   }
   const sess = M.sessions.get(id);
   const det = h('details', { class: 'machine__sessions disc', open: M.open.has(id) },

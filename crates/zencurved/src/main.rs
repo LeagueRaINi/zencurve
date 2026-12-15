@@ -243,7 +243,7 @@ fn release_fans(sim: Option<&Path>) -> ExitCode {
     for (id, released) in platform::release_saved_fans(sim.zip(run_dir.as_deref())) {
         match released {
             Ok(None) => {}
-            Ok(Some(notice)) => eprintln!("zencurved: {notice}"),
+            Ok(Some(notice)) => eprintln!("zencurved: fan header {id}: {notice}"),
             Err(e) => {
                 eprintln!("zencurved: fan {id}: cannot return it to its BIOS mode: {e}");
                 code = ExitCode::FAILURE;
@@ -427,7 +427,7 @@ fn spawn_keeper(shared: Arc<Shared>, rx: mpsc::Receiver<shared::OwnerMsg>, conne
                         shared.log_event(
                             zc_tuner::Level::Info,
                             &format!(
-                                "{} requested from {}",
+                                "{} requested from {}.",
                                 shared::capitalized(action.noun()),
                                 shared::BY
                             ),

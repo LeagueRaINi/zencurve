@@ -251,8 +251,8 @@ function setModal(open) {
 let opener = null;
 export function openCore(core) {
   const d = ensureDetail();
-  const fresh = S.core == null;
-  if (S.core !== core) { d.tests = null; d.pick = null; d.histKey = null; }
+  const fresh = S.core == null, other = S.core !== core;
+  if (other) { d.tests = null; d.pick = null; d.histKey = null; }
   S.core = core;
   const sheet = $('#core-sheet');
   if (fresh) opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
@@ -261,6 +261,8 @@ export function openCore(core) {
   document.body.dataset.sheet = 'open';
   setModal(true);
   renderLanes();
+  // a core opens at its top: its numbers and controls, never the middle of the last core's history
+  if (other) $('.sheet__body', sheet).scrollTop = 0;
   loadCoreHistory();
   if (fresh || !sheet.contains(document.activeElement)) $('#cs-title').focus({ preventScroll: true }); // keyboard and screen reader land in the sheet
 }
