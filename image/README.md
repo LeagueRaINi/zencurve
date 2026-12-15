@@ -57,7 +57,11 @@ PASS/FAIL per check (about 25 minutes). Scenarios:
 - the stick booted as one PC, as another (different SMBIOS system UUID and board), and as
   the first again: machine profiles;
 - sticks of 1 GB (10⁹ bytes), 1, 1.5 and 2 GiB: the stress tool download and install from
-  scratch, with the free space on the data partition sampled throughout.
+  scratch, with the free space on the data partition sampled throughout;
+- an in-place update: a 40 GiB NVMe disk running the previous image (with a paired device,
+  installed tools and a marker file) is updated by `target/flash-crucial/update.sh`, and
+  the new image must boot with the data partition, pairing and machine kept and nothing
+  recreated (`ZC_UPDATE_FROM`, `ZC_UPDATE_SH`).
 
 The serial console and the debug shell are enabled only through QEMU's SMBIOS
 (`io.systemd.stub.kernel-cmdline-extra`); the image is not modified. Serial logs, probe

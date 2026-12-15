@@ -3,7 +3,7 @@
 # TCG, no KVM needed). Run as root in the WSL builder after build.sh:
 #   wsl.exe -d co-builder -u root -e bash /mnt/c/Users/RaINi/zencurve/image/boot-test.sh [image]
 #
-# Scenarios (ZC_SCENARIOS="main stale min nvme big second machines sizes" selects; default all):
+# Scenarios (ZC_SCENARIOS="main stale min nvme big second machines sizes update" selects; default all):
 #   main    a 4 GiB USB stick booted twice (grown to 5 GiB in between), the full probe;
 #           then mprime in a chroot of the image's root; then a boot with the data
 #           partition wiped
@@ -14,6 +14,8 @@
 #   second  the stick plus a second SATA disk that must stay byte-identical
 #   machines  the stick booted as PC A, PC B (other SMBIOS UUID and board), PC A again
 #   sizes   sticks of 1 GB to 2 GiB: the stress tool install and the space it leaves
+#   update  a 40 GiB NVMe disk on the previous image (ZC_UPDATE_FROM), updated in place by
+#           target/flash-crucial/update.sh (ZC_UPDATE_SH): data, pairing, machine kept
 # Test-only additions come in through SMBIOS (io.systemd.stub.kernel-cmdline-extra,
 # honoured by systemd-stub with Secure Boot off): the serial console on ttyS0 and a debug
 # shell on ttyS1, which the probes drive. The image itself is unchanged.
@@ -61,12 +63,15 @@ for m in / /var /var/lib/zencurve /var/log/journal /sys/kernel/debug; do
 done
 echo "## disk"; lsblk -n -o NAME,SIZE,PARTLABEL,FSTYPE,MOUNTPOINTS
 df -B1M --output=target,size /var/lib/zencurve | tail -n 1
-echo "## repart"; journalctl -b -u systemd-repart --no-pager -o cat
+# repart's own output by identifier, not unit: repart often runs before journald, and then
+# its lines reach the journal without the unit field (-u finds nothing).
+echo "## repart"; journalctl -b -t systemd-repart --no-pager -o cat
 # How repart ran (the image's drop-in adds --discard=no) and whether anything was discarded:
 # with discards on, repart logs them (or that the storage cannot) and mkfs.ext4 prints
 # "Discarding device blocks".
 echo "repart ExecStart: $(systemctl show systemd-repart -p ExecStart --value)"
-echo "repart lines mentioning discard: $(journalctl -b -u systemd-repart -o cat | grep -ci discard)"
+echo "repart output lines: $(journalctl -b -t systemd-repart -o cat | wc -l)"
+echo "repart lines mentioning discard: $(journalctl -b -t systemd-repart -o cat | grep -ci discard)"
 echo "## boots"; journalctl --list-boots --no-pager
 echo "## sysctl"; sysctl kernel.panic_on_oops kernel.panic kernel.softlockup_panic
 echo "## watchdog"; systemctl show -p RuntimeWatchdogUSec -p RebootWatchdogUSec -p WatchdogDevice
@@ -270,10 +275,11 @@ echo "zencurved: $(systemctl is-active zencurved)"
 lsblk -n -o NAME,SIZE,PARTLABEL,FSTYPE,SERIAL,MOUNTPOINTS
 df -B1M --output=target,size /var/lib/zencurve | tail -n 1
 echo "## repart"
-journalctl -b -u systemd-repart -o cat --no-pager |
-    grep -E 'wiped|discard|Adding new partition|Growing|Writing new partition table|formatted as|Finished'
+journalctl -b -t systemd-repart -o cat --no-pager |
+    grep -E 'wiped|discard|Adding new partition|Growing|Writing new partition table|formatted as|No changes'
 echo "repart ExecStart: $(systemctl show systemd-repart -p ExecStart --value)"
-echo "repart lines mentioning discard: $(journalctl -b -u systemd-repart -o cat | grep -ci discard)"
+echo "repart output lines: $(journalctl -b -t systemd-repart -o cat | wc -l)"
+echo "repart lines mentioning discard: $(journalctl -b -t systemd-repart -o cat | grep -ci discard)"
 # How long the data partition takes on this boot: repart (create or grow, mkfs), fsck,
 # mount. Monotonic journal timestamps of PID 1's unit messages. No _PID=1 match: repart
 # starts before journald, so PID 1's "Starting" line reaches the journal through kmsg.
@@ -471,7 +477,7 @@ store_check() {
 }
 
 # ZC_SCENARIOS selects scenarios (default: all); checks of skipped ones print SKIP.
-scenarios=" ${ZC_SCENARIOS:-main stale min nvme big second machines sizes} "
+scenarios=" ${ZC_SCENARIOS:-main stale min nvme big second machines sizes update} "
 want() { [[ $scenarios == *" $1 "* ]]; }
 
 if want main; then
@@ -753,6 +759,141 @@ vm_uuid=7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00
 vm_smbios=()
 fi
 
+# In-place update (target/flash-crucial/update.sh): a 40 GiB NVMe disk runs the previous
+# image, gets a paired device, tools and a marker; the disk file then goes through
+# update.sh on a loop device (the image region rewritten, the GPT rebuilt with the old data
+# partition entry); the new image must boot with everything kept and nothing recreated.
+# ZC_UPDATE_SH: the update script; ZC_UPDATE_FROM: the previous image.
+update_sh=${ZC_UPDATE_SH:-$repo/target/flash-crucial/update.sh}
+update_from=${ZC_UPDATE_FROM:-$image_dir/out/zencurve-eb20b0a.img}
+# The daemon API from the debug shell: requests over bash's /dev/tcp, pairing and request
+# signatures (docs/api.md, Auth) with openssl.
+cat >"$work/api.sh" <<'EOF'
+export SYSTEMD_PAGER= SYSTEMD_COLORS=0
+cat >/run/zc-req.sh <<'REQ'
+exec 3<>/dev/tcp/127.0.0.1/80
+{
+    printf '%s %s HTTP/1.0\r\nHost: 127.0.0.1\r\n' "$1" "$2"
+    [ -n "$3" ] && printf 'Authorization: %s\r\n' "$3"
+    if [ -n "$4" ]; then
+        printf 'Content-Type: application/json\r\nContent-Length: %s\r\n\r\n%s' "${#4}" "$4"
+    else
+        printf '\r\n'
+    fi
+} >&3
+cat <&3
+REQ
+req() { timeout 20 bash /run/zc-req.sh "$@" | tr -d '\r'; }
+body() { sed '1,/^$/d' | tr -d '\n'; }
+nl='
+'
+hex() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+sha256() { printf '%s' "$1" | openssl dgst -sha256 -r | cut -d' ' -f1; }
+hmac() { printf '%s' "$2" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$1" -r | cut -d' ' -f1; }
+signed_get() { # target; uses $did and $K
+    local clock epoch ms counter sig
+    clock=$(req GET /api/status | body | grep -oE '"clock":\{[^}]*\}')
+    epoch=$(printf '%s' "$clock" | grep -oE '"epoch":"[0-9a-f]+"' | cut -d'"' -f4)
+    ms=$(printf '%s' "$clock" | grep -oE '"ms":[0-9]+' | cut -d: -f2)
+    counter=$(date +%s%3N)
+    sig=$(hmac "$K" "zc1${nl}GET${nl}$1${nl}${counter}${nl}${epoch}${nl}${ms}${nl}$(sha256 '')")
+    req GET "$1" "ZC1 $did:$counter:$epoch:$ms:$sig" | body
+}
+for i in $(seq 150); do
+    [ "$(systemctl is-active zencurved)" = active ] && findmnt -n /var/lib/zencurve >/dev/null && break
+    sleep 1
+done
+for i in $(seq 300); do
+    [ "$(req GET /api/status | body | grep -o '"state":"verified"' | wc -l)" -ge 3 ] && break
+    sleep 1
+done
+echo "zencurved: $(systemctl is-active zencurved)"
+echo "data: $(findmnt -n -o SOURCE,FSTYPE /var/lib/zencurve || echo 'not mounted')"
+echo "data partuuid: $(lsblk -dno PARTUUID "$(readlink -f /dev/zencurve-data)")"
+echo "data fs uuid: $(lsblk -dno UUID "$(readlink -f /dev/zencurve-data)")"
+echo "root: $(grep -oE 'root=PARTUUID=[0-9a-f-]+' /proc/cmdline)"
+echo "ui_build: $(req GET /api/status | body | grep -oE '"ui_build":"[0-9a-f]+"' | cut -d'"' -f4)"
+echo "api-machines: $(req GET /api/machines | body)"
+echo "tools: $(stat -c '%n %i %Y' /var/lib/zencurve/tools/* | tr '\n' ';')"
+echo "tools verified: $(req GET /api/status | body | grep -o '"state":"verified"' | wc -l)"
+echo "first boot lines: $(journalctl -b -o cat | grep -c 'Detected first boot')"
+echo "## repart"
+journalctl -b -t systemd-repart -o cat --no-pager |
+    grep -E 'wiped|discard|Adding new partition|Growing|Writing new partition table|formatted as|No changes'
+echo "repart output lines: $(journalctl -b -t systemd-repart -o cat | wc -l)"
+echo "repart created or formatted: $(journalctl -b -t systemd-repart -o cat | grep -cE 'Adding new partition|Formatting future partition|formatted as|wiped file system signatures')"
+EOF
+cat >"$work/update-before.sh" <<'EOF'
+# Pair a device with the console code on tty1, as the UI does from the QR.
+code=""
+for i in $(seq 60); do
+    code=$(tr -s ' ' </dev/vcs1 | grep -oE '[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}' | head -n 1)
+    [ -n "$code" ] && break
+    sleep 2
+done
+S=$(printf '%s' "$code" | tr -d -); Sh=$(hex "$S")
+pid=$(sha256 "zc-pair-id-v1${nl}$S" | cut -c1-16)
+cn=$(openssl rand -hex 16)
+mac=$(hmac "$Sh" "zc-pair-v1${nl}${pid}${nl}${cn}${nl}boot-test")
+pair=$(req POST /api/pair "" "{\"pairing_id\":\"$pid\",\"client_nonce\":\"$cn\",\"name\":\"boot-test\",\"mac\":\"$mac\"}" | body)
+echo "pair: $pair"
+did=$(printf '%s' "$pair" | grep -oE '"device_id":"[0-9a-f]{16}"' | cut -d'"' -f4)
+sn=$(printf '%s' "$pair" | grep -oE '"server_nonce":"[0-9a-f]{32}"' | cut -d'"' -f4)
+K=$(hmac "$Sh" "zc-device-key-v1${nl}${cn}${nl}${sn}")
+confirm=$(printf '%s' "$pair" | grep -oE '"confirm":"[0-9a-f]{64}"' | cut -d'"' -f4)
+if [ -n "$did" ] && [ "$confirm" = "$(hmac "$K" "zc-pair-confirm-v1${nl}${did}")" ]; then
+    echo "pair confirm: ok"
+else
+    echo "pair confirm: failed"
+fi
+echo "device: $did key $K"
+echo "api-devices: $(signed_get /api/devices)"
+marker=$(openssl rand -hex 8)
+printf '%s\n' "$marker" >/var/lib/zencurve/zc-update-marker
+sync
+echo "marker: $marker"
+EOF
+cat >"$work/update-after.sh" <<'EOF'
+echo "marker after: $(cat /var/lib/zencurve/zc-update-marker 2>&1) (want $want_marker)"
+echo "api-devices: $(signed_get /api/devices)"
+EOF
+if want update; then
+log "scenario: in-place update ($(basename "$update_from") -> $(basename "$img"))"
+if [[ ! -f $update_sh || ! -f $update_from ]]; then
+    log "update scenario skipped: $update_sh or $update_from missing"
+else
+    upd=$work/upd.img
+    rm -f "$upd"
+    truncate -s 40G "$upd"
+    dd if="$update_from" of="$upd" bs=4M conv=notrunc status=none
+    upd_nvme=(-drive "if=none,id=upd,format=raw,discard=unmap,file=$upd" -device nvme,serial=ZCUPD,drive=upd,bootindex=1)
+    cat "$work/api.sh" "$work/update-before.sh" "$work/end.sh" >"$work/probe-upd1.sh"
+    boot upd1 "$work/probe-upd1.sh" 5 "${upd_nvme[@]}"
+    gpt_audit upd-before "$upd"
+    # update.sh finds its target by size and type: exactly one loop device of this size.
+    upd_bytes=$(stat -c %s "$upd")
+    dev=$(losetup --find --show --partscan "$upd")
+    same=$(lsblk -bdnpo NAME,SIZE,TYPE | awk -v s="$upd_bytes" '$2 == s && $3 == "loop"' | wc -l)
+    {
+        echo "loop device $dev; loop devices of $upd_bytes bytes: $same"
+        rc=0
+        TARGET_BYTES=$upd_bytes TARGET_TYPE=loop bash "$update_sh" "$img" "$(sha256sum "$img" | cut -d' ' -f1)" || rc=$?
+        echo "update.sh exit $rc"
+    } >"$evidence/update.log" 2>&1
+    losetup -d "$dev"
+    gpt_audit upd-after "$upd"
+    sfdisk --json "$img" | python3 -c '
+import json, sys
+p = json.load(sys.stdin)["partitiontable"]["partitions"]
+print("new image root: root=PARTUUID=" + [x["uuid"] for x in p if x.get("name") == "zencurve-root"][0].lower())' >>"$evidence/update.log"
+    did=$(sed -n 's/^device: \([0-9a-f]*\) key .*/\1/p' "$evidence/probe-upd1.txt")
+    K=$(sed -n 's/^device: [0-9a-f]* key \([0-9a-f]*\)$/\1/p' "$evidence/probe-upd1.txt")
+    want_marker=$(sed -n 's/^marker: \([0-9a-f]*\)$/\1/p' "$evidence/probe-upd1.txt")
+    { echo "did=$did K=$K want_marker=$want_marker"; cat "$work/api.sh" "$work/update-after.sh" "$work/end.sh"; } >"$work/probe-upd2.sh"
+    boot upd2 "$work/probe-upd2.sh" 5 "${upd_nvme[@]}"
+fi
+fi
+
 fails=0
 check() { # description, file, extended regex
     if [[ ! -f $evidence/$2 ]]; then
@@ -916,9 +1057,11 @@ data_size_check "second-disk stick (4 GiB)" second
 data_size_check "machines stick (4 GiB)" machines
 data_size_check "big NVMe (40 GiB)" big
 check "repart ran with --discard=no (boot 1)"             probe-1.txt '^repart ExecStart: .*argv\[\]=systemd-repart --dry-run=no --discard=no ;.*code=exited ; status=0'
+check "repart's output is in the journal (boot 1)"       probe-1.txt '^repart output lines: [1-9][0-9]*$'
 check "repart discarded nothing (boot 1)"                 probe-1.txt '^repart lines mentioning discard: 0$'
 check "big NVMe: repart ran with --discard=no"            probe-big.txt '^repart ExecStart: .*argv\[\]=systemd-repart --dry-run=no --discard=no ;.*code=exited ; status=0'
 check "big NVMe: data partition created"                  probe-big.txt '^Adding new partition [0-9]+ to partition table\.$'
+check "big NVMe: repart's output is in the journal"       probe-big.txt '^repart output lines: [1-9][0-9]*$'
 check "big NVMe: no discard although the disk supports it" probe-big.txt '^repart lines mentioning discard: 0$'
 check "big NVMe: data partition exactly 16 GiB"           gpt-big.txt '^zencurve-data: 17179869184 bytes '
 check "big NVMe: sgdisk finds no problems"                gpt-big.txt '^No problems found'
@@ -1027,5 +1170,57 @@ check "mprime: libgmp from its tarball"                   mprime.txt 'libgmp\.so
 check "mprime runs on the image's libraries"              mprime.txt '^Mersenne Prime Test Program: Linux64,Prime95'
 check "no getty on tty1"                                  probe-1.txt '^getty@tty1 inactive'
 check "root autologin shell on tty2"                      probe-1.txt '^getty@tty2 active'
+check "update: previous image runs on the 40 GiB disk"    probe-upd1.txt '^zencurved: active$'
+check "update: tools installed before the update"         probe-upd1.txt '^tools verified: 3$'
+check "update: device paired before the update"           probe-upd1.txt '^pair confirm: ok$'
+check "update: one loop device of the disk's size"        update.log 'loop devices of [0-9]+ bytes: 1$'
+check "update: update.sh reports OK"                      update.log '^UPDATE: OK'
+check "update: update.sh exit 0"                          update.log '^update.sh exit 0$'
+check "update: GPT valid after update.sh"                 gpt-upd-after.txt '^No problems found'
+data_size_check "update: disk after update.sh" upd-after
+check "update: new image serves ui_build"                 probe-upd2.txt '^ui_build: [0-9a-f]{16}$'
+check_py "update: the new image's root partition booted" probe-upd2.txt "
+import re, sys
+d = sys.argv[1]
+booted = re.search(r'^root: (\S+)$', open(d + '/probe-upd2.txt').read(), re.M).group(1)
+new = re.search(r'^new image root: (\S+)$', open(d + '/update.log').read(), re.M).group(1)
+print(booted)
+sys.exit(booted != new)"
+check "update: zencurved active after the update"         probe-upd2.txt '^zencurved: active$'
+check "update: marker kept"                               probe-upd2.txt '^marker after: ([0-9a-f]{16}) \(want \1\)$'
+check_py "update: same paired device listed" probe-upd2.txt "
+import json, re, sys
+d = sys.argv[1]
+did = re.search(r'^device: ([0-9a-f]{16}) key ', open(d + '/probe-upd1.txt').read(), re.M).group(1)
+line = [l for l in open(d + '/probe-upd2.txt') if l.startswith('api-devices: ')][0]
+devices = json.loads(line.split(': ', 1)[1])['devices']
+print([(x['id'], x['name']) for x in devices])
+sys.exit(not any(x['id'] == did and x['name'] == 'boot-test' for x in devices))"
+check_py "update: same machine row" probe-upd2.txt "
+import json, sys
+d = sys.argv[1]
+def machines(f):
+    line = [l for l in open(d + f) if l.startswith('api-machines: ')][0]
+    return [(x['id'], x['first_seen_at'], x['current']) for x in json.loads(line.split(': ', 1)[1])['machines']]
+a, b = machines('/probe-upd1.txt'), machines('/probe-upd2.txt')
+print(a, b)
+sys.exit(not (len(a) == 1 and a == b))"
+check "update: repart ran and reported no changes"        probe-upd2.txt '^No changes\.$'
+check "update: repart created and formatted nothing"      probe-upd2.txt '^repart created or formatted: 0$'
+check_py "update: same data partition PARTUUID" probe-upd2.txt "
+import re, sys
+d = sys.argv[1]
+get = lambda f: re.search(r'^data partuuid: ([0-9a-f-]{36})$', open(d + f).read(), re.M).group(1)
+a, b = get('/probe-upd1.txt'), get('/probe-upd2.txt')
+print(a, b)
+sys.exit(a != b)"
+check_py "update: tools kept, not fetched again" probe-upd2.txt "
+import re, sys
+d = sys.argv[1]
+get = lambda f: re.search(r'^tools: (.*)$', open(d + f).read(), re.M).group(1)
+a, b = get('/probe-upd1.txt'), get('/probe-upd2.txt')
+print(b[:100])
+sys.exit(not (a == b and 'tools verified: 3' in open(d + '/probe-upd2.txt').read()))"
+check "update: no first boot detected after the update"   probe-upd2.txt '^first boot lines: 0$'
 log "image $img, evidence in $evidence"
 ((fails == 0)) || die "$fails check(s) failed"
