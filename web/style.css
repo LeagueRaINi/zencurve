@@ -809,7 +809,6 @@ button.sr { width: calc(100% + var(--s-16)); }
 .perf__recheck { padding-top: var(--s-16); border-top: 1px solid var(--line-faint); }
 
 /* ---- Run a test (#/results/test): the form, the newest run, the earlier ones */
-.golink { align-items: flex-start; }
 .crumb { display: inline-flex; align-items: center; gap: var(--s-4); min-height: var(--control-sm); margin-left: calc(var(--s-4) * -1); color: var(--text-2); font-size: var(--t-small); }
 .crumb .ico { width: 18px; height: 18px; }
 .tform, .tgroup, .trun, .thist-box, .trun__live { display: flex; flex-direction: column; gap: var(--s-12); }
@@ -850,6 +849,10 @@ button.sr { width: calc(100% + var(--s-16)); }
 .tstep[data-tone='bad'] .tstep__state { color: var(--danger); }
 .tstep[data-tone='warn'] .tstep__state { color: var(--warning); }
 .tstep[data-tone='live'] .tstep__state { color: var(--text); }
+.tstep__part[data-tone='ok'] { color: var(--accent); }
+.tstep__part[data-tone='bad'] { color: var(--danger); }
+.tstep__part[data-tone='warn'] { color: var(--warning); }
+.tstep__part[data-tone='live'] { color: var(--text); }
 .tfold > summary { color: var(--text-2); font-weight: 500; }
 .thist { display: flex; flex-direction: column; }
 .thist > li { border-top: 1px solid var(--line-faint); }

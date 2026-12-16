@@ -36,7 +36,10 @@ export async function getJSON(url) {
   let data = null;
   try { data = JSON.parse(text); } catch { data = null; }
   // 421 (a Host the daemon does not accept) answers in plain text: pass it on as the message
-  if (!r.ok) throw Object.assign(new Error(str(obj(data).error) || text.trim().slice(0, 300) || `HTTP ${r.status}`), { status: r.status });
+  if (!r.ok) {
+    throw Object.assign(new Error(str(obj(data).error) || text.trim().slice(0, 300) || `HTTP ${r.status}`),
+      { status: r.status, retryAfter: num(Number(r.headers.get('Retry-After') ?? NaN)) });
+  }
   return data;
 }
 

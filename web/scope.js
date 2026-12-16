@@ -105,12 +105,17 @@ async function load() {
     do {
       again = false;
       const span = scopeWindow(), n = points(), to = Math.ceil(serverNow()) + 5000, from = to - span - 5000;
-      let d;
-      try {
-        d = obj(await getJSON(`/api/telemetry?from=${from}&to=${to}&points=${n}`));
-      } catch {
-        break; // unreachable, or a daemon without history: the live samples carry on alone
+      let d = null;
+      for (let busy = 0; !d; busy++) {
+        try {
+          d = obj(await getJSON(`/api/telemetry?from=${from}&to=${to}&points=${n}`));
+        } catch (e) {
+          // 503: the history is answering another request; ask again when it says, at most 3 times
+          if (e.status !== 503 || busy >= 3) break;
+          await new Promise((ok) => setTimeout(ok, Math.min(Math.max(e.retryAfter ?? 1, 0), 30) * 1000));
+        }
       }
+      if (!d) break; // unreachable, or a daemon without history: the live samples carry on alone
       if (again) continue; // the range changed meanwhile
       const rows = arr(d.rows).map(fromRow).filter(Boolean).sort((p, q) => p.at - q.at);
       const newest = rows.length ? rows[rows.length - 1].at : -Infinity;

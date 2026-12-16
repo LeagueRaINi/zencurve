@@ -216,6 +216,28 @@ export function copyText(text) {
   return ok;
 }
 
+// ------------------------------------------------------------------ vendored libraries
+
+const scripts = new Map();
+/**
+ * A vendored library that ships as a classic script defining one global (vendor/*.js),
+ * loaded from this origin once, on first use. Resolves to that global; a failed load can be
+ * tried again.
+ */
+export function classicScript(src, name) {
+  if (window[name] != null) return Promise.resolve(window[name]);
+  if (!scripts.has(src)) {
+    scripts.set(src, new Promise((resolve, reject) => {
+      const s = document.createElement('script');
+      s.src = src;
+      s.onload = () => (window[name] != null ? resolve(window[name]) : reject(new Error(`${src} did not define ${name}`)));
+      s.onerror = () => { scripts.delete(src); s.remove(); reject(new Error(`${src} could not be loaded`)); };
+      document.head.append(s);
+    }));
+  }
+  return scripts.get(src);
+}
+
 // ------------------------------------------------------------------ press and hold
 
 const HOLD_MS = 900;

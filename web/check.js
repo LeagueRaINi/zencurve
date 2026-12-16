@@ -13,7 +13,9 @@ const ALL_SHAPES = ['sustained', 'spectrum', 'transitions'];
 const P95 = (mode, fft, desc) => ({ id: `mprime-${mode}-${fft}`, name: `Prime95 ${mode.toUpperCase()}, ${fft} FFT`, spec: { backend: 'mprime', mode, fft }, shapes: ALL_SHAPES, desc });
 // Plain names for what the tuner can run. `spec` is the tuner's stress spec; zencurve's own load and y-cruncher do not use mode and FFT.
 const TESTS = [
-  { id: 'zencurve', name: 'zencurve bursts', spec: { backend: 'zencurve', mode: 'avx2', fft: 'small' }, shapes: ['sustained'],
+  // its own load is bursty already: no extra burst shape, and "sustained" is its patterns back to back
+  { id: 'zencurve', name: 'zencurve bursts', spec: { backend: 'zencurve', mode: 'avx2', fft: 'small' }, shapes: ['sustained', 'transitions'],
+    names: { sustained: ['All patterns', 'Its patterns one after another for the whole time.'] },
     desc: 'zencurve’s own load: sharp bursts after deep idle, rapid on and off, ramps. Light and bursty, like a desktop in use.' },
   P95('avx2', 'small', 'Heavy sustained load on the core itself, with little memory. What the search and the validation run.'),
   P95('avx2', 'large', 'Heavy sustained load that also works the memory.'),
@@ -41,14 +43,28 @@ function workloadName(w) {
     const sp = obj(obj(w).spec);
     return [str(sp.backend).replace(/_/g, '-') || 'unknown test', str(sp.mode).toUpperCase(), sp.fft ? `${str(sp.fft).replace(/_/g, ' ')} FFT` : ''].filter(Boolean).join(' ');
   }
-  return shape && shape !== 'sustained' && Object.hasOwn(SHAPES, shape) ? `${t.name}, ${SHAPES[shape][0].toLowerCase()}` : t.name;
+  if (!shape || shape === 'sustained' || !Object.hasOwn(SHAPES, shape)) return t.name;
+  // "zencurve bursts with idle watch", not "zencurve bursts, bursts"
+  return shape === 'spectrum' && /bursts$/.test(t.name) ? `${t.name} with idle watch` : `${t.name}, ${SHAPES[shape][0].toLowerCase()}`;
 }
 
 // The form. `co`: core -> offset, or null for "as now" (the tuner keeps what the core holds).
 // `touched`: the owner changed something, so nothing is filled in by itself any more.
 const F = { ready: false, touched: false, cores: new Set(), co: new Map(), source: '', mode: 'each', keep: false, test: 'zencurve', shape: 'sustained',
   custom: null, minutes: 5, note: '', busy: false };
-const C = { list: [], current: {}, loaded: false, err: '', key: '', sheet: null, open: false, wantCore: null, listKey: '', runKey: '', coresKey: '' };
+const C = { list: [], current: {}, presets: {}, loaded: false, loading: false, err: '', key: '', sheet: null, open: false, wantCore: null,
+  listKey: '', runKey: '', coresKey: '', recheckCtx: null };
+
+// "Recheck these values" (the tuner's preset `recheck`): every core alone at its sheet value under zencurve's
+// own load, then all together if every core passed, else Prime95 at the same value on each core that failed.
+const isRecheck = (k) => str(obj(k).preset) === 'recheck';
+/** The preset's minutes as the tuner reports them (GET /api/checks `presets.recheck`), each null until known. */
+function recheckMinutes() {
+  const p = obj(C.presets.recheck);
+  return { alone: num(p.alone_minutes), together: num(p.together_minutes), control: num(p.control_minutes) };
+}
+/** A run's name: its preset, else its load in the words of the form. */
+const runName = (k) => (isRecheck(k) ? 'Recheck of the sheet values' : workloadName(k.workload));
 
 const check = () => (isObj(S.status?.check) ? S.status.check : null);
 /** The run in progress, or null. */
@@ -133,11 +149,14 @@ function again(k) {
   F.keep = k.keep_others === true;
   const m = num(k.minutes);
   F.minutes = m != null && m >= 1 && m <= 120 ? Math.round(m) : 5;
-  const t = testOf(k.workload);
-  F.custom = t ? null : k.workload; // a test this form has no name for runs again exactly as it was
+  // a test or load shape this form does not offer runs again exactly as it was
+  let t = testOf(k.workload);
+  const shape = str(obj(k.workload).shape) || 'sustained';
+  if (t && !t.memory && !t.shapes.includes(shape)) t = null;
+  F.custom = t ? null : k.workload;
   if (t) {
     F.test = t.id;
-    F.shape = t.shapes.includes(str(obj(k.workload).shape)) ? k.workload.shape : 'sustained';
+    F.shape = shape;
   }
   F.note = `Filled in from the run of ${fmtDateTime(num(k.started_at))}. Hold to start it again.`;
   renderForm();
@@ -161,7 +180,8 @@ function problem() {
   }
   return '';
 }
-function startGate() {
+/** What stops any run from starting now, or '' (the form adds its own problems). */
+function runGate() {
   const gate = generalGate();
   if (gate) return gate;
   if (runningCheck()) return 'A test of yours is running.';
@@ -169,8 +189,10 @@ function startGate() {
   const st = daemonState();
   if (st === 'starting' || st === 'fetching_tools') return 'The tuner is not ready yet.';
   if (st === 'error') return 'The tuner cannot operate until the reason on Status is fixed.';
-  return problem();
+  if (machineInfo().undecided === true) return 'Answer “Is this still the same CPU?” on Status first.';
+  return '';
 }
+const startGate = () => runGate() || problem();
 
 // ------------------------------------------------------------------ the form
 
@@ -255,11 +277,14 @@ function renderForm() {
   if (t && !shapes.includes(F.shape)) F.shape = 'sustained';
   if (together && F.shape === 'spectrum') F.shape = 'sustained';
   show($('#t-shape-row'), shapes.length > 1);
+  const shapeName = (s) => t?.names?.[s] ?? SHAPES[s];
   for (const b of $$('#t-shape .segmented__item')) {
+    show(b, shapes.includes(b.dataset.shape));
+    setText(b, shapeName(b.dataset.shape)[0]);
     setAttr(b, 'aria-checked', b.dataset.shape === F.shape ? 'true' : 'false');
     b.disabled = b.dataset.shape === 'spectrum' && together;
   }
-  setText($('#t-shape-desc'), `${SHAPES[F.shape][1]}${together && shapes.includes('spectrum') ? ' Bursts run on one core at a time: choose “Each alone” for them.' : ''}`);
+  setText($('#t-shape-desc'), `${shapeName(F.shape)[1]}${together && shapes.includes('spectrum') ? ' Bursts run on one core at a time: choose “Each alone” for them.' : ''}`);
   for (const b of $$('#t-mode .segmented__item')) setAttr(b, 'aria-checked', b.dataset.mode === F.mode ? 'true' : 'false');
   setText($('#t-mode-desc'), together ? 'Every chosen core is loaded at once. The cores not chosen idle at their offsets, as they would with these values in the BIOS.'
     : 'One chosen core at a time, the others idle: a failure is that core’s.');
@@ -313,36 +338,99 @@ export async function stopCheck() {
 
 // ------------------------------------------------------------------ a run and its steps
 
-/** Seconds left of the running step and of the whole run, against the tuner's clock. */
+/**
+ * Seconds left of the running step and of the whole run, against the tuner's clock. A step has
+ * its own minutes in a preset; while a recheck's cores still run alone, its rest counts as the
+ * path where every core passes (all together next).
+ */
 function timeLeft(k) {
   const t = isObj(S.status?.test) ? S.status.test : null;
   const dur = num(t?.duration_s), base = num(t?.elapsed_s);
   if (dur == null || base == null) return null;
   const el = Math.min(dur, base + (S.stale ? 0 : (performance.now() - S.statusPerf) / 1000));
-  const pending = arr(k.steps).filter((s) => str(obj(s).state) === 'pending').length;
-  return { step: dur - el, all: dur - el + pending * dur, p: dur > 0 ? el / dur : 0 };
+  const steps = arr(k.steps).filter(isObj);
+  let rest = steps.filter((s) => str(s.state) === 'pending').reduce((sum, s) => sum + (num(s.minutes) ?? num(k.minutes) ?? 0) * 60, 0);
+  if (isRecheck(k) && steps.every((s) => str(s.role) === 'alone')) rest += (recheckMinutes().together ?? 0) * 60;
+  return { step: dur - el, all: dur - el + rest, p: dur > 0 ? el / dur : 0 };
 }
+/** The countdown inside a running step's words; tickRun() keeps it current. */
+const liveLeft = (left) => h('span', { class: 'tstep__left' }, left ? `${fmtClock(Math.ceil(left.step))} left` : '');
 
 const STEP_TONE = { passed: 'ok', failed: 'bad', crashed: 'bad', error: 'warn', running: 'live' };
 function stepText(s, k, left) {
-  const ran = num(s.ran_s), after = ran == null ? '' : ` after ${dur(ran)}`;
+  const ran = num(s.ran_s), after = ran == null || ran < 1 ? '' : ` after ${dur(ran)}`;
   const blamed = arr(s.failed_cores).map(num).filter((c) => c != null);
   const who = num(s.core) == null && blamed.length ? `: core${blamed.length > 1 ? 's' : ''} ${coreRanges(blamed)}` : '';
   switch (str(s.state)) {
     case 'passed': return `passed${ran == null ? '' : `, ${dur(ran)}`}`;
     case 'failed': return `failed${who}${after}`;
-    case 'crashed': return `the machine crashed${after}`;
+    // the tuner knows a crash only to its last sign of life, written every 30 s
+    case 'crashed': return ran == null ? 'the machine crashed' : ran < 30 ? 'the machine crashed within 30 s' : `the machine crashed after about ${dur(ran)}`;
     case 'stopped': return `stopped${after}`;
     case 'error': return `could not be tested${after}`;
-    case 'running': return left ? `running, ${fmtClock(Math.ceil(left.step))} left` : 'running';
+    case 'running': return left ? ['running, ', liveLeft(left)] : 'running';
     case 'pending': return 'waiting';
     case 'not_run': return 'not run';
     default: return str(s.state).replace(/_/g, ' ') || 'unknown';
   }
 }
 
+/**
+ * A recheck in plain words, one line per core: how it did alone under zencurve's load and, when it
+ * failed there, under Prime95 at the same value ("zencurve failed after 2 min 10 s; Prime95 passed
+ * 5 min at the same value"); then all cores together.
+ */
+function recheckList(k, left) {
+  const steps = arr(k.steps).filter(isObj), co = obj(k.co);
+  const control = new Map(steps.filter((s) => s.role === 'control').map((s) => [num(s.core), s]));
+  const ran = (s) => num(s.ran_s);
+  const how = (s, tool) => {
+    const r = ran(s), after = r == null || r < 1 ? '' : ` after ${dur(r)}`;
+    switch (str(s.state)) {
+      case 'passed': return `${tool} passed${r == null ? '' : ` ${dur(r)}`}`;
+      case 'failed': return `${tool} failed${after}`;
+      case 'crashed': return `the machine crashed under ${tool}${r == null ? '' : r < 30 ? ' within 30 s' : ` after about ${dur(r)}`}`;
+      case 'stopped': return `${tool} stopped${after}`;
+      case 'error': return `${tool} could not run${after}`;
+      case 'running': return [`${tool} running, `, liveLeft(left)];
+      case 'pending': return `${tool} waiting`;
+      case 'not_run': return `${tool} not run`;
+      default: return `${tool}: ${str(s.state).replace(/_/g, ' ')}`;
+    }
+  };
+  // each load's outcome in its own colour: zencurve may fail where Prime95 at the same value passes
+  const part = (s, ...kids) => h('span', { class: 'tstep__part', 'data-tone': STEP_TONE[str(s.state)] ?? null }, ...kids);
+  const lines = steps.filter((s) => s.role === 'alone').map((s) => {
+    const core = num(s.core), c = control.get(core);
+    let text = how(s, 'zencurve'), state = str(s.state);
+    if (c) {
+      const tail = str(c.state) === 'pending' ? 'Prime95 at the same value next' : how(c, 'Prime95');
+      text = [part(s, text), '; ', part(c, tail, str(c.state) === 'pending' || str(c.state) === 'running' ? '' : ' at the same value')];
+      state = str(c.state) === 'running' ? 'running' : '';
+    }
+    const msg = [s.message, c?.message].filter(Boolean).map(typo).join(' · ');
+    return h('li', { class: 'tstep', 'data-tone': STEP_TONE[state] ?? null },
+      h('span', { class: 'tstep__what' }, 'Core ', h('b', {}, String(core))),
+      h('span', { class: 'tstep__off num' }, fmtOff(num(co[String(core)]))),
+      h('span', { class: 'tstep__state' }, text, msg ? h('small', {}, msg) : ''));
+  });
+  const together = steps.find((s) => s.role === 'together');
+  const done = steps.filter((s) => s.role === 'alone').every((s) => !['pending', 'running'].includes(str(s.state)));
+  // all together: once every core passed alone; before that it is what comes next if they do
+  if (together || (!done && str(k.state) === 'running')) {
+    const blamed = arr(together?.failed_cores).map(num).filter((c) => c != null);
+    const text = together ? [how(together, 'zencurve'), str(together.state) === 'failed' && blamed.length ? `: core${blamed.length > 1 ? 's' : ''} ${coreRanges(blamed)}` : '']
+      : 'next, if every core passes alone';
+    lines.push(h('li', { class: 'tstep', 'data-tone': together ? STEP_TONE[str(together.state)] ?? null : null },
+      h('span', { class: 'tstep__what' }, 'All together'), h('span', { class: 'tstep__off num' }),
+      h('span', { class: 'tstep__state' }, text, together?.message ? h('small', {}, typo(together.message)) : '')));
+  }
+  return h('ol', { class: 'tsteps' }, lines);
+}
+
 /** One line per step: what ran, at which offset, and how it ended. */
 function stepList(k, left) {
+  if (isRecheck(k)) return recheckList(k, left);
   const co = obj(k.co), restore = obj(k.restore);
   return h('ol', { class: 'tsteps' }, arr(k.steps).filter(isObj).map((s) => {
     const core = num(s.core), state = str(s.state);
@@ -363,7 +451,14 @@ function offsetsLine(k) {
     entries.map(([c, v]) => h('li', { class: arr(k.cores).includes(c) ? 'on' : '' }, String(c), h('b', {}, fmtOff(v)))));
 }
 
-const what = (k) => `${workloadName(k.workload)} · ${k.mode === 'together' ? 'together' : 'each alone'}${k.keep_others === true ? ', others keep their offsets' : ''} · ${num(k.minutes) ?? '?'} min${k.mode === 'together' ? '' : ' per core'}`;
+function what(k) {
+  if (isRecheck(k)) {
+    const steps = arr(k.steps).filter(isObj), m = recheckMinutes();
+    const alone = num(steps.find((s) => s.role === 'alone')?.minutes) ?? m.alone, together = num(steps.find((s) => s.role === 'together')?.minutes) ?? m.together;
+    return `Recheck of the sheet values · zencurve’s own load, each core alone${alone ? ` ${alone} min` : ''}, then all together${together ? ` ${together} min` : ''} or Prime95 on a core that failed`;
+  }
+  return `${workloadName(k.workload)} · ${k.mode === 'together' ? 'together' : 'each alone'}${k.keep_others === true ? ', others keep their offsets' : ''} · ${num(k.minutes) ?? '?'} min${k.mode === 'together' ? '' : ' per core'}`;
+}
 
 const HEADS = {
   passed: ['ok', 'Passed', 'Every chosen core ran without an error. A pass covers this load for this long: it is not a validation.'],
@@ -403,7 +498,8 @@ function renderRun() {
     const steps = arr(k.steps).filter(isObj);
     const at = steps.findIndex((s) => str(s.state) === 'running');
     const cur = steps[at];
-    const [tone, head, text] = running ? ['ok', '', ''] : HEADS[state] ?? ['quiet', state.replace(/_/g, ' ') || 'Unknown', ''];
+    let [tone, head, text] = running ? ['ok', '', ''] : HEADS[state] ?? ['quiet', state.replace(/_/g, ' ') || 'Unknown', ''];
+    if (isRecheck(k) && state === 'passed') text = 'Every core passed zencurve’s own load alone and all together. A pass covers this load for this long: it is not a validation.';
     const gate = generalGate();
     box.replaceChildren(
       h('header', { class: 'card__header' }, h('h3', { class: 'card__title' }, running ? 'Running now' : 'Last run'),
@@ -412,12 +508,12 @@ function renderRun() {
         ? h('div', { class: 'trun__live' },
           h('div', { class: 'trun__now' },
             h('strong', { class: 'trun__head' }, !cur ? 'Starting…' : num(cur.core) == null ? `Core${arr(k.cores).length === 1 ? '' : 's'} ${coreRanges(k.cores)} together`
-              : `Core ${cur.core}${steps.length > 1 ? `, ${at + 1} of ${steps.length}` : ''}`),
+              : `Core ${cur.core}${cur.role === 'control' ? ' under Prime95' : ''}${steps.length > 1 ? `, ${at + 1} of ${steps.length}` : ''}`),
             h('span', { class: 'trun__left num', id: 'trun-left' })),
           h('div', { class: 'progress', id: 'trun-bar', role: 'progressbar', 'aria-label': 'This step', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('i', {})),
           h('p', { class: 'hint' }, what(k)))
         : h('div', { class: 'notice', 'data-tone': tone }, h('strong', { class: 'notice__head' }, head),
-          h('p', { class: 'notice__text' }, [typo(k.reason), text, state === 'crashed' ? crashMeans(k) : '', BACK].filter(Boolean).join(' '))),
+          h('p', { class: 'notice__text' }, [typo(k.reason), text, ...(state === 'crashed' ? [crashMeans(k), 'The restart put every core back at its BIOS value.'] : [BACK])].filter(Boolean).join(' '))),
       running ? '' : h('p', { class: 'hint' }, what(k)),
       // a run that passed everywhere needs one line; anything else shows every step
       state === 'passed' && steps.length > 1 ? h('details', { class: 'tfold disc' }, h('summary', {}, `Every core (${steps.length})`), stepList(k, null)) : stepList(k, left),
@@ -426,10 +522,19 @@ function renderRun() {
         ? h('div', { class: 'trun__ctl' },
           h('p', { class: 'hint' }, 'The machine can crash during a test. It then restarts by itself and the crash is recorded here as the result.'),
           h('button', { type: 'button', class: 'btn', 'data-hold': '', disabled: !!gate || F.busy, onhold: stopCheck },
-            h('span', { class: 'hold-fill' }), h('span', { class: 'btn__label' }, 'Hold to stop the test')))
-        : h('div', { class: 'actions' }, h('button', { type: 'button', class: 'btn btn--sm', onclick: () => again(k) }, 'Run again')));
+            h('span', { class: 'hold-fill' }), h('span', { class: 'btn__label' }, isRecheck(k) ? 'Hold to stop the recheck' : 'Hold to stop the test')))
+        : againControl(k));
   }
   if (running) tickRun(k);
+}
+
+/** "Run again" fills the form with a run of one's own; a recheck starts again on a hold, at the values it had. */
+function againControl(k) {
+  if (!isRecheck(k)) return h('div', { class: 'actions' }, h('button', { type: 'button', class: 'btn btn--sm', onclick: () => again(k) }, 'Run again'));
+  const gate = runGate();
+  return h('div', { class: 'actions' },
+    h('button', { type: 'button', class: 'btn btn--sm', 'data-hold': '', disabled: !!gate || F.busy, onhold: () => startRecheck(obj(k.co)) },
+      h('span', { class: 'hold-fill' }), h('span', { class: 'btn__label' }, 'Hold to recheck again')));
 }
 
 /** Once a second: the countdowns of the running step. */
@@ -437,14 +542,13 @@ function tickRun(k) {
   const left = timeLeft(k);
   const el = $('#trun-left');
   if (!el) return;
-  setText(el, left ? `${fmtClock(Math.ceil(left.step))} left${arr(k.steps).length > 1 ? ` · ${dur(Math.ceil(left.all / 60) * 60)} in all` : ''}` : '');
+  setText(el, left ? `${fmtClock(Math.ceil(left.step))} left${arr(k.steps).length > 1 || isRecheck(k) ? ` · ${dur(Math.ceil(left.all / 60) * 60)} in all` : ''}` : '');
   const bar = $('#trun-bar');
   if (left) {
     bar.firstElementChild.style.setProperty('--p', left.p.toFixed(4));
     setAttr(bar, 'aria-valuenow', Math.round(left.p * 100));
   }
-  const cur = $('.tstep[data-tone="live"] .tstep__state', $('#trun'));
-  if (cur && left) setText(cur, `running, ${fmtClock(Math.ceil(left.step))} left`);
+  if (left) for (const s of $$('.tstep__left', $('#trun'))) setText(s, `${fmtClock(Math.ceil(left.step))} left`);
 }
 
 const BADGE = { passed: ['badge--accent', 'passed'], failed: ['badge--danger', 'failed'], crashed: ['badge--danger', 'crashed'], stopped: ['', 'stopped'],
@@ -465,14 +569,63 @@ function renderHist() {
         const bad = [...new Set(arr(k.steps).flatMap((s) => arr(obj(s).failed_cores)).map(num).filter((c) => c != null))];
         return h('li', {}, h('details', { class: 'trow disc' },
           h('summary', {},
-            h('span', { class: 'trow__text' }, h('span', { class: 'trow__title' }, workloadName(k.workload)),
-              h('span', { class: 'trow__sub' }, `${fmtDateTime(num(k.started_at))} · ${arr(k.cores).length === 1 ? `core ${k.cores[0]}` : `${arr(k.cores).length} cores`} ${k.mode === 'together' ? 'together' : 'each alone'} · ${num(k.minutes) ?? '?'} min`)),
+            h('span', { class: 'trow__text' }, h('span', { class: 'trow__title' }, runName(k)),
+              h('span', { class: 'trow__sub' }, isRecheck(k) ? `${fmtDateTime(num(k.started_at))} · ${arr(k.cores).length} cores at their sheet values`
+                : `${fmtDateTime(num(k.started_at))} · ${arr(k.cores).length === 1 ? `core ${k.cores[0]}` : `${arr(k.cores).length} cores`} ${k.mode === 'together' ? 'together' : 'each alone'} · ${num(k.minutes) ?? '?'} min`)),
             h('span', { class: `badge ${cls}` }, bad.length && (state === 'failed' || state === 'crashed') ? `${word}: core${bad.length > 1 ? 's' : ''} ${coreRanges(bad)}` : word)),
           h('div', { class: 'trow__body' },
             k.reason ? h('p', { class: 'trow__reason' }, typo(k.reason)) : '',
-            stepList(k, null), offsetsLine(k),
-            h('div', { class: 'actions' }, h('button', { type: 'button', class: 'btn btn--sm', onclick: () => again(k) }, 'Run again')))));
+            stepList(k, null), offsetsLine(k), againControl(k))));
       })));
+}
+
+// ------------------------------------------------------------------ "Recheck these values" on the Results sheet
+
+/** Starts the recheck at `co`, the values the sheet shows; the run is then watched on this screen. */
+async function startRecheck(co) {
+  if (F.busy || runGate()) return;
+  F.busy = true;
+  renderCheck();
+  renderRecheck();
+  const r = await command('POST', '/api/check', { preset: 'recheck', co }, 'The recheck runs. Its progress is on the Run a test screen and on Status.');
+  F.busy = false;
+  if (r?.ok) {
+    await loadChecks();
+    location.hash = '#/results/test';
+  }
+  renderCheck();
+  renderRecheck();
+}
+
+/**
+ * The sheet's "Recheck these values" row. `ctx` (from the sheet, kept for re-renders): `show` on the current
+ * session's final sheet, `co` the values it shows, by core. Its one line says what the recheck does and how
+ * long it takes, from the minutes the tuner reports; until they are known it says it without them.
+ */
+export function renderRecheck(ctx) {
+  if (ctx) C.recheckCtx = ctx;
+  const c = C.recheckCtx, row = $('#recheck-row');
+  show(row, !!c?.show);
+  if (!c?.show) return;
+  if (!C.loaded && !C.loading) { C.loading = true; loadChecks().finally(() => { C.loading = false; }); }
+  const n = Object.keys(c.co).length, m = recheckMinutes();
+  const total = m.alone != null && m.together != null ? (n * m.alone + m.together) * 60 : null;
+  setText($('#recheck-desc'), `zencurve’s own load on each core alone at its sheet value${m.alone ? `, ${m.alone} min each` : ''}, then all cores together${m.together ? ` for ${m.together} min` : ''} if every core passes; a core that fails is tried with Prime95${m.control ? ` for ${m.control} min` : ''} at the same value instead.${total ? ` About ${dur(total)} for ${n} cores.` : ''}`);
+  const gate = runGate() || (!n ? 'This sheet has no values to recheck.' : '');
+  $('#recheck-start').disabled = !!gate || F.busy;
+  setWhy($('#recheck-why'), gate);
+  // the newest recheck's outcome, one line, with the way to it
+  const last = C.list.find(isRecheck), box = $('#recheck-last');
+  show(box, !!last);
+  if (last) {
+    const s = str(last.state), when = fmtDateTime(num(last.ended_at) ?? num(last.started_at));
+    const word = { running: 'running now', passed: 'passed', failed: 'failed', crashed: 'the machine crashed', stopped: 'stopped', error: 'not everything could be tested' }[s] ?? s;
+    const key = `${num(last.id)}|${s}|${when}`;
+    if (box.dataset.key !== key) {
+      box.dataset.key = key;
+      box.replaceChildren(`Last recheck: ${word}${s === 'running' ? '' : `, ${when}`}. `, h('a', { href: '#/results/test' }, s === 'running' ? 'Watch it' : 'See every core'));
+    }
+  }
 }
 
 // ------------------------------------------------------------------ loading and the page
@@ -485,6 +638,7 @@ async function loadChecks() {
     if (seq !== loadSeq) return;
     C.list = arr(obj(d).checks).filter(isObj);
     C.current = obj(obj(d).current);
+    C.presets = obj(obj(d).presets);
     C.err = '';
   } catch (e) {
     if (seq !== loadSeq) return;
@@ -492,6 +646,7 @@ async function loadChecks() {
   }
   C.loaded = true;
   if (C.open) renderCheck();
+  renderRecheck();
 }
 
 /** The route opened this screen; `core` when a core's detail sent the owner here. */
@@ -510,6 +665,7 @@ export function closeCheck() {
 
 /** Every status: the run on this screen, and the history when a run started or ended. */
 export function renderCheck() {
+  renderRecheck(); // the sheet's row follows the tuner's state too
   const k = check();
   const key = `${num(k?.id)}:${str(k?.state)}`;
   if (C.key !== key) {
@@ -539,7 +695,7 @@ export function checkLine() {
   if (!k) return '';
   const steps = arr(k.steps).filter(isObj), at = steps.findIndex((s) => str(s.state) === 'running');
   const left = timeLeft(k);
-  return ['Your test', steps.length > 1 && at >= 0 ? `step ${at + 1} of ${steps.length}` : workloadName(k.workload),
+  return [isRecheck(k) ? 'Your recheck' : 'Your test', steps.length > 1 && at >= 0 ? `step ${at + 1} of ${steps.length}` : runName(k),
     left && steps.length > 1 ? `about ${dur(Math.ceil(left.all / 60) * 60)} left` : ''].filter(Boolean).join(' · ');
 }
 
@@ -549,9 +705,9 @@ export function checkNotice() {
   if (!k || state === 'running' || state === 'stopped' || !Object.hasOwn(HEADS, state)) return null;
   const ended = num(k.ended_at);
   if (store.get(SEEN_KEY) === String(num(k.id) ?? '') || ended == null || Date.now() + S.skew - ended > RECENT_MS) return null;
-  const [tone, head] = HEADS[state];
-  return { tone, head: state === 'passed' ? 'Your test passed' : state === 'failed' ? 'Your test failed' : head,
-    text: typo(k.reason) || `${workloadName(k.workload)}, ${fmtDateTime(num(k.started_at))}.`, link: ['#/results/test', 'Open the test'] };
+  const [tone, head] = HEADS[state], noun = isRecheck(k) ? 'recheck' : 'test';
+  return { tone, head: state === 'passed' ? `Your ${noun} passed` : state === 'failed' ? `Your ${noun} failed` : head,
+    text: typo(k.reason) || `${runName(k)}, ${fmtDateTime(num(k.started_at))}.`, link: ['#/results/test', `Open the ${noun}`] };
 }
 
 export function initCheck() {
@@ -587,5 +743,6 @@ export function initCheck() {
   $('#t-min-dec').addEventListener('click', () => minutes(-1));
   $('#t-min-inc').addEventListener('click', () => minutes(1));
   $('#t-start').addEventListener('hold', start);
+  $('#recheck-start').addEventListener('hold', () => { if (C.recheckCtx?.show) startRecheck(C.recheckCtx.co); });
   $('#tform').addEventListener('submit', (e) => e.preventDefault());
 }

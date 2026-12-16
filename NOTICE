@@ -7,11 +7,17 @@ The tuner (crates/zc-tuner), stress backends (crates/zc-stress) and SMU command 
 (https://github.com/Daaboulex/linux-corecycler), GPL-3.0-or-later, which credits
 CoreCycler by sp00n, ryzen_smu by leogx9r and amkillam, and ZenStates-Core by irusanov.
 
-zencurved links the Rust crates qrcode (https://github.com/kennytm/qrcode-rust),
-hmac and sha2 of RustCrypto (https://github.com/RustCrypto) and getrandom
-(https://github.com/rust-random/getrandom), each MIT OR Apache-2.0, and
+zencurved links the Rust crates hmac and sha2 of RustCrypto (https://github.com/RustCrypto)
+and getrandom (https://github.com/rust-random/getrandom), each MIT OR Apache-2.0, and
 unicode-general-category (https://github.com/yeslogic/unicode-general-category),
 Apache-2.0.
+
+zencurve-console (crates/zc-console) links the Rust crates ratatui
+(https://github.com/ratatui/ratatui), crossterm (https://github.com/crossterm-rs/crossterm),
+textwrap (https://github.com/mgeisler/textwrap), hyper, hyper-util and http-body-util
+(https://github.com/hyperium) and tokio (https://github.com/tokio-rs/tokio), each MIT, and
+qrcode (https://github.com/kennytm/qrcode-rust) and time
+(https://github.com/time-rs/time), each MIT OR Apache-2.0.
 
 zc-torture (crates/zc-torture) is original to zencurve. Its SHA-NI path follows the
 instruction sequence Intel published for SHA-256 (as in Jeffrey Walton's public-domain
@@ -28,3 +34,11 @@ under the SIL Open Font License 1.1 (web/fonts/GeistMono-OFL.txt).
 The pairing screen decodes photos of the console's QR code with jsQR 1.4.0
 (web/vendor/jsqr.js, https://github.com/cozmo/jsQR) by Cosmo Wolfe and the jsQR
 contributors, under the Apache License 2.0 (web/vendor/jsQR-LICENSE.txt).
+
+The web UI hashes and signs with @noble/hashes 2.5.0 (web/vendor/noble-hashes/,
+https://github.com/paulmillr/noble-hashes), Copyright (c) 2022 Paul Miller, under the MIT
+License (web/vendor/noble-hashes-LICENSE.txt).
+
+The add-device screen draws QR codes with Nayuki's QR Code generator library 1.8.0
+(web/vendor/qrcodegen-v1.8.0-es6.js, https://www.nayuki.io/page/qr-code-generator-library),
+Copyright (c) Project Nayuki, under the MIT License (in the file's header).

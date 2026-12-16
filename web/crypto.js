@@ -1,72 +1,15 @@
-// SHA-256 (FIPS 180-4), HMAC-SHA256 (RFC 2104) and the pairing / request-signing scheme of
-// docs/api.md ("Auth"). The UI is served over plain HTTP, where crypto.subtle does not
-// exist, so it carries its own. No DOM here: web/dev/check_vectors.mjs runs this file
-// under bun or node against the contract's test vectors.
-
-const K256 = new Uint32Array(64); // fractional parts of the cube roots of the first 64 primes
-const H256 = new Uint32Array(8); // fractional parts of the square roots of the first 8 primes
-{
-  const frac = (x) => Math.floor((x - Math.floor(x)) * 4294967296) >>> 0;
-  for (let p = 2, n = 0; n < 64; p++) {
-    let prime = true;
-    for (let d = 2; d * d <= p; d++) if (p % d === 0) { prime = false; break; }
-    if (!prime) continue;
-    if (n < 8) H256[n] = frac(Math.sqrt(p));
-    K256[n++] = frac(Math.cbrt(p));
-  }
-}
+// SHA-256, HMAC-SHA256 and the pairing / request-signing scheme of docs/api.md ("Auth").
+// The UI is served over plain HTTP, where crypto.subtle does not exist: the hashing is the
+// vendored @noble/hashes 2.5.0 (vendor/noble-hashes/, MIT, audited). No DOM here:
+// web/dev/check_vectors.mjs runs this file under bun or node against the contract's test vectors.
+import { sha256 as nobleSha256 } from './vendor/noble-hashes/sha2.js';
+import { hmac } from './vendor/noble-hashes/hmac.js';
 
 /** @param {Uint8Array} msg @returns {Uint8Array} 32 bytes */
-export function sha256(msg) {
-  const len = msg.length;
-  const total = (len + 9 + 63) & ~63;
-  const buf = new Uint8Array(total);
-  buf.set(msg);
-  buf[len] = 0x80;
-  const view = new DataView(buf.buffer);
-  view.setUint32(total - 8, Math.floor(len / 0x20000000));
-  view.setUint32(total - 4, (len << 3) >>> 0);
-  const h = Uint32Array.from(H256);
-  const w = new Uint32Array(64);
-  for (let off = 0; off < total; off += 64) {
-    for (let i = 0; i < 16; i++) w[i] = view.getUint32(off + i * 4);
-    for (let i = 16; i < 64; i++) {
-      const a = w[i - 15], b = w[i - 2];
-      const s0 = ((a >>> 7) | (a << 25)) ^ ((a >>> 18) | (a << 14)) ^ (a >>> 3);
-      const s1 = ((b >>> 17) | (b << 15)) ^ ((b >>> 19) | (b << 13)) ^ (b >>> 10);
-      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) | 0;
-    }
-    let a = h[0], b = h[1], c = h[2], d = h[3], e = h[4], f = h[5], g = h[6], hh = h[7];
-    for (let i = 0; i < 64; i++) {
-      const S1 = ((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7));
-      const t1 = (hh + S1 + ((e & f) ^ (~e & g)) + K256[i] + w[i]) | 0;
-      const S0 = ((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10));
-      const t2 = (S0 + ((a & b) ^ (a & c) ^ (b & c))) | 0;
-      hh = g; g = f; f = e; e = (d + t1) | 0;
-      d = c; c = b; b = a; a = (t1 + t2) | 0;
-    }
-    h[0] += a; h[1] += b; h[2] += c; h[3] += d; h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
-  }
-  const out = new Uint8Array(32);
-  const ov = new DataView(out.buffer);
-  for (let i = 0; i < 8; i++) ov.setUint32(i * 4, h[i]);
-  return out;
-}
+export const sha256 = (msg) => nobleSha256(msg);
 
 /** @param {Uint8Array} key @param {Uint8Array} msg @returns {Uint8Array} 32 bytes */
-export function hmacSha256(key, msg) {
-  const k = key.length > 64 ? sha256(key) : key;
-  const inner = new Uint8Array(64 + msg.length);
-  const outer = new Uint8Array(96);
-  for (let i = 0; i < 64; i++) {
-    const b = i < k.length ? k[i] : 0;
-    inner[i] = b ^ 0x36;
-    outer[i] = b ^ 0x5c;
-  }
-  inner.set(msg, 64);
-  outer.set(sha256(inner), 64);
-  return sha256(outer);
-}
+export const hmacSha256 = (key, msg) => hmac(nobleSha256, key, msg);
 
 const encoder = new TextEncoder();
 export const utf8 = (s) => encoder.encode(s);

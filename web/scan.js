@@ -4,20 +4,12 @@
 // decoded here, in the page, by the vendored jsQR (vendor/jsqr.js, Apache-2.0), which is
 // loaded on the first scan only. Nothing leaves the device.
 import { normalizeCode } from './crypto.js';
+import { classicScript } from './util.js';
 
-let loading = null;
 /** jsQR, loaded once: a classic script from this origin that defines `window.jsQR`. */
-function decoder() {
-  loading ??= new Promise((resolve, reject) => {
-    if (typeof window.jsQR === 'function') return resolve(window.jsQR);
-    const s = document.createElement('script');
-    s.src = 'vendor/jsqr.js';
-    s.onload = () => (typeof window.jsQR === 'function' ? resolve(window.jsQR) : reject(new Error('The QR reader did not start.')));
-    s.onerror = () => { loading = null; reject(new Error('The QR reader could not be loaded from the tuner.')); };
-    document.head.append(s);
-  });
-  return loading;
-}
+const decoder = () => classicScript('vendor/jsqr.js', 'jsQR').catch(() => {
+  throw new Error('The QR reader could not be loaded from the tuner.');
+});
 
 /**
  * The pairing code in a QR code's text, or ''. The tuner's screen encodes

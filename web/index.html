@@ -238,7 +238,16 @@
           <ol class="sheet-rows" id="results-rows"></ol>
           <p class="hint" id="results-entered" role="status" hidden></p>
           <section class="perf" id="results-perf" aria-label="Performance" hidden></section>
-          <div class="rowline golink">
+          <div class="rowline rowline--stack" id="recheck-row" hidden>
+            <div class="switch__text">
+              <span class="switch__label">Recheck these values</span>
+              <span class="switch__desc" id="recheck-desc"></span>
+            </div>
+            <div class="rowline__ctl"><button type="button" class="btn" id="recheck-start" data-hold disabled><span class="hold-fill"></span><span class="btn__label">Hold to recheck these values</span></button></div>
+            <p class="why" id="recheck-why"></p>
+            <p class="hint" id="recheck-last" hidden></p>
+          </div>
+          <div class="rowline rowline--stack">
             <div class="switch__text">
               <span class="switch__label">Run a test</span>
               <span class="switch__desc">A load you choose, on the cores and at the offsets you choose: these values or the ones in your BIOS. No BIOS change needed.</span>
@@ -683,7 +692,7 @@
         <button type="button" class="btn" id="cs-include" hidden>Include again</button>
       </div>
     </div>
-    <div class="rowline">
+    <div class="rowline rowline--stack">
       <div class="switch__text">
         <span class="switch__label">Test this core</span>
         <span class="switch__desc">Run a load you choose on this core, at an offset you choose.</span>

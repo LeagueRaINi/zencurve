@@ -102,12 +102,16 @@ passed run is on record at start. Each core has a hidden limit under bursty load
 deeper the step fails, two or more counts deeper the machine resets (the API goes dark for
 `--downtime` seconds, then the run is recorded `crashed`). With the sheet values, zencurve
 bursts on each core fail core 3 and crash on core 6; Prime95 passes. A reboot or power off
-stops a running test first.
+stops a running test first. `{"preset": "recheck"}` (optional `co`) rechecks the session's
+sheet values: every core alone under zencurve's load (`presets.recheck` minutes in
+`GET /api/checks`), then all together, or a Prime95 control on each core that failed; every
+step carries `role`, `minutes` and `workload`.
 
 Validation stage 6 (memory) fails once with the error named on core 0: that row of
-`/api/sessions/{id}` has `blamed: 0` and `per_core` with every other core `pass`; core 0
-backs off one count and validation runs again. Stage 2's first failure is charged to
-nobody (`blamed: null`, `per_core` naming core 5 only), which starts the crash hunt.
+`/api/sessions/{id}` has `blamed: 0` and `per_core` `{"0": "fail"}` (the other cores' loads
+were stopped, so they are not judged); core 0 backs off one count and validation runs again.
+Stage 2's first failure is charged to nobody (`blamed: null`, `per_core` naming core 5),
+which starts the crash hunt.
 
 Everything signed behaves as `docs/api.md` describes, error codes included: session
 start/pause/resume/stop, `check-performance` on a completed session (the tuned benchmark
@@ -197,6 +201,11 @@ Mock only, unsigned. All answer JSON.
 | `check_passed` | Prime95 AVX2 on each core: passed |
 | `check_together` | zencurve bursts on all cores together for 30 min: failed, cores 3 and 6 named |
 | `check_error` | Prime95 on each core, core 2 stopped by a thermal limit: `error` |
+| `recheck_running` | "Recheck these values" under way: the cores alone, core 3 failed already |
+| `recheck_control` | The recheck with core 6 at 0: cores 3 and 6 failed alone, the Prime95 control of core 3 runs |
+| `recheck_failed` | That recheck to its end: cores 3 and 6 fail under zencurve's load and pass under Prime95 |
+| `recheck_crashed` | The recheck at the sheet values: core 3 fails, core 6 crashes the machine |
+| `recheck_passed` | The recheck a count short of every burst limit: every core passes alone, then all together |
 | `complete_unvalidated` | Session finished without validation (switched off in the settings): values stay provisional |
 | `complete_nobench` | Session complete with `benchmark` off: no `session.bench` runs |
 | `grace` | Complete with power off when finished: the grace countdown |
@@ -215,6 +224,7 @@ Mock only, unsigned. All answer JSON.
 | `POST /dev/fan?id=<header>&reject=curve.points.1,curve.sources.0` | The next PUT of that header is refused with errors at those fields (the UI cannot send an invalid curve itself: this shows where a refusal lands) |
 | `POST /dev/fan?id=<header>&fallback=1` | The header carries a `reason` while it stays controllable (its BIOS mode was lost, it runs at full speed when not driven); `fallback=0` clears |
 | `POST /dev/ui-build` | The status reports another `ui_build`, as after a new image (`?set=<16 hex>` for a given one; `?clear=1` leaves the field out, as a daemon from before it): an open page reloads itself, or shows "zencurve was updated. Reload" while a sheet or an input is in the way |
+| `POST /dev/telemetry-busy?n=1` | The next `n` `GET /api/telemetry` answer 503 with `Retry-After: 1` (another history query runs) |
 | `POST /dev/diag?next=503` | The next `GET /api/diagnostics` answers 503 (a run in progress); `next=500`: it did not finish in time |
 | `POST /dev/streams?max=N` | At most N event streams; more get 503 with `Retry-After: 5` |
 

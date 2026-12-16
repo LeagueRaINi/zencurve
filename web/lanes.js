@@ -174,23 +174,34 @@ export function renderLanes() {
 }
 
 /**
- * One core's verdict in a test (docs/api.md, /api/sessions/{id}): a single-core test's
- * verdict is that core's; in a test of several cores it is the core's own `per_core` entry,
- * and a failure or crash charged to another core (`blamed`) is not this one's.
- * `other`: the core that was charged instead, or null.
+ * One core's part in a test (docs/api.md, /api/sessions/{id}). `v`: how the core did, a
+ * single-core test's verdict or, in a test of several cores, its own `per_core` entry.
+ * `blamed`: the core the tuner charged with the result and backed off, which is not always
+ * the core that failed (stage 4 charges the most aggressive core; a machine check naming a
+ * core charges it even on a pass). `tick`: the verdict this core's lane marks at its offset
+ * in the test, or '': the charged core's, else a single-core test's own (thermal stops, and
+ * crashes recorded before `blamed` existed).
  */
-export function coreVerdict(t, core) {
-  const v = str(t.verdict), cores = arr(t.cores).map(num).filter((c) => c != null);
-  if (cores.length <= 1) return { v, other: null };
-  const own = str(obj(t.per_core)[String(core)]), blamed = num(t.blamed);
-  if (blamed != null && blamed !== core && (v === 'fail' || v === 'crash')) return { v: own || 'pass', other: blamed };
-  return { v: own || v, other: null };
+export function corePart(t, core) {
+  const verdict = str(t.verdict), cores = arr(t.cores).map(num).filter((c) => c != null), blamed = num(t.blamed);
+  const pc = isObj(t.per_core) ? t.per_core : null;
+  // '' = not judged: when one core fails, the tool stops the others' loads at once and they are
+  // absent from `per_core`; without a per-core report, a result charged to one core is not the others'
+  const v = cores.length <= 1 ? verdict
+    : pc ? str(pc[String(core)]) || (verdict === 'pass' ? 'pass' : '')
+      : blamed == null || verdict === 'pass' ? verdict : '';
+  // the core a failure of several cores is put on in words: the one the report names, else the one charged
+  const failed = Object.keys(obj(pc)).find((c) => /^\d{1,4}$/.test(c) && (pc[c] === 'fail' || pc[c] === 'crash'));
+  const named = failed != null ? Number(failed) : blamed;
+  const tick = blamed === core ? (TICK_VERDICTS.has(verdict) ? verdict : 'fail')
+    : blamed == null && cores.length === 1 && cores[0] === core && TICK_VERDICTS.has(verdict) ? verdict : '';
+  return { v, blamed, named, tick, report: pc != null };
 }
 
 /** A finished test plays on its lanes: a sweep of the accent for a pass, a glitch for a failure, each core by its own verdict. */
 function animateTest(t) {
   arr(t.cores).map(num).filter((c) => c != null).slice(0, 128).forEach((c, i) => {
-    const { v } = coreVerdict(t, c);
+    const { v } = corePart(t, c);
     if (v !== 'pass' && v !== 'fail' && v !== 'crash') return;
     const k = lanes.get(c);
     if (!k) return;
@@ -224,15 +235,16 @@ async function loadHistory() {
   const first = seenSid !== sid;
   if (first) { seenTests = new Set(); seenSid = sid; }
   for (const t of arr(d.tests).filter(isObj)) {
-    const cores = arr(t.cores).map(num).filter((c) => c != null), v = str(t.verdict), id = num(t.id);
+    const cores = arr(t.cores).map(num).filter((c) => c != null), id = num(t.id);
     if (id != null && !seenTests.has(id)) { seenTests.add(id); if (!first) fresh.push(t); }
-    // A single-core test pins an offset on its core; a test of several cores only on the core it was charged to.
-    const core = cores.length === 1 ? cores[0] : num(t.blamed);
-    if (core == null || !cores.includes(core) || !TICK_VERDICTS.has(v)) continue;
-    const off = num(obj(t.co)[String(core)]);
-    if (off == null) continue;
-    if (!byCore.has(core)) byCore.set(core, []);
-    byCore.get(core).push({ off, v });
+    // A test pins an offset on the core the tuner charged (it may not have been under load), else a single-core test on its core.
+    for (const core of new Set([...cores, num(t.blamed)])) {
+      if (core == null) continue;
+      const { tick } = corePart(t, core), off = num(obj(t.co)[String(core)]);
+      if (!tick || off == null) continue;
+      if (!byCore.has(core)) byCore.set(core, []);
+      byCore.get(core).push({ off, v: tick });
+    }
   }
   S.hist = { sid, byCore };
   renderLanes();
@@ -421,15 +433,25 @@ export function renderCore() {
       : !d.tests ? [h('li', { class: 'empty' }, session() ? 'Loading…' : 'No session.')]
         : !d.tests.length ? [h('li', { class: 'empty' }, 'No test has stressed this core yet.')]
           : d.tests.map((t) => {
-            // this core's own verdict; a failure charged to another core is that core's, said quietly
-            const { v: own, other } = coreVerdict(t, core);
-            const v = own || 'unknown';
+            // This core's own verdict. A result the tuner charged to another core is said quietly here;
+            // a core charged although its own load passed says it was backed off.
+            const { v: own, blamed, named, tick, report } = corePart(t, core);
+            const verdict = str(t.verdict);
+            const [v, word] = blamed === core && !own && verdict === 'crash' ? ['crash', 'crash']
+              : blamed === core && (own === 'pass' || !own) ? [tick, 'backed off']
+                : !own && named != null && named !== core ? ['other', `core ${named} ${verdict === 'crash' ? 'crashed' : 'failed'}`]
+                  : [own || verdict || 'unknown', own || verdict || 'unknown'];
+            // why: who failed, and who paid for it when those differ
+            const note = blamed === core ? (named != null && named !== core ? `Core ${named} failed; this core was backed off for it.` : '')
+              : report && !own && named != null && named !== core && verdict !== 'crash' ? `Its load was stopped when core ${named} failed.${blamed != null && blamed !== named ? ` Core ${blamed} was backed off for it.` : ''}`
+                : blamed == null || (v === 'other' && named === blamed) ? ''
+                  : verdict === 'pass' ? `Core ${blamed} was backed off: the hardware reported an error on it.` : `Core ${blamed} was backed off for it.`;
             return h('li', {},
               h('time', {}, fmtTime(t.started_at)),
               h('span', { class: 'off' }, fmtOff(obj(t.co)[String(core)])),
-              other != null ? h('span', { class: 'v', 'data-v': 'other' }, `core ${other} ${str(t.verdict) === 'crash' ? 'crashed' : 'failed'}`)
-                : h('span', { class: 'v', 'data-v': v }, v),
-              h('span', { class: 'what' }, typo(t.label) || `Test ${str(t.id)}`, t.message ? h('small', {}, typo(t.message)) : ''));
+              h('span', { class: 'v', 'data-v': v }, word),
+              h('span', { class: 'what' }, typo(t.label) || `Test ${str(t.id)}`,
+                t.message ? h('small', {}, typo(t.message)) : '', note ? h('small', {}, note) : ''));
           })));
   }
 }

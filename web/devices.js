@@ -340,8 +340,9 @@ async function startAdd() {
   const url = `${location.origin}${location.pathname}#pair=${code}`;
   D.add = { code, url, expires: num(obj(r.data).expires_at) ?? serverNow() + 300000, known: new Set((D.list ?? []).map((d) => str(d.id))), done: '' };
   show($('#add-device'), true);
-  const fits = drawQr($('#add-qr'), url);
-  show($('#add-qr-box'), fits);
+  // the QR library loads on the first code: the code as text is there at once, its picture follows
+  show($('#add-qr-box'), false);
+  drawQr($('#add-qr'), url).then((fits) => { if (D.add?.code === code) show($('#add-qr-box'), fits); });
   setText($('#add-code'), formatCode(code));
   renderDevices();
   tickAdd();

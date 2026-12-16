@@ -17,7 +17,7 @@ import { initLanes, renderLanes, watchHistory, openCore, closeCore, phaseLabel }
 import { initConfig } from './config.js';
 import { renderPerformance, benchLine, perfRows } from './perf.js';
 import { initDiagnostics, renderDiagnostics, tickDiagnostics } from './diag.js';
-import { initCheck, renderCheck, tickCheck, openCheck, closeCheck, checkLine, checkNotice, stopCheck } from './check.js';
+import { initCheck, renderCheck, tickCheck, openCheck, closeCheck, checkLine, checkNotice, stopCheck, renderRecheck } from './check.js';
 import { initDevices, renderDevices, renderPairView, takePairFragment, loadDevices, leaveDevices, tickAdd } from './devices.js';
 import { loadFans, watchFans, renderCooling, renderFanReadouts, tickCooling, fanAlerts } from './cooling.js';
 import {
@@ -696,7 +696,7 @@ function renderNotices() {
     items.push({ tone: 'warn', fold: true, head: 'The supervisor is gone', text: `Its port vanished: no cold power cycle can rescue a hang until it is back.${sup.armed === true ? ' It may still be armed and power the PC on by itself.' : ''}` });
   }
   if (restartedAt && Date.now() - restartedAt < 10 * 60 * 1000) {
-    items.push({ tone: 'quiet', fold: true, head: `The tuner restarted at ${fmtTime(restartedAt + S.skew)}`, text: 'This page reconnected to a new start of the tuner. What happened to a running session is in the Log.', link: ['#/log', 'Open the Log'],
+    items.push({ tone: 'quiet', fold: true, head: `The tuner restarted at ${fmtTime(restartedAt + S.skew)}`, text: 'This page reconnected to a new start of the tuner. What happened to a running session or test is in the Log.', link: ['#/log', 'Open the Log'],
       close: () => { restartedAt = 0; renderNotices(); } }); // also cleared by opening the Log (route)
   }
   const box = $('#notices');
@@ -1271,6 +1271,7 @@ function renderResults() {
     R.text = '';
     $('#copy-results').disabled = true;
     for (const id of ['#results-entered', '#results-keep', '#results-text-box', '#results-perf']) show($(id), false);
+    renderRecheck({ show: false, co: {} });
     return;
   }
   // History and the kept copy: `complete` of that sheet decides; another machine's values are never "for this BIOS".
@@ -1334,11 +1335,15 @@ function renderResults() {
   if (!hist && !copy && final && isObj(obj(bench).stock)) {
     const c = obj(obj(S.cfg).config), all = num(c.bench_all_core_seconds), one = num(c.bench_single_core_seconds);
     const tuned = rows.filter((x) => num(x.recommended_bios) != null).length;
-    recheck = { off: generalGate() || (S.stale ? 'No connection to the tuner right now.' : '') || (recheckBusy ? true : ''),
+    recheck = { off: generalGate() || (S.stale ? 'No connection to the tuner right now.' : '')
+      || (daemonState() === 'checking' ? 'A test run is under way: stop it first.' : '') || (recheckBusy ? true : ''),
       seconds: all != null && one != null ? all + tuned * one : null, perCore: one != null ? 4 * one : null }; // a clock check: 4 runs of a core alone
   }
   renderPerformance($('#results-perf'), rows.length ? bench : null,
     { sheetMargin, final, running: !hist && !copy && sessionLive() && !finished, rechecking, cores: rows.map((x) => ({ core: x.core, perf: x.perf ?? null })), recheck }, recheckPerformance);
+  // "Recheck these values" (check.js): the values this sheet shows, at the margin it shows, under zencurve's own load
+  renderRecheck({ show: !hist && !copy && final && rows.length > 0,
+    co: Object.fromEntries(rows.filter((x) => str(x.phase) !== 'excluded' && num(x.recommended_bios) != null).map((x) => [String(x.core), x.recommended_bios])) });
   const tunedAt = num(obj(bench).margin); // counts, as the stepper beside it
   setText($('#margin-desc'), `Counts taken off each validated offset, toward 0.${isObj(obj(bench).tuned) && tunedAt != null ? ` The tuned benchmark ran at ${tunedAt}.` : ''}`);
   // The text that is copied says what it is in its first line; the tuner marks each provisional value in its own.

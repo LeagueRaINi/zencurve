@@ -154,12 +154,23 @@ PERF_FASTER_PCT, PERF_EQUAL_PCT = 1.0, 0.5
 # deeper a core computes a wrong result; two or more counts deeper the machine resets. With the
 # sheet values, zencurve bursts on each core: core 3 fails, core 6 crashes; Prime95 passes everywhere.
 BURST_LIMITS = {0: -24, 1: -32, 2: -31, 3: -22, 4: -29, 5: -28, 6: 0, 7: -31}
-CHECK_SHAPES = {"mprime": ("sustained", "spectrum", "transitions"), "y_cruncher": ("sustained", "spectrum", "transitions"),
-                "zencurve": ("sustained", "transitions")}
+CHECK_SHAPES = {b: ("sustained", "spectrum", "transitions") for b in ("mprime", "y_cruncher", "zencurve")}
+RUN_BUSY = "A test run is under way: stop it first."  # every session command while a test run is under way
+# "Recheck these values" (POST /api/check {"preset": "recheck", "co": ...}): every core alone under zencurve's own
+# load, then all together if every core passed, else a Prime95 control on each core that failed, at the same value.
+RECHECK = {"alone_minutes": 5, "together_minutes": 20, "control_minutes": 5}
+ZEN_LOAD = {"kind": "stress", "spec": {"backend": "zencurve", "mode": "avx2", "fft": "small"}, "shape": "sustained"}
+P95_CONTROL = {"kind": "stress", "spec": {"backend": "mprime", "mode": "avx2", "fft": "small"}, "shape": "sustained"}
 CHECK_FAIL = {"zencurve": "zc-torture: wrong result on CPU {c} (pattern chatter)",
               "mprime": "mprime: FATAL ERROR: Rounding was 0.5, expected less than 0.4 (worker on CPU {c})",
               "y_cruncher": "y-cruncher: Redundancy check failed on CPU {c}",
               "memory": "stressapptest: miscompare on CPU {c}"}
+
+
+def and_list(cores):
+    """3; 3 and 6; 3, 5 and 6: as the daemon names failed cores in a sentence."""
+    c = [str(x) for x in sorted(cores)]
+    return c[0] if len(c) == 1 else f"{', '.join(c[:-1])} and {c[-1]}"
 
 
 def core_ranges(cores):
@@ -562,6 +573,7 @@ class Sim:
         self.ui_build = digest.hexdigest()[:16]
         self.stock_checks = {}  # machine id -> {passed_at, bench}: the stock check that passed there
         self.diag_running, self.diag_next = False, None  # GET /api/diagnostics; POST /dev/diag?next=500|503
+        self.telemetry_busy = 0  # POST /dev/telemetry-busy: GET /api/telemetry answers 503 this many times
         # "Run a test": every check this machine ran, newest first; the running one; its step's clock; a crash to recover from
         self.checks, self.next_check, self.chk, self.chk_act, self.chk_down = [], 1, None, None, None
         self.fans = Fans(self, a)
@@ -882,8 +894,6 @@ class Sim:
 
     def check_performance(self, who=WHO):
         s = self.s
-        if self.chk:
-            raise ApiError(409, "A test of your own is running. Stop it first.")
         if s and s["status"] in ("running", "paused", "quarantined"):
             raise ApiError(409, "A session is active. The performance check runs on a completed session.")
         if not s or s["status"] != "completed":
@@ -955,12 +965,51 @@ class Sim:
         return {str(c): 0 for c in range(self.n)}
 
     def check_rows(self, limit=20):
-        return {"current": self.check_current(), "checks": copy.deepcopy(self.checks[:limit])}
+        return {"current": self.check_current(), "checks": copy.deepcopy(self.checks[:limit]), "presets": {"recheck": dict(RECHECK)}}
+
+    def _recheck_body(self, body):
+        """The recheck preset: the cores are the keys of `co`, each run alone under zencurve's own load."""
+        if body.get("preset") != "recheck":
+            raise ApiError(400, "The tuner has no such preset.")
+        if set(body) - {"preset", "co"}:
+            raise ApiError(400, "A recheck takes only the preset and, if you like, the values to recheck.")
+        s = self.s
+        if not s or s["status"] != "completed" or s.get("unvalidated"):
+            raise ApiError(409, "There is no completed session with values to recheck: complete a session first, or choose the values yourself.")
+        # the session's sheet values at the benchmark's margin; `co` overrides the cores it lists
+        margin, sheet = (s.get("bench") or {}).get("margin", 2), {}
+        for r in s["rows"]:
+            v = r["best"] if r["phase"] == "hardened" else None
+            if v is None:
+                continue
+            rec = min(v + margin, 0) if v < 0 else max(v - margin, 0)
+            perf = (s.get("perf") or {}).get(r["core"])
+            if perf and perf["recommended"] is not None:
+                rec = max(rec, perf["recommended"]) if perf["recommended"] <= 0 else min(rec, perf["recommended"])
+            sheet[str(r["core"])] = rec
+        co = body.get("co")
+        if co is not None and not isinstance(co, dict):
+            raise ApiError(400, "The offsets must be given per core.")
+        co = {**sheet, **(co or {})}
+        for k, v in co.items():
+            if not (isinstance(k, str) and k.isdigit() and int(k) < self.n):
+                raise ApiError(400, f"There is no core {k} on this CPU.")
+            if not is_int(v) or not -50 <= v <= 30:
+                raise ApiError(400, f"Core {k}: the offset must be a whole number from -50 to 30.")
+        return sorted(int(k) for k in co), co, "each", False, dict(ZEN_LOAD), RECHECK["alone_minutes"]
 
     def check_start(self, body, who=WHO):
         n = self.n
         if not isinstance(body, dict):
             raise ApiError(400, "The request has no body.")
+        if body.get("preset") is not None:
+            cores, co, mode, keep, w, minutes = self._recheck_body(body)
+        else:
+            cores, co, mode, keep, w, minutes = self._check_body(body)
+        return self._check_create(cores, co, mode, keep, w, minutes, body.get("preset"), who)
+
+    def _check_body(self, body):
+        n = self.n
         cores = body.get("cores")
         if cores is None:
             cores = list(range(n))
@@ -998,23 +1047,29 @@ class Sim:
         minutes = body.get("minutes")
         if not is_int(minutes) or not 1 <= minutes <= 120:
             raise ApiError(400, "The minutes must be a whole number from 1 to 120.")
+        return cores, co, mode, keep, w, minutes
+
+    def _check_create(self, cores, co, mode, keep, w, minutes, preset, who):
+        n = self.n
         s = self.s
         if self.power_at:
             raise ApiError(409, "The machine is about to reboot or power off.")
         if self.error_reason:
             raise ApiError(412, self.error_reason)
+        if self.undecided:
+            raise ApiError(409, "Answer first whether this is still the same CPU.")
         if s and s["status"] in ("running", "paused", "quarantined"):
-            raise ApiError(409, "A tuning session is active. A test of your own runs with a completed session or none.")
+            raise ApiError(409, "A tuning session is active. A test run starts with a completed session or none.")
         if self.chk:
-            raise ApiError(409, "A test of your own already runs. Stop it first.")
+            raise ApiError(409, "A test run is already under way. Stop it first.")
         if self.act and self.act["kind"] == "complete" and self.act.get("poweroff_at"):
             raise ApiError(409, "The machine is about to power off.")
         if not self.tools_ok():
             raise ApiError(412, "The stress tools are not downloaded and verified yet.")
         cores = sorted(cores)
-        steps = [{"core": c, "state": "pending", "started_at": None, "ended_at": None, "ran_s": None, "failed_cores": [], "message": None}
-                 for c in (cores if mode == "each" else [None])]
-        rec = {"id": self.next_check, "machine": self.machine_id, "cores": cores, "co": {str(k): v for k, v in sorted((int(k), v) for k, v in co.items())},
+        steps = [self._step(c, "alone" if preset else None, w, minutes) for c in (cores if mode == "each" else [None])]
+        rec = {"id": self.next_check, "machine": self.machine_id, "preset": preset, "cores": cores,
+               "co": {str(k): v for k, v in sorted((int(k), v) for k, v in co.items())},
                "mode": mode, "keep_others": keep if mode == "each" else False, "workload": w, "minutes": minutes,
                "restore": {str(c): 0 for c in range(n)}, "state": "running", "reason": None,
                "started_at": now_ms(), "ended_at": None, "steps": steps}
@@ -1022,10 +1077,60 @@ class Sim:
         self.checks.insert(0, rec)
         self.chk = rec
         name = "memory" if w["kind"] == "memory" else SPEC_NAMES.get(w["spec"]["backend"], "zencurve")
-        self.log("info", None, f"Check asked for from {who}: {name}, " + (f"cores {core_ranges(cores)} one at a time, {minutes} min each."
-                                                                         if mode == "each" else f"cores {core_ranges(cores)} together for {minutes} min."))
+        if preset:
+            self.log("info", None, f"Recheck asked for from {who}: cores {core_ranges(cores)} alone under zencurve's load, "
+                                   f"{RECHECK['alone_minutes']} min each, then together or a Prime95 control.")
+        else:
+            self.log("info", None, f"Check asked for from {who}: {name}, " + (f"cores {core_ranges(cores)} one at a time, {minutes} min each."
+                                                                             if mode == "each" else f"cores {core_ranges(cores)} together for {minutes} min."))
         self._check_begin(0)
         return {"id": rec["id"]}
+
+    @staticmethod
+    def _step(core, role, w, minutes):
+        """A pending step: under which load and for how long; `role` only in a preset (alone, together, control)."""
+        return {"core": core, "state": "pending", "started_at": None, "ended_at": None, "ran_s": None, "failed_cores": [], "message": None,
+                "role": role, "workload": copy.deepcopy(w), "minutes": minutes}
+
+    def _recheck_next(self, rec):
+        """The recheck's second part, once every core has run alone: together if all passed, else a Prime95 control each."""
+        failed = [st["core"] for st in rec["steps"] if st.get("role") == "alone" and st["state"] == "failed"]
+        if failed:
+            rec["steps"] += [self._step(c, "control", P95_CONTROL, RECHECK["control_minutes"]) for c in failed]
+            self.log("info", None, f"Recheck: core{'s' if len(failed) > 1 else ''} {and_list(failed)} failed alone; "
+                                   "a Prime95 control at the same value follows.")
+        else:
+            rec["steps"].append(self._step(None, "together", ZEN_LOAD, RECHECK["together_minutes"]))
+            self.log("info", None, "Recheck: every core passed alone; all cores together follow.")
+
+    def _recheck_reason(self, rec):
+        """As zencurved writes it: one sentence per core that failed alone, with its Prime95 control."""
+        steps = rec["steps"]
+        alone = [st for st in steps if st.get("role") == "alone" and st["state"] == "failed"]
+        ctl = {st["core"]: st for st in steps if st.get("role") == "control"}
+        together = next((st for st in steps if st.get("role") == "together"), None)
+
+        def span(sec):
+            sec = int(round(sec or 0))
+            m, s = divmod(sec, 60)
+            return f"{m} min {s} s" if m and s else f"{m} min" if m else f"{s} s"
+        if alone:
+            out = []
+            for st in alone:
+                c, v, k = st["core"], rec["co"][str(st["core"])], ctl.get(st["core"])
+                line = f"Core {c} failed under zencurve's load after {span(st['ran_s'])}"
+                if k and k["state"] == "passed":
+                    line += f"; under Prime95 at the same value ({v}) it passed {span(k['ran_s'])}."
+                elif k and k["state"] == "failed":
+                    line += f"; under Prime95 at the same value ({v}) it failed too, after {span(k['ran_s'])}."
+                else:
+                    line += "."
+                out.append(line)
+            return " ".join(out)
+        if together and together["state"] == "failed":
+            bad = together["failed_cores"]
+            return "Every core passed alone. Together, " + (f"core{'s' if len(bad) > 1 else ''} {and_list(bad)} failed." if bad else "the load failed.")
+        return None
 
     def _check_limit(self, c, w):
         """The offset from which core `c` is unstable under workload `w` (hidden from the tuner)."""
@@ -1038,7 +1143,8 @@ class Sim:
 
     def _check_begin(self, i):
         rec, t = self.chk, time.time()
-        step, w, each = rec["steps"][i], rec["workload"], rec["mode"] == "each"
+        step = rec["steps"][i]
+        w, each, minutes = step.get("workload") or rec["workload"], step["core"] is not None, step.get("minutes") or rec["minutes"]
         loaded = [step["core"]] if each else rec["cores"]
         co = dict(rec["restore"])
         for k, v in rec["co"].items():
@@ -1057,13 +1163,15 @@ class Sim:
             workload = {"kind": "single", "spectrum": w["shape"] == "spectrum", "spec": w["spec"]}
         else:
             workload = {"kind": "parallel", "spec": w["spec"]}
-        label = (f"Check: core {step['core']} alone at {co[str(step['core'])]}, the others idle" if each
-                 else f"Check: core{'s' if len(loaded) > 1 else ''} {core_ranges(loaded)} together")
-        dur = self.real(rec["minutes"] * 60)
+        label = (f"Check: core {step['core']} alone at {co[str(step['core'])]} under Prime95 (control), the others idle" if step.get("role") == "control"
+                 else f"Check: core {step['core']} alone at {co[str(step['core'])]}, the others idle{' at their offsets' if rec['keep_others'] else ''}" if each
+                 else f"Check: cores {core_ranges(loaded)} together" if len(loaded) > 1
+                 else f"Check: core {loaded[0]} at {co[str(loaded[0])]}, the others idle")
+        dur = self.real(minutes * 60)
         step.update(state="running", started_at=now_ms())
         self.chk_act = {"i": i, "id": self.next_test, "label": label, "workload": workload, "stressed": loaded, "co": co,
                         "started": t, "started_at": now_ms(), "duration": dur, "end": t + dur * frac,
-                        "outcome": outcome, "frac": frac, "failed": failed}
+                        "outcome": outcome, "frac": frac, "failed": failed, "minutes": minutes, "w": w}
         self.next_test += 1
         self.bump()
 
@@ -1092,12 +1200,13 @@ class Sim:
             under = f"core {step['core']} under test" if step["core"] is not None else f"cores {core_ranges(rec['cores'])} under test"
             self.chk = rec
             self.log("warn", None, "Recovering from a crash: a check never finished and the machine rebooted")
-            self._check_end("crashed", f"The machine crashed {into} into the check, {under}.")
+            mce = f" The crashed boot logged a machine check on core {step['core']}." if step["core"] is not None else ""
+            self._check_end("crashed", f"The machine crashed {into} into the check, {under}.{mce}")
             return
         if not a or t < a["end"]:
             return
         step = rec["steps"][a["i"]]
-        nominal = rec["minutes"] * 60 * a["frac"]
+        nominal = a["minutes"] * 60 * a["frac"]
         step.update(ran_s=round(nominal, 1))
         if a["outcome"] == "crash":
             step.update(state="crashed", failed_cores=[step["core"]] if step["core"] is not None else [])
@@ -1106,18 +1215,23 @@ class Sim:
             self.bump()  # wakes SSE handlers so they drop their connections
             return
         if a["outcome"] == "fail":
-            backend = "memory" if rec["workload"]["kind"] == "memory" else rec["workload"]["spec"]["backend"]
+            backend = "memory" if a["w"]["kind"] == "memory" else a["w"]["spec"]["backend"]
             step.update(state="failed", ended_at=now_ms(), failed_cores=list(a["failed"]),
                         message=CHECK_FAIL[backend].format(c=a["failed"][0]))
             self.log("error", a["failed"][0], f"{a['label']}: failed. {step['message']}")
         else:
             step.update(state="passed", ended_at=now_ms())
+        if rec.get("preset") and a["i"] + 1 == len(rec["steps"]) and all(st.get("role") == "alone" for st in rec["steps"]):
+            self._recheck_next(rec)
         if a["i"] + 1 < len(rec["steps"]):
             self._check_begin(a["i"] + 1)
             return
         bad = sorted({c for s in rec["steps"] for c in s["failed_cores"]})
-        if any(s["state"] == "failed" for s in rec["steps"]):
-            self._check_end("failed", f"Core{'s' if len(bad) > 1 else ''} {core_ranges(bad)} failed.")
+        if rec.get("preset"):
+            reason = self._recheck_reason(rec)
+            self._check_end("failed" if reason else "passed", reason)
+        elif any(s["state"] == "failed" for s in rec["steps"]):
+            self._check_end("failed", f"Core{'s' if len(bad) > 1 else ''} {and_list(bad)} failed.")
         else:
             self._check_end("passed", None)
 
@@ -1574,9 +1688,10 @@ class Sim:
             per_core, blamed = None, cores[0] if verdict == "crash" and len(cores) == 1 else None
         elif len(cores) == 1 or verdict != "fail":
             per_core, blamed = {str(c): verdict for c in cores}, cores[0] if verdict == "fail" and len(cores) == 1 else None
-        else:  # a failed test of several cores: the tool names one of them; `blame` None = the tuner could charge nobody
+        else:  # a failed test of several cores: the tool names one and stops the others' loads (absent = not judged);
+            # `blame` None = the tuner could charge nobody
             named = blame if blame is not None else cores[min(5, len(cores) - 1)]
-            per_core, blamed = {str(c): "fail" if c == named else "pass" for c in cores}, blame
+            per_core, blamed = {str(named): "fail"}, blame
         self.s["tests"].append({"id": a["id"], "label": r["label"], "verdict": verdict, "cores": r["stressed"],
                                 "co": r["co"], "started_at": a["started_at"],
                                 "ended_at": None if verdict in ("crash", "interrupted") else now_ms(), "message": message,
@@ -1965,8 +2080,6 @@ class Sim:
             raise ApiError(409, "answer first whether this is the same CPU (POST /api/machine)")
         if self.error_reason:
             raise ApiError(412, self.error_reason)
-        if self.chk:
-            raise ApiError(409, "A test of your own is running. Stop it before you start a session.")
         if self.s and self.s["status"] in ("running", "paused", "quarantined"):
             raise ApiError(409, f"session {self.s['id']} is active; stop it first")
         if not self.tools_ok():
@@ -2100,8 +2213,8 @@ class Sim:
         if self.power_at:
             raise ApiError(409, f"a {self.power_at[0]} is under way already")
         word = "Reboot" if action == "reboot" else "Power-off"
-        if self.chk:  # a power action stops a check first: the cores are restored before the machine goes down
-            self.check_stop(who, f"Stopped for the {word.lower()} asked for from {who}.")
+        if self.chk:  # a power action stops a run first: the cores are restored before the machine goes down
+            self.check_stop(who, f"Stopped for the {'reboot' if action == 'reboot' else 'power off'} requested from {who}.")
         if self.s and self.act and self.act["kind"] in ("test", "wait"):
             self.pause(who, f"{word} requested from {who}.")
         if self.act and self.act["kind"] == "complete":
@@ -2147,7 +2260,7 @@ class Sim:
         rows = lambda: self.s["rows"] if self.s else []
         phase = lambda: (self.s or {}).get("phase", {}).get("kind")
         self.net_down = False
-        if to.startswith("check"):  # "Run a test": on top of a completed session
+        if to.startswith("check") or to.startswith("recheck"):  # "Run a test" and "Recheck these values": on a completed session
             self.jump("complete")
             self.checks = self.checks[-1:]  # the one seeded run stays as history
             sheet = {str(r["core"]): r["best"] + 2 for r in rows() if r["best"] is not None}
@@ -2187,9 +2300,20 @@ class Sim:
                 rec = self.checks[0]
                 rec["steps"][min(2, self.n - 1)].update(state="error", ran_s=41.0, message="Stopped: the CPU reached 96.0 °C, above the limit of 95 °C.")
                 rec.update(state="error", reason=f"Core {min(2, self.n - 1)} could not be tested: the CPU got too hot.")
+            elif to == "recheck_running":  # the cores alone, core 3 failed already
+                run({"preset": "recheck"}, lambda: self.chk_act["i"] >= min(4, self.n - 1))
+            elif to == "recheck_control":  # cores 3 and 6 failed alone; the Prime95 control of core 3 runs
+                run({"preset": "recheck", "co": {str(weak): 0}}, lambda: (self.chk["steps"][self.chk_act["i"]].get("role") == "control"))
+            elif to == "recheck_failed":  # cores 3 and 6 fail under zencurve's load and pass under Prime95
+                run({"preset": "recheck", "co": {str(weak): 0}})
+            elif to == "recheck_crashed":  # the sheet as it is: core 3 fails, core 6 crashes the machine
+                run({"preset": "recheck"})
+            elif to == "recheck_passed":  # values a count short of every burst limit: alone and together pass
+                run({"preset": "recheck", "co": {str(c): (BURST_LIMITS[c] if self.n == 8 else -10) + 1 for c in range(self.n)}})
             else:
                 raise ApiError(400, f"unknown jump target {to!r}; the check targets are checks_none, check_running, check_crashed, "
-                                    "check_failed, check_passed, check_together, check_error")
+                                    "check_failed, check_passed, check_together, check_error, recheck_running, recheck_control, "
+                                    "recheck_failed, recheck_crashed, recheck_passed")
             self.state_now = None
             self.bump()
             return {"jumped": to}
@@ -2499,6 +2623,9 @@ class Handler(BaseHTTPRequestHandler):
                 frm = qint("from", to - 600_000, 0, 2**53)
                 if frm > to:
                     raise ApiError(400, "from must not be after to")
+                if SIM.telemetry_busy > 0:
+                    SIM.telemetry_busy -= 1
+                    raise ApiError(503, "The telemetry history is answering another request.", headers={"Retry-After": "1"})
                 return SIM.telemetry_range(frm, to, min(qint("points", 600, 1, 2**31), 2000))
             if path == "/dev/console":
                 host = self.headers.get("Host") or f"127.0.0.1:{SIM.a.port}"
@@ -2508,7 +2635,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/machines":
                 return SIM.machine_rows()
             if path == "/api/checks":
-                return SIM.check_rows(qint("limit", 20, 1, 200))
+                return SIM.check_rows(qint("limit", 20, 1, 100))
             if path == "/api/sessions":
                 keys = ("id", "machine", "created_at", "updated_at", "status", "status_reason", "cpu_model", "bios_version", "cores_done", "cores_total")
                 machine = qint("machine", None, 0, 2**31)
@@ -2529,6 +2656,8 @@ class Handler(BaseHTTPRequestHandler):
                 raise ApiError(404, f"session {sid} not found")
         if method == "POST" and path == "/api/machine":
             self.signed(method)
+            if SIM.chk:
+                raise ApiError(409, RUN_BUSY)
             return SIM.answer_machine(self.body())
         if method == "DELETE" and path == "/api/machine/stock-check":  # the next session runs the stock check again
             self.signed(method)
@@ -2605,6 +2734,8 @@ class Handler(BaseHTTPRequestHandler):
             return 202, SIM.power(self.body(), WHO)
         if method == "POST" and path.startswith("/api/session/"):
             self.signed(method)
+            if SIM.chk:
+                raise ApiError(409, RUN_BUSY)
             action = path.rsplit("/", 1)[1]
             body = self.body()
             if path.startswith("/api/session/cores/"):
@@ -2671,6 +2802,9 @@ class Handler(BaseHTTPRequestHandler):
             SIM.ui_build = None if q.get("clear") else q.get("set", [secrets.token_hex(8)])[0]
             SIM.bump()
             return {"ui_build": SIM.ui_build}
+        if path == "/dev/telemetry-busy" and method == "POST":  # ?n=N: the next N GET /api/telemetry answer 503 (default 1)
+            SIM.telemetry_busy = int(q.get("n", ["1"])[0])
+            return {"busy": SIM.telemetry_busy}
         if path == "/dev/diag" and method == "POST":  # ?next=500|503: what the next GET /api/diagnostics answers
             SIM.diag_next = q.get("next", [None])[0]
             return {"next": SIM.diag_next}
