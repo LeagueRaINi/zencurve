@@ -209,7 +209,14 @@ fn machine_totals_count_only_their_own_history() {
         };
         let outcome = t.recover(&evidence);
         store
-            .finish_recovery(sid, &evidence, &t.snapshot(), &outcome, UnixMillis(200_000))
+            .finish_recovery(
+                sid,
+                &evidence,
+                &t.snapshot(),
+                &outcome,
+                None,
+                UnixMillis(200_000),
+            )
             .unwrap();
         if done {
             store
@@ -402,7 +409,7 @@ fn schema_3_databases_upgrade_to_machine_profiles() {
         );
     }
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4, 5]);
+    assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4, 5, 6]);
     assert_eq!(
         dump(
             &store.conn,
@@ -505,7 +512,7 @@ fn a_stock_check_holds_for_one_machine_and_one_fingerprint() {
         .unwrap();
     }
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4, 5]);
+    assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4, 5, 6]);
     let a = store
         .identify(&identity("uuid-a", "ppin:0xa"), UnixMillis(5))
         .unwrap();
@@ -572,7 +579,6 @@ fn pass_report(id: u64) -> TestReport {
         elapsed: Duration::from_secs(30),
         foreign_mce: Vec::new(),
         unattributed_mce: false,
-        clock_stretch_pct: None,
         max_temp_c: None,
         bench: None,
     }

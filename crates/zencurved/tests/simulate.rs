@@ -491,7 +491,7 @@ fn started(d: &Daemon) -> Value {
 }
 
 /// Every control endpoint, with what an attacker on the LAN can send.
-const CONTROL: [(&str, &str); 19] = [
+const CONTROL: [(&str, &str); 20] = [
     ("PATCH", "/api/machines/1"),
     ("POST", "/api/machine"),
     ("DELETE", "/api/machine/stock-check"),
@@ -502,6 +502,7 @@ const CONTROL: [(&str, &str); 19] = [
     ("POST", "/api/session/start"),
     ("POST", "/api/session/pause"),
     ("POST", "/api/session/resume"),
+    ("POST", "/api/session/check-performance"),
     ("POST", "/api/session/stop"),
     ("PUT", "/api/config"),
     ("POST", "/api/session/cores/0"),
@@ -785,6 +786,20 @@ fn a_simulated_session_survives_its_crashes_and_completes_validated() {
     assert!(
         d.crashes.load(Ordering::SeqCst) > 0,
         "the session never crashed the machine"
+    );
+    // A core's history names the crashes it was charged with.
+    let (_, detail) = d.call(
+        "GET",
+        &format!("/api/sessions/{}", status["session"]["id"]),
+        None,
+        "",
+    );
+    let tests = detail["tests"].as_array().unwrap();
+    assert!(
+        tests
+            .iter()
+            .any(|t| t["verdict"] == json!("crash") && t["blamed"].is_u64()),
+        "no crash was charged to a core: {detail}"
     );
     let mut after = 0;
     let mut recovered = false;
@@ -1597,6 +1612,110 @@ fn the_stock_check_runs_once_per_machine_until_it_is_forgotten() {
     eventually("the stock check did not run again", 10, || {
         (preflights().0 == 2, status())
     });
+}
+
+/// The owner's first session: one core validated deep and was no faster for it, because
+/// it slows its own clock down there. The session finds that by its benchmarks and puts
+/// the offset the core is fastest at on the sheet. Asked to, a completed session measures
+/// again and completes again, and the "power off when done" of its first completion does
+/// not take the machine down a second time.
+#[test]
+fn a_completed_session_checks_its_performance_again() {
+    let (_t, dir) = tmp();
+    let sim = SimConfig::seeded(SEED);
+    let slow = *sim.stretch.keys().next().unwrap();
+    // Two cores deep enough to say what a count is worth, and the one that stretches.
+    let mut others: Vec<(i32, u16)> = sim
+        .limits
+        .iter()
+        .filter(|(core, _)| **core != slow)
+        .map(|(core, limits)| (limits.effective(), core.0))
+        .collect();
+    others.sort_unstable();
+    let cores = [others[0].1, others[1].1, slow.0];
+
+    let d = Daemon::start_with(&dir, &["--poweroff-grace-ms", "300"]);
+    let phone = d.pair("Pixel 8");
+    let check = || phone.call(&d, "POST", "/api/session/check-performance", "{}");
+    let status = || d.call("GET", "/api/status", None, "").1;
+    let power_offs = || {
+        let (_, all) = d.call("GET", "/api/events?tail=1000", None, "");
+        let events = all["events"].as_array().unwrap();
+        events
+            .iter()
+            .filter(|e| e["message"] == json!("Simulated power-off."))
+            .count()
+    };
+    let slow_row = || {
+        let (code, results) = d.call("GET", "/api/results", None, "");
+        assert_eq!(code, 200, "{results}");
+        let rows = results["cores"].as_array().unwrap();
+        let row = rows.iter().find(|r| r["core"] == json!(slow.0)).unwrap();
+        (results["complete"].clone(), row.clone())
+    };
+    let completed = |what: &str| {
+        eventually(what, 90, || {
+            let s = status();
+            let state = s["daemon"]["state"].as_str().unwrap_or_default().to_owned();
+            assert!(
+                !matches!(state.as_str(), "paused" | "quarantined" | "error"),
+                "{what}: {s}"
+            );
+            (state == "complete" && s["wait"].is_null(), s)
+        })
+    };
+
+    let (code, body) = check();
+    assert_eq!(code, 409, "nothing has completed: {body}");
+    let cfg = json!({ "config": { "cores_to_test": cores } });
+    let (code, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
+    assert_eq!(code, 200, "{body}");
+    let (code, body) = check();
+    assert_eq!(code, 409, "the session is active: {body}");
+    let on = r#"{"poweroff_when_done":true}"#;
+    let (code, body) = phone.call(&d, "POST", "/api/session/options", on);
+    assert_eq!(code, 200, "{body}");
+
+    eventually("the completed session did not power off", 90, || {
+        (power_offs() == 1, status())
+    });
+    completed("the session did not complete");
+    let (complete, row) = slow_row();
+    let perf = &row["perf"];
+    assert_eq!(complete, json!(true), "{row}");
+    assert_eq!(
+        (&perf["suspect"], &perf["checked"]),
+        (&json!(true), &json!(true)),
+        "{row}"
+    );
+    let recommended = perf["recommended"]
+        .as_i64()
+        .unwrap_or_else(|| panic!("no recommendation: {row}\n{}", status()["session"]));
+    assert!(
+        recommended < 0 && recommended > row["validated"].as_i64().unwrap() + 2,
+        "the recommendation is no shallower than the margin's value: {row}"
+    );
+    assert_eq!(row["recommended_bios"], json!(recommended), "{row}");
+
+    // Again, on request.
+    let (code, body) = check();
+    assert_eq!(code, 200, "{body}");
+    let s = status();
+    assert_ne!(s["daemon"]["state"], json!("complete"), "{s}");
+    assert_eq!(s["session"]["poweroff_when_done"], json!(false), "{s}");
+    let s = completed("the performance check did not complete");
+    assert_eq!(s["session"]["status"], json!("completed"), "{s}");
+    let (complete, again) = slow_row();
+    assert_eq!(complete, json!(true), "{again}");
+    assert_eq!(again["recommended_bios"], json!(recommended), "{again}");
+    assert_eq!(again["validated"], row["validated"], "{again}");
+    // (Longer than the countdown.)
+    std::thread::sleep(Duration::from_millis(900));
+    assert_eq!(
+        power_offs(),
+        1,
+        "the performance check powered the machine off"
+    );
 }
 
 /// Polls `f` until it holds (`what` names it in the failure).

@@ -223,7 +223,8 @@ fine) and loads nothing from other origins.
       "crash_count": 0,
       "thermal_aborts": 0,
       "tested_s": 1740,
-      "hardening_tier": null
+      "hardening_tier": null,
+      "perf": null
     }
   ],
   "telemetry": {
@@ -299,6 +300,7 @@ fine) and loads nothing from other origins.
 - `cores[].hardening_tier`: 0-based index into the session's `hardening_tiers` while the
   core hardens, else null. `hardening_t1`/`hardening_t2` alternate from tier to tier and
   do not number the tier.
+- `cores[].perf`: what the benchmark says of the core's clock, as in `/api/results`.
 - `cores[].phase`: `not_started` | `coarse_search` | `fine_search` | `settled` |
   `confirming` | `confirmed` | `failed_confirm` | `backoff_preconfirm` |
   `backoff_confirming` | `hardening_t1` | `hardening_t2` | `hardened` | `excluded` (taken
@@ -342,8 +344,8 @@ last `log` id and the server replays the newer lines.
   "complete": false,
   "margin": 2,
   "cores": [
-    { "core": 0, "phase": "hardened", "validated": -39, "provisional": true, "recommended_bios": -37 },
-    { "core": 1, "phase": "hardening_t2", "validated": null, "provisional": true, "recommended_bios": null }
+    { "core": 0, "phase": "hardened", "validated": -39, "provisional": true, "recommended_bios": -37, "perf": null },
+    { "core": 1, "phase": "hardening_t2", "validated": null, "provisional": true, "recommended_bios": null, "perf": null }
   ],
   "text": "Core 0: -37\nCore 1: (not finished)\n..."
 }
@@ -359,6 +361,42 @@ the BIOS's own value in a session with `inherit_current`), never crossing it. `m
 `bench_margin_steps` fine steps, 2 counts by default). The tuned benchmark backs off by
 the same rule, so the values recommended by default are the ones it was measured at.
 404 if no session.
+
+`perf` (also in `/api/status` `cores[]` and `/api/sessions/{id}` `cores[]`): what the
+benchmark says of the core's clock, null until the core was measured alone at stock and
+at its tuned value with a clock reading in both.
+
+```json
+{
+  "offset": -30, "gain_mhz": 46.2, "expected_mhz": 195.6, "suspect": true,
+  "clock_check": [
+    { "offset": -30, "score": 439846.0, "effective_mhz": 5548.0 },
+    { "offset": -22, "score": 447102.0, "effective_mhz": 5640.1 },
+    { "offset": -15, "score": 452377.0, "effective_mhz": 5691.8 },
+    { "offset": -7, "score": 444519.0, "effective_mhz": 5601.3 }
+  ],
+  "checked": true, "recommended": -15
+}
+```
+
+- `offset`: the offset the tuned benchmark ran the core at. `gain_mhz`: its single-core
+  clock there minus at stock. `expected_mhz`: what the other cores' gain per count
+  predicts for this core's depth; null when fewer than 2 other cores are 10 or more
+  counts from their baseline.
+- `suspect`: the core gained far less than expected (less than 40 % of an expected gain
+  of 60 MHz or more), which is what a core does that slows its own clock because its
+  voltage is too low. Its clock is then checked: the core alone at `offset` again and at
+  3/4, 1/2 and 1/4 of the way to its baseline. `clock_check` lists those runs in the
+  order measured (`effective_mhz` null when the clock could not be read); `checked` is
+  true once the check finished and was decided. A suspect core with `checked` false was
+  not checked (a session completed before this version) or its check was cut short;
+  `POST /api/session/check-performance` runs it.
+- `recommended`: set when a shallower offset was more than 1 % faster than `offset`:
+  the least aggressive measured offset within 0.5 % of the fastest. `recommended_bios`
+  is then that offset, without a margin on top, unless the margin asked for gives a
+  value nearer to the baseline. `validated` stays the best proven offset. Null when the
+  re-run measured normally or nothing was checked.
+
 `text` marks provisional values (`Core 0: -37 (provisional)`) and excluded cores
 (`Core 3: (excluded)`; `validated` and `recommended_bios` null).
 `complete` is true only when the session completed AND no core is provisional. A session
@@ -374,6 +412,44 @@ max 1000.
 `GET /api/events?tail=<n>` returns the newest `n` lines (ascending ids, max 1000);
 `next_after` = the newest id.
 
+## GET /api/telemetry?from=<ms>&to=<ms>&points=<n>
+
+The telemetry the box kept, also while no page was open and across restarts: every 1 s
+sample of the last 60 minutes in memory, and 5 s rows for 14 days in `telemetry.db` next
+to the store (a crash loses at most the last 10 s of the file). `to` defaults to now,
+`from` to `to` − 10 min; `points` defaults to 600, at most 2000. 400 when `from` is after
+`to`, `points` is below 1, or a value is not a number.
+
+```json
+{
+  "from": 1765900000000,
+  "to": 1765900600000,
+  "step_ms": 1000,
+  "persistent": true,
+  "rows": [
+    { "at": 1765900000000, "boot_id": "6f0c…", "tctl_c": 71.4, "tctl_max_c": 73.0,
+      "package_w": 88.2, "vcore_v": 1.231, "clock_mhz": 5450, "core_mhz": { "0": 5450, "1": 5380 },
+      "core": 3, "fans": [ { "id": "nct6798-pwm2", "rpm": 1180, "duty_pct": 42 } ] }
+  ],
+  "boots": [ { "boot_id": "6f0c…", "first_at": 1765890000000, "last_at": 1765900600000 } ]
+}
+```
+
+- `rows`: ascending `at`; each averages the samples of an interval starting at `at`
+  (1 s from memory, 5 s from the file; wider when there are more than `points`, then the
+  server averages them into equal intervals). `tctl_max_c` is the interval's highest
+  Tctl. A row never mixes two boots (unless `points` is smaller than the number of boots
+  in the range). Values are null when no sample of the interval had them.
+- `clock_mhz`: the highest clock among the cores under test, among all cores when no
+  test runs. `core`: the core under test when the interval had exactly one, else null
+  (none, or several). `fans`: every header `telemetry.fans` of `/api/status` showed.
+- `step_ms`: the rows' nominal spacing; a distance above 2 × `step_ms` is a gap (the
+  daemon was not running, or the box was off).
+- `boots`: every boot with samples in the range, oldest first, with its first and last
+  sample time (not cut to the range): a new `boot_id` is a restart of the machine.
+- `persistent`: false when `telemetry.db` cannot be used (broken file, full disk: one
+  warning in the log); then only the last 60 minutes exist.
+
 ## GET /api/sessions, GET /api/sessions/{id}
 
 List: `{ "sessions": [ { "id", "machine", "created_at", "updated_at", "status",
@@ -385,9 +461,16 @@ paused, quarantined and stopped.
 Detail: the list fields plus `"cores": [ <status core row> ]` and `"tests": [ { "id",
 "label", "verdict": "pass"|"fail"|"thermal"|"startup"|"apparatus"|"cancelled"|"crash"|
 "interrupted", "cores": [..], "co": { ... }, "started_at", "ended_at", "message":
-null|"..." } ]` (newest 200). `crash`: the machine died mid-test (recovered after the
+null|"...", "per_core": null|{ "<core>": "pass"|"fail"|... }, "blamed": null|<core> } ]`
+(newest 200). `crash`: the machine died mid-test (recovered after the
 reboot); `interrupted`: the daemon restarted mid-test without a reboot. Both have
-`ended_at: null`. `cores_done`/`cores_total` are null when the session's saved state does
+`ended_at: null`. `verdict` is the whole test's; in a test of several cores `per_core`
+says how each stressed core did (the verdict names as above, from the test's report;
+null for `crash` and `interrupted`), and `blamed` is the core the failure or crash was
+charged to: for `fail` the core the tool named, for `crash` the core the tuner charged
+with it. `blamed` is null when nobody was charged (a pass, a crash nobody could be
+blamed for or one charged to several cores, an interruption), and for crashes recorded
+before this field existed. `cores_done`/`cores_total` are null when the session's saved state does
 not fit this machine. `GET /api/sessions/{id}?core=<n>` limits `tests` to the newest 200
 that stressed that core (the per-core offset history). Detail also carries `"bench"`, as
 `session.bench` in `/api/status`.
@@ -552,6 +635,25 @@ All signed.
   from a pause by the tuner by this text.
 - `resume`: 200 `{}`; 409 unless paused or quarantined.
 - `stop`: ends the session (status `stopped`, offsets back to stock); 409 if none.
+
+## POST /api/session/check-performance (signed)
+
+Body `{}` → 200 `{}`. Measures a completed session's tuned values again: this machine's
+newest session, completed, is opened again, runs the tuned benchmark and the clock check
+of every core that gains too little (see `perf` under `/api/results`), and completes
+again with the results updated. Meanwhile it is a running session like any other
+(`session.status` `running`, pause, resume and stop work, a crash is recovered); a
+failure during the check makes the results provisional and the session validates again
+before it completes.
+
+- 409 with the reason in `error` when the session is not complete (running, waiting,
+  paused or quarantined), when this machine's newest session was stopped or there is
+  none, when the saved session cannot be loaded by this version, during the power-off
+  countdown, and when the tuner refuses (the session is not validated, the benchmark is
+  switched off in its config, or it has no stock benchmark to compare with).
+- 412 when the daemon cannot operate or the tools are not verified, as for `start`.
+- "Power off when done" is switched off by it: it belonged to the completion that
+  happened. Switch it on again (`/api/session/options`) to power off after the check.
 
 ## POST /api/session/cores/{core} (signed)
 

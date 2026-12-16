@@ -4,20 +4,32 @@
 //!
 //! Clock: APERF counts a CPU's actual clock cycles while it executes, so on a CPU that is
 //! loaded without a pause its increase per microsecond is the effective clock in MHz
-//! (clock stretch included, which a frequency read from cpufreq would not show). Power:
+//! (clock stretching included, which a frequency read from cpufreq would not show). Power:
 //! the energy counters of the package domains under `/sys/class/powercap`. Those are
 //! narrow (about 65 kJ on AMD: a loaded desktop CPU goes round in minutes), so the energy
 //! is summed from sample to sample, each step short enough to see every wrap.
 
 use std::fs::{self, File};
+use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use zc_core::CpuId;
 
-use crate::stretch::{MSR_APERF, read_msr};
-
+/// `<root>/<cpu>/msr`: the CPUs' model-specific registers (the `msr` module).
+pub const DEFAULT_MSR_ROOT: &str = "/dev/cpu";
 pub const DEFAULT_POWERCAP_ROOT: &str = "/sys/class/powercap";
+
+/// Actual performance: counts the CPU's actual clock cycles while it executes.
+const MSR_APERF: u64 = 0xE8;
+
+/// One register of a CPU's `msr` device (the file offset is the register number).
+fn read_msr(file: &File, register: u64) -> io::Result<u64> {
+    let mut buf = [0u8; 8];
+    file.read_exact_at(&mut buf, register)?;
+    Ok(u64::from_le_bytes(buf))
+}
 
 /// The tool's warm-up: boost and temperature settle, and its measurement begins.
 const WARMUP: Duration = Duration::from_secs(3);
@@ -89,6 +101,11 @@ fn package_domains(powercap_root: &Path) -> Vec<Energy> {
 }
 
 impl Meter {
+    /// Whether the effective clock is measured: every stressed CPU's `msr` device opened.
+    pub(crate) fn reads_clock(&self) -> bool {
+        !self.msr.is_empty()
+    }
+
     /// A meter for `cpus` that measures from `warmup` after `launch`. What cannot be
     /// read (no `msr` module, no powercap) stays unmeasured.
     pub(crate) fn open(
@@ -189,7 +206,6 @@ impl Meter {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::os::unix::fs::FileExt;
 
     /// `max_energy_range_uj` of the package domain on the 7700X.
     const AMD_RANGE_UJ: u64 = 65_532_610_987;

@@ -1,7 +1,8 @@
-zct start proto=2 version=0.1.0 seed=1797314600887255013 cpus=6,7 isa=sse2,ssse3,sse4.1,sha,fma,avx2,avx512f,aes,vaes,pclmulqdq,vpclmulqdq paths=muldiv/scalar,sha/scalar,sha/shani,fma/scalar,fma/xmm,fma/avx2,fma/avx512,fdiv/scalar,fdiv/sse2,fdiv/avx2,fdiv/avx512,vint/scalar,vint/sse2,vint/avx2,vint/avx512,aes/aesni,aes/vaes256,aes/vaes512,clmul/pclmul,clmul/vpclmul256,clmul/vpclmul512,mem/scalar patterns=boot,chatter,ramp duration_ms=0 heartbeat_ms=1000
-zct hb seq=1 t_ms=1000 bursts=6:7,7:7 blocks=2880 slow=0 skipped=0
-zct hb seq=2 t_ms=2000 bursts=6:17,7:17 blocks=6242 slow=0 skipped=0
-zct pattern name=boot bursts=34 skipped=0 burst_us=11822 expected_us=11320 spin_us=0 sleep_us=4146034
-zct pattern name=chatter bursts=0 skipped=0 burst_us=0 expected_us=0 spin_us=0 sleep_us=0
-zct pattern name=ramp bursts=229 skipped=0 burst_us=582349 expected_us=570791 spin_us=0 sleep_us=1257595
-zct end reason=signal t_ms=3002 bursts=6:132,7:131 blocks=6:124612,7:146713 faults=0 slow=0 skipped=6:0,7:0 cpu_ms=599
+zct start proto=3 version=0.1.0 seed=1797457283340532638 cpus=6,7 isa=sse2,ssse3,sse4.1,sha,fma,avx2,avx512f,aes,vaes,pclmulqdq,vpclmulqdq paths=muldiv/scalar,sha/scalar,sha/shani,fma/scalar,fma/xmm,fma/avx2,fma/avx512,fdiv/scalar,fdiv/sse2,fdiv/avx2,fdiv/avx512,vint/scalar,vint/sse2,vint/avx2,vint/avx512,aes/aesni,aes/vaes256,aes/vaes512,clmul/pclmul,clmul/vpclmul256,clmul/vpclmul512,mem/scalar patterns=boot,chatter,ramp duration_ms=0 heartbeat_ms=1000 offset_ms=0
+zct hb seq=1 t_ms=1000 bursts=6:1878,7:1423 blocks=241951 slow=0 skipped=73
+zct hb seq=2 t_ms=2000 bursts=6:3077,7:2449 blocks=419702 slow=0 skipped=111
+zct hb seq=3 t_ms=3000 bursts=6:3196,7:2568 blocks=606582 slow=0 skipped=135
+zct pattern name=boot bursts=0 skipped=0 late_us=0 late_max_us=0 burst_us=0 expected_us=0 spin_us=0 sleep_us=0
+zct pattern name=chatter bursts=5468 skipped=111 late_us=99931 late_max_us=486 burst_us=998699 expected_us=901243 spin_us=52019 sleep_us=2504096
+zct pattern name=ramp bursts=297 skipped=24 late_us=18481 late_max_us=4155 burst_us=552816 expected_us=490189 spin_us=0 sleep_us=1888988
+zct end reason=signal t_ms=3002 bursts=6:3197,7:2568 blocks=6:313014,7:293721 faults=0 slow=0 skipped=6:69,7:66 cpu_ms=1619

@@ -14,7 +14,6 @@ enum Act {
     Apparatus,
     Startup,
     Cancel,
-    Stretch,
     ForeignMce(u16, bool),
     Crash {
         rebooted: bool,
@@ -35,7 +34,6 @@ fn act() -> impl Strategy<Value = Act> {
         1 => Just(Act::Apparatus),
         1 => Just(Act::Startup),
         1 => Just(Act::Cancel),
-        1 => Just(Act::Stretch),
         1 => (0u16..4, any::<bool>()).prop_map(|(c, k)| Act::ForeignMce(c, k)),
         1 => (any::<bool>(), proptest::option::of(0u16..4)).prop_map(|(r, m)| Act::Crash { rebooted: r, mce_core: m }),
         1 => Just(Act::PauseResume),
@@ -85,7 +83,6 @@ proptest! {
                         Act::Apparatus => report(req.id, Verdict::Apparatus { message: "stall".into() }),
                         Act::Startup => report(req.id, Verdict::Startup { message: "missing".into() }),
                         Act::Cancel => report(req.id, Verdict::Cancelled),
-                        Act::Stretch => { let mut r = pass(req.id); r.clock_stretch_pct = Some(9.0); r }
                         Act::ForeignMce(core, corrected) => {
                             let mut r = pass(req.id);
                             r.foreign_mce = vec![mce(Some(CoreId(core)), None, corrected, "m")];

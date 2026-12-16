@@ -30,6 +30,9 @@ usage: zc-torture [options]
   --cpus <list>                use only these CPUs of the affinity mask, e.g. 0,2-3
   --expect-cpus <n>            refuse to run on any other number of CPUs
   --patterns <list>            boot,chatter,ramp (default: all three)
+  --origin <ns>                the schedule began at this CLOCK_MONOTONIC time: join it where
+                               it is now. Processes started with the same seed and origin
+                               follow one schedule together.
   --bench                      benchmark: continuous load, one block of every path in turn
                                (no schedule: --seed and --patterns do not apply); the
                                bench record gives verified blocks per second per CPU
@@ -72,6 +75,8 @@ pub struct Options {
     /// How many CPUs the caller means the run to cover.
     pub expect_cpus: Option<usize>,
     pub patterns: Vec<Pattern>,
+    /// When the schedule began, as [`monotonic_ns`]; `None`: when this run begins.
+    pub origin: Option<u64>,
     /// Benchmark mode instead of the schedule.
     pub bench: bool,
     /// Benchmark mode: how long the workers run before the measurement begins.
@@ -93,6 +98,7 @@ impl Options {
             cpus: None,
             expect_cpus: None,
             patterns: Pattern::ALL.to_vec(),
+            origin: None,
             bench: false,
             warmup: Duration::from_secs(3),
             inject_fault: None,
@@ -131,6 +137,7 @@ impl Options {
                         .map(|name| Pattern::from_name(name).ok_or_else(bad))
                         .collect::<Result<_, _>>()?;
                 }
+                "--origin" => options.origin = Some(value.parse().map_err(|_| bad())?),
                 "--inject-fault" => {
                     let (kernel, nth) = value.split_once('@').ok_or_else(bad)?;
                     let nth = nth.parse().ok().filter(|n| *n > 0).ok_or_else(bad)?;
@@ -156,6 +163,13 @@ impl Options {
 
 fn nanos(duration: Duration) -> u64 {
     u64::try_from(duration.as_nanos()).unwrap_or(u64::MAX)
+}
+
+/// The machine's monotonic clock (the one `Instant` reads), in nanoseconds: a time that
+/// two processes can agree on, for `--origin`.
+pub fn monotonic_ns() -> u64 {
+    let now = clock_gettime(ClockId::Monotonic);
+    u64::try_from(now.tv_sec).unwrap_or(0) * 1_000_000_000 + u64::try_from(now.tv_nsec).unwrap_or(0)
 }
 
 fn millis(duration: Duration) -> u64 {
@@ -190,6 +204,9 @@ fn bump(counter: &AtomicU64, by: u64) {
 struct PatternTime {
     bursts: AtomicU64,
     skipped: AtomicU64,
+    /// How long after their time the bursts began: the sum and the latest.
+    late_ns: AtomicU64,
+    late_max_ns: AtomicU64,
     burst_ns: AtomicU64,
     /// The calibrated time of the blocks the bursts ran.
     expected_ns: AtomicU64,
@@ -228,11 +245,13 @@ enum Event {
 
 struct Shared {
     schedule: Schedule,
+    /// When the schedule began, if before this run: the workers join it where it is.
+    origin: Option<Instant>,
     /// Benchmark mode (its warm-up) instead of the schedule.
     bench: Option<Duration>,
     paths: Vec<Path>,
     stop: AtomicBool,
-    /// When the schedule starts: set once every worker is calibrated.
+    /// When the workers start together: set once every one of them is calibrated.
     start: Mutex<Option<Instant>>,
     started: Condvar,
     inject_fault: Option<(Kernel, u64)>,
@@ -333,7 +352,7 @@ fn run_worker(shared: Arc<Shared>, index: usize, slot: Slot, events: Sender<Even
     if let Some(start) = worker.shared.wait_for_start() {
         let _ = match worker.shared.bench {
             Some(warmup) => worker.bench(start, warmup),
-            None => worker.follow(start),
+            None => worker.follow(worker.shared.origin.unwrap_or(start), start),
         };
     }
 }
@@ -433,24 +452,35 @@ impl Worker {
         }
     }
 
-    /// The schedule from `start` on, until the run stops.
-    fn follow(&mut self, start: Instant) -> ControlFlow<()> {
+    /// The schedule that began at `origin`, from `joined` on, until the run stops. What
+    /// the schedule held before `joined` is not this run's: neither run nor skipped.
+    fn follow(&mut self, origin: Instant, joined: Instant) -> ControlFlow<()> {
         let shared = Arc::clone(&self.shared);
         for phase in shared.schedule.phases() {
-            let begin = start + phase.start;
+            let begin = origin + phase.start;
+            if begin + phase.len <= joined {
+                continue;
+            }
             // where the previous step ended, from the start of the phase
             let mut free_from = Duration::ZERO;
             for step in shared.schedule.steps(&phase, self.slot) {
                 let at = begin + step.at;
                 let idle = step.at.saturating_sub(free_from);
                 free_from = step.at + step.burst;
+                if at < joined {
+                    continue;
+                }
                 self.idle_until(at, phase.pattern)?;
                 let late = Instant::now().saturating_duration_since(at);
+                let time = &self.counters().patterns[phase.pattern.index()];
                 if late > step.burst.max(LATE_LIMIT).max(idle / LATE_SHARE_OF_IDLE) {
-                    let counters = self.counters();
-                    bump(&counters.skipped, 1);
-                    bump(&counters.patterns[phase.pattern.index()].skipped, 1);
+                    bump(&self.counters().skipped, 1);
+                    bump(&time.skipped, 1);
                     continue;
+                }
+                bump(&time.late_ns, nanos(late));
+                if nanos(late) > time.late_max_ns.load(Relaxed) {
+                    time.late_max_ns.store(nanos(late), Relaxed);
                 }
                 self.in_place()?;
                 self.burst(&step, phase.pattern)?;
@@ -623,6 +653,8 @@ struct Reporter {
     faults: u64,
     /// A record could not be written: nobody is reading.
     deaf: bool,
+    /// Per CPU, its cpuidle residency when the workers began.
+    idle_before: Vec<Vec<(String, u64)>>,
 }
 
 impl Reporter {
@@ -679,6 +711,8 @@ impl Reporter {
                         *flag = true;
                     }
                     if ready.iter().all(|r| *r) {
+                        self.idle_before =
+                            self.cpus.iter().map(|c| cpus::idle_residency(*c)).collect();
                         self.shared.begin(Instant::now() + START_DELAY);
                         ready.fill(false);
                     }
@@ -773,24 +807,34 @@ impl Reporter {
             self.say(&record);
         }
         for pattern in self.patterns.clone() {
-            let sum = |field: fn(&PatternTime) -> &AtomicU64| {
-                let times = self
-                    .shared
-                    .workers
-                    .iter()
-                    .map(|w| &w.patterns[pattern.index()]);
-                times.map(|time| field(time).load(Relaxed)).sum::<u64>()
+            let of_workers = |field: fn(&PatternTime) -> &AtomicU64| {
+                let times = self.shared.workers.iter();
+                times.map(move |w| field(&w.patterns[pattern.index()]).load(Relaxed))
             };
+            let sum = |field| of_workers(field).sum::<u64>();
             let record = Record::Pattern {
                 name: pattern.name().into(),
                 bursts: sum(|t| &t.bursts),
                 skipped: sum(|t| &t.skipped),
+                late_us: sum(|t| &t.late_ns) / 1000,
+                late_max_us: of_workers(|t| &t.late_max_ns).max().unwrap_or(0) / 1000,
                 burst_us: sum(|t| &t.burst_ns) / 1000,
                 expected_us: sum(|t| &t.expected_ns) / 1000,
                 spin_us: sum(|t| &t.spin_ns) / 1000,
                 sleep_us: sum(|t| &t.sleep_ns) / 1000,
             };
             self.say(&record);
+        }
+        for (cpu, before) in self.cpus.clone().into_iter().zip(self.idle_before.clone()) {
+            let states: Vec<(String, u64)> = cpus::idle_residency(cpu)
+                .into_iter()
+                .zip(&before)
+                .filter(|((now, _), (then, _))| now == then)
+                .map(|((name, now), (_, then))| (name, now.saturating_sub(*then)))
+                .collect();
+            if !states.is_empty() {
+                self.say(&Record::Idle { cpu, states });
+            }
         }
         let cpu_time = clock_gettime(ClockId::ProcessCPUTime);
         let end = Record::End {
@@ -830,7 +874,11 @@ impl Reporter {
 
 /// Start the workers and report until the run ends; `Err` when it cannot start.
 fn execute(options: &Options) -> Result<i32, String> {
-    let origin = Instant::now();
+    let launched = Instant::now();
+    // how far into its schedule the run begins (an origin ahead of the clock is now)
+    let offset = options
+        .origin
+        .map(|at| Duration::from_nanos(monotonic_ns().saturating_sub(at)));
     let (sender, events) = mpsc::channel();
     watch_signals(sender.clone())?;
     let allowed = cpus::allowed().map_err(|e| format!("cannot read the affinity mask: {e}"))?;
@@ -874,10 +922,12 @@ fn execute(options: &Options) -> Result<i32, String> {
         patterns: patterns.iter().map(|p| p.name().into()).collect(),
         duration_ms: options.duration.map_or(0, millis),
         heartbeat_ms: millis(options.heartbeat),
+        offset_ms: offset.filter(|_| !options.bench).map_or(0, millis),
     };
     // The workers sleep, the process exits under them: they are never joined.
     let shared = Arc::new(Shared {
         schedule: Schedule::new(options.seed, patterns),
+        origin: offset.and_then(|offset| launched.checked_sub(offset)),
         bench: options.bench.then_some(options.warmup),
         paths,
         stop: AtomicBool::new(false),
@@ -905,12 +955,13 @@ fn execute(options: &Options) -> Result<i32, String> {
         cpus: chosen,
         patterns: patterns.to_vec(),
         events,
-        origin,
+        origin: launched,
         duration: options.duration,
         heartbeat: options.heartbeat,
         stall_timeout: options.stall_timeout,
         faults: 0,
         deaf,
+        idle_before: Vec::new(),
     };
     Ok(reporter.watch())
 }

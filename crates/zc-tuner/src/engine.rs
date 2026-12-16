@@ -13,13 +13,15 @@ use crate::config::{
 };
 use crate::machine::{Rules, TierStep};
 use crate::order::{self, Cursors};
+use crate::perf::{self, Decision};
 use crate::state::{CoreState, Phase};
 use crate::{
-    ActionError, ActionOutcome, Command, ConfigError, CoreAction, CoreResult, CoreStatus, Level,
-    Narrative, RecoverOutcome, ResultSummary, SessionBench, SessionPhase, SnapshotError,
-    StockCheck, TunerStatus,
+    ActionError, ActionOutcome, ClockPoint, Command, ConfigError, CoreAction, CorePerf, CoreResult,
+    CoreStatus, Level, Narrative, RecoverOutcome, ResultSummary, SessionBench, SessionPhase,
+    SnapshotError, StockCheck, TunerStatus,
 };
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::time::Duration;
@@ -62,6 +64,8 @@ pub(crate) enum Cont {
     HuntSlot,
     /// The next step of the benchmark under way ([`BenchState::run`]).
     Bench,
+    /// The next step of the clock check under way ([`BenchState::check`]).
+    ClockCheck,
 }
 
 /// Which flow issued a test.
@@ -90,16 +94,26 @@ pub(crate) enum TestCtx {
         tuned: bool,
         core: Option<CoreId>,
     },
+    /// A clock-check step: `core` alone at `offset`, every other core idle at its tuned
+    /// benchmark offset.
+    ClockCheck {
+        core: CoreId,
+        offset: CoOffset,
+    },
 }
 
 impl TestCtx {
     /// All offsets live (validation, soak, tuned benchmark): a crash here is never attributed
-    /// by policy.
+    /// by policy. A clock-check step loads one core: a crash is that core's, at the step's
+    /// offset.
     fn all_offsets_live(&self) -> bool {
         match self {
             TestCtx::Validation { .. } | TestCtx::Soak => true,
             TestCtx::Bench { tuned, .. } => *tuned,
-            TestCtx::Preflight { .. } | TestCtx::Search { .. } | TestCtx::Hunt { .. } => false,
+            TestCtx::Preflight { .. }
+            | TestCtx::Search { .. }
+            | TestCtx::Hunt { .. }
+            | TestCtx::ClockCheck { .. } => false,
         }
     }
 
@@ -151,6 +165,30 @@ pub(crate) struct BenchState {
     pub(crate) tuned: Option<BenchSummary>,
     /// The benchmark under way.
     pub(crate) run: Option<BenchRun>,
+    /// The performance check of `tuned`, per core measured alone in both benchmarks.
+    #[serde(default)]
+    pub(crate) perf: BTreeMap<CoreId, CorePerf>,
+    /// The clock check under way.
+    #[serde(default)]
+    pub(crate) check: Option<ClockRun>,
+}
+
+/// A clock check of the suspect cores, one after the other.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct ClockRun {
+    /// Every core's offset throughout the check: the tuned benchmark's (the checked core's
+    /// is the step's).
+    pub(crate) co: BTreeMap<CoreId, CoOffset>,
+    /// The cores still to check, the one under way first.
+    pub(crate) queue: Vec<CoreId>,
+    /// The offsets of the core under way in measuring order: its tuned offset again, then
+    /// the shallower ones. Empty until its check begins.
+    pub(crate) offsets: Vec<CoOffset>,
+    /// The next of `offsets` to measure.
+    pub(crate) step: usize,
+    /// The validated profile it checks: a resume continues the check only while the profile
+    /// is still exactly this.
+    pub(crate) validated: BTreeMap<CoreId, CoOffset>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -256,12 +294,58 @@ fn session_bench(st: &State) -> SessionBench {
     }
 }
 
+/// The tuned benchmark's offsets: each validated value backed off by the margin toward its
+/// baseline (never past it); excluded cores and cores without a value at baseline.
+fn tuned_bench_co(st: &State) -> BTreeMap<CoreId, CoOffset> {
+    let cfg = &st.cfg;
+    let rules = Rules::new(cfg);
+    let margin = i32::try_from(cfg.bench_margin_steps)
+        .unwrap_or(i32::MAX)
+        .saturating_mul(cfg.fine_step);
+    st.cores
+        .values()
+        .map(|cs| {
+            let value = match cs.best_offset {
+                Some(best) if cs.phase != Phase::Excluded => {
+                    let v = best.saturating_sub(cfg.direction.saturating_mul(margin));
+                    if rules.at_or_past_baseline(v, cs) {
+                        cs.baseline_offset
+                    } else {
+                        v
+                    }
+                }
+                Some(_) | None => cs.baseline_offset,
+            };
+            (cs.core, value)
+        })
+        .collect()
+}
+
+/// The performance check per core as stored; for a completed session stored before the
+/// check existed, derived from its two benchmarks (its values are those the tuned benchmark
+/// measured; no clock check ran).
+fn perf_view(st: &State) -> Cow<'_, BTreeMap<CoreId, CorePerf>> {
+    if st.bench.perf.is_empty()
+        && st.completed.is_some()
+        && let (Some(stock), Some(tuned)) = (&st.bench.stock, &st.bench.tuned)
+    {
+        let baselines = st
+            .cores
+            .values()
+            .map(|cs| (cs.core, cs.baseline_offset))
+            .collect();
+        return Cow::Owned(perf::analyze(stock, tuned, &tuned_bench_co(st), &baselines));
+    }
+    Cow::Borrowed(&st.bench.perf)
+}
+
 fn result_summary(
     cores: impl Iterator<Item = (CoreId, Phase, Option<CoOffset>)>,
     completed: bool,
     validated: bool,
     reason: Option<String>,
     bench: SessionBench,
+    perf: &BTreeMap<CoreId, CorePerf>,
 ) -> ResultSummary {
     ResultSummary {
         completed,
@@ -272,6 +356,7 @@ fn result_summary(
                 phase,
                 best,
                 provisional: !validated && phase != Phase::Excluded,
+                perf: perf.get(&core).cloned(),
             })
             .collect(),
         bench,
@@ -330,6 +415,8 @@ struct LooseBench {
     stock: Option<BenchSummary>,
     #[serde(default)]
     tuned: Option<BenchSummary>,
+    #[serde(default)]
+    perf: BTreeMap<CoreId, CorePerf>,
 }
 
 impl ResultSummary {
@@ -350,6 +437,7 @@ impl ResultSummary {
                 tuned: st.bench.tuned,
                 margin_steps: st.cfg.bench_margin_steps,
             },
+            &st.bench.perf,
         ))
     }
 }
@@ -373,6 +461,7 @@ impl TunerSnapshot {
             st.validated,
             st.provisional_reason.clone(),
             session_bench(st),
+            &perf_view(st),
         )
     }
 
@@ -520,6 +609,33 @@ impl TunerSnapshot {
                 return corrupt("the benchmark under way names an unknown core, an offset outside the CO range or a step past its end".into());
             }
         }
+        if let Some(check) = &st.bench.check
+            && (!check
+                .queue
+                .iter()
+                .chain(check.co.keys())
+                .chain(check.validated.keys())
+                .all(known)
+                || !check
+                    .co
+                    .values()
+                    .chain(check.validated.values())
+                    .chain(&check.offsets)
+                    .all(|v| in_range(*v))
+                || check.step > check.offsets.len())
+        {
+            return corrupt("the clock check under way names an unknown core, an offset outside the CO range or a step past its end".into());
+        }
+        if st.bench.perf.iter().any(|(c, p)| {
+            !known(c)
+                || !in_range(p.offset)
+                || p.recommended.is_some_and(|v| !in_range(v))
+                || p.clock_check
+                    .iter()
+                    .any(|m| !in_range(m.offset) || !m.score.is_finite())
+        }) {
+            return corrupt("the performance check names an unknown core, an offset outside the CO range or a score that is not a number".into());
+        }
         if let Some(out) = &st.outstanding {
             if out
                 .req
@@ -656,6 +772,20 @@ fn tier_words(tier: &HardeningTier) -> String {
         TierProfile::Spectrum => format!("{load} with varying load"),
         TierProfile::Curve => format!("{load} at points down the frequency curve"),
     }
+}
+
+/// A benchmark result as a measurement: a score that is not a number is none (and would not
+/// survive the snapshot's JSON); optional readings that are not numbers drop out.
+fn measurement(result: Option<BenchResult>) -> Option<BenchResult> {
+    let finite = |v: Option<f32>| v.filter(|v| v.is_finite());
+    result
+        .filter(|r| r.score.is_finite() && r.score >= 0.0)
+        .map(|r| BenchResult {
+            effective_mhz: finite(r.effective_mhz),
+            package_w: finite(r.package_w),
+            max_temp_c: finite(r.max_temp_c),
+            ..r
+        })
 }
 
 /// `12345.6 (5120 MHz, 142.0 W, 88.5 °C)`: a benchmark result for narrative lines.
@@ -1292,14 +1422,9 @@ impl Tuner {
             ..SavedCursor::default()
         };
         self.st.val.dirty = false;
-        self.st.validated = false;
         self.st.memory_skipped = None;
         self.st.provisional_reason = None;
-        // The tuned values change: their benchmark is owed again after validation.
-        self.st.bench.tuned = None;
-        if self.st.bench.run.as_ref().is_some_and(|r| r.tuned) {
-            self.st.bench.run = None;
-        }
+        self.values_changed();
         if matches!(self.st.flow, Flow::Validating | Flow::Hunting) {
             self.reenter();
         }
@@ -1316,15 +1441,16 @@ impl Tuner {
     }
 
     /// An owner action on `core` would cancel the outstanding test: it is that core's search
-    /// test, or any validation/soak/hunt test or tuned benchmark step. A stock-settings test
-    /// (preflight, stock benchmark: every core at its baseline), a test already cancelled by
-    /// an action, or no test: false.
+    /// test, or any validation/soak/hunt test, tuned benchmark or clock-check step. A
+    /// stock-settings test (preflight, stock benchmark: every core at its baseline), a test
+    /// already cancelled by an action, or no test: false.
     pub fn involves(&self, core: CoreId) -> bool {
         match &self.st.outstanding {
             Some(o) if !o.stale => match o.ctx {
                 TestCtx::Search { core: c } => c == core,
                 TestCtx::Validation { .. } | TestCtx::Soak | TestCtx::Hunt { .. } => true,
                 TestCtx::Bench { tuned, .. } => tuned,
+                TestCtx::ClockCheck { .. } => true,
                 TestCtx::Preflight { .. } => false,
             },
             Some(_) | None => false,
@@ -1435,6 +1561,7 @@ impl Tuner {
                 Cont::Requeue => self.run_validation_requeue(),
                 Cont::HuntSlot => self.run_next_hunt_slot(),
                 Cont::Bench => self.run_bench(),
+                Cont::ClockCheck => self.run_clock_check(),
             };
             match step {
                 Step::Issue(req, ctx) => {
@@ -1789,39 +1916,12 @@ impl Tuner {
     // Benchmark (not upstream)
     // ----------------------------------------------------------------------------------
 
-    /// The tuned benchmark's offsets: each validated value backed off by the margin toward
-    /// its baseline (never past it); excluded cores and cores without a value at baseline.
-    fn tuned_bench_co(&self) -> BTreeMap<CoreId, CoOffset> {
-        let cfg = &self.st.cfg;
-        let rules = self.rules();
-        let margin = i32::try_from(cfg.bench_margin_steps)
-            .unwrap_or(i32::MAX)
-            .saturating_mul(cfg.fine_step);
-        self.st
-            .cores
-            .values()
-            .map(|cs| {
-                let value = match cs.best_offset {
-                    Some(best) if cs.phase != Phase::Excluded => {
-                        let v = best.saturating_sub(cfg.direction.saturating_mul(margin));
-                        if rules.at_or_past_baseline(v, cs) {
-                            cs.baseline_offset
-                        } else {
-                            v
-                        }
-                    }
-                    Some(_) | None => cs.baseline_offset,
-                };
-                (cs.core, value)
-            })
-            .collect()
-    }
-
     /// Start a benchmark: at stock settings before the search, or at the tuned values once
-    /// validation passed.
+    /// validation passed (replacing the results of an earlier one and its clock check).
     fn start_bench(&mut self, tuned: bool) {
         let co = if tuned {
-            self.tuned_bench_co()
+            self.drop_tuned_results();
+            tuned_bench_co(&self.st)
         } else {
             self.baselines()
         };
@@ -1958,18 +2058,7 @@ impl Tuner {
     /// the rest of the benchmark.
     fn record_bench_step(&mut self, result: Option<BenchResult>) {
         self.st.val.thermal_aborts = 0;
-        // A score that is not a number is no measurement (and would not survive the
-        // snapshot's JSON); the optional readings simply drop out.
-        let finite = |v: Option<f32>| v.filter(|v| v.is_finite());
-        let Some(r) = result
-            .filter(|r| r.score.is_finite() && r.score >= 0.0)
-            .map(|r| BenchResult {
-                effective_mhz: finite(r.effective_mhz),
-                package_w: finite(r.package_w),
-                max_temp_c: finite(r.max_temp_c),
-                ..r
-            })
-        else {
+        let Some(r) = measurement(result) else {
             self.skip_bench("the test reported no measurement");
             return;
         };
@@ -2048,6 +2137,11 @@ impl Tuner {
         let summary = measured.then_some(run.summary);
         if run.tuned {
             self.st.bench.tuned = summary;
+            self.check_performance_of(run.co, run.validated);
+            if self.st.bench.check.is_some() {
+                self.st.cont = Cont::ClockCheck;
+                return Step::Continue;
+            }
             let profile = self.profile();
             return self.finalize_session(profile, true);
         }
@@ -2073,11 +2167,366 @@ impl Tuner {
         self.fail_preflight(&detail);
     }
 
+    /// The tuned benchmark at `co` (measuring the validated profile `validated`) finished:
+    /// compare each core's single-core gain with its peers' rate, and start the clock check
+    /// of the cores far below it.
+    fn check_performance_of(
+        &mut self,
+        co: BTreeMap<CoreId, CoOffset>,
+        validated: BTreeMap<CoreId, CoOffset>,
+    ) {
+        self.st.bench.perf =
+            if let (Some(stock), Some(tuned)) = (&self.st.bench.stock, &self.st.bench.tuned) {
+                perf::analyze(stock, tuned, &co, &self.baselines())
+            } else {
+                BTreeMap::new()
+            };
+        if self.st.bench.perf.is_empty() {
+            return;
+        }
+        if self
+            .st
+            .bench
+            .perf
+            .values()
+            .all(|p| p.expected_mhz.is_none())
+        {
+            self.info(
+                None,
+                format!(
+                    "Performance check: too few cores are {} or more steps from their baseline to compare the \
+                     cores' gains with.",
+                    perf::RATE_MIN_STEPS
+                ),
+            );
+            return;
+        }
+        let queue: Vec<CoreId> = self
+            .st
+            .bench
+            .perf
+            .iter()
+            .filter(|(_, p)| p.suspect)
+            .map(|(&c, _)| c)
+            .collect();
+        if queue.is_empty() {
+            self.info(
+                None,
+                "Performance check: no core gains far less per step than the others at its tuned value.",
+            );
+            return;
+        }
+        self.st.bench.check = Some(ClockRun {
+            co,
+            queue,
+            offsets: Vec::new(),
+            step: 0,
+            validated,
+        });
+    }
+
+    /// The next step of the clock check: the core under way at its next offset; a core
+    /// whose offsets are all measured is decided, and the check of the next one begins.
+    fn run_clock_check(&mut self) -> Step {
+        loop {
+            let Some(check) = self.st.bench.check.as_mut() else {
+                // Defensive: the continuation outlived its check.
+                let profile = self.profile();
+                return self.finalize_session(profile, true);
+            };
+            let Some(&core) = check.queue.first() else {
+                self.st.bench.check = None;
+                let profile = self.profile();
+                return self.finalize_session(profile, true);
+            };
+            if check.offsets.is_empty() {
+                self.begin_clock_check(core);
+                continue;
+            }
+            let Some(&offset) = check.offsets.get(check.step) else {
+                self.conclude_clock_check();
+                continue;
+            };
+            let (n, total) = (check.step + 1, check.offsets.len());
+            let mut co = check.co.clone();
+            co.insert(core, offset);
+            let secs = self.st.cfg.bench_single_core_seconds;
+            self.info(
+                Some(core),
+                format!(
+                    "Clock check of {core}, {n} of {total}: {core} alone at {offset} for {secs} s."
+                ),
+            );
+            self.with_core(core, |_, cs| cs.in_test = true);
+            let plan = Planned {
+                label: format!("Clock check: {core} alone at {offset}, the others idle"),
+                co,
+                stressed: vec![core],
+                workload: Workload::Bench,
+                secs: u64::from(secs),
+                freq_cap_mhz: None,
+            };
+            return self.issue(TestCtx::ClockCheck { core, offset }, plan);
+        }
+    }
+
+    /// The clock check of `core` begins: its offsets, and why it runs.
+    fn begin_clock_check(&mut self, core: CoreId) {
+        let baseline = self.st.cores.get(&core).map_or(0, |cs| cs.baseline_offset);
+        let fine = self.st.cfg.fine_step;
+        let Some(p) = self.st.bench.perf.get(&core) else {
+            // Defensive: nothing to check it against.
+            if let Some(check) = self.st.bench.check.as_mut() {
+                check.queue.retain(|&c| c != core);
+            }
+            return;
+        };
+        let tuned = p.offset;
+        let mut offsets = vec![tuned];
+        offsets.extend(perf::shallower_offsets(baseline, tuned, fine));
+        let expected = p.expected_mhz.map_or_else(String::new, |e| {
+            let rate = f64::from(e) / f64::from(perf::steps(tuned, baseline).max(1));
+            format!(
+                "; the other cores gain about {rate:.1} MHz per step, so about {e:.0} MHz was expected"
+            )
+        });
+        let line = format!(
+            "{core} gains {:.0} MHz at {tuned}{expected}. Checking whether it slows its own clock: {}",
+            p.gain_mhz,
+            count(offsets.len(), "short benchmark", "short benchmarks")
+        );
+        if let Some(check) = self.st.bench.check.as_mut() {
+            check.offsets = offsets;
+            check.step = 0;
+        }
+        self.info(Some(core), line);
+    }
+
+    /// A clock-check step passed: keep its measurement and go on; a pass without one stops
+    /// the check.
+    fn record_clock_step(&mut self, core: CoreId, offset: CoOffset, result: Option<BenchResult>) {
+        self.st.val.thermal_aborts = 0;
+        let Some(r) = measurement(result) else {
+            self.skip_clock_check("the test reported no measurement");
+            return;
+        };
+        let point = ClockPoint {
+            offset,
+            score: r.score,
+            effective_mhz: r.effective_mhz,
+        };
+        if let Some(p) = self.st.bench.perf.get_mut(&core) {
+            p.clock_check.push(point);
+        }
+        let gain = self
+            .gain_over_stock(core, point.effective_mhz)
+            .map_or_else(String::new, |g| format!(", {g:+.0} MHz over stock"));
+        self.info(
+            Some(core),
+            format!(
+                "Clock check: {core} at {offset} scored {}{gain}.",
+                bench_words(&r)
+            ),
+        );
+        if let Some(check) = self.st.bench.check.as_mut() {
+            check.step += 1;
+            if check.step >= check.offsets.len() {
+                self.conclude_clock_check();
+            }
+        }
+        self.st.cont = Cont::ClockCheck;
+    }
+
+    /// Every offset of the core under way is measured: decide it, and go on to the next.
+    fn conclude_clock_check(&mut self) {
+        let Some(check) = self.st.bench.check.as_mut() else {
+            return;
+        };
+        if check.queue.is_empty() {
+            return;
+        }
+        let core = check.queue.remove(0);
+        check.offsets.clear();
+        check.step = 0;
+        self.decide_clock_check(core);
+    }
+
+    /// The clock check cannot go on (tool missing, no measurement): the values stay as
+    /// validated; a core whose check did not finish has no recommendation.
+    fn skip_clock_check(&mut self, why: &str) {
+        if let Some(check) = self.st.bench.check.as_mut() {
+            check.queue.clear();
+        }
+        self.warn(
+            None,
+            format!("Clock check stopped: {why}. The values stay as validated."),
+        );
+        self.st.val.thermal_aborts = 0;
+        self.st.cont = Cont::ClockCheck;
+    }
+
+    /// A clock reading of `core` minus its single-core clock at stock, when both exist.
+    fn gain_over_stock(&self, core: CoreId, mhz: Option<f32>) -> Option<f32> {
+        let stock = self
+            .st
+            .bench
+            .stock
+            .as_ref()?
+            .single_core
+            .get(&core)?
+            .effective_mhz?;
+        Some(mhz? - stock)
+    }
+
+    /// Every offset of `core` is measured: decide on score.
+    fn decide_clock_check(&mut self, core: CoreId) {
+        let baseline = self.st.cores.get(&core).map_or(0, |cs| cs.baseline_offset);
+        let first = self
+            .st
+            .bench
+            .tuned
+            .as_ref()
+            .and_then(|t| t.single_core.get(&core))
+            .map(|r| (r.score, r.effective_mhz));
+        let Some(p) = self.st.bench.perf.get(&core) else {
+            return;
+        };
+        let tuned = p.offset;
+        let (first_score, first_mhz) = first.unwrap_or((0.0, None));
+        let decision = perf::decide(baseline, tuned, first_score, &p.clock_check);
+        let rerun = p.clock_check.iter().find(|c| c.offset == tuned).copied();
+        let expected = p.expected_mhz;
+        let line = match decision {
+            Decision::Stretching {
+                recommended,
+                fastest,
+            } => {
+                // The tuned run that scored higher, for its clock.
+                let at_tuned = match rerun {
+                    Some(r) if r.score > first_score => r.effective_mhz,
+                    Some(_) | None => first_mhz,
+                };
+                let mut line = format!(
+                    "{core} is fastest at {}{}, faster than at {tuned}{}: it slows its own clock at deeper \
+                     offsets. Recommended: {recommended}",
+                    fastest.offset,
+                    self.gain_brief(core, fastest.effective_mhz),
+                    self.gain_brief(core, at_tuned)
+                );
+                if recommended != fastest.offset {
+                    line.push_str(&format!(
+                        ", as fast as {} within {:.1} % and further from the edge",
+                        fastest.offset,
+                        perf::EQUAL_SHARE * 100.0
+                    ));
+                }
+                line
+            }
+            Decision::Keep => {
+                let rerun_gain = rerun.and_then(|r| self.gain_over_stock(core, r.effective_mhz));
+                if let (Some(g), Some(e)) = (rerun_gain, expected)
+                    && f64::from(g) >= perf::SUSPECT_GAIN_SHARE * f64::from(e)
+                {
+                    format!(
+                        "{core} measured normally when run again at {tuned} ({g:+.0} MHz): the first \
+                         measurement was a one-off. Its value stays"
+                    )
+                } else {
+                    format!(
+                        "{core} is not faster at shallower offsets: it gains less than the other cores, but \
+                         does not slow its own clock at {tuned}. Its value stays"
+                    )
+                }
+            }
+        };
+        if let Some(p) = self.st.bench.perf.get_mut(&core) {
+            p.checked = true;
+            p.recommended = match decision {
+                Decision::Stretching { recommended, .. } => Some(recommended),
+                Decision::Keep => None,
+            };
+        }
+        self.info(Some(core), line);
+    }
+
+    /// ` (+190 MHz)` for a clock reading of `core`, when both exist.
+    fn gain_brief(&self, core: CoreId, mhz: Option<f32>) -> String {
+        self.gain_over_stock(core, mhz)
+            .map_or_else(String::new, |g| format!(" ({g:+.0} MHz)"))
+    }
+
+    /// The values changed (a back-off, a crash penalty, hardware evidence, an owner action):
+    /// they are not final until a clean validation pass proves them again (also after a
+    /// session completed: its performance check re-opens validation on a failure), and the
+    /// tuned benchmark's results no longer describe them.
+    fn values_changed(&mut self) {
+        self.st.validated = false;
+        self.drop_tuned_results();
+    }
+
+    /// The tuned benchmark's results, its performance check and any benchmark or clock
+    /// check of them under way are void.
+    fn drop_tuned_results(&mut self) {
+        let b = &mut self.st.bench;
+        b.tuned = None;
+        b.perf.clear();
+        b.check = None;
+        if b.run.as_ref().is_some_and(|r| r.tuned) {
+            b.run = None;
+        }
+    }
+
+    /// Run the tuned benchmark and the clock check again on a completed session (the
+    /// owner's "check performance again"): their earlier results are replaced, and the
+    /// session completes again when they finish. A failure or crash during it re-opens
+    /// validation as during the first run: the session is then no longer complete until it
+    /// validates again. Refused, with the reason for the owner, unless the session completed
+    /// with validated values, the benchmark is on and a stock benchmark exists to compare
+    /// with. Its narrative is handed out by the next `take_narrative`/`record`.
+    pub fn check_performance(&mut self) -> Result<(), String> {
+        if self.st.completed.is_none() {
+            return Err(
+                "The session is not complete: the performance check runs on a completed session."
+                    .into(),
+            );
+        }
+        if !self.st.validated {
+            return Err(
+                "The session's values were never validated together, so there is nothing proven to measure. \
+                 The performance check needs a session whose validation passed."
+                    .into(),
+            );
+        }
+        if !self.st.cfg.benchmark {
+            return Err("The benchmark is switched off in this session's settings.".into());
+        }
+        if self.st.bench.stock.is_none() {
+            return Err("This session has no benchmark at stock settings to compare with.".into());
+        }
+        self.st.completed = None;
+        self.st.provisional_reason = None;
+        let v = &mut self.st.val;
+        v.stage = 8;
+        v.dirty = false;
+        v.in_requeue = false;
+        v.requeue.clear();
+        v.thermal_aborts = 0;
+        self.save_validation_pos();
+        self.info(
+            None,
+            "Performance check requested: the benchmark at the tuned values runs again, then a clock check \
+             of any core that gains far less than the others. The session completes again afterwards.",
+        );
+        self.start_bench(true);
+        Ok(())
+    }
+
     /// A tuned benchmark step failed: a validation failure of that core. Validation's back-off
     /// applied to the value that failed (so the profile never keeps it or anything more
-    /// aggressive), then one final clean validation pass and the benchmark again.
-    fn on_tuned_bench_failed(&mut self, core: CoreId, failed: CoOffset, message: &str) {
-        self.st.bench.run = None;
+    /// aggressive), then one final clean validation pass and the benchmark again. Also a
+    /// failed clock-check step (`what` names it), at the step's offset.
+    fn on_tuned_bench_failed(&mut self, core: CoreId, failed: CoOffset, message: &str, what: &str) {
+        self.values_changed();
         let Some((ok, old, new)) = self.with_core(core, |rules, cs| {
             let old = cs.best_offset;
             if cs
@@ -2103,8 +2552,8 @@ impl Tuner {
         self.warn(
             Some(core),
             format!(
-                "Benchmark at the tuned values: {core} failed at {failed}{detail}. Backed off to {} (was {}); \
-                 one final clean validation pass runs, then the benchmark again.",
+                "{what}: {core} failed at {failed}{detail}. Backed off to {} (was {}); one final clean \
+                 validation pass runs, then the benchmark again.",
                 fmt_opt(new),
                 fmt_opt(old)
             ),
@@ -2327,9 +2776,28 @@ impl Tuner {
             self.st.cont = Cont::Bench;
             return;
         }
-        if self.st.bench.run.as_ref().is_some_and(|r| r.tuned) {
-            self.st.bench.run = None;
+        // Interrupted during the clock check after the tuned benchmark: the same.
+        if resume
+            && saved.stage == 8
+            && !saved.dirty
+            && self
+                .st
+                .bench
+                .check
+                .as_ref()
+                .is_some_and(|c| c.validated == self.profile())
+        {
+            self.st.val.stage = 8;
+            self.st.val.dirty = false;
+            self.st.val.requeue.clear();
+            self.info(
+                None,
+                "Continuing the clock check: validation passed and the values did not change since.",
+            );
+            self.st.cont = Cont::ClockCheck;
+            return;
         }
+        self.drop_tuned_results();
         if resume && saved.stage > 0 {
             // Clamp below the soak (7) and the finalize sentinel (8): a resume re-runs
             // synthetic stages, never lands straight in the soak.
@@ -3238,6 +3706,7 @@ impl Tuner {
             TestCtx::Search { core }
             | TestCtx::Hunt { core }
             | TestCtx::Validation { core, .. }
+            | TestCtx::ClockCheck { core, .. }
             | TestCtx::Bench {
                 core: Some(core), ..
             } => *core,
@@ -3413,6 +3882,10 @@ impl Tuner {
                     self.skip_bench(&format!("it could not run ({msg})"));
                     return;
                 }
+                TestCtx::ClockCheck { .. } => {
+                    self.skip_clock_check(&format!("it could not run ({msg})"));
+                    return;
+                }
                 TestCtx::Search { core: c } if self.in_curve_tier(c) => {
                     // A curve point that cannot run (its frequency cap did not apply) skips
                     // the tier like an unknown maximum frequency does: a paused session
@@ -3492,7 +3965,7 @@ impl Tuner {
         self.with_core(core, |_, cs| cs.thermal_aborts = 0);
         self.st.apparatus_fault_streak = 0;
 
-        let (mut passed, mut class, mut message) = match outcome {
+        let (passed, class, message) = match outcome {
             Outcome::Fail { class, message } => (false, Some(class), message),
             Outcome::Pass
             | Outcome::Thermal { .. }
@@ -3500,17 +3973,6 @@ impl Tuner {
             | Outcome::Apparatus(_)
             | Outcome::Cancelled => (true, None, String::new()),
         };
-        // Clock stretch: a "pass" with the core stretching badly is a failure.
-        let threshold = self.st.cfg.stretch_threshold_pct;
-        if passed
-            && threshold > 0.0
-            && let Some(pct) = report.clock_stretch_pct
-            && f64::from(pct) > threshold
-        {
-            passed = false;
-            class = Some(FailClass::ClockStretch { pct });
-            message = format!("clock stretch {pct:.1} % above the {threshold:.1} % limit");
-        }
 
         if let TestCtx::Preflight { step } = ctx {
             self.on_preflight_finished(
@@ -3548,10 +4010,10 @@ impl Tuner {
         let stage = match ctx {
             TestCtx::Validation { stage, .. } => stage,
             TestCtx::Soak => 7,
-            TestCtx::Bench { .. } => 8,
+            TestCtx::Bench { .. } | TestCtx::ClockCheck { .. } => 8,
             TestCtx::Preflight { .. } | TestCtx::Search { .. } | TestCtx::Hunt { .. } => 0,
         };
-        let bench = matches!(ctx, TestCtx::Bench { .. });
+        let bench = matches!(ctx, TestCtx::Bench { .. } | TestCtx::ClockCheck { .. });
         let tier_test = matches!(ctx, TestCtx::Search { .. })
             && self
                 .st
@@ -3599,11 +4061,6 @@ impl Tuner {
             }
         }
         let status = if passed { "passed" } else { "failed" };
-        let stretch = report
-            .clock_stretch_pct
-            .filter(|p| *p > 0.0)
-            .map(|p| format!(", clock stretch {p:.1} %"))
-            .unwrap_or_default();
         let detail = if message.is_empty() {
             String::new()
         } else {
@@ -3614,7 +4071,7 @@ impl Tuner {
             self.say(
                 if passed { Level::Info } else { Level::Warn },
                 Some(core),
-                format!("{core} at offset {resident}: {status}{stretch}{detail}."),
+                format!("{core} at offset {resident}: {status}{detail}."),
             );
         }
         if passed {
@@ -3652,11 +4109,24 @@ impl Tuner {
             }
         }
 
+        if let TestCtx::ClockCheck { offset, .. } = ctx {
+            if passed {
+                self.record_clock_step(core, offset, report.bench);
+            } else {
+                self.on_tuned_bench_failed(core, offset, &message, "Clock check");
+            }
+            return;
+        }
         if bench {
             if passed {
                 self.record_bench_step(report.bench);
             } else {
-                self.on_tuned_bench_failed(core, resident, &message);
+                self.on_tuned_bench_failed(
+                    core,
+                    resident,
+                    &message,
+                    "Benchmark at the tuned values",
+                );
             }
             return;
         }
@@ -3867,9 +4337,7 @@ impl Tuner {
         self.st.saved.dirty = true;
         self.st.val.stage = 0;
         self.st.val.in_requeue = false;
-        if self.st.bench.run.as_ref().is_some_and(|r| r.tuned) {
-            self.st.bench.run = None;
-        }
+        self.values_changed();
         self.st.flow = Flow::Running;
         self.st.cont = Cont::SearchNext;
     }
@@ -3942,7 +4410,7 @@ impl Tuner {
     /// Thermal stop: never a stability verdict. Cool down, retry the same step, bounded.
     fn on_thermal(&mut self, ctx: &TestCtx, core: CoreId, max_c: f32, elapsed: f64) {
         let max_retries = self.st.cfg.max_thermal_retries;
-        if matches!(ctx, TestCtx::Bench { .. }) {
+        if let Some(cont) = bench_cont(ctx) {
             self.st.val.thermal_aborts += 1;
             let n = self.st.val.thermal_aborts;
             if n > max_retries {
@@ -3958,7 +4426,7 @@ impl Tuner {
                 format!("Benchmark: stopped at the temperature limit ({max_c:.1} °C, {n} of {max_retries}). Cooling down, then the same step runs again."),
             );
             self.set_wait("Cooling down before the benchmark step runs again.".into());
-            self.st.cont = Cont::Bench;
+            self.st.cont = cont;
         } else if self.st.flow == Flow::Preflight {
             self.st.val.thermal_aborts += 1;
             let n = self.st.val.thermal_aborts;
@@ -4082,8 +4550,8 @@ impl Tuner {
             Some(core),
             format!("{core}: the stress test did not run properly ({msg}). Repeating the same step without a verdict ({streak} of {limit})."),
         );
-        if matches!(ctx, TestCtx::Bench { .. }) {
-            self.st.cont = Cont::Bench;
+        if let Some(cont) = bench_cont(ctx) {
+            self.st.cont = cont;
         } else if self.st.flow == Flow::Preflight {
             self.st.cont = Cont::Preflight;
         } else if self.st.hunting {
@@ -4257,6 +4725,7 @@ impl Tuner {
             }
             if self.st.saved.stage > 0 {
                 self.st.saved.dirty = true;
+                self.values_changed();
             }
             self.clear_all_in_test();
             self.st.hunting_core = None;
@@ -4267,10 +4736,26 @@ impl Tuner {
         }
 
         let validating_ctx = ctx.as_ref().is_none_or(TestCtx::all_offsets_live);
+        // A clock-check step ran its core at the step's offset, not at its value: a crash
+        // blamed on it is blamed there.
+        let clock_step = match ctx {
+            Some(TestCtx::ClockCheck { core, offset }) => self
+                .with_core(core, |_, cs| {
+                    std::mem::replace(&mut cs.current_offset, offset)
+                })
+                .map(|was| (core, was)),
+            Some(_) | None => None,
+        };
         let (crashed, pending_hunt) = self.attribute_crash(&forensic, &pending.co, validating_ctx);
+        if let Some((core, was)) = clock_step
+            && !crashed.contains(&core)
+        {
+            self.with_core(core, |_, cs| cs.current_offset = was);
+        }
         // A crash during validation invalidates any clean-pass credit.
         if self.st.saved.stage > 0 {
             self.st.saved.dirty = true;
+            self.values_changed();
         }
 
         if !crashed.is_empty() || pending_hunt {
@@ -4332,6 +4817,7 @@ impl Tuner {
         self.st.hunting_core = None;
         if self.st.saved.stage > 0 {
             self.st.saved.dirty = true;
+            self.values_changed();
         }
         if self.st.quarantined.is_none() && self.st.completed.is_none() {
             self.reenter();
@@ -4629,6 +5115,7 @@ impl Tuner {
     /// Read model for console and UI.
     pub fn status(&self) -> TunerStatus {
         let st = &self.st;
+        let perf = perf_view(st);
         let (phase, reason) = if let Some(r) = &st.quarantined {
             (SessionPhase::Quarantined, Some(r.clone()))
         } else if let Some(r) = &st.paused {
@@ -4665,6 +5152,7 @@ impl Tuner {
                 thermal_aborts: cs.thermal_aborts,
                 cumulative_test_time: secs_f64(cs.cumulative_test_secs),
                 hardening_tier: cs.phase.is_hardening().then_some(cs.hardening_tier_index),
+                perf: perf.get(&cs.core).cloned(),
             })
             .collect();
         TunerStatus {
@@ -4675,6 +5163,19 @@ impl Tuner {
             validation_dirty: st.val.dirty || st.saved.dirty,
             bench: session_bench(st),
         }
+    }
+}
+
+/// The continuation that repeats a benchmark or clock-check step.
+fn bench_cont(ctx: &TestCtx) -> Option<Cont> {
+    match ctx {
+        TestCtx::Bench { .. } => Some(Cont::Bench),
+        TestCtx::ClockCheck { .. } => Some(Cont::ClockCheck),
+        TestCtx::Preflight { .. }
+        | TestCtx::Search { .. }
+        | TestCtx::Validation { .. }
+        | TestCtx::Soak
+        | TestCtx::Hunt { .. } => None,
     }
 }
 

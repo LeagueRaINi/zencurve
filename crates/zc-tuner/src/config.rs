@@ -44,6 +44,11 @@ fn default_curve_point_seconds() -> u32 {
 /// `TunerConfig::bench_margin_steps` default (also for results stored before it existed).
 pub(crate) const DEFAULT_BENCH_MARGIN_STEPS: u32 = 2;
 
+/// Settings earlier builds had and stored with every config. `stretch_threshold_pct`: an
+/// absolute clock-stretch limit that could not see stretching on a boosting CPU (MPERF
+/// counts at the base clock); replaced by the benchmark's relative clock check.
+const RETIRED_KEYS: &[&str] = &["stretch_threshold_pct"];
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardeningTier {
     pub backend: Backend,
@@ -113,8 +118,6 @@ pub struct TunerConfig {
     pub stress_mode: StressMode,
     pub fft_preset: FftPreset,
 
-    /// A pass whose peak clock stretch exceeds this percentage is a failure (0 disables).
-    pub stretch_threshold_pct: f64,
     /// After this many consecutive backoff fails, jump to the midpoint.
     pub midpoint_jump_threshold: u32,
     /// 0 = disabled.
@@ -194,7 +197,6 @@ impl Default for TunerConfig {
             backend: Backend::Mprime,
             stress_mode: StressMode::Avx2,
             fft_preset: FftPreset::Small,
-            stretch_threshold_pct: 3.0,
             midpoint_jump_threshold: 3,
             abort_on_consecutive_failures: 0,
             apparatus_failure_streak: 12,
@@ -468,9 +470,6 @@ impl TunerConfig {
                 "Must be greater than 0.".into(),
             );
         }
-        if not_at_least(self.stretch_threshold_pct, 0.0) {
-            err("stretch_threshold_pct", NOT_NEGATIVE.into());
-        }
         let limit = crate::state::CO_SANE_LIMIT;
         for (field, offset) in [
             ("start_offset", self.start_offset),
@@ -527,7 +526,11 @@ impl TunerConfig {
         let mut dropped = Vec::new();
         for (key, value) in input {
             let Some(previous) = merged.get(&key).cloned() else {
-                dropped.push(ConfigIssue::new(key, "Unknown setting; it is ignored."));
+                // A setting an older build wrote and this one no longer has is not the
+                // owner's mistake: it goes without a warning.
+                if !RETIRED_KEYS.contains(&key.as_str()) {
+                    dropped.push(ConfigIssue::new(key, "Unknown setting; it is ignored."));
+                }
                 continue;
             };
             merged.insert(key.clone(), value);

@@ -12,8 +12,9 @@
 //! zct fault cpu=1 kernel=aes path=vaes512 seed=17 burst=1523 block=3 expected=0123456789abcdef actual=0123456789abcdee recheck=0123456789abcdef
 //! zct stall cpu=1 silent_ms=10004
 //! zct error msg=cannot pin a worker to CPU 5: Invalid argument
-//! zct pattern name=boot bursts=30 skipped=0 burst_us=1200 expected_us=1100 spin_us=0 sleep_us=4000000
+//! zct pattern name=boot bursts=30 skipped=0 late_us=5400 late_max_us=410 burst_us=1200 expected_us=1100 spin_us=0 sleep_us=4000000
 //! zct bench warmup_ms=3000 window_us=0:16999912,1:16999873 rate=0:268113,1:267911
+//! zct idle cpu=1 POLL=12 C1=40211 C2=181440 C3=3529120
 //! zct end reason=signal t_ms=4012 bursts=0:1523,1:1498 blocks=0:9000,1:8900 faults=0 slow=3 skipped=0:1,1:0 cpu_ms=1234
 //! ```
 
@@ -23,7 +24,7 @@ use std::str::FromStr;
 /// First word of every line.
 pub const TAG: &str = "zct";
 /// Version of this protocol, in the `start` record.
-pub const PROTO: u32 = 2;
+pub const PROTO: u32 = 3;
 
 /// The requested duration was reached and no block was wrong.
 pub const EXIT_CLEAN: i32 = 0;
@@ -112,6 +113,9 @@ pub enum Record {
         /// 0: until stopped.
         duration_ms: u64,
         heartbeat_ms: u64,
+        /// How far into its schedule the run began: 0, or with `--origin` the age of the
+        /// origin when the process started.
+        offset_ms: u64,
     },
     /// Once per heartbeat interval; all counts are since the start.
     Heartbeat {
@@ -150,6 +154,10 @@ pub enum Record {
         bursts: u64,
         /// Steps of this pattern dropped because their slot had passed.
         skipped: u64,
+        /// How long after their time the bursts began, summed, and the latest of them.
+        /// After a long idle this is how long the core took to wake.
+        late_us: u64,
+        late_max_us: u64,
         burst_us: u64,
         /// The calibrated time of the blocks those bursts ran.
         expected_us: u64,
@@ -166,6 +174,16 @@ pub enum Record {
         window_us: Vec<(u32, u64)>,
         /// Per CPU, verified blocks per second over its window.
         rate: Vec<(u32, u64)>,
+    },
+    /// Per CPU, just before `end`: how long it spent in each of its cpuidle states while
+    /// the workers ran (microseconds, by the kernel's account). Absent where the kernel
+    /// has no cpuidle driver (a virtual machine). A run whose CPUs never reached their
+    /// deepest state did not test waking from it.
+    Idle {
+        cpu: u32,
+        /// State name (as in `cpuidle/stateN/name`, characters other than letters,
+        /// digits and `_` replaced by `_`) and residency.
+        states: Vec<(String, u64)>,
     },
     /// Always the last line of a run that was not killed.
     End {
@@ -206,10 +224,12 @@ impl fmt::Display for Record {
                 patterns,
                 duration_ms,
                 heartbeat_ms,
+                offset_ms,
             } => write!(
                 f,
                 "start proto={PROTO} version={version} seed={seed} cpus={} isa={} paths={} \
-                 patterns={} duration_ms={duration_ms} heartbeat_ms={heartbeat_ms}",
+                 patterns={} duration_ms={duration_ms} heartbeat_ms={heartbeat_ms} \
+                 offset_ms={offset_ms}",
                 list(cpus),
                 list(isa),
                 list(paths),
@@ -266,14 +286,17 @@ impl fmt::Display for Record {
                 name,
                 bursts,
                 skipped,
+                late_us,
+                late_max_us,
                 burst_us,
                 expected_us,
                 spin_us,
                 sleep_us,
             } => write!(
                 f,
-                "pattern name={name} bursts={bursts} skipped={skipped} burst_us={burst_us} \
-                 expected_us={expected_us} spin_us={spin_us} sleep_us={sleep_us}"
+                "pattern name={name} bursts={bursts} skipped={skipped} late_us={late_us} \
+                 late_max_us={late_max_us} burst_us={burst_us} expected_us={expected_us} \
+                 spin_us={spin_us} sleep_us={sleep_us}"
             ),
             Self::Bench {
                 warmup_ms,
@@ -285,6 +308,12 @@ impl fmt::Display for Record {
                 per_cpu(window_us),
                 per_cpu(rate),
             ),
+            Self::Idle { cpu, states } => {
+                write!(f, "idle cpu={cpu}")?;
+                states
+                    .iter()
+                    .try_for_each(|(name, us)| write!(f, " {name}={us}"))
+            }
             Self::End {
                 reason,
                 t_ms,
@@ -387,6 +416,7 @@ impl FromStr for Record {
                     patterns: f.list("patterns")?,
                     duration_ms: f.number("duration_ms")?,
                     heartbeat_ms: f.number("heartbeat_ms")?,
+                    offset_ms: f.number("offset_ms")?,
                 })
             }
             "hb" => Ok(Self::Heartbeat {
@@ -424,11 +454,24 @@ impl FromStr for Record {
                 name: f.text("name")?.to_owned(),
                 bursts: f.number("bursts")?,
                 skipped: f.number("skipped")?,
+                late_us: f.number("late_us")?,
+                late_max_us: f.number("late_max_us")?,
                 burst_us: f.number("burst_us")?,
                 expected_us: f.number("expected_us")?,
                 spin_us: f.number("spin_us")?,
                 sleep_us: f.number("sleep_us")?,
             }),
+            "idle" => {
+                let mut states = Vec::new();
+                for (name, value) in f.0.iter().filter(|(key, _)| *key != "cpu") {
+                    let us = value.parse().map_err(|_| format!("{name}={value}"))?;
+                    states.push(((*name).to_owned(), us));
+                }
+                Ok(Self::Idle {
+                    cpu: f.number("cpu")?,
+                    states,
+                })
+            }
             "bench" => Ok(Self::Bench {
                 warmup_ms: f.number("warmup_ms")?,
                 window_us: f.per_cpu("window_us")?,
@@ -481,6 +524,7 @@ mod tests {
                 patterns: vec!["boot".into()],
                 duration_ms: 0,
                 heartbeat_ms: 1000,
+                offset_ms: 20_000,
             },
             Record::Heartbeat {
                 seq: 3,
@@ -520,10 +564,16 @@ mod tests {
                 name: "boot".into(),
                 bursts: 30,
                 skipped: 2,
+                late_us: 5400,
+                late_max_us: 410,
                 burst_us: 1200,
                 expected_us: 1100,
                 spin_us: 0,
                 sleep_us: 4_000_000,
+            },
+            Record::Idle {
+                cpu: 17,
+                states: vec![("POLL".into(), 12), ("C3".into(), 3_529_120)],
             },
             Record::Bench {
                 warmup_ms: 3000,
@@ -549,7 +599,7 @@ mod tests {
             "zct end",
             "zct end reason=signal",
             "zct hb seq=1 t_ms=1 bursts=0;1 blocks=1 slow=0 skipped=0",
-            "zct start proto=1 version=0.1.0 seed=1 cpus=0 isa= paths= patterns= duration_ms=0 heartbeat_ms=1",
+            "zct start proto=2 version=0.1.0 seed=1 cpus=0 isa= paths= patterns= duration_ms=0 heartbeat_ms=1 offset_ms=0",
             "zct fault cpu=1",
             "zct bench warmup_ms=3000 window_us=0:17000000 rate=0:268113.5",
             "zct party",

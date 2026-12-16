@@ -26,6 +26,13 @@
 //! its schedule than [`MAX_SKIPPED_SHARE`]. In benchmark mode the run must also end with a
 //! `bench` record that gives every CPU a throughput, none far below the best.
 //!
+//! Every lane of one test follows the same schedule: the backend hands each launch its
+//! seed and the instant the schedule began ([`Zencurve::new`]), and the tool joins the
+//! schedule where it is. Launched one process per core, the cores still wake together in
+//! the phases that say so (the whole package stepping from idle to load at once), and a
+//! lane relaunched within a test goes on where the schedule is instead of repeating its
+//! first seconds.
+//!
 //! The runner has the last word on runs it did not stop itself: a `Pass` that ended
 //! before the deadline becomes "exited on its own", and an end inside the startup window
 //! without evidence against the core is a tool that never worked (`Startup`), as for
@@ -33,14 +40,16 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zc_torture::protocol::{
     EXIT_CLEAN, EXIT_FAULT, EXIT_INTERNAL, EXIT_STALL, EXIT_STOPPED, Fault, Reason, Record,
 };
+use zc_torture::run::monotonic_ns;
 
 use super::{
     LaunchSpec, Parsed, ReturnCode, StressBackend, StressConfig, crash_signal, is_killed_by_us,
@@ -61,6 +70,9 @@ pub const SKIP_ALLOWANCE: u64 = 4;
 /// Benchmark mode: a CPU below this share of the best CPU's throughput in the same run
 /// was held back by something else than its clock, and the run is not a measurement.
 pub const MIN_RATE_SHARE: f64 = 0.5;
+/// Runs at least this long have their timing logged for everyone to see; shorter ones
+/// (the load segments of spectrum and transition tests) only for who asks.
+const LOGGED_FROM: u64 = 60_000;
 
 /// What the backend remembers about a lane between its launch and its judgement.
 #[derive(Debug, Clone, Copy)]
@@ -74,6 +86,9 @@ struct LaneNote {
 #[derive(Debug)]
 pub struct Zencurve {
     binary: PathBuf,
+    /// The schedule of every launch: its seed, and when it began (`monotonic_ns`).
+    seed: u64,
+    origin_ns: u64,
     /// Benchmark mode: the warm-up the tool excludes from its measurement.
     bench: Option<Duration>,
     /// By work directory. The tool's output alone cannot say whether it covered the lane.
@@ -81,10 +96,14 @@ pub struct Zencurve {
 }
 
 impl Zencurve {
-    /// `binary`: the `zc-torture` executable.
+    /// `binary`: the `zc-torture` executable. A new schedule begins now, seeded from the
+    /// clock: every launch through this backend joins it.
     pub fn new(binary: impl Into<PathBuf>) -> Self {
+        let clock = SystemTime::now().duration_since(UNIX_EPOCH);
         Self {
             binary: binary.into(),
+            seed: clock.map_or(0, |since| since.as_nanos() as u64),
+            origin_ns: monotonic_ns(),
             bench: None,
             lanes: Mutex::default(),
         }
@@ -132,6 +151,7 @@ impl<'a> Seen<'a> {
                 Record::Heartbeat { .. }
                 | Record::Slow { .. }
                 | Record::Pattern { .. }
+                | Record::Idle { .. }
                 | Record::End { .. } => {}
             }
         }
@@ -176,6 +196,81 @@ impl<'a> Seen<'a> {
              {burst}, block {block}{schedule})",
             self.thread(*cpu)
         )
+    }
+}
+
+/// How a run kept to its schedule, for the log. The skipped-step rule and the tool's
+/// tolerance for a slow wake were set on a virtual machine; these lines are what a real
+/// one is judged by, and what says whether its cores reached deep idle at all (a wake
+/// from it takes hundreds of microseconds, one from a shallow state a few).
+fn log_timing(work_dir: &Path, records: &[Record]) {
+    let Some(Record::End {
+        t_ms,
+        bursts,
+        slow,
+        skipped,
+        ..
+    }) = records.last()
+    else {
+        return;
+    };
+    let total = |counts: &[(u32, u64)]| counts.iter().map(|(_, count)| count).sum::<u64>();
+    let mut line = format!(
+        "zc-torture in {}: {} s, {} bursts, {} steps skipped, {slow} slow bursts",
+        work_dir.file_name().unwrap_or_default().to_string_lossy(),
+        t_ms / 1000,
+        total(bursts),
+        total(skipped),
+    );
+    for record in records {
+        if let Record::Pattern {
+            name,
+            bursts,
+            skipped,
+            late_us,
+            late_max_us,
+            ..
+        } = record
+        {
+            let mean = late_us.checked_div(*bursts).unwrap_or(0);
+            let _ = write!(
+                line,
+                "; {name}: {bursts} bursts, {skipped} skipped, begun {mean} us late on \
+                 average and {late_max_us} us at worst"
+            );
+        }
+    }
+    // where the CPUs' time went, all of them together: the share of the deepest state
+    // is what says whether the run tested waking from it
+    let mut idle: Vec<(&str, u64)> = Vec::new();
+    let mut cpus = 0u64;
+    for record in records {
+        if let Record::Idle { states, .. } = record {
+            cpus += 1;
+            for (name, us) in states {
+                match idle.iter_mut().find(|(known, _)| known == name) {
+                    Some((_, sum)) => *sum += us,
+                    None => idle.push((name, *us)),
+                }
+            }
+        }
+    }
+    let run_us = (t_ms * 1000 * cpus).max(1);
+    if idle.is_empty() {
+        line.push_str("; no cpuidle states to read");
+    }
+    for (index, (name, us)) in idle.iter().enumerate() {
+        let lead = if index == 0 { "; idle states:" } else { "," };
+        let _ = write!(
+            line,
+            "{lead} {name} {:.1} %",
+            100.0 * *us as f64 / run_us as f64
+        );
+    }
+    if *t_ms >= LOGGED_FROM {
+        tracing::info!("{line}");
+    } else {
+        tracing::debug!("{line}");
     }
 }
 
@@ -259,6 +354,7 @@ fn unproven(records: &[Record], rc: ReturnCode, threads: Option<usize>) -> Optio
         | Record::Stall { .. }
         | Record::Error { .. }
         | Record::Bench { .. }
+        | Record::Idle { .. }
         | Record::End { .. } => None,
     })
 }
@@ -296,10 +392,10 @@ impl StressBackend for Zencurve {
         Ok(())
     }
 
-    /// Left to itself `zc-torture` runs on the CPUs of its cpuset until it is stopped,
-    /// with a schedule seeded from the clock (every launch a different one; the start
-    /// line names the seed, and a failure message repeats it). It is told how many CPUs
-    /// the lane has, so that a mask narrower than the lane is refused instead of tested.
+    /// Left to itself `zc-torture` runs on the CPUs of its cpuset until it is stopped. It
+    /// is given this backend's schedule to join (the start line names the seed, and a
+    /// failure message repeats it), and told how many CPUs the lane has, so that a mask
+    /// narrower than the lane is refused instead of tested.
     /// The heartbeat is slowed from 1 s: nobody reads it while the tool runs, and the
     /// runner keeps only the last megabytes of a payload's output, which must still begin
     /// with the start line.
@@ -310,9 +406,15 @@ impl StressBackend for Zencurve {
             "--expect-cpus".to_owned(),
             cfg.threads.to_string(),
         ];
-        if let Some(warmup) = self.bench {
-            args.extend(["--bench".to_owned(), "--warmup".to_owned()]);
-            args.push(warmup.as_millis().to_string());
+        match self.bench {
+            Some(warmup) => {
+                args.extend(["--bench".to_owned(), "--warmup".to_owned()]);
+                args.push(warmup.as_millis().to_string());
+            }
+            None => {
+                args.extend(["--seed".to_owned(), self.seed.to_string()]);
+                args.extend(["--origin".to_owned(), self.origin_ns.to_string()]);
+            }
         }
         Ok(LaunchSpec {
             program: require_binary("zc-torture", &self.binary)?,
@@ -378,6 +480,9 @@ impl StressBackend for Zencurve {
             return Parsed::Apparatus(
                 "zc-torture stopped with an internal error while running: no verdict".into(),
             );
+        }
+        if self.bench.is_none() {
+            log_timing(work_dir, &records);
         }
         let note = self.lanes().get(work_dir).copied();
         if let Some(why) = unproven(&records, rc, note.map(|note| note.threads)) {

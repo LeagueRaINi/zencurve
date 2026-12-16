@@ -143,6 +143,8 @@ pub struct CoreJson {
     pub thermal_aborts: u32,
     pub tested_s: f64,
     pub hardening_tier: Option<usize>,
+    /// What the benchmark says of the core's clock; as in `/api/results`.
+    pub perf: Option<zc_tuner::CorePerf>,
 }
 
 impl From<&CoreStatus> for CoreJson {
@@ -159,6 +161,7 @@ impl From<&CoreStatus> for CoreJson {
             thermal_aborts: c.thermal_aborts,
             tested_s: c.cumulative_test_time.as_secs_f64(),
             hardening_tier: c.hardening_tier,
+            perf: c.perf.clone(),
         }
     }
 }
@@ -339,6 +342,22 @@ pub fn recommended_bios(validated: CoOffset, margin: u32, baseline: CoOffset) ->
     }
 }
 
+/// The value for the BIOS: `validated` backed off by `margin`, or the offset the clock
+/// check recommends (the core is no faster beyond it) when that is the less aggressive
+/// of the two. Both lie between the baseline and `validated`.
+fn sheet_value(
+    validated: CoOffset,
+    margin: u32,
+    baseline: CoOffset,
+    perf: Option<&zc_tuner::CorePerf>,
+) -> CoOffset {
+    let by_margin = recommended_bios(validated, margin, baseline);
+    match perf.and_then(|p| p.recommended) {
+        Some(by_clock) if by_clock.abs_diff(baseline) < by_margin.abs_diff(baseline) => by_clock,
+        Some(_) | None => by_margin,
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct ResultCore {
     pub core: CoreId,
@@ -346,6 +365,9 @@ pub struct ResultCore {
     pub validated: Option<CoOffset>,
     pub provisional: bool,
     pub recommended_bios: Option<CoOffset>,
+    /// What the benchmark says of the core's clock (gain, the clock check, its
+    /// recommendation); null when the core was not measured alone at stock and tuned.
+    pub perf: Option<zc_tuner::CorePerf>,
 }
 
 #[derive(Debug, Serialize)]
@@ -372,6 +394,7 @@ pub fn results(session: &SessionView, margin: u32) -> Option<ResultsJson> {
                     phase: c.phase,
                     best: c.best,
                     provisional: c.provisional,
+                    perf: c.perf.clone(),
                 },
                 c.baseline,
             )
@@ -421,7 +444,10 @@ fn results_json(
             phase: c.phase,
             validated: c.best,
             provisional: c.provisional,
-            recommended_bios: c.best.map(|v| recommended_bios(v, margin, baseline)),
+            recommended_bios: c
+                .best
+                .map(|v| sheet_value(v, margin, baseline, c.perf.as_ref())),
+            perf: c.perf,
         })
         .collect();
     let text = cores
@@ -492,6 +518,11 @@ pub struct TestRowJson {
     pub started_at: UnixMillis,
     pub ended_at: Option<UnixMillis>,
     pub message: Option<String>,
+    /// Each stressed core's own verdict (`pass`, `fail`, ... as `verdict`), as the report
+    /// gave them; null for a crash or a report without them.
+    pub per_core: Option<BTreeMap<CoreId, &'static str>>,
+    /// The core the failure or crash was charged to; null when nobody was.
+    pub blamed: Option<CoreId>,
 }
 
 fn verdict_message(v: &Verdict) -> Option<String> {
@@ -517,6 +548,26 @@ fn test_row(t: &TestLogRow) -> TestRowJson {
             "the daemon restarted during the test".into()
         }),
     };
+    let (per_core, blamed) = match &t.outcome {
+        TestOutcome::Report { report } => (
+            (!report.per_core.is_empty()).then(|| {
+                report
+                    .per_core
+                    .iter()
+                    .map(|(core, v)| (*core, zc_store::verdict_kind(v)))
+                    .collect()
+            }),
+            match &report.verdict {
+                Verdict::Fail { core, .. } => Some(*core),
+                Verdict::Pass
+                | Verdict::Thermal { .. }
+                | Verdict::Startup { .. }
+                | Verdict::Apparatus { .. }
+                | Verdict::Cancelled => None,
+            },
+        ),
+        TestOutcome::Crash { .. } => (None, t.crash_charged),
+    };
     TestRowJson {
         id: t.request.id,
         label: t.request.label.clone(),
@@ -526,6 +577,8 @@ fn test_row(t: &TestLogRow) -> TestRowJson {
         started_at: t.started_at,
         ended_at: t.ended_at,
         message,
+        per_core,
+        blamed,
     }
 }
 
@@ -669,6 +722,7 @@ mod tests {
             thermal_aborts: 0,
             cumulative_test_time: std::time::Duration::ZERO,
             hardening_tier: None,
+            perf: None,
         };
         let view = |phase, provisional| SessionView {
             id: zc_store::SessionId(1),
@@ -712,5 +766,91 @@ mod tests {
         assert_eq!(recommended_bios(-30, 2, -10), -28);
         assert_eq!(recommended_bios(-11, 2, -10), -10);
         assert_eq!(recommended_bios(-4, 2, -10), -6);
+    }
+
+    /// The owner's memory stage failed 11 times on core 0 and core 0's history showed
+    /// none of it: a test of several cores must say which core failed (and which passed),
+    /// not only that the test failed.
+    #[test]
+    fn a_test_of_several_cores_names_the_core_it_failed_on() {
+        let cores = [CoreId(0), CoreId(1), CoreId(2)];
+        let fail = Verdict::Fail {
+            core: CoreId(0),
+            class: zc_core::FailClass::Computation,
+            message: "stressapptest: miscompare on CPU 0".into(),
+        };
+        let request = TestRequest {
+            id: 7,
+            label: "Memory stage".into(),
+            co: cores.iter().map(|c| (*c, -20)).collect(),
+            stressed: cores.to_vec(),
+            workload: Workload::Memory { mb_per_core: None },
+            duration: std::time::Duration::from_secs(600),
+            thermal: zc_core::ThermalLimits {
+                max_c: 95.0,
+                grace: std::time::Duration::from_secs(3),
+                hard_margin_c: 8.0,
+                require_sensor: true,
+            },
+            freq_cap_mhz: None,
+        };
+        let report = zc_core::TestReport {
+            test_id: 7,
+            verdict: fail.clone(),
+            per_core: BTreeMap::from([
+                (CoreId(0), fail),
+                (CoreId(1), Verdict::Pass),
+                (CoreId(2), Verdict::Pass),
+            ]),
+            foreign_mce: Vec::new(),
+            elapsed: std::time::Duration::from_secs(80),
+            max_temp_c: Some(70.0),
+            unattributed_mce: false,
+            bench: None,
+        };
+        let row = TestLogRow {
+            id: 1,
+            session: zc_store::SessionId(1),
+            request,
+            outcome: TestOutcome::Report { report },
+            verdict: "fail".into(),
+            cores: cores.to_vec(),
+            offsets: BTreeMap::new(),
+            boot: zc_core::BootId("b".into()),
+            started_at: UnixMillis(0),
+            ended_at: Some(UnixMillis(80_000)),
+            crash_charged: None,
+        };
+        let json = serde_json::to_value(test_row(&row)).expect("a test row serializes");
+        assert_eq!(
+            (&json["per_core"], &json["blamed"]),
+            (
+                &serde_json::json!({ "0": "fail", "1": "pass", "2": "pass" }),
+                &serde_json::json!(0)
+            ),
+            "{json}"
+        );
+    }
+
+    /// A core that is no faster beyond -15 gets -15 for the BIOS, whatever margin its
+    /// validated -32 would get; a margin that asks for less still wins.
+    #[test]
+    fn the_clock_check_recommendation_replaces_a_deeper_value_only() {
+        let perf = |recommended| zc_tuner::CorePerf {
+            offset: -30,
+            gain_mhz: 46.0,
+            expected_mhz: Some(195.0),
+            suspect: true,
+            clock_check: Vec::new(),
+            checked: true,
+            recommended,
+        };
+        assert_eq!(sheet_value(-32, 2, 0, Some(&perf(Some(-15)))), -15);
+        assert_eq!(sheet_value(-32, 0, 0, Some(&perf(Some(-15)))), -15);
+        assert_eq!(sheet_value(-32, 20, 0, Some(&perf(Some(-15)))), -12);
+        assert_eq!(sheet_value(-32, 2, 0, Some(&perf(None))), -30);
+        // From the BIOS's own -10: "less aggressive" is nearer to that, not to 0.
+        assert_eq!(sheet_value(-32, 2, -10, Some(&perf(Some(-21)))), -21);
+        assert_eq!(sheet_value(5, 2, 10, Some(&perf(Some(8)))), 8);
     }
 }

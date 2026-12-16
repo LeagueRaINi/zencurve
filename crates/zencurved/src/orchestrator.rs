@@ -46,6 +46,8 @@ const STORE_FAILURE_EXIT: i32 = 70;
 const OFFSETS_MARKER: &str = "offsets-maybe-applied";
 /// N7: "power off when done" was counting down in this boot.
 const POWEROFF_MARKER: &str = "poweroff-pending";
+/// The boot in which a daemon start already read the Curve Optimizer (`say_offsets`).
+const OFFSETS_READ_MARKER: &str = "offsets-read-at-start";
 /// F3: the test whose write-ahead row the daemon left behind when it exited over a store
 /// failure. It lives in the data directory, not under `/run`: after the reboot `recover`
 /// must still know that the daemon abandoned that test, the machine did not crash in it.
@@ -65,6 +67,32 @@ struct PoweroffPending {
 struct AbandonedTest {
     boot: String,
     test: u64,
+}
+
+/// `tuner.recover(evidence)`, and the core it charged with the crash: the one whose crash
+/// count rose (none when nobody was charged, or when several were).
+fn recover_charged(
+    tuner: &mut Tuner,
+    evidence: &CrashEvidence,
+) -> (zc_tuner::RecoverOutcome, Option<CoreId>) {
+    let crashes = |t: &Tuner| -> BTreeMap<CoreId, u32> {
+        t.status()
+            .cores
+            .iter()
+            .map(|c| (c.core, c.crash_count))
+            .collect()
+    };
+    let before = crashes(tuner);
+    let outcome = tuner.recover(evidence);
+    let mut charged = crashes(tuner)
+        .into_iter()
+        .filter(|(core, n)| before.get(core).is_some_and(|b| n > b))
+        .map(|(core, _)| core);
+    let core = match (charged.next(), charged.next()) {
+        (Some(core), None) => Some(core),
+        (Some(_), Some(_)) | (None, _) => None,
+    };
+    (outcome, core)
 }
 
 fn write_marker(run_dir: &std::path::Path, name: &str, text: &str) {
@@ -331,7 +359,6 @@ fn apparatus(req: &TestRequest, message: String) -> TestReport {
         foreign_mce: Vec::new(),
         elapsed: Duration::ZERO,
         max_temp_c: None,
-        clock_stretch_pct: None,
         unattributed_mce: false,
         bench: None,
     }
@@ -495,9 +522,44 @@ impl Orchestrator {
         self.shutdown();
     }
 
+    /// One line for the journal: every core's Curve Optimizer value as this start found
+    /// it, read before anything of this start writes one. On the first start of a boot
+    /// that is what the BIOS set, so the owner can check his per-core BIOS values (and
+    /// the BIOS's core numbering) against it. A later start of the same boot says so:
+    /// the values may be zencurve's own by then.
+    fn say_offsets(&self) {
+        let Some(co) = &self.co else {
+            return;
+        };
+        let boot = self.shared.boot.as_ref().map(|b| b.0.as_str());
+        let marker = self.shared.run_dir.join(OFFSETS_READ_MARKER);
+        let again = boot.is_some_and(|b| std::fs::read_to_string(&marker).is_ok_and(|m| m == b));
+        let what = match (boot, again) {
+            (Some(_), false) => "Curve Optimizer at startup (as the BIOS left it)",
+            (Some(_), true) => {
+                "Curve Optimizer at this start of the daemon (not the first of this boot: the values may be zencurve's own)"
+            }
+            (None, _) => "Curve Optimizer at startup",
+        };
+        match read_all(co.as_ref(), &self.topo) {
+            Ok(values) => {
+                let list: Vec<String> = values
+                    .iter()
+                    .map(|(core, v)| format!("{core} {v}"))
+                    .collect();
+                tracing::info!("{what}: {}.", list.join(", "));
+            }
+            Err(e) => tracing::warn!("{what}: could not be read. {e}"),
+        }
+        if let Some(boot) = boot.filter(|_| !again) {
+            write_marker(&self.shared.run_dir, OFFSETS_READ_MARKER, boot);
+        }
+    }
+
     /// Crash recovery first (I2), before anything else touches the SMU; then the latest
     /// session.
     fn startup(&mut self) -> Result<(), String> {
+        self.say_offsets();
         let pending = self.store.pending(self.machine_id);
         // A row of this boot is the daemon's own doing (no reboot in between): a store
         // failure while it is recovered leaves it abandoned (F3). A row of an earlier
@@ -718,7 +780,7 @@ impl Orchestrator {
             kernel_errors,
             cold_cycle,
         };
-        let mut outcome = tuner.recover(&evidence);
+        let (mut outcome, charged) = recover_charged(&mut tuner, &evidence);
         narrative.append(&mut outcome.narrative);
         outcome.narrative = narrative;
         must(self.store.finish_recovery(
@@ -726,6 +788,7 @@ impl Orchestrator {
             &evidence,
             &tuner.snapshot(),
             &outcome,
+            charged,
             UnixMillis::now(),
         ));
         if abandoned {
@@ -776,7 +839,7 @@ impl Orchestrator {
             kernel_errors: Vec::new(),
             cold_cycle: None,
         };
-        let mut outcome = tuner.recover(&evidence);
+        let (mut outcome, charged) = recover_charged(&mut tuner, &evidence);
         let mut narrative = vec![Narrative {
             level: Level::Warn,
             core: None,
@@ -793,6 +856,7 @@ impl Orchestrator {
             &evidence,
             &tuner.snapshot(),
             &outcome,
+            charged,
             UnixMillis::now(),
         ));
         if abandoned {
@@ -1586,6 +1650,7 @@ impl Orchestrator {
             Owner::Start(cfg) => self.start(cfg),
             Owner::Pause => self.pause(),
             Owner::Resume => self.resume(),
+            Owner::CheckPerformance => self.check_performance(),
             Owner::Stop => self.stop(),
             Owner::Core { core, action } => {
                 let mut pending = lock(&self.shared.core_requests);
@@ -1856,6 +1921,99 @@ impl Orchestrator {
         Ok(json!({}))
     }
 
+    /// `POST /api/session/check-performance`: this machine's newest session, completed,
+    /// measures its tuned values again (the tuner's performance check) and runs like a
+    /// resumed session until it completes again.
+    fn check_performance(&mut self) -> Reply {
+        if let Some(reason) = self.shared.fatal() {
+            return Err(ApiError::new(412, reason));
+        }
+        if self.machine.is_none() {
+            return Err(ApiError::new(412, "no machine to tune"));
+        }
+        if self.shared.power_busy.load(Ordering::SeqCst) {
+            return Err(ApiError::new(409, "a power action is under way"));
+        }
+        if self.grace {
+            return Err(ApiError::new(
+                409,
+                "The machine is about to power off: cancel that first.",
+            ));
+        }
+        if self.undecided() {
+            return Err(undecided_conflict());
+        }
+        let unloadable = self.unloadable.is_some();
+        let Some(s) = self.session.as_mut() else {
+            return Err(ApiError::new(
+                409,
+                if unloadable {
+                    "This machine's newest session was saved by another zencurve version and cannot be continued here: there is nothing to check."
+                } else {
+                    "This machine has no completed session to check."
+                },
+            ));
+        };
+        if s.stopped() {
+            return Err(ApiError::new(
+                409,
+                "This machine's newest session was stopped: there is nothing to check.",
+            ));
+        }
+        if s.phase() != SessionPhase::Complete {
+            return Err(ApiError::new(409, crate::shared::CHECK_NEEDS_COMPLETE));
+        }
+        tools::ready(&self.shared).map_err(|e| ApiError::new(412, e))?;
+        if !self.shared.has_temperature && !s.tuner.config().allow_missing_thermal_sensor {
+            return Err(ApiError::new(
+                412,
+                "no readable CPU temperature sensor: refusing to stress (I7)",
+            ));
+        }
+        // (Its reason is the owner's answer: not validated, no stock benchmark, ...)
+        s.tuner
+            .check_performance()
+            .map_err(|reason| ApiError::new(409, reason))?;
+        // The owner accepts the current BIOS for this session's offsets, as on resume.
+        if let Some(bios) = self
+            .shared
+            .bios
+            .version
+            .clone()
+            .filter(|b| *b != s.bios_version)
+        {
+            must(self.store.set_bios_version(s.id, &bios, UnixMillis::now()));
+            s.bios_version = bios;
+        }
+        // "Power off when done" was for the completion that happened. This one powers
+        // the machine off only if the owner switches it on again.
+        let was_on = std::mem::take(&mut s.poweroff_when_done);
+        if was_on {
+            must(
+                self.store
+                    .set_poweroff_when_done(s.id, false, UnixMillis::now()),
+            );
+        }
+        s.completion_seen = false;
+        self.boot_parked = false;
+        self.log(
+            Level::Info,
+            &if was_on {
+                format!(
+                    "Performance check started by {BY}. Power off when done is off for it unless it is switched on again."
+                )
+            } else {
+                format!("Performance check started by {BY}.")
+            },
+        );
+        self.persist_aside();
+        self.set_status(SessionStatus::Running, None);
+        self.warn_weak_board();
+        // Not shown complete any more by the time the request is answered.
+        self.publish(Activity::Idle, None);
+        Ok(json!({}))
+    }
+
     fn stop(&mut self) -> Reply {
         let Some(s) = self
             .session
@@ -1991,7 +2149,6 @@ mod tests {
                 foreign_mce: Vec::new(),
                 elapsed: req.duration,
                 max_temp_c: Some(60.0),
-                clock_stretch_pct: None,
                 unattributed_mce: false,
                 bench: None,
             }
@@ -2070,6 +2227,7 @@ mod tests {
             tick_ms: AtomicU64::new(0),
             fans_tick_ms: AtomicU64::new(0),
             deadline_ms: AtomicU64::new(0),
+            history: crate::telemetry_history::History::memory(None),
         })
     }
 

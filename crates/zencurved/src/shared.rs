@@ -258,6 +258,8 @@ pub enum Owner {
     Start(Option<TunerConfig>),
     Pause,
     Resume,
+    /// `POST /api/session/check-performance`.
+    CheckPerformance,
     Stop,
     Core {
         core: CoreId,
@@ -277,6 +279,9 @@ pub enum Owner {
     /// `POST /api/machine`: the owner's answer when the CPU cannot be proven the same.
     Machine(zc_store::CpuAnswer),
 }
+
+/// The performance check's answer while the session is not complete.
+pub const CHECK_NEEDS_COMPLETE: &str = "The session is still active (running, waiting, paused or quarantined): its performance can be checked again once it has completed.";
 
 #[derive(Debug)]
 pub struct OwnerMsg {
@@ -371,6 +376,8 @@ pub struct Shared {
     pub fans_tick_ms: AtomicU64,
     /// While a test runs: when it must have returned by (ms since `epoch`), else 0.
     pub deadline_ms: AtomicU64,
+    /// The telemetry of the last 60 minutes, and of 14 days in `telemetry.db`.
+    pub history: crate::telemetry_history::History,
 }
 
 /// `s` with its first letter in upper case (a reason is a sentence).

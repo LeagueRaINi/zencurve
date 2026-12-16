@@ -275,8 +275,6 @@ pub enum FailClass {
     /// The stress process exited on its own with an unexplained nonzero code (no parsed
     /// error, no crash signal). Counted as a failure, like upstream.
     Exited { code: i32 },
-    /// Effective clock fell more than the configured percentage below requested.
-    ClockStretch { pct: f32 },
 }
 
 /// The outcome of a test, or of one core within a test. Exactly one per test (invariant I5).
@@ -332,7 +330,6 @@ pub struct TestReport {
     pub foreign_mce: Vec<MceEvent>,
     pub elapsed: Duration,
     pub max_temp_c: Option<f32>,
-    pub clock_stretch_pct: Option<f32>,
     /// A machine check during the test that names no core or CPU. Evidence of instability
     /// somewhere, charged to nobody; the tuner decides what it means.
     pub unattributed_mce: bool,

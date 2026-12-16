@@ -23,7 +23,7 @@ fn summary(scores: &[f64]) -> BenchSummary {
     }
 }
 
-fn round_trip(t: &Tuner) -> Tuner {
+pub(super) fn round_trip(t: &Tuner) -> Tuner {
     let json = serde_json::to_string(&t.snapshot()).unwrap();
     Tuner::from_snapshot(serde_json::from_str(&json).unwrap(), &t.topo).unwrap()
 }
@@ -40,7 +40,7 @@ fn pass_bench_steps(t: &mut Tuner) -> TestRequest {
 }
 
 /// A validated profile of 8 cores right before the tuned benchmark (stage 8, clean pass).
-fn before_tuned_bench() -> Tuner {
+pub(super) fn before_tuned_bench() -> Tuner {
     let mut t = tuner(&topo_dual_ccd(), cfg_with(|cfg| cfg.benchmark = true));
     seed_validating(&mut t, 8);
     t.st.saved.stage = 8;

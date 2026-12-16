@@ -204,7 +204,7 @@ Settings that must work without the database live in files next to it:
 | `machines` | id, key, name, board (vendor, name, id and how strong it is), cpu (model, family/model/stepping, id kind, id), first/last seen; the stock check it passed (the tuner's `StockCheck`, when, and the fingerprint of BIOS version, memory speed and CPU it holds for) |
 | `sessions` | id, machine, created/updated, status, status_reason, config_json, cpu_model, bios_version, kernel, snapshot_json (TunerSnapshot) |
 | `pending_test` | at most one row: session, request_json, boot_id, started_at |
-| `test_log` | every finished test: session, request_json, report_json, verdict kind, core(s), offset(s), started/ended |
+| `test_log` | every finished test: session, request_json, report_json (or crash_json), verdict kind, core(s), offset(s), started/ended, the core a recovered crash was charged to |
 | `events` | narrative log: id, session, at, level, core, message |
 | `mce_events` | decoded machine checks with boot id and attribution |
 
@@ -229,6 +229,7 @@ home-screen shortcut only.
 | GET | `/api/stream` | SSE: `status` every second, `event` per narrative line |
 | GET | `/api/results` | per core: validated offset, provisional flag, recommended BIOS value; margin as query param `?margin=2` |
 | GET | `/api/events?after=<id>&limit=<n>` | narrative log page |
+| GET | `/api/telemetry?from&to&points` | telemetry history: 1 s for the last hour (memory), 5 s for 14 days (`telemetry.db`), downsampled by the server; the boots in the range |
 | GET | `/api/sessions`, `/api/sessions/{id}` | session list / detail with per-core history |
 | GET | `/api/system` | topology, CPU, BIOS, kernel, tool status, network addresses, this machine's profile |
 | GET/PATCH | `/api/machines`, `/api/machines/{id}` | every machine this stick has run on, with its totals (PATCH signed: name) |
@@ -237,6 +238,7 @@ home-screen shortcut only.
 | GET | `/api/diagnostics` | signed, `text/plain`: the `zencurved probe` report, daemon state, the journal's last lines of this boot and the one before, kernel warnings |
 | GET/PUT | `/api/config` | TunerConfig for the next session (PUT signed) |
 | POST | `/api/session/start` `/pause` `/resume` `/stop` | signed |
+| POST | `/api/session/check-performance` | signed: a completed session measures its tuned values again (tuned benchmark, clock check) and completes again |
 | POST | `/api/session/cores/{core}` | signed: exclude, include, retest from an offset |
 | POST | `/api/session/options` | signed: power off when the session completes |
 | POST | `/api/power` | signed: reboot / power off (pauses, disarms the supervisor first) |

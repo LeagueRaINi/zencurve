@@ -17,6 +17,7 @@ zc-sim.workspace = true
 zc-supervisor.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+rusqlite.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 tokio.workspace = true
@@ -34,7 +35,6 @@ unicode-general-category = "1"
 
 [dev-dependencies]
 tempfile.workspace = true
-rusqlite.workspace = true
 
 [lints]
 workspace = true

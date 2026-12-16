@@ -69,6 +69,28 @@ fn core_of(cpu: u32) -> u32 {
         .unwrap_or(cpu)
 }
 
+/// How long `cpu` has spent in each of its cpuidle states since boot (name,
+/// microseconds); empty without a cpuidle driver.
+pub fn idle_residency(cpu: u32) -> Vec<(String, u64)> {
+    let dir = format!("/sys/devices/system/cpu/cpu{cpu}/cpuidle");
+    let mut states = Vec::new();
+    for index in 0.. {
+        let state = format!("{dir}/state{index}");
+        let (Ok(name), Ok(time)) = (
+            fs::read_to_string(format!("{state}/name")),
+            fs::read_to_string(format!("{state}/time")),
+        ) else {
+            break;
+        };
+        let Ok(us) = time.trim().parse() else { break };
+        let name = name
+            .trim()
+            .replace(|c: char| !c.is_ascii_alphanumeric() && c != '_', "_");
+        states.push((name, us));
+    }
+    states
+}
+
 /// One slot per CPU: SMT siblings share a `core` and are ranked 0, 1.
 pub fn slots(cpus: &[u32]) -> Vec<Slot> {
     let mut slots: Vec<Slot> = Vec::with_capacity(cpus.len());

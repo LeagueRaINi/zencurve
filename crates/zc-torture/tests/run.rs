@@ -7,6 +7,8 @@ use zc_torture::cpus;
 use zc_torture::protocol::{
     self, EXIT_CLEAN, EXIT_FAULT, EXIT_INTERNAL, EXIT_STALL, Reason, Record,
 };
+use zc_torture::run::monotonic_ns;
+use zc_torture::schedule::{Pattern, Phase, Schedule};
 use zc_torture::spec::Kernel;
 
 struct Ran {
@@ -241,6 +243,76 @@ fn a_benchmark_measures_every_cpu_after_the_warmup_and_only_a_clean_run() {
 }
 
 #[test]
+fn a_run_given_an_origin_joins_the_schedule_where_it_is() {
+    let allowed = allowed();
+    let cpu = allowed[allowed.len() / 4];
+    let slot = cpus::slots(&[cpu])[0];
+    let ms = Duration::from_millis;
+    // a schedule that does not begin with chatter and has a long chatter phase later on
+    let long_chatter = |seed: u64| {
+        let schedule = Schedule::new(seed, &Pattern::ALL);
+        let mut phases = schedule.phases();
+        let first = phases.next()?;
+        let long = |p: &Phase| p.pattern == Pattern::Chatter && p.len >= ms(3200);
+        let phase = phases.skip(2).take(8).find(long)?;
+        (first.pattern != Pattern::Chatter).then_some((seed, schedule, phase))
+    };
+    let (seed, schedule, phase) = (1..).find_map(long_chatter).expect("a seed");
+    let steps_between = |from: u64, to: u64| {
+        let steps = schedule.steps(&phase, slot);
+        let inside = steps.filter(|step| (ms(from)..ms(to)).contains(&step.at));
+        inside.count() as u64
+    };
+
+    // 0.3 s into that phase when the process is spawned, for 2 s
+    let into_schedule = phase.start + ms(300);
+    let origin = monotonic_ns() - into_schedule.as_nanos() as u64;
+    let (cpu, seed, origin) = (cpu.to_string(), seed.to_string(), origin.to_string());
+    let ran = torture(&[
+        "--cpus",
+        &cpu,
+        "--seed",
+        &seed,
+        "--origin",
+        &origin,
+        "--duration",
+        "2",
+    ]);
+    assert_eq!(ran.code, Some(EXIT_CLEAN));
+    let Some(Record::Start { offset_ms, .. }) = ran.records.first() else {
+        panic!("{:?}", ran.records.first());
+    };
+    let spawned_within = ms(*offset_ms).saturating_sub(into_schedule);
+    assert!(spawned_within < ms(300), "{spawned_within:?} to spawn it");
+
+    let (mut steps, mut dropped) = (0, 0);
+    for record in &ran.records {
+        if let Record::Pattern {
+            name,
+            bursts,
+            skipped,
+            ..
+        } = record
+        {
+            if name == "chatter" {
+                (steps, dropped) = (bursts + skipped, *skipped);
+            } else {
+                // the phases before the one it joined in are not this run's
+                assert_eq!(bursts + skipped, 0, "{name} steps in a chatter phase");
+            }
+        }
+    }
+    // the steps of its 2 s, begun up to 0.3 s late; not those of the phase before it
+    // joined, neither run nor counted as skipped
+    let (least, most) = (steps_between(600, 2300), steps_between(300, 2600));
+    assert!(
+        (least..=most).contains(&steps),
+        "{steps} steps, {least} to {most} expected"
+    );
+    assert!(dropped * 10 < steps, "{dropped} of {steps} steps skipped");
+}
+
+#[test]
 fn a_worker_moved_off_its_cpu_ends_the_run_as_an_error() {
     let allowed = allowed();
     let [.., first, second] = allowed.as_slice() else {
@@ -264,7 +336,7 @@ fn a_worker_moved_off_its_cpu_ends_the_run_as_an_error() {
             .to_string_lossy()
             .parse()
             .expect("a thread id");
-        let tid = rustix::process::Pid::from_raw(tid).expect("a thread id");
+        let tid = rustix::thread::Pid::from_raw(tid).expect("a thread id");
         rustix::thread::sched_setaffinity(Some(tid), &only_first).expect("moved");
     }
     let output = child.wait_with_output().expect("it ends");

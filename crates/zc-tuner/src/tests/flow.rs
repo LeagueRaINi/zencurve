@@ -21,11 +21,13 @@ fn one_core(f: impl FnOnce(&mut TunerConfig)) -> Tuner {
 
 // --- config --------------------------------------------------------------------------------
 
+/// (`stretch_threshold_pct` is a retired key every config of earlier builds carries: it is
+/// dropped without a warning.)
 #[test]
 fn from_json_fails_closed_on_wrong_typed_and_unknown_fields() {
     let (cfg, dropped) = TunerConfig::from_json(
         r#"{"coarse_step": "5", "fine_step": 2, "hardening_tiers": null, "bogus": 1, "max_offset": true,
-            "test_order": "zigzag", "stretch_threshold_pct": 4}"#,
+            "test_order": "zigzag", "over_temp_hard_margin_c": 4, "stretch_threshold_pct": 3.0}"#,
     );
     assert_eq!(cfg.coarse_step, 5);
     assert_eq!(cfg.fine_step, 2, "valid typed fields are kept");
@@ -33,7 +35,7 @@ fn from_json_fails_closed_on_wrong_typed_and_unknown_fields() {
     assert_eq!(cfg.max_offset, -50);
     assert_eq!(cfg.test_order, TestOrder::Sequential);
     assert_eq!(
-        cfg.stretch_threshold_pct, 4.0,
+        cfg.over_temp_hard_margin_c, 4.0,
         "a JSON int is accepted for a float field"
     );
     let keys: Vec<&str> = dropped.iter().filter_map(|w| w.field.as_deref()).collect();
@@ -218,11 +220,6 @@ fn each_invalid_field_is_reported_with_its_key() {
             "thermal_cooldown_seconds",
             NOT_NEGATIVE,
             Box::new(|c| c.thermal_cooldown_seconds = f64::INFINITY),
-        ),
-        (
-            "stretch_threshold_pct",
-            NOT_NEGATIVE,
-            Box::new(|c| c.stretch_threshold_pct = -0.1),
         ),
         (
             "backoff_preconfirm_multiplier",
@@ -572,21 +569,6 @@ fn a_startup_failure_pauses_without_a_verdict() {
 }
 
 // --- verdict details -----------------------------------------------------------------------
-
-#[test]
-fn a_pass_with_excess_clock_stretch_is_a_failure() {
-    let mut t = one_core(|_| {});
-    let req = run(&mut t);
-    let mut r = pass(req.id);
-    r.clock_stretch_pct = Some(5.0);
-    t.record(&r);
-    assert_eq!(
-        cs(&t, c(0)).phase,
-        Phase::Settled,
-        "first coarse step failed"
-    );
-    assert_eq!(cs(&t, c(0)).evidence.fail_streak, 1);
-}
 
 #[test]
 fn a_core_over_its_time_budget_settles_without_advancing() {

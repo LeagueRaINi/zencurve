@@ -397,6 +397,7 @@ mod tests {
                 thermal_aborts: 0,
                 tested_s: 0.0,
                 hardening_tier: None,
+                perf: None,
             })
             .collect();
         let s = StatusJson {

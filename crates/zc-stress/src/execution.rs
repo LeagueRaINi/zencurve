@@ -22,7 +22,6 @@ use crate::containment::{
     Cgroups, ContainHelper, HELPER_CONTAINMENT_FAILED, HELPER_NOT_FOUND, HELPER_TAG, LaneCgroup,
     Payload, cpu_list,
 };
-use crate::stretch::StretchSampler;
 
 /// Every interval of the loop. Defaults are upstream's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -281,8 +280,6 @@ pub(crate) struct TestCtx<'a> {
     pub foreign: Vec<MceEvent>,
     /// A machine check that names no core or CPU was seen.
     pub unattributed: bool,
-    /// Clock-stretch sampling (sustained single-core workloads, when the msr device exists).
-    pub stretch: Option<StretchSampler>,
     /// Clock and power of a benchmark.
     pub meter: Option<Meter>,
     seen: Vec<MceEvent>,
@@ -314,7 +311,6 @@ impl<'a> TestCtx<'a> {
             max_temp: None,
             foreign: Vec::new(),
             unattributed: false,
-            stretch: None,
             meter: None,
             seen: Vec::new(),
             stopped: false,
@@ -325,15 +321,10 @@ impl<'a> TestCtx<'a> {
         self.stopped || self.cancel.is_cancelled()
     }
 
-    /// Let the samplers of the test (clock stretch, benchmark meter) take their readings.
+    /// Let the benchmark meter of the test take its readings.
     pub(crate) fn tick_samplers(&mut self) {
-        let env = self.env;
-        let now = Instant::now();
-        if let Some(sampler) = self.stretch.as_mut() {
-            sampler.tick(now, env.cpu_times.as_ref());
-        }
         if let Some(meter) = self.meter.as_mut() {
-            meter.tick(now);
+            meter.tick(Instant::now());
         }
     }
 

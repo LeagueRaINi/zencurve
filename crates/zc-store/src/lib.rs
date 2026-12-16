@@ -167,6 +167,12 @@ const MIGRATIONS: &[(i64, &str)] = &[
         ALTER TABLE machines ADD COLUMN stock_passed_at INTEGER;
         ALTER TABLE machines ADD COLUMN stock_fingerprint TEXT;",
     ),
+    (
+        6,
+        // The core a recovered crash was charged to (a report names its failing core
+        // itself). NULL: nobody, or recorded before this column.
+        "ALTER TABLE test_log ADD COLUMN crash_charged INTEGER;",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -346,6 +352,9 @@ pub struct TestLogRow {
     pub boot: BootId,
     pub started_at: UnixMillis,
     pub ended_at: Option<UnixMillis>,
+    /// A crash row: the core the tuner charged with it (None: nobody, or recorded before
+    /// the store kept it).
+    pub crash_charged: Option<CoreId>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -396,7 +405,8 @@ fn id_u64(id: i64) -> u64 {
     u64::try_from(id).unwrap_or(0)
 }
 
-fn verdict_kind(v: &Verdict) -> &'static str {
+/// A verdict as the test log's `verdict` column names it.
+pub fn verdict_kind(v: &Verdict) -> &'static str {
     match v {
         Verdict::Pass => "pass",
         Verdict::Fail { .. } => "fail",
@@ -594,12 +604,14 @@ impl Store {
 
     /// Commit a recovered crash: crash log row, the evidence's MCE rows, narrative and the
     /// tuner's snapshot after `recover()`, clearing the pending row, in one transaction.
+    /// `charged`: the core the tuner charged with the crash, if one.
     pub fn finish_recovery(
         &mut self,
         session: SessionId,
         evidence: &CrashEvidence,
         snapshot: &TunerSnapshot,
         outcome: &RecoverOutcome,
+        charged: Option<CoreId>,
         at: UnixMillis,
     ) -> Result<()> {
         snapshot.validate()?;
@@ -612,8 +624,8 @@ impl Store {
             .filter_map(|c| req.co.get(c).map(|v| (*c, *v)))
             .collect();
         tx.execute(
-            "INSERT INTO test_log (session, test_id, request_json, crash_json, verdict, cores, offsets, boot_id, started_at, ended_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+            "INSERT INTO test_log (session, test_id, request_json, crash_json, verdict, cores, offsets, boot_id, started_at, ended_at, crash_charged)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
             params![
                 session.0,
                 id_i64(req.id),
@@ -624,6 +636,7 @@ impl Store {
                 serde_json::to_string(&offsets)?,
                 pending.boot.0,
                 millis(pending.started_at),
+                charged.map(|c| c.0),
             ],
         )?;
         // Only the machine checks about this test (earlier events of the same boot were
@@ -932,7 +945,7 @@ impl Store {
             .filter(|s| s.validate().is_ok());
         let results = results_json.map(|j| serde_json::from_str(&j)).transpose()?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, request_json, report_json, crash_json, verdict, cores, offsets, boot_id, started_at, ended_at
+            "SELECT id, request_json, report_json, crash_json, verdict, cores, offsets, boot_id, started_at, ended_at, crash_charged
              FROM test_log WHERE session = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([session.0], |r| {
@@ -947,11 +960,13 @@ impl Store {
                 r.get::<_, String>(7)?,
                 r.get::<_, i64>(8)?,
                 r.get::<_, Option<i64>>(9)?,
+                r.get::<_, Option<u16>>(10)?,
             ))
         })?;
         let mut tests = Vec::new();
         for row in rows {
-            let (id, req, report, crash, verdict, cores, offsets, boot, started, ended) = row?;
+            let (id, req, report, crash, verdict, cores, offsets, boot, started, ended, charged) =
+                row?;
             let outcome = match (report, crash) {
                 (Some(r), _) => TestOutcome::Report {
                     report: serde_json::from_str(&r)?,
@@ -974,6 +989,7 @@ impl Store {
                 boot: BootId(boot),
                 started_at: from_millis(started),
                 ended_at: ended.map(from_millis),
+                crash_charged: charged.map(CoreId),
             });
         }
         Ok(Some(SessionDetail {

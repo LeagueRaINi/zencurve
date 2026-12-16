@@ -327,6 +327,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/session/start", post(start))
         .route("/api/session/pause", post(pause))
         .route("/api/session/resume", post(resume))
+        .route("/api/session/check-performance", post(check_performance))
         .route("/api/session/stop", post(stop))
         .route("/api/session/cores/{core}", post(core_action))
         .route("/api/session/options", post(options))
@@ -342,6 +343,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/fans/{id}/identify", post(identify_fan))
         .route("/api/fans/access", post(fan_access))
         .route("/api/diagnostics", get(diagnostics))
+        .route("/api/telemetry", get(telemetry))
         .fallback(static_file)
         .layer(axum::middleware::from_fn_with_state(
             shared.clone(),
@@ -852,6 +854,15 @@ async fn resume(State(shared): AppState, req: Request) -> ApiResult {
     command(&shared, Owner::Resume).await
 }
 
+async fn check_performance(State(shared): AppState, req: Request) -> ApiResult {
+    signed(&shared, req).await?;
+    // A test runs on the orchestrator thread: answer without waiting for it.
+    if running(&shared) {
+        return Err(ApiError::new(409, crate::shared::CHECK_NEEDS_COMPLETE));
+    }
+    command(&shared, Owner::CheckPerformance).await
+}
+
 async fn stop(State(shared): AppState, req: Request) -> ApiResult {
     signed_with(&shared, req, false).await?;
     shared.request_cancel();
@@ -1068,6 +1079,26 @@ async fn fan_access(State(shared): AppState, req: Request) -> ApiResult {
 
 /// The diagnostics text must be there within this; its parts have deadlines of their own.
 const DIAGNOSTICS_TIMEOUT: Duration = Duration::from_secs(90);
+
+/// The telemetry history (docs/api.md, GET /api/telemetry).
+async fn telemetry(State(shared): AppState, Query(q): Query<HashMap<String, String>>) -> ApiResult {
+    use crate::telemetry_history::{DEFAULT_POINTS, MAX_POINTS, millis};
+    let to: i64 = parse_query(&q, "to", millis(zc_core::UnixMillis::now()))?;
+    let from: i64 = parse_query(&q, "from", to.saturating_sub(10 * 60 * 1000))?;
+    let points: usize = parse_query(&q, "points", DEFAULT_POINTS)?;
+    if from > to {
+        return Err(ApiError::new(400, "from must not be after to"));
+    }
+    if points == 0 {
+        return Err(ApiError::new(400, "points must be at least 1"));
+    }
+    let s = shared.clone();
+    let answer =
+        tokio::task::spawn_blocking(move || s.history.query(from, to, points.min(MAX_POINTS)))
+            .await
+            .map_err(internal)?;
+    json_ok(answer)
+}
 
 /// `GET /api/diagnostics`: signed, because the journal and the probe name hardware and
 /// what happened on this PC. Built on a blocking worker, one at a time.

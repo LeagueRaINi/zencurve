@@ -20,6 +20,9 @@
 //! A benchmark (`Workload::Bench`) is held to the sustained limits (combined with several
 //! cores) and, when it passes, reports clocks and a score that rise slightly with every
 //! count of negative offset on the loaded cores, so a session shows stock against tuned.
+//! A core in `SimConfig::stretch` slows its own clock beyond an offset (clock stretching):
+//! it stays as stable as its limits say, and only its benchmark shows that the deeper
+//! offset bought nothing. The seeded machine has one such core, the last.
 //!
 //! An offset `beyond` counts past the relevant limit fails with a per-minute probability of
 //! 0.5 % one count inside the limit, 2 % at the limit, 80 % one count past, certainty from two
@@ -123,15 +126,24 @@ pub struct SimConfig {
     /// Failure-rate multiplier for idle cores holding a live offset.
     pub idle_factor: f64,
     pub thermal_trip_prob: f64,
+    /// Cores that slow their own clock when their voltage gets too low, each with the
+    /// offset from which it does: down to it the clock rises as any core's, and every
+    /// count beyond it takes one and a half counts' gain back (a few counts too deep, the
+    /// core is no faster than at stock). (Absent in a machine saved before the model had
+    /// it: none.)
+    #[serde(default)]
+    pub stretch: BTreeMap<CoreId, CoOffset>,
 }
 
 impl SimConfig {
     /// A 7700X-like machine (8 cores, SMT, one CCD) with limits drawn from `seed`: sustained
-    /// in -40..=-12, spectrum and combined up to two counts weaker.
+    /// in -40..=-12, spectrum and combined up to two counts weaker. Its last core is
+    /// stable deep down (sustained at -30 or below) but slows its clock from half of that
+    /// on, as one core of the 7700X this model is drawn from did.
     pub fn seeded(seed: u64) -> SimConfig {
         let topology = ryzen_7700x();
         let mut rng = SplitMix64(seed ^ 0x5eed_11a1_75ab_c0de);
-        let limits = topology
+        let mut limits: BTreeMap<CoreId, CoreLimits> = topology
             .cores
             .iter()
             .map(|c| {
@@ -144,6 +156,14 @@ impl SimConfig {
                 (c.id, lim)
             })
             .collect();
+        let mut stretch = BTreeMap::new();
+        if let Some((core, lim)) = limits.iter_mut().next_back() {
+            let deeper = lim.sustained.min(-30) - lim.sustained;
+            lim.sustained += deeper;
+            lim.spectrum += deeper;
+            lim.combined += deeper;
+            stretch.insert(*core, lim.sustained / 2);
+        }
         SimConfig {
             seed,
             topology,
@@ -154,6 +174,7 @@ impl SimConfig {
             crash_mce_prob: 0.5,
             idle_factor: 0.05,
             thermal_trip_prob: 0.0,
+            stretch,
         }
     }
 
@@ -385,10 +406,13 @@ impl SimMachine {
     }
 
     /// What a benchmark of `stressed` measures at the offsets in `co`. A boosting CPU
-    /// clocks higher the less voltage margin it is made to keep: about 0.1 % per count of
-    /// negative offset with several cores loaded, half of that for a core alone (it is
-    /// near its top clock already). The score follows the clocks; an SMT pair does a
-    /// quarter more than one thread. No noise: the same offsets give the same result.
+    /// clocks higher the less voltage margin it is made to keep: about 0.12 % per count
+    /// of negative offset for a core alone (a 7700X measured 6.5 MHz per count at
+    /// 5.5 GHz), a little more with several cores loaded (they run at the power limit,
+    /// where less voltage is more clock). A core that stretches its clock gains only down
+    /// to the offset it starts at; every count beyond takes one and a half counts' gain
+    /// back, and it draws less. The score follows the clocks; an SMT pair does a quarter
+    /// more than one thread. No noise: the same offsets give the same result.
     fn bench_result(
         &self,
         co: &BTreeMap<CoreId, CoOffset>,
@@ -397,15 +421,22 @@ impl SimMachine {
     ) -> BenchResult {
         const BLOCKS_PER_MHZ: f64 = 54.0;
         let n = stressed.len() as f64;
-        let per_count = if stressed.len() > 1 { 0.001 } else { 0.0005 };
+        let per_count = if stressed.len() > 1 { 0.0015 } else { 0.0012 };
         // every further loaded core costs the others a little clock
         let sag = (1.0 - 0.012 * (n - 1.0)).max(0.7);
-        let (mut score, mut mhz_sum, mut depth) = (0.0, 0.0, 0.0);
+        let (mut score, mut mhz_sum, mut depth, mut stretched) = (0.0, 0.0, 0.0, 0.0);
         for core in stressed {
             let info = self.cfg.topology.core(*core);
             let top = f64::from(info.and_then(|c| c.max_mhz).unwrap_or(5000));
             let offset = f64::from(co.get(core).copied().unwrap_or(0));
-            let mhz = top * sag * (1.0 - per_count * offset);
+            // counts beyond the offset from which this core slows its own clock
+            let beyond = self
+                .cfg
+                .stretch
+                .get(core)
+                .map_or(0.0, |from| (f64::from(*from) - offset).max(0.0));
+            stretched += beyond;
+            let mhz = top * sag * (1.0 - per_count * (offset + 2.5 * beyond));
             let smt = if info.is_some_and(|c| c.cpus.len() > 1) {
                 1.25
             } else {
@@ -415,8 +446,12 @@ impl SimMachine {
             mhz_sum += mhz;
             depth -= offset;
         }
-        // the package is at its power limit with a few cores loaded; less voltage, less heat
-        let watts = (38.0 + 15.0 * n).min(142.0) * (1.0 - 0.0015 * depth / n.max(1.0));
+        // the package is at its power limit with a few cores loaded; less voltage, less
+        // heat, and a stretched clock draws less again
+        let per_core = n.max(1.0);
+        let watts = (38.0 + 15.0 * n).min(142.0)
+            * (1.0 - 0.0015 * depth / per_core)
+            * (1.0 - 0.0175 * stretched / per_core).max(0.5);
         BenchResult {
             score: score.round(),
             effective_mhz: (n > 0.0).then(|| (mhz_sum / n) as f32),
@@ -481,7 +516,6 @@ impl SimMachine {
                 foreign_mce: foreign,
                 elapsed: Duration::from_millis(elapsed_ms),
                 max_temp_c: Some(heat),
-                clock_stretch_pct: None,
                 unattributed_mce: false,
                 bench: None,
             }
@@ -779,7 +813,6 @@ impl SimRunner {
                 foreign_mce: Vec::new(),
                 elapsed: Duration::ZERO,
                 max_temp_c: None,
-                clock_stretch_pct: None,
                 unattributed_mce: false,
                 bench: None,
             });

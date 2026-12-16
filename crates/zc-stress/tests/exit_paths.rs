@@ -1285,6 +1285,204 @@ fn the_zencurve_backend_maps_every_exit_path_to_one_verdict() {
 /// [`COUNT_LAUNCH`] for a payload that is not handed its work directory: it starts in it.
 const COUNT_LAUNCH_HERE: &str = "echo x >> launches";
 
+/// Resident memory (kB), open files and threads of process `pid`.
+fn footprint(pid: &str) -> [u64; 3] {
+    let status = fs::read_to_string(format!("/proc/{pid}/status")).unwrap_or_default();
+    let field = |name: &str| {
+        let value = |line: &str| {
+            line.strip_prefix(name)?
+                .split_whitespace()
+                .next()?
+                .parse()
+                .ok()
+        };
+        status.lines().find_map(value).unwrap_or(0)
+    };
+    let files = fs::read_dir(format!("/proc/{pid}/fd")).map_or(0, |dir| dir.count() as u64);
+    [field("VmRSS:"), files, field("Threads:")]
+}
+
+/// The processes in the lanes of scenario `name`, and their footprints summed.
+fn payload_footprint(name: &str, cores: &[u16]) -> (usize, [u64; 3]) {
+    let (mut processes, mut sum) = (0, [0; 3]);
+    for core in cores {
+        let lane = ParentCgroup::path().join(name).join(format!("core{core}"));
+        let pids = fs::read_to_string(lane.join("cgroup.procs")).unwrap_or_default();
+        for pid in pids.lines() {
+            processes += 1;
+            for (sum, part) in sum.iter_mut().zip(footprint(pid)) {
+                *sum += part;
+            }
+        }
+    }
+    (processes, sum)
+}
+
+/// How the tool kept to its schedule in the lanes under `work`: bursts, skipped steps
+/// and the worst of them per CPU, slow bursts, and per pattern how late bursts began.
+fn schedule_report(work: &Path, cores: &[u16]) -> String {
+    use zc_torture::protocol::{self, Record};
+    let (mut run, mut dropped, mut slow_bursts, mut worst) = (0, 0, 0, 0.0f64);
+    let mut patterns: BTreeMap<String, [u64; 4]> = BTreeMap::new();
+    for core in cores {
+        let output = fs::read_to_string(work.join(format!("core{core}/out.txt")));
+        let records = protocol::parse(&output.unwrap_or_default()).unwrap_or_default();
+        for record in records {
+            if let Record::End {
+                bursts,
+                skipped,
+                slow,
+                ..
+            } = &record
+            {
+                slow_bursts += slow;
+                for ((_, bursts), (_, skipped)) in bursts.iter().zip(skipped) {
+                    run += bursts;
+                    dropped += skipped;
+                    worst = worst.max(*skipped as f64 / (bursts + skipped).max(1) as f64);
+                }
+            }
+            if let Record::Pattern {
+                name,
+                bursts,
+                skipped,
+                late_us,
+                late_max_us,
+                ..
+            } = record
+            {
+                let sums = patterns.entry(name).or_default();
+                sums[0] += bursts;
+                sums[1] += skipped;
+                sums[2] += late_us;
+                sums[3] = sums[3].max(late_max_us);
+            }
+        }
+    }
+    let mut report = format!(
+        "{run} bursts, {dropped} steps skipped ({:.3} %, the worst CPU {:.3} %), {slow_bursts} slow",
+        100.0 * dropped as f64 / (run + dropped).max(1) as f64,
+        100.0 * worst,
+    );
+    for (name, [bursts, skipped, late_us, late_max_us]) in patterns {
+        report.push_str(&format!(
+            "\n    {name}: {bursts} bursts, {skipped} skipped, begun {} us late on average, \
+             {late_max_us} us at worst",
+            late_us / bursts.max(1)
+        ));
+    }
+    report
+}
+
+/// The runs a check of entered values makes, at the daemon's own timings (its 30 s stall
+/// rule against the real CPU times, its 1 s poll): one core alone, a transition test,
+/// and every core together for `ZC_LONG_RUN_MINUTES` (30). Run it alone:
+/// `cargo test -p zc-stress --test exit_paths long_ -- --ignored --nocapture`.
+#[test]
+#[ignore = "takes 38 minutes"]
+fn long_zencurve_runs_pass_on_every_core_and_hold_no_more_at_the_end() {
+    if !contained_runs_possible() {
+        return;
+    }
+    let minutes = std::env::var("ZC_LONG_RUN_MINUTES")
+        .ok()
+        .and_then(|minutes| minutes.parse().ok())
+        .unwrap_or(30u64);
+    let zencurve = spec(Backend::Zencurve);
+    // the tool's output is kept for the report; the shell must outlive the stop to print it
+    let keep = r#"trap '' TERM; "$T" "$@" > out.txt; rc=$?; cat out.txt; exit $rc"#;
+    let runs = [
+        (
+            "long_each",
+            Workload::Single {
+                spec: zencurve,
+                spectrum: false,
+            },
+            vec![4],
+            minutes * 10,
+            "",
+        ),
+        (
+            "long_transitions",
+            Workload::Transitions { spec: zencurve },
+            vec![6, 7],
+            minutes * 6,
+            "transitions",
+        ),
+        (
+            "long_together",
+            Workload::Parallel { spec: zencurve },
+            (0..8).collect(),
+            minutes * 60,
+            "",
+        ),
+    ];
+    LazyLock::force(&TORTURE_BINARY);
+    for (name, workload, cores, seconds, sub) in runs {
+        let duration = Duration::from_secs(seconds);
+        let sustained = !matches!(workload, Workload::Transitions { .. });
+        let before = footprint("self");
+        let (ran, [early, late]) = thread::scope(|s| {
+            let sampler = s.spawn(|| {
+                [duration / 5, duration * 7 / 10].map(|wait| {
+                    thread::sleep(wait);
+                    payload_footprint(name, &cores)
+                })
+            });
+            let scenario = Scenario {
+                workload,
+                stressed: cores.clone(),
+                duration,
+                timings: Timings::default(),
+                ..torture(name, keep)
+            };
+            (scenario.run(), sampler.join().expect("sampler"))
+        });
+        let ran = ran.expect(name);
+        thread::sleep(ms(200));
+        let after = footprint("self");
+        eprintln!(
+            "{name}: {:?} in {:?}\n  tool: {}\n  payloads at 20 %: {early:?}, at 90 %: {late:?} \
+             (processes, [kB, files, threads])\n  runner before: {before:?}, after: {after:?}",
+            ran.report.verdict,
+            ran.wall,
+            schedule_report(&ran.work.join(sub), &cores),
+        );
+        let passed = lanes(&ran)
+            .values()
+            .filter(|v| **v == Verdict::Pass)
+            .count();
+        assert_eq!(ran.report.verdict, Verdict::Pass, "{name}");
+        assert_eq!(passed, cores.len(), "{name}: a verdict per core");
+        let over = ran.wall.saturating_sub(duration);
+        assert!(
+            ran.wall >= duration && over < ms(10_000),
+            "{name}: {:?}",
+            ran.wall
+        );
+        // the daemon side: nothing left open, no thread left, no output kept
+        assert_eq!(
+            before[1..],
+            after[1..],
+            "{name}: files and threads of the runner"
+        );
+        assert!(after[0] < before[0] + 32_000, "{name}: the runner grew");
+        if sustained {
+            let ((early_n, early), (late_n, late)) = (early, late);
+            assert!(early_n >= cores.len(), "{name}: no payload sampled");
+            assert_eq!(
+                (early_n, &early[1..]),
+                (late_n, &late[1..]),
+                "{name}: payloads"
+            );
+            assert!(
+                late[0] < early[0] + early[0] / 20 + 512,
+                "{name}: the payloads grew"
+            );
+        }
+    }
+}
+
 #[test]
 fn a_benchmark_reports_a_score_only_with_a_clean_measured_run() {
     if !contained_runs_possible() {

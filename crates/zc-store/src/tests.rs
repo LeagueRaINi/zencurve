@@ -183,7 +183,6 @@ fn finish_test_is_atomic() {
         foreign_mce: vec![mce_event(1)],
         elapsed: Duration::from_secs(42),
         max_temp_c: Some(81.0),
-        clock_stretch_pct: None,
         unattributed_mce: false,
         bench: None,
     };
@@ -266,7 +265,14 @@ fn recovery_clears_pending_and_records_forensics() {
     };
     let outcome = t.recover(&evidence);
     store
-        .finish_recovery(sid, &evidence, &t.snapshot(), &outcome, UnixMillis(9_000))
+        .finish_recovery(
+            sid,
+            &evidence,
+            &t.snapshot(),
+            &outcome,
+            None,
+            UnixMillis(9_000),
+        )
         .unwrap();
     let story = outcome.narrative;
     assert!(store.pending(A).unwrap().is_none());
@@ -315,7 +321,14 @@ fn recovery_label_follows_the_tuners_verdict() {
         };
         let outcome = t.recover(&evidence);
         store
-            .finish_recovery(sid, &evidence, &t.snapshot(), &outcome, UnixMillis(9_000))
+            .finish_recovery(
+                sid,
+                &evidence,
+                &t.snapshot(),
+                &outcome,
+                None,
+                UnixMillis(9_000),
+            )
             .unwrap();
         assert_eq!(store.session(sid).unwrap().unwrap().tests[0].verdict, label);
     }
@@ -372,7 +385,7 @@ fn migrations_are_idempotent() {
     };
     for _ in 0..2 {
         let mut store = open(&dir);
-        assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4, 5]);
+        assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4, 5, 6]);
         assert_eq!(store.latest_session().unwrap().unwrap().id, sid);
         store
             .set_status(sid, SessionStatus::Paused, Some("owner"), UnixMillis(7))

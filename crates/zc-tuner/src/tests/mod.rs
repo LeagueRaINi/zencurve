@@ -11,6 +11,7 @@ mod attribution;
 mod bench;
 mod features;
 mod flow;
+mod performance;
 mod props;
 mod test_order;
 mod transition_spec;
@@ -95,7 +96,6 @@ pub(super) fn report(id: u64, verdict: Verdict) -> TestReport {
         foreign_mce: Vec::new(),
         elapsed: Duration::from_secs(60),
         max_temp_c: Some(70.0),
-        clock_stretch_pct: None,
         unattributed_mce: false,
         bench: None,
     }

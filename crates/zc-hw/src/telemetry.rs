@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use zc_core::{CoreId, Telemetry, TelemetrySource, Topology, UnixMillis};
 
@@ -25,6 +25,10 @@ const SUPERIO_CHIPS: &[&str] = &[
 ];
 /// cpufreq files in order of preference: actual hardware clock first, governor target last.
 const FREQ_FILES: &[&str] = &["cpuinfo_cur_freq", "cpuinfo_avg_freq", "scaling_cur_freq"];
+/// How often a missing Super I/O Vcore input is looked for again. The daemon loads the
+/// Super I/O driver after the telemetry source exists (on the owner's B650M-K the
+/// `nct6799` hwmon appeared 2 s later), so it is resolved when it shows up.
+const SUPERIO_RESCAN: Duration = Duration::from_secs(30);
 
 #[derive(Debug)]
 enum PowerSource {
@@ -38,11 +42,19 @@ enum PowerSource {
     None,
 }
 
+/// The Super I/O Vcore input, or when to look for it again.
+#[derive(Debug)]
+enum SuperioVcore {
+    Found(PathBuf),
+    Missing { next_scan: Option<Instant> },
+}
+
 #[derive(Debug)]
 pub struct SysTelemetry {
+    root: PathBuf,
     tctl: Option<PathBuf>,
     cpu_vcore: Option<PathBuf>,
-    superio_vcore: Option<PathBuf>,
+    superio_vcore: Mutex<SuperioVcore>,
     power: PowerSource,
     /// Per core: its CPUs' cpufreq directories.
     cores: Vec<(CoreId, Vec<PathBuf>)>,
@@ -70,6 +82,24 @@ fn inputs(dir: &Path, kind: &str) -> Vec<PathBuf> {
         .collect();
     out.sort();
     out.into_iter().map(|(_, p)| p).collect()
+}
+
+/// The Super I/O input labelled Vcore, else its in0 (Vcore on most boards); None without
+/// a Super I/O hwmon.
+fn superio_vcore_input(root: &Path) -> Option<PathBuf> {
+    let superio = sorted_entries(&under(root, "/sys/class/hwmon"))
+        .into_iter()
+        .rev()
+        .find(|dir| {
+            read_trim(&dir.join("name"))
+                .is_some_and(|name| SUPERIO_CHIPS.iter().any(|c| name.starts_with(c)))
+        })?;
+    Some(
+        inputs(&superio, "in")
+            .into_iter()
+            .find(|p| label_of(p).contains("vcore"))
+            .unwrap_or_else(|| superio.join("in0_input")),
+    )
 }
 
 /// The CPU temperature driver's hwmon directory (AMD drivers preferred over coretemp).
@@ -106,7 +136,6 @@ impl SysTelemetry {
         let hwmon = sorted_entries(&under(root, "/sys/class/hwmon"));
         let mut cpu_dir = None;
         let mut fallback = None;
-        let mut superio = None;
         let mut power_hwmon = None;
         for dir in &hwmon {
             let Some(name) = read_trim(&dir.join("name")) else {
@@ -116,8 +145,6 @@ impl SysTelemetry {
                 cpu_dir = Some(dir.clone());
             } else if CPU_HWMON_FALLBACK.contains(&name.as_str()) && fallback.is_none() {
                 fallback = Some(dir.clone());
-            } else if SUPERIO_CHIPS.iter().any(|c| name.starts_with(c)) {
-                superio = Some(dir.clone());
             }
             if POWER_HWMON.contains(&name.as_str()) && power_hwmon.is_none() {
                 power_hwmon = inputs(dir, "power").into_iter().find(|p| {
@@ -137,13 +164,13 @@ impl SysTelemetry {
                     && (l.contains("vcore") || l.contains("svi2_vdd"))
             })
         });
-        // Fallback: the Super I/O input labelled Vcore, else in0 (Vcore on most boards).
-        let superio_vcore = superio.as_ref().map(|d| {
-            inputs(d, "in")
-                .into_iter()
-                .find(|p| label_of(p).contains("vcore"))
-                .unwrap_or_else(|| d.join("in0_input"))
-        });
+        // Fallback: the Super I/O (its driver may not be loaded yet: looked for again).
+        let superio_vcore = superio_vcore_input(root).map_or(
+            SuperioVcore::Missing {
+                next_scan: Some(Instant::now() + SUPERIO_RESCAN),
+            },
+            SuperioVcore::Found,
+        );
 
         let cpu_root = under(root, "/sys/devices/system/cpu");
         let cores = topo
@@ -161,9 +188,10 @@ impl SysTelemetry {
             .collect();
 
         Self {
+            root: root.to_owned(),
             tctl,
             cpu_vcore,
-            superio_vcore,
+            superio_vcore: Mutex::new(superio_vcore),
             power: find_power(root, power_hwmon),
             cores,
             last_energy: Mutex::new(None),
@@ -179,12 +207,26 @@ impl SysTelemetry {
         millis_to_units(read_trim(self.tctl.as_ref()?)?.parse::<i64>().ok()?)
     }
 
-    fn vcore_v(&self) -> Option<f32> {
+    fn vcore_v(&self, now: Instant) -> Option<f32> {
         let read = |p: &PathBuf| read_trim(p)?.parse::<i64>().ok().and_then(millis_to_units);
-        self.cpu_vcore
-            .as_ref()
-            .and_then(read)
-            .or_else(|| self.superio_vcore.as_ref().and_then(read))
+        if let Some(v) = self.cpu_vcore.as_ref().and_then(read) {
+            return Some(v);
+        }
+        let mut superio = lock(&self.superio_vcore);
+        if let SuperioVcore::Missing { next_scan } = &*superio
+            && next_scan.is_none_or(|at| now >= at)
+        {
+            *superio = superio_vcore_input(&self.root).map_or(
+                SuperioVcore::Missing {
+                    next_scan: Some(now + SUPERIO_RESCAN),
+                },
+                SuperioVcore::Found,
+            );
+        }
+        match &*superio {
+            SuperioVcore::Found(path) => read(path),
+            SuperioVcore::Missing { .. } => None,
+        }
     }
 
     fn package_w(&self, now: Instant) -> Option<f32> {
@@ -239,7 +281,7 @@ impl SysTelemetry {
             at: Some(UnixMillis::now()),
             tctl_c: self.tctl_c(),
             package_w: self.package_w(now),
-            vcore_v: self.vcore_v(),
+            vcore_v: self.vcore_v(now),
             core_mhz: self.core_mhz(),
         }
     }
@@ -291,7 +333,6 @@ impl TelemetrySource for SysTelemetry {
 mod tests {
     use super::*;
     use crate::topology::{discover, fixture::FixtureMachine};
-    use std::time::Duration;
     use zc_core::HwError;
 
     fn put(root: &Path, rel: &str, text: &str) -> std::io::Result<()> {
@@ -409,6 +450,27 @@ mod tests {
         put(dir.path(), "sys/class/hwmon/hwmon3/in4_label", "Vcore\n")?;
         let tel = SysTelemetry::new(dir.path(), &topo);
         assert_eq!(tel.sample().vcore_v, Some(1.25));
+        Ok(())
+    }
+
+    /// The daemon loads the Super I/O driver after the telemetry source exists: on the
+    /// owner's board Vcore never showed because the source looked for it only once.
+    #[test]
+    fn a_superio_that_appears_later_is_found() -> Result<(), HwError> {
+        let dir = tempfile::tempdir()?;
+        let topo = target_machine(dir.path())?;
+        let superio = dir.path().join("sys/class/hwmon/hwmon3");
+        std::fs::remove_dir_all(&superio)?;
+        let tel = SysTelemetry::new(dir.path(), &topo);
+        let t0 = Instant::now();
+        assert_eq!(tel.sample_at(t0).vcore_v, None);
+        put(dir.path(), "sys/class/hwmon/hwmon3/name", "nct6799\n")?;
+        put(dir.path(), "sys/class/hwmon/hwmon3/in0_input", "1102\n")?;
+        assert_eq!(
+            tel.sample_at(t0 + SUPERIO_RESCAN + Duration::from_secs(1))
+                .vcore_v,
+            Some(1.102)
+        );
         Ok(())
     }
 

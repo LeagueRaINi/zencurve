@@ -14,6 +14,7 @@ mod config;
 mod engine;
 mod machine;
 mod order;
+mod perf;
 mod state;
 
 pub use config::{ConfigIssue, HardeningTier, TestOrder, TierProfile, TunerConfig};
@@ -129,7 +130,7 @@ pub struct ResultSummary {
     pub bench: SessionBench,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CoreResult {
     pub core: CoreId,
     pub phase: Phase,
@@ -137,6 +138,44 @@ pub struct CoreResult {
     pub best: Option<CoOffset>,
     /// True until the session passed every validation stage (I9); false when excluded.
     pub provisional: bool,
+    /// Absent in summaries stored before the performance check existed.
+    #[serde(default)]
+    pub perf: Option<CorePerf>,
+}
+
+/// A core's performance at its tuned benchmark offset, measured alone in both benchmarks
+/// with a clock reading: its single-core clock gain over stock, against the gain the other
+/// cores' rate per count expects there; for a suspect core, the clock check of shallower
+/// offsets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CorePerf {
+    /// The tuned benchmark's offset of the core.
+    pub offset: CoOffset,
+    /// Effective single-core clock at `offset` minus at stock.
+    pub gain_mhz: f32,
+    /// The other cores' median gain per count times this core's counts from its baseline;
+    /// None with fewer than 2 other cores 10 or more counts from theirs.
+    pub expected_mhz: Option<f32>,
+    /// It gained far less than expected: its clock is checked.
+    pub suspect: bool,
+    /// The clock check's measurements in the order taken: the tuned offset again, then 3/4,
+    /// 1/2 and 1/4 of the way to the baseline.
+    pub clock_check: Vec<ClockPoint>,
+    /// The clock check finished and was decided.
+    pub checked: bool,
+    /// The clock check found a shallower offset faster: the BIOS value to use instead of
+    /// the validated one (the least aggressive offset as fast as the fastest).
+    pub recommended: Option<CoOffset>,
+}
+
+/// One single-core benchmark of a clock check: the core alone at `offset`, the others idle.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ClockPoint {
+    pub offset: CoOffset,
+    /// Work done (the benchmark's score).
+    pub score: f64,
+    /// Effective clock (MHz), when measured.
+    pub effective_mhz: Option<f32>,
 }
 
 /// An owner action on one core of a live session (`POST /api/session/cores/{core}` body).
@@ -210,6 +249,9 @@ pub struct CoreStatus {
     pub cumulative_test_time: Duration,
     /// Index into `hardening_tiers` while hardening.
     pub hardening_tier: Option<usize>,
+    /// The performance check of the tuned benchmark ([`CorePerf`]).
+    #[serde(default)]
+    pub perf: Option<CorePerf>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

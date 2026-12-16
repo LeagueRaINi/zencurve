@@ -104,9 +104,53 @@ cleared. An excluded core is never penalized: evidence naming it is logged, not 
   hardening tier failures): retry without a verdict, or roll back to the most aggressive
   proven pass, re-enter confirming (tier bounds cleared), pause.
 - Benchmark steps: a failure at stock settings fails the stock check like a failed
-  preflight (nobody is penalized). A failure at the tuned values is a validation failure of
-  that core: its best becomes one fine step less aggressive than the value that failed
-  (validation's back-off), then one final clean validation pass and the benchmark again.
+  preflight (nobody is penalized). A failure at the tuned values, or at a clock-check
+  step's offset, is a validation failure of that core: its best becomes one fine step less
+  aggressive than the value that failed (validation's back-off), then one final clean
+  validation pass and the benchmark again.
+
+## Performance check after the tuned benchmark (not upstream)
+
+A core whose voltage is too low for its clock can slow that clock itself (clock
+stretching) and still pass every stability test. An absolute clock-stretch metric
+(APERF/MPERF) cannot see this on a boosting CPU, so zencurve compares the cores with each
+other instead. The constants are first values from one machine (the owner's 7700X).
+
+- **Relative check** (once the tuned benchmark finishes and both benchmarks exist). It
+  covers each core measured alone in both benchmarks, with a clock reading in both:
+  - `steps` is the count between its tuned benchmark offset and its baseline;
+  - `gain` is its effective MHz at tuned minus at stock;
+  - `rate` is the median `gain/steps` of the other cores at least 10 steps from their
+    baselines. There is no rate with fewer than 2 such cores.
+  - `expected` is `rate x steps`.
+
+  A core is suspect when `expected >= 60` MHz and `gain < 0.4 x expected`.
+- **Clock check** of each suspect core, one after the other. Each step is a single-core
+  benchmark of `bench_single_core_seconds`, with every other core idle at its tuned
+  benchmark offset. The steps run at:
+  1. the tuned offset again;
+  2. 3/4, 1/2 and 1/4 of the way from the baseline to it, each rounded to the fine step
+     toward the baseline. These are never the baseline or the tuned offset, and no offset
+     is measured twice.
+- **Decision on score.** `tuned` is the higher of the two scores at the tuned offset.
+  - If a shallower offset scores more than 1 % above `tuned`, the recommended BIOS value is
+    the least aggressive measured offset within 0.5 % of the best score.
+  - Otherwise nothing changes. A re-run that gains normally was a one-off.
+
+  The validated profile is never changed by this decision.
+- **Failures and crashes:**
+  - A failure in a clock-check step is handled as in the tuned benchmark.
+  - A crash in a step blames that core at the step's offset (rule 3 below).
+  - A step that cannot run, or measures nothing, ends the check; unchecked cores get no
+    recommendation.
+  - Thermal and apparatus stops repeat the step, bounded.
+- **Resume:** the check is persisted (`bench.check`, `bench.perf`). An interrupted check
+  continues at its step while the validated profile is unchanged.
+- **Re-check** (`Tuner::check_performance`): runs the tuned benchmark and the clock check
+  again on a completed session whose values are validated, with the benchmark on and a
+  stock benchmark present. Their earlier results are replaced, and the session completes
+  again. Any back-off on the way (failure, crash, hardware evidence) makes the values
+  provisional and re-opens validation.
 
 ## Crash attribution on resume (`Tuner::recover`)
 
@@ -118,7 +162,8 @@ Priority order:
    at their resident values (a core at stock, or excluded, is named but not penalized).
 2. A persisted hunt slot (`hunting_core`): the box died while one core was stressed alone
    with every other core at stock: proof by isolation.
-3. A single in-test core in the search flow: direct blame.
+3. A single in-test core in the search flow, or in a clock-check step (blamed at the step's
+   offset): direct blame.
 4. The CO journal's un-survived residents (a stock check, run or taken over, proves every
    baseline survived).
 5. Anything ambiguous (several cores in test, or any crash with all offsets live:

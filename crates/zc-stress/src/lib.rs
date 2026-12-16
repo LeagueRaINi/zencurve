@@ -18,7 +18,6 @@ pub mod memory_budget;
 mod parallel;
 pub mod runner;
 mod scheduler;
-pub mod stretch;
 pub mod tools;
 
 pub use containment::{Cgroups, ContainHelper};

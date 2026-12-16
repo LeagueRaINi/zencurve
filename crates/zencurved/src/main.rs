@@ -22,6 +22,7 @@ mod shared;
 mod store_failures;
 mod supervisor;
 mod sysinfo;
+mod telemetry_history;
 mod tools;
 
 use std::ffi::OsString;
@@ -392,7 +393,13 @@ fn spawn_telemetry(shared: Arc<Shared>, source: Arc<dyn zc_core::TelemetrySource
         .spawn(move || {
             while !shared.shutdown.is_cancelled() {
                 std::thread::sleep(Duration::from_secs(1));
-                *lock(&shared.telemetry) = sample(source.as_ref());
+                let t = sample(source.as_ref());
+                shared.history.push(telemetry_history::Sample::new(
+                    &t,
+                    &telemetry_history::stressed(&shared),
+                    &shared.fans.telemetry(),
+                ));
+                *lock(&shared.telemetry) = t;
             }
         });
     if let Err(e) = spawned {
@@ -443,6 +450,7 @@ fn spawn_keeper(shared: Arc<Shared>, rx: mpsc::Receiver<shared::OwnerMsg>, conne
                     shared::Owner::Start(_)
                     | shared::Owner::Pause
                     | shared::Owner::Resume
+                    | shared::Owner::CheckPerformance
                     | shared::Owner::Stop
                     | shared::Owner::Core { .. }
                     | shared::Owner::Options { .. }
@@ -660,6 +668,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
         .as_ref()
         .map(|m| m.kernel.current_boot())
         .or_else(|| zc_hw::read_boot_id(Path::new("/")).ok());
+    let history = telemetry_history::History::open(&data_dir, boot.as_ref());
     let (tx, rx) = mpsc::channel();
     let shared = Arc::new(Shared {
         simulate,
@@ -705,6 +714,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
         tick_ms: AtomicU64::new(0),
         fans_tick_ms: AtomicU64::new(0),
         deadline_ms: AtomicU64::new(0),
+        history,
         data_dir,
     });
     if let Some(reason) = store_fault.clone().or(fatal) {
@@ -747,6 +757,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
         }
     };
     spawn_telemetry(shared.clone(), platform.telemetry);
+    let history_writer = telemetry_history::spawn_writer(shared.clone());
     // The fans follow their settings whether or not anything else works (I10).
     let fan_control = fans::spawn_control(shared.clone());
     if !simulate {
@@ -791,6 +802,10 @@ fn serve(opts: ServeOpts) -> ExitCode {
         }
     }
     shared.fans.release_all();
+    // Its last write: what the file has not got yet.
+    if history_writer.is_some_and(|h| h.join().is_err()) {
+        tracing::error!("the telemetry history writer panicked");
+    }
     tracing::info!("stopped");
     if served.is_ok() {
         ExitCode::SUCCESS
