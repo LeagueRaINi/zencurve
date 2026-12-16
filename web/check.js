@@ -1,0 +1,591 @@
+// "Run a test" (#/results/test): a load the owner chooses, on the cores and at the offsets
+// he chooses, without a BIOS change. The tuner calls it a check (POST/DELETE /api/check,
+// GET /api/checks, `check` in /api/status); here it is a test run. The machine may crash
+// during one: that is a result, recorded on the next boot, and the page says so.
+import { $, $$, h, isObj, obj, arr, num, str, setText, setAttr, show, store, typo, fmtOff, fmtDur, fmtClock, fmtDateTime, coreRanges } from './util.js';
+import { S, getJSON, command, generalGate, setWhy, daemonState, session, sessionLive, machineInfo, announce } from './state.js';
+
+const SEEN_KEY = 'zencurve.check.seen'; // the newest ended run this device has shown on this screen
+const BIOS_KEY = 'zencurve.check.bios'; // { "<machine id>": { "<core>": offset } }: what the owner typed as his BIOS values
+const MINUTES = [1, 2, 3, 5, 10, 15, 20, 30, 45, 60, 90, 120];
+
+const ALL_SHAPES = ['sustained', 'spectrum', 'transitions'];
+const P95 = (mode, fft, desc) => ({ id: `mprime-${mode}-${fft}`, name: `Prime95 ${mode.toUpperCase()}, ${fft} FFT`, spec: { backend: 'mprime', mode, fft }, shapes: ALL_SHAPES, desc });
+// Plain names for what the tuner can run. `spec` is the tuner's stress spec; zencurve's own load and y-cruncher do not use mode and FFT.
+const TESTS = [
+  { id: 'zencurve', name: 'zencurve bursts', spec: { backend: 'zencurve', mode: 'avx2', fft: 'small' }, shapes: ['sustained'],
+    desc: 'zencurve’s own load: sharp bursts after deep idle, rapid on and off, ramps. Light and bursty, like a desktop in use.' },
+  P95('avx2', 'small', 'Heavy sustained load on the core itself, with little memory. What the search and the validation run.'),
+  P95('avx2', 'large', 'Heavy sustained load that also works the memory.'),
+  P95('sse', 'small', 'Lighter instructions, so the core runs at a higher clock than under AVX2.'),
+  P95('sse', 'large', 'Lighter instructions at a higher clock, and the memory works too.'),
+  { id: 'y_cruncher', name: 'y-cruncher', spec: { backend: 'y_cruncher', mode: 'avx2', fft: 'small' }, shapes: ALL_SHAPES,
+    desc: 'Sustained mixed computing, other code than Prime95: it finds errors Prime95 can miss.' },
+  { id: 'memory', name: 'Memory (stressapptest)', memory: true, shapes: [], desc: 'A memory test with the chosen cores busy.' },
+];
+const SHAPES = {
+  sustained: ['Sustained', 'Full load for the whole time.'],
+  spectrum: ['Bursts', 'Short bursts of load, then an idle watch: light load near the top clock. One core at a time only.'],
+  transitions: ['On/off', 'Rapid switching between load and idle.'],
+};
+const RECENT_MS = 12 * 3600 * 1000; // a run that ended longer ago is history, not "the last run"
+/** 5 min, 2 min 12 s, 1 h 20 min: a duration without idle zeros. */
+const dur = (s) => fmtDur(s).replace(/ 00 s$/, '').replace(/ 00 min$/, '');
+const sameSpec = (a, b) => isObj(a) && isObj(b) && a.backend === b.backend && (a.backend !== 'mprime' || (a.mode === b.mode && a.fft === b.fft));
+const testOf = (w) => (obj(w).kind === 'memory' ? TESTS.find((t) => t.memory) : TESTS.find((t) => t.spec && sameSpec(t.spec, obj(w).spec)));
+
+/** "zencurve bursts", "Prime95 AVX2, small FFT, on/off": a run's load in the words of the form. */
+function workloadName(w) {
+  const t = testOf(w), shape = str(obj(w).shape);
+  if (!t) {
+    const sp = obj(obj(w).spec);
+    return [str(sp.backend).replace(/_/g, '-') || 'unknown test', str(sp.mode).toUpperCase(), sp.fft ? `${str(sp.fft).replace(/_/g, ' ')} FFT` : ''].filter(Boolean).join(' ');
+  }
+  return shape && shape !== 'sustained' && Object.hasOwn(SHAPES, shape) ? `${t.name}, ${SHAPES[shape][0].toLowerCase()}` : t.name;
+}
+
+// The form. `co`: core -> offset, or null for "as now" (the tuner keeps what the core holds).
+// `touched`: the owner changed something, so nothing is filled in by itself any more.
+const F = { ready: false, touched: false, cores: new Set(), co: new Map(), source: '', mode: 'each', keep: false, test: 'zencurve', shape: 'sustained',
+  custom: null, minutes: 5, note: '', busy: false };
+const C = { list: [], current: {}, loaded: false, err: '', key: '', sheet: null, open: false, wantCore: null, listKey: '', runKey: '', coresKey: '' };
+
+const check = () => (isObj(S.status?.check) ? S.status.check : null);
+/** The run in progress, or null. */
+export const runningCheck = () => (str(check()?.state) === 'running' ? check() : null);
+
+/** Every core this CPU has, from whatever names them. */
+function allCores() {
+  const set = new Set();
+  const add = (o) => { for (const k of Object.keys(obj(o))) if (/^\d{1,4}$/.test(k)) set.add(Number(k)); };
+  add(obj(S.status?.telemetry).core_mhz);
+  add(C.current);
+  add(check()?.restore);
+  for (const r of arr(S.status?.cores)) if (isObj(r) && num(r.core) != null) set.add(r.core);
+  for (const r of arr(sheetRows())) if (num(r.core) != null) set.add(r.core);
+  return [...set].sort((a, b) => a - b);
+}
+const range = () => {
+  const r = arr(obj(obj(S.system).smu).co_range).map(num);
+  return r.length === 2 && r[0] != null && r[1] != null ? r : [-50, 30];
+};
+const sheetRows = () => arr((S.results ?? C.sheet)?.cores).filter(isObj);
+/** The sheet's values, core -> offset; empty without a sheet. */
+function sheetValues() {
+  const m = new Map();
+  for (const r of sheetRows()) if (num(r.core) != null && num(r.recommended_bios) != null) m.set(r.core, r.recommended_bios);
+  return m;
+}
+const machineKey = () => String(num(machineInfo().id) ?? 0);
+function biosValues() {
+  try {
+    const all = obj(JSON.parse(store.get(BIOS_KEY) ?? '{}'));
+    return new Map(Object.entries(obj(all[machineKey()])).filter(([k, v]) => /^\d{1,4}$/.test(k) && Number.isInteger(v)).map(([k, v]) => [Number(k), v]));
+  } catch { return new Map(); }
+}
+function saveBios() {
+  let all = {};
+  try { all = obj(JSON.parse(store.get(BIOS_KEY) ?? '{}')); } catch { /* start over */ }
+  const [lo, hi] = range();
+  all[machineKey()] = Object.fromEntries([...F.co].filter(([, v]) => Number.isInteger(v) && v >= lo && v <= hi));
+  store.set(BIOS_KEY, JSON.stringify(all));
+}
+
+/** Fills every core's offset from one source; the choice of cores stays. */
+function fill(source) {
+  const cores = allCores();
+  const from = source === 'sheet' ? sheetValues() : source === 'bios' ? biosValues() : null;
+  if (source === 'bios' && !from.size) {
+    // nothing typed yet: what is in the form becomes the start, and every edit from now on is kept
+    F.source = 'bios';
+    saveBios();
+    return;
+  }
+  for (const c of cores) F.co.set(c, source === 'zero' ? 0 : source === 'now' ? null : from.get(c) ?? null);
+  F.source = source;
+}
+
+/** The first look at the form: every core (or the one the core's detail sent), the sheet's values if there are any. */
+function initForm() {
+  const cores = allCores();
+  if (!cores.length) return;
+  if (!F.ready) {
+    F.ready = true;
+    F.cores = new Set(cores);
+  }
+  if (!F.touched) fill(sheetValues().size ? 'sheet' : 'now'); // the sheet may arrive after the first look
+  const core = C.wantCore;
+  if (core != null && cores.includes(core)) {
+    C.wantCore = null;
+    F.cores = new Set([core]);
+    F.note = `Core ${core} is chosen, from its detail view.`;
+  }
+}
+
+/** A run of the history back into the form. */
+function again(k) {
+  const cores = allCores();
+  F.ready = F.touched = true;
+  F.cores = new Set(arr(k.cores).map(num).filter((c) => cores.includes(c)));
+  for (const c of cores) F.co.set(c, num(obj(k.co)[String(c)]));
+  F.source = '';
+  F.mode = k.mode === 'together' ? 'together' : 'each';
+  F.keep = k.keep_others === true;
+  const m = num(k.minutes);
+  F.minutes = m != null && m >= 1 && m <= 120 ? Math.round(m) : 5;
+  const t = testOf(k.workload);
+  F.custom = t ? null : k.workload; // a test this form has no name for runs again exactly as it was
+  if (t) {
+    F.test = t.id;
+    F.shape = t.shapes.includes(str(obj(k.workload).shape)) ? k.workload.shape : 'sustained';
+  }
+  F.note = `Filled in from the run of ${fmtDateTime(num(k.started_at))}. Hold to start it again.`;
+  renderForm();
+  $('#t-start').scrollIntoView({ block: 'center', behavior: 'smooth' });
+  announce(F.note);
+}
+
+const theTest = () => TESTS.find((t) => t.id === F.test) ?? TESTS[0];
+function workload() {
+  if (F.custom) return F.custom;
+  const t = theTest();
+  return t.memory ? { kind: 'memory' } : { kind: 'stress', spec: t.spec, shape: t.shapes.includes(F.shape) ? F.shape : 'sustained' };
+}
+
+/** What stops the start, in words, or ''. */
+function problem() {
+  const [lo, hi] = range();
+  if (!F.cores.size) return 'Choose at least one core.';
+  for (const [c, v] of F.co) {
+    if (v != null && (!Number.isInteger(v) || v < lo || v > hi)) return `Core ${c}: an offset is a whole number from ${fmtOff(lo)} to ${fmtOff(hi)}.`;
+  }
+  return '';
+}
+function startGate() {
+  const gate = generalGate();
+  if (gate) return gate;
+  if (runningCheck()) return 'A test of yours is running.';
+  if (sessionLive()) return 'A tuning session is active. A test of your own runs with a completed session or none.';
+  const st = daemonState();
+  if (st === 'starting' || st === 'fetching_tools') return 'The tuner is not ready yet.';
+  if (st === 'error') return 'The tuner cannot operate until the reason on Status is fixed.';
+  return problem();
+}
+
+// ------------------------------------------------------------------ the form
+
+function coreRow(c) {
+  const [lo, hi] = range();
+  const input = h('input', { class: 'input num tcore__in', type: 'number', min: String(lo), max: String(hi), step: '1', placeholder: 'as now',
+    'aria-label': `Offset of core ${c}`, autocomplete: 'off' });
+  const set = (v) => {
+    F.co.set(c, v);
+    F.touched = true;
+    if (F.source === 'bios') saveBios(); else F.source = '';
+    F.note = '';
+    renderForm();
+  };
+  input.addEventListener('input', () => set(input.value.trim() === '' ? null : Number(input.value)));
+  const step = (d) => {
+    const now = F.co.get(c) ?? num(C.current[String(c)]) ?? 0;
+    set(Math.min(hi, Math.max(lo, Math.round(now) + d)));
+  };
+  return h('li', { class: 'tcore', 'data-core': String(c) },
+    h('button', { type: 'button', class: 'chip tcore__pick', 'aria-pressed': 'false', onclick: () => {
+      if (F.cores.has(c)) F.cores.delete(c); else F.cores.add(c);
+      F.touched = true;
+      F.note = '';
+      renderForm();
+    } }, `Core ${c}`),
+    h('div', { class: 'stepper', role: 'group', 'aria-label': `Offset of core ${c}` },
+      h('button', { type: 'button', class: 'btn btn--icon', 'aria-label': `Core ${c}: one count lower`, onclick: () => step(-1) }, '−'),
+      input,
+      h('button', { type: 'button', class: 'btn btn--icon', 'aria-label': `Core ${c}: one count higher`, onclick: () => step(1) }, '+')));
+}
+
+function renderForm() {
+  const cores = allCores();
+  const running = !!runningCheck();
+  show($('#tform'), cores.length > 0);
+  if (!cores.length) return;
+  const list = $('#t-cores');
+  const ckey = cores.join(',');
+  if (C.coresKey !== ckey) {
+    C.coresKey = ckey;
+    list.replaceChildren(...cores.map(coreRow));
+  }
+  const [lo, hi] = range();
+  const together = F.mode === 'together';
+  for (const li of list.children) {
+    const c = Number(li.dataset.core), on = F.cores.has(c), v = F.co.get(c) ?? null;
+    // in "each" without "keep", only the core under test carries its offset: the others' fields do not count
+    const counts = on || together || F.keep;
+    setAttr(li, 'data-on', on ? 'true' : null);
+    setAttr(li.querySelector('.tcore__pick'), 'aria-pressed', on ? 'true' : 'false');
+    const input = li.querySelector('.tcore__in');
+    if (document.activeElement !== input) input.value = v == null ? '' : String(v);
+    const now = num(C.current[String(c)]);
+    input.placeholder = now == null ? 'as now' : `now ${fmtOff(now)}`;
+    setAttr(input, 'aria-invalid', v != null && (!Number.isInteger(v) || v < lo || v > hi) ? 'true' : null);
+    for (const el of li.querySelectorAll('.stepper .btn, .tcore__in')) el.disabled = !counts;
+  }
+  setText($('#t-count'), `${F.cores.size} of ${cores.length} chosen`);
+  const sheet = sheetValues().size > 0;
+  for (const b of $$('#t-source .segmented__item')) {
+    setAttr(b, 'aria-checked', b.dataset.source === F.source ? 'true' : 'false');
+    if (b.dataset.source === 'sheet') b.disabled = !sheet;
+  }
+  setText($('#t-source-note'), F.source === 'sheet' ? 'The values of the BIOS entry sheet, at its safety margin.'
+    : F.source === 'bios' ? 'Type the values you entered in the BIOS. This device keeps them for the next time.'
+      : F.source === 'now' ? 'Every core keeps the offset it holds right now.'
+        : F.source === 'zero' ? 'Every core at 0: the load alone, without an undervolt.'
+          : 'Your own values. An empty field keeps what the core holds now.');
+
+  const sel = $('#t-test');
+  const wantOpts = TESTS.length + (F.custom ? 1 : 0);
+  if (sel.options.length !== wantOpts || sel.dataset.custom !== JSON.stringify(F.custom)) {
+    sel.dataset.custom = JSON.stringify(F.custom);
+    sel.replaceChildren(...(F.custom ? [h('option', { value: '' }, `As in that run: ${workloadName(F.custom)}`)] : []),
+      ...TESTS.map((t) => h('option', { value: t.id }, t.name)));
+  }
+  sel.value = F.custom ? '' : theTest().id;
+  const t = F.custom ? null : theTest();
+  setText($('#t-test-desc'), t ? t.desc : 'The same load as in that run.');
+  const shapes = t ? t.shapes : [];
+  if (t && !shapes.includes(F.shape)) F.shape = 'sustained';
+  if (together && F.shape === 'spectrum') F.shape = 'sustained';
+  show($('#t-shape-row'), shapes.length > 1);
+  for (const b of $$('#t-shape .segmented__item')) {
+    setAttr(b, 'aria-checked', b.dataset.shape === F.shape ? 'true' : 'false');
+    b.disabled = b.dataset.shape === 'spectrum' && together;
+  }
+  setText($('#t-shape-desc'), `${SHAPES[F.shape][1]}${together && shapes.includes('spectrum') ? ' Bursts run on one core at a time: choose “Each alone” for them.' : ''}`);
+  for (const b of $$('#t-mode .segmented__item')) setAttr(b, 'aria-checked', b.dataset.mode === F.mode ? 'true' : 'false');
+  setText($('#t-mode-desc'), together ? 'Every chosen core is loaded at once. The cores not chosen idle at their offsets, as they would with these values in the BIOS.'
+    : 'One chosen core at a time, the others idle: a failure is that core’s.');
+  show($('#t-keep-row'), !together);
+  $('#t-keep').checked = F.keep;
+  setText($('#t-minutes'), String(F.minutes));
+  setText($('#t-minutes-label'), together ? 'Minutes in all' : 'Minutes per core');
+  $('#t-min-dec').disabled = F.minutes <= MINUTES[0];
+  $('#t-min-inc').disabled = F.minutes >= MINUTES[MINUTES.length - 1];
+
+  const n = F.cores.size;
+  const total = (together ? 1 : n) * F.minutes * 60;
+  setText($('#t-total'), !n ? '' : together ? `${n === 1 ? 'One core' : `${n} cores together`} for ${dur(total)}.`
+    : n === 1 ? `One core for ${dur(total)}.` : `${n} cores, one at a time, ${F.minutes} min each: ${dur(total)} in all.`);
+  const gate = startGate();
+  const start = $('#t-start');
+  start.disabled = !!gate || F.busy;
+  setWhy($('#t-why'), gate);
+  setText($('#t-note'), gate ? '' : F.note);
+  show($('#tform-body'), !running);
+  show($('#tform-busy'), running);
+}
+
+async function start() {
+  if (F.busy || startGate()) return;
+  const together = F.mode === 'together';
+  const co = {};
+  for (const [c, v] of F.co) if (v != null && (together || F.keep || F.cores.has(c))) co[String(c)] = v;
+  const body = { cores: [...F.cores].sort((a, b) => a - b), co, mode: F.mode, keep_others: !together && F.keep, workload: workload(), minutes: F.minutes };
+  F.busy = true;
+  F.note = '';
+  renderForm();
+  const r = await command('POST', '/api/check', body, 'The test runs. Its progress is on this screen and on Status.');
+  F.busy = false;
+  if (r?.ok) {
+    await loadChecks();
+    $('#test-page').scrollIntoView({ block: 'start' });
+  }
+  renderCheck();
+}
+
+export async function stopCheck() {
+  if (F.busy) return;
+  F.busy = true;
+  renderCheck();
+  await command('DELETE', '/api/check', undefined, 'The test was stopped. Every core has the value it had before.');
+  F.busy = false;
+  await loadChecks();
+  renderCheck();
+}
+
+// ------------------------------------------------------------------ a run and its steps
+
+/** Seconds left of the running step and of the whole run, against the tuner's clock. */
+function timeLeft(k) {
+  const t = isObj(S.status?.test) ? S.status.test : null;
+  const dur = num(t?.duration_s), base = num(t?.elapsed_s);
+  if (dur == null || base == null) return null;
+  const el = Math.min(dur, base + (S.stale ? 0 : (performance.now() - S.statusPerf) / 1000));
+  const pending = arr(k.steps).filter((s) => str(obj(s).state) === 'pending').length;
+  return { step: dur - el, all: dur - el + pending * dur, p: dur > 0 ? el / dur : 0 };
+}
+
+const STEP_TONE = { passed: 'ok', failed: 'bad', crashed: 'bad', error: 'warn', running: 'live' };
+function stepText(s, k, left) {
+  const ran = num(s.ran_s), after = ran == null ? '' : ` after ${dur(ran)}`;
+  const blamed = arr(s.failed_cores).map(num).filter((c) => c != null);
+  const who = num(s.core) == null && blamed.length ? `: core${blamed.length > 1 ? 's' : ''} ${coreRanges(blamed)}` : '';
+  switch (str(s.state)) {
+    case 'passed': return `passed${ran == null ? '' : `, ${dur(ran)}`}`;
+    case 'failed': return `failed${who}${after}`;
+    case 'crashed': return `the machine crashed${after}`;
+    case 'stopped': return `stopped${after}`;
+    case 'error': return `could not be tested${after}`;
+    case 'running': return left ? `running, ${fmtClock(Math.ceil(left.step))} left` : 'running';
+    case 'pending': return 'waiting';
+    case 'not_run': return 'not run';
+    default: return str(s.state).replace(/_/g, ' ') || 'unknown';
+  }
+}
+
+/** One line per step: what ran, at which offset, and how it ended. */
+function stepList(k, left) {
+  const co = obj(k.co), restore = obj(k.restore);
+  return h('ol', { class: 'tsteps' }, arr(k.steps).filter(isObj).map((s) => {
+    const core = num(s.core), state = str(s.state);
+    const off = core == null ? null : num(co[String(core)]) ?? num(restore[String(core)]);
+    return h('li', { class: 'tstep', 'data-tone': STEP_TONE[state] ?? null },
+      h('span', { class: 'tstep__what' }, core == null ? `Core${arr(k.cores).length === 1 ? '' : 's'} ${coreRanges(k.cores)} together` : ['Core ', h('b', {}, String(core))]),
+      h('span', { class: 'tstep__off num' }, core == null ? '' : fmtOff(off)),
+      h('span', { class: 'tstep__state' }, stepText(s, k, state === 'running' ? left : null),
+        s.message ? h('small', {}, typo(s.message)) : ''));
+  }));
+}
+
+/** The offsets a run was asked for, when its steps do not show them all (together, or with the others kept). */
+function offsetsLine(k) {
+  const entries = Object.entries(obj(k.co)).map(([c, v]) => [Number(c), num(v)]).filter(([c, v]) => Number.isFinite(c) && v != null).sort((a, b) => a[0] - b[0]);
+  if (!entries.length || (k.mode !== 'together' && k.keep_others !== true)) return '';
+  return h('ul', { class: 'co-map', 'aria-label': 'Offsets of this run' },
+    entries.map(([c, v]) => h('li', { class: arr(k.cores).includes(c) ? 'on' : '' }, String(c), h('b', {}, fmtOff(v)))));
+}
+
+const what = (k) => `${workloadName(k.workload)} · ${k.mode === 'together' ? 'together' : 'each alone'}${k.keep_others === true ? ', others keep their offsets' : ''} · ${num(k.minutes) ?? '?'} min${k.mode === 'together' ? '' : ' per core'}`;
+
+const HEADS = {
+  passed: ['ok', 'Passed', 'Every chosen core ran without an error. A pass covers this load for this long: it is not a validation.'],
+  failed: ['bad', 'Failed', ''],
+  crashed: ['bad', 'The machine crashed during this test', ''],
+  stopped: ['quiet', 'Stopped', ''],
+  error: ['warn', 'Not everything could be tested', ''],
+};
+const BACK = 'Every core has the value it had before the test.';
+
+/** What a crash says, in one sentence: it is a result, not an accident. */
+function crashMeans(k) {
+  const s = arr(k.steps).find((x) => str(obj(x).state) === 'crashed'), core = num(obj(s).core);
+  const off = core == null ? null : num(obj(k.co)[String(core)]) ?? num(obj(k.restore)[String(core)]);
+  return core == null || off == null ? 'That is the result: these values do not hold under this load.'
+    : `That is the result: core ${core} does not hold ${fmtOff(off)} under this load.`;
+}
+
+/** The newest run, if it is on top of the screen: while it runs, and for some hours after it ended. */
+function topRun() {
+  const k = check();
+  if (!k) return null;
+  const ended = num(k.ended_at) ?? num(k.started_at);
+  return str(k.state) === 'running' || (ended != null && Date.now() + S.skew - ended < RECENT_MS) ? k : null;
+}
+
+/** The newest run: live while it runs, its outcome afterwards. */
+function renderRun() {
+  const box = $('#trun'), k = topRun();
+  show(box, !!k);
+  if (!k) return;
+  const state = str(k.state), running = state === 'running';
+  const left = running ? timeLeft(k) : null;
+  const key = JSON.stringify([k, generalGate(), F.busy, S.stale]);
+  if (C.runKey !== key) {
+    C.runKey = key;
+    const steps = arr(k.steps).filter(isObj);
+    const at = steps.findIndex((s) => str(s.state) === 'running');
+    const cur = steps[at];
+    const [tone, head, text] = running ? ['ok', '', ''] : HEADS[state] ?? ['quiet', state.replace(/_/g, ' ') || 'Unknown', ''];
+    const gate = generalGate();
+    box.replaceChildren(
+      h('header', { class: 'card__header' }, h('h3', { class: 'card__title' }, running ? 'Running now' : 'Last run'),
+        h('span', { class: 'card__note' }, running ? `started ${fmtDateTime(num(k.started_at))}` : fmtDateTime(num(k.ended_at) ?? num(k.started_at)))),
+      running
+        ? h('div', { class: 'trun__live' },
+          h('div', { class: 'trun__now' },
+            h('strong', { class: 'trun__head' }, !cur ? 'Starting…' : num(cur.core) == null ? `Core${arr(k.cores).length === 1 ? '' : 's'} ${coreRanges(k.cores)} together`
+              : `Core ${cur.core}${steps.length > 1 ? `, ${at + 1} of ${steps.length}` : ''}`),
+            h('span', { class: 'trun__left num', id: 'trun-left' })),
+          h('div', { class: 'progress', id: 'trun-bar', role: 'progressbar', 'aria-label': 'This step', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('i', {})),
+          h('p', { class: 'hint' }, what(k)))
+        : h('div', { class: 'notice', 'data-tone': tone }, h('strong', { class: 'notice__head' }, head),
+          h('p', { class: 'notice__text' }, [typo(k.reason), text, state === 'crashed' ? crashMeans(k) : '', BACK].filter(Boolean).join(' '))),
+      running ? '' : h('p', { class: 'hint' }, what(k)),
+      // a run that passed everywhere needs one line; anything else shows every step
+      state === 'passed' && steps.length > 1 ? h('details', { class: 'tfold disc' }, h('summary', {}, `Every core (${steps.length})`), stepList(k, null)) : stepList(k, left),
+      offsetsLine(k),
+      running
+        ? h('div', { class: 'trun__ctl' },
+          h('p', { class: 'hint' }, 'The machine can crash during a test. It then restarts by itself and the crash is recorded here as the result.'),
+          h('button', { type: 'button', class: 'btn', 'data-hold': '', disabled: !!gate || F.busy, onhold: stopCheck },
+            h('span', { class: 'hold-fill' }), h('span', { class: 'btn__label' }, 'Hold to stop the test')))
+        : h('div', { class: 'actions' }, h('button', { type: 'button', class: 'btn btn--sm', onclick: () => again(k) }, 'Run again')));
+  }
+  if (running) tickRun(k);
+}
+
+/** Once a second: the countdowns of the running step. */
+function tickRun(k) {
+  const left = timeLeft(k);
+  const el = $('#trun-left');
+  if (!el) return;
+  setText(el, left ? `${fmtClock(Math.ceil(left.step))} left${arr(k.steps).length > 1 ? ` · ${dur(Math.ceil(left.all / 60) * 60)} in all` : ''}` : '');
+  const bar = $('#trun-bar');
+  if (left) {
+    bar.firstElementChild.style.setProperty('--p', left.p.toFixed(4));
+    setAttr(bar, 'aria-valuenow', Math.round(left.p * 100));
+  }
+  const cur = $('.tstep[data-tone="live"] .tstep__state', $('#trun'));
+  if (cur && left) setText(cur, `running, ${fmtClock(Math.ceil(left.step))} left`);
+}
+
+const BADGE = { passed: ['badge--accent', 'passed'], failed: ['badge--danger', 'failed'], crashed: ['badge--danger', 'crashed'], stopped: ['', 'stopped'],
+  error: ['badge--warning', 'not tested'], running: ['badge--accent', 'running'] };
+
+function renderHist() {
+  const newest = num(topRun()?.id);
+  const older = C.list.filter((k) => isObj(k) && num(k.id) !== newest);
+  const key = JSON.stringify([older, C.err, C.loaded]);
+  if (C.listKey === key) return;
+  C.listKey = key;
+  show($('#thist-box'), C.loaded || !!C.err);
+  setText($('#thist-count'), older.length ? String(older.length) : '');
+  $('#thist').replaceChildren(...(C.err ? [h('li', { class: 'empty' }, C.err)]
+    : !older.length ? [h('li', { class: 'empty' }, newest != null ? 'No earlier runs on this machine.' : 'No test has run on this machine yet.')]
+      : older.map((k) => {
+        const state = str(k.state), [cls, word] = BADGE[state] ?? ['', state.replace(/_/g, ' ')];
+        const bad = [...new Set(arr(k.steps).flatMap((s) => arr(obj(s).failed_cores)).map(num).filter((c) => c != null))];
+        return h('li', {}, h('details', { class: 'trow disc' },
+          h('summary', {},
+            h('span', { class: 'trow__text' }, h('span', { class: 'trow__title' }, workloadName(k.workload)),
+              h('span', { class: 'trow__sub' }, `${fmtDateTime(num(k.started_at))} · ${arr(k.cores).length === 1 ? `core ${k.cores[0]}` : `${arr(k.cores).length} cores`} ${k.mode === 'together' ? 'together' : 'each alone'} · ${num(k.minutes) ?? '?'} min`)),
+            h('span', { class: `badge ${cls}` }, bad.length && (state === 'failed' || state === 'crashed') ? `${word}: core${bad.length > 1 ? 's' : ''} ${coreRanges(bad)}` : word)),
+          h('div', { class: 'trow__body' },
+            k.reason ? h('p', { class: 'trow__reason' }, typo(k.reason)) : '',
+            stepList(k, null), offsetsLine(k),
+            h('div', { class: 'actions' }, h('button', { type: 'button', class: 'btn btn--sm', onclick: () => again(k) }, 'Run again')))));
+      })));
+}
+
+// ------------------------------------------------------------------ loading and the page
+
+let loadSeq = 0;
+async function loadChecks() {
+  const seq = ++loadSeq;
+  try {
+    const d = await getJSON('/api/checks?limit=20');
+    if (seq !== loadSeq) return;
+    C.list = arr(obj(d).checks).filter(isObj);
+    C.current = obj(obj(d).current);
+    C.err = '';
+  } catch (e) {
+    if (seq !== loadSeq) return;
+    C.err = `The earlier runs could not be loaded: ${e.message}`;
+  }
+  C.loaded = true;
+  if (C.open) renderCheck();
+}
+
+/** The route opened this screen; `core` when a core's detail sent the owner here. */
+export async function openCheck(core) {
+  C.open = true;
+  C.wantCore = core;
+  renderCheck();
+  const jobs = [loadChecks()];
+  if (!S.results && session()) jobs.push(getJSON('/api/results').then((r) => { C.sheet = r; }, () => {}));
+  await Promise.all(jobs);
+  if (C.open) renderCheck();
+}
+export function closeCheck() {
+  C.open = false;
+}
+
+/** Every status: the run on this screen, and the history when a run started or ended. */
+export function renderCheck() {
+  const k = check();
+  const key = `${num(k?.id)}:${str(k?.state)}`;
+  if (C.key !== key) {
+    const first = C.key === '';
+    C.key = key;
+    if (!first && (C.open || C.loaded)) loadChecks(); // the list and what the cores hold changed
+  }
+  if (!C.open) return;
+  if (!F.ready || !F.touched || C.wantCore != null) initForm();
+  if (k && str(k.state) !== 'running') store.set(SEEN_KEY, String(num(k.id) ?? '')); // its outcome is on screen now
+  renderRun();
+  renderForm();
+  renderHist();
+}
+
+/** Once a second while the screen is open and a run is under way. */
+export function tickCheck() {
+  const k = runningCheck();
+  if (C.open && k) tickRun(k);
+}
+
+// ------------------------------------------------------------------ for the Status screen
+
+/** One line under the hero: which step of the run this test is, and how long the run still takes. */
+export function checkLine() {
+  const k = runningCheck();
+  if (!k) return '';
+  const steps = arr(k.steps).filter(isObj), at = steps.findIndex((s) => str(s.state) === 'running');
+  const left = timeLeft(k);
+  return ['Your test', steps.length > 1 && at >= 0 ? `step ${at + 1} of ${steps.length}` : workloadName(k.workload),
+    left && steps.length > 1 ? `about ${dur(Math.ceil(left.all / 60) * 60)} left` : ''].filter(Boolean).join(' · ');
+}
+
+/** A run that ended while nobody looked at this screen says so on Status, once (a crash above all). */
+export function checkNotice() {
+  const k = check(), state = str(k?.state);
+  if (!k || state === 'running' || state === 'stopped' || !Object.hasOwn(HEADS, state)) return null;
+  const ended = num(k.ended_at);
+  if (store.get(SEEN_KEY) === String(num(k.id) ?? '') || ended == null || Date.now() + S.skew - ended > RECENT_MS) return null;
+  const [tone, head] = HEADS[state];
+  return { tone, head: state === 'passed' ? 'Your test passed' : state === 'failed' ? 'Your test failed' : head,
+    text: typo(k.reason) || `${workloadName(k.workload)}, ${fmtDateTime(num(k.started_at))}.`, link: ['#/results/test', 'Open the test'] };
+}
+
+export function initCheck() {
+  $('#t-source').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-source]');
+    if (!b || b.disabled) return;
+    fill(b.dataset.source);
+    F.touched = true;
+    F.note = '';
+    renderForm();
+  });
+  $('#t-all').addEventListener('click', () => { F.cores = new Set(allCores()); F.touched = true; F.note = ''; renderForm(); });
+  $('#t-none').addEventListener('click', () => { F.cores = new Set(); F.touched = true; F.note = ''; renderForm(); });
+  $('#t-test').addEventListener('change', (e) => {
+    if (e.target.value) { F.test = e.target.value; F.custom = null; }
+    renderForm();
+  });
+  $('#t-shape').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-shape]');
+    if (b && !b.disabled) { F.shape = b.dataset.shape; renderForm(); }
+  });
+  $('#t-mode').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-mode]');
+    if (b) { F.mode = b.dataset.mode; renderForm(); }
+  });
+  $('#t-keep').addEventListener('change', (e) => { F.keep = e.target.checked; renderForm(); });
+  const minutes = (d) => {
+    const i = MINUTES.indexOf(F.minutes);
+    const at = i >= 0 ? i + d : MINUTES.findIndex((m) => m > F.minutes) - (d < 0 ? 1 : 0);
+    F.minutes = MINUTES[Math.min(MINUTES.length - 1, Math.max(0, at))];
+    renderForm();
+  };
+  $('#t-min-dec').addEventListener('click', () => minutes(-1));
+  $('#t-min-inc').addEventListener('click', () => minutes(1));
+  $('#t-start').addEventListener('hold', start);
+  $('#tform').addEventListener('submit', (e) => e.preventDefault());
+}

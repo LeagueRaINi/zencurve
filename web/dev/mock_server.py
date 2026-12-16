@@ -128,6 +128,51 @@ CPU_MODELS = {
     96: "AMD Ryzen Threadripper PRO 7995WX 96-Cores",
 }
 SPEC_NAMES = {"mprime": "mprime", "y_cruncher": "y-cruncher", "stressapptest": "stressapptest"}
+# The single-core benchmark of a real 7700X (target/contract-round-g.md): per core the tuned
+# offset, effective MHz and score at stock and tuned, package watts tuned. Cores 0-5 gain
+# about 6.5 MHz per count; core 7 gains 46 MHz at -30 where about 195 were expected: it
+# slows its own clock (stretches it) because its voltage is too low there. With 8 cores the
+# mock's sessions end on exactly these offsets and numbers.
+EVIDENCE = {
+    0: (-23, 5548.9, 5698.6, 440991, 451092, 67.6),
+    1: (-31, 5551.9, 5730.7, 441316, 454636, 63.9),
+    2: (-30, 5525.0, 5713.2, 438618, 451735, 67.5),
+    3: (-23, 5507.5, 5667.6, 436403, 446587, 71.1),
+    4: (-28, 5499.7, 5689.9, 436880, 448400, 70.1),
+    5: (-27, 5512.0, 5687.9, 436790, 451113, 70.5),
+    6: (-3, 5499.8, 5525.0, 435318, 438607, 67.7),
+    7: (-30, 5501.8, 5548.0, 437409, 439846, 48.9),
+}
+# The hidden stability limits that lead the scripted session (thermal stop, crash, failed
+# confirm, weak curve points, crash hunt) to the validated offsets of that table, 2 counts deeper.
+EVIDENCE_LIMITS = {0: -26, 1: -33, 2: -33, 3: -27, 4: -30, 5: -29, 6: -5, 7: -33}
+# zc-tuner's first values for the relative clock check (one machine's evidence).
+PERF_MIN_STEPS, PERF_MIN_EXPECTED_MHZ, PERF_SUSPECT_RATIO = 10, 60.0, 0.4
+PERF_FASTER_PCT, PERF_EQUAL_PCT = 1.0, 0.5
+# "Run a test" (target/round-h-api-draft.md): where each core stops being stable under bursty light load
+# (zc-torture), which the sustained validation stages do not reproduce. At its limit or one count
+# deeper a core computes a wrong result; two or more counts deeper the machine resets. With the
+# sheet values, zencurve bursts on each core: core 3 fails, core 6 crashes; Prime95 passes everywhere.
+BURST_LIMITS = {0: -24, 1: -32, 2: -31, 3: -22, 4: -29, 5: -28, 6: 0, 7: -31}
+CHECK_SHAPES = {"mprime": ("sustained", "spectrum", "transitions"), "y_cruncher": ("sustained", "spectrum", "transitions"),
+                "zencurve": ("sustained", "transitions")}
+CHECK_FAIL = {"zencurve": "zc-torture: wrong result on CPU {c} (pattern chatter)",
+              "mprime": "mprime: FATAL ERROR: Rounding was 0.5, expected less than 0.4 (worker on CPU {c})",
+              "y_cruncher": "y-cruncher: Redundancy check failed on CPU {c}",
+              "memory": "stressapptest: miscompare on CPU {c}"}
+
+
+def core_ranges(cores):
+    """0-3, 6: as the tuner writes core lists in labels."""
+    out, run = [], []
+    for c in sorted(cores) + [None]:
+        if run and c == run[-1] + 1:
+            run.append(c)
+            continue
+        if run:
+            out.append(str(run[0]) if len(run) == 1 else f"{run[0]}-{run[-1]}")
+        run = [c]
+    return ", ".join(out)
 
 
 def spec_label(spec):
@@ -506,6 +551,9 @@ class Sim:
         self.epoch, self.mono0 = secrets.token_hex(4), time.monotonic() - 86400.0
         self.streams, self.max_streams = 0, 32
         self.net_down = False  # no default route yet: the tool fetcher waits
+        # One core slows its own clock at deep offsets ("real"); "oneoff": only its first tuned run was slow;
+        # "none": every core gains as expected. POST /dev/jump?to=complete_oneoff | complete_nostretch set it.
+        self.stretch_core, self.stretch_mode = self.n - 1, "real"
         # `ui_build`: an id of every served file's path and bytes (web/ without web/dev/), as the daemon computes it
         # for its embedded copy. Here the files are read from disk, so POST /dev/ui-build stands in for a new image.
         digest = hashlib.sha256()
@@ -514,10 +562,14 @@ class Sim:
         self.ui_build = digest.hexdigest()[:16]
         self.stock_checks = {}  # machine id -> {passed_at, bench}: the stock check that passed there
         self.diag_running, self.diag_next = False, None  # GET /api/diagnostics; POST /dev/diag?next=500|503
+        # "Run a test": every check this machine ran, newest first; the running one; its step's clock; a crash to recover from
+        self.checks, self.next_check, self.chk, self.chk_act, self.chk_down = [], 1, None, None, None
         self.fans = Fans(self, a)
         self.new_console_code(a.pair_code)
         self._seed_history()
+        self._seed_checks()
         self.boot(fresh=True)
+        self._seed_telemetry()
 
     def clock(self):
         return {"epoch": self.epoch, "ms": int((time.monotonic() - self.mono0) * 1000)}
@@ -684,17 +736,49 @@ class Sim:
                                   "bench": bench, "_tests": tests, "_tested_s": int(hours * 3600), "_crashes": crashes})
 
     # ----------------------------------------------------------------- benchmark (Workload::Bench)
-    def bench_result(self, cores, co):
-        """A BenchResult as zc-sim gives it: clocks and score rise slightly with more negative CO on the loaded cores."""
+    def single_result(self, c, off, run=0):
+        """One core alone at `off`: the evidence table with 8 cores, its shape otherwise. `run` > 0: a repeated measurement."""
+        steps, w0 = abs(off), 69.0
+        # `ref`: the offset the tuned numbers belong to; between stock and it the clock is a line
+        if self.n == 8:
+            ref, stock, tuned, score0, score1, w1 = EVIDENCE[c]
+            ref = abs(ref)
+        else:
+            ref, stock = 30, self.max_mhz[c] - 60.0
+            tuned, w1 = stock + 6.5 * ref, 64.0
+            score0, score1 = stock * 79.5, tuned * 79.3
+        stretched = c == self.stretch_core and (self.stretch_mode == "real" or (self.stretch_mode == "oneoff" and run == 0))
+        if stretched:
+            if self.n != 8:
+                tuned, w1 = stock + 46.0, 49.0
+                score1 = tuned * 79.3
+            # Up to 15 counts the core gains like its neighbour at shallow offsets (8.3 MHz a count); deeper down
+            # its voltage is too low, it stretches its clock, and the gain falls back to what it shows at `ref`.
+            knee, top = 15, 8.3 * 15
+            gain = 8.3 * steps if steps <= knee else top - (steps - knee) * (top - (tuned - stock)) / (ref - knee)
+            watts = w0 - (w0 - 62.0) * steps / knee if steps <= knee else 62.0 - (62.0 - w1) * (steps - knee) / (ref - knee)
+        else:
+            if c == self.stretch_core:  # the same core without the stretch: the rate of the others
+                tuned, w1 = stock + 6.52 * ref, 64.5
+                score1 = tuned * 79.3
+            gain, watts = (tuned - stock) / ref * steps, w0 + (w1 - w0) * steps / ref
+        mhz = stock + gain
+        k0, k1 = score0 / stock, score1 / tuned  # score per MHz at stock and at `ref`
+        k = k0 + (k1 - k0) * min(1.0, steps / ref)
+        rng = random.Random(f"{self.a.seed}|{c}|{off}|{run}")
+        wobble = 1 + rng.uniform(-0.0004, 0.0004) if run else 1.0  # a repeated run never lands on the same number
+        return {"score": round(mhz * k * wobble, 1), "effective_mhz": round(mhz * wobble, 1),
+                "package_w": None if self.a.null_sensors else round(watts, 1), "max_temp_c": round(67.5 - steps * 0.06, 1)}
+
+    def bench_result(self, cores, co, run=0):
+        """A BenchResult: clocks and score rise with more negative CO on the loaded cores (docs/api.md, `session.bench`)."""
+        if len(cores) == 1:
+            return self.single_result(cores[0], co.get(cores[0], 0), run)
         rng = random.Random(f"{self.a.seed}|{sorted(cores)}|{sorted(co.items())}")
         gain = -sum(co.get(c, 0) for c in cores) / len(cores)  # average counts of undervolt
-        if len(cores) == 1:
-            mhz = self.max_mhz[cores[0]] - 60 + gain * 2.6 + rng.uniform(-4, 4)
-            watts, temp = 46.0 - gain * 0.09, 67.5 - gain * 0.06
-        else:
-            mhz = 4980 - 0.6 * len(cores) + gain * 4.2 + rng.uniform(-4, 4)
-            watts, temp = 96.0 + 5.6 * len(cores) - gain * 0.42, 90.5 - gain * 0.11
-        return {"score": round(mhz * 0.842 * len(cores) * (1 + rng.uniform(-0.002, 0.002)), 1),
+        mhz = 4980 - 0.6 * len(cores) + gain * 4.2 + rng.uniform(-4, 4)
+        watts, temp = 96.0 + 5.6 * len(cores) - gain * 0.42, 90.5 - gain * 0.11
+        return {"score": round(mhz * 79.4 * len(cores) * (1 + rng.uniform(-0.002, 0.002)), 1),
                 "effective_mhz": round(mhz, 1), "package_w": None if self.a.null_sensors else round(watts + rng.uniform(-0.5, 0.5), 1),
                 "max_temp_c": round(temp + rng.uniform(-0.4, 0.4), 1)}
 
@@ -718,6 +802,102 @@ class Sim:
             self._replan_if(res)
             summary["single_core"][str(c)] = self.bench_result([c], co)
         self.log("info", None, f"Benchmark {at} finished: all-core score {summary['all_core']['score']:.0f}.")
+
+    def tuned_offsets(self):
+        """What the tuned benchmark runs at: each validated best, `bench_margin_steps` fine steps toward its baseline."""
+        s = self.s
+        back = s["cfg"]["bench_margin_steps"] * s["cfg"]["fine_step"]
+        tuned = {}
+        for c in s["order"]:
+            row = s["rows"][c]
+            best, base = row["best"], row["baseline"]
+            tuned[c] = base if best is None or row["phase"] == "excluded" else (min(base, best + back) if best < base else max(base, best - back))
+        return tuned
+
+    def tuned_stage(self):
+        """The tuned benchmark, then the relative clock check of every core that gained much less than the others."""
+        tuned = self.tuned_offsets()
+        self.s["perf"] = {}
+        yield from self.bench_stage("tuned", tuned)
+        yield from self.perf_check(tuned)
+
+    def perf_check(self, tuned):
+        """zc-tuner's check (target/contract-round-g.md 1.2, 1.3): `perf` per core as /api/results serves it."""
+        s = self.s
+        cfg, order, bench = s["cfg"], s["order"], s["bench"]
+        if not bench["stock"] or not bench["tuned"]:
+            return
+        mhz = lambda which, c: bench[which]["single_core"][str(c)]["effective_mhz"]
+        steps = {c: abs(tuned[c] - s["rows"][c]["baseline"]) for c in order if s["rows"][c]["phase"] != "excluded"}
+        gain = {c: mhz("tuned", c) - mhz("stock", c) for c in steps}
+        perf = s["perf"] = {}
+        for c in steps:
+            peers = sorted(gain[d] / steps[d] for d in steps if d != c and steps[d] >= PERF_MIN_STEPS)
+            rate = None if len(peers) < 2 else (peers[len(peers) // 2] + peers[(len(peers) - 1) // 2]) / 2
+            expected = None if rate is None else rate * steps[c]
+            suspect = expected is not None and expected >= PERF_MIN_EXPECTED_MHZ and gain[c] < PERF_SUSPECT_RATIO * expected
+            perf[c] = {"offset": tuned[c], "gain_mhz": round(gain[c], 1), "expected_mhz": None if expected is None else round(expected, 1),
+                       "suspect": suspect, "clock_check": [], "checked": False, "recommended": None, "_rate": rate}
+        for c in [c for c in steps if perf[c]["suspect"]]:
+            p, base, fine = perf[c], s["rows"][c]["baseline"], cfg["fine_step"]
+            # the tuned offset again, then 3/4, 1/2 and 1/4 of the way from the baseline, rounded toward the baseline:
+            # distinct, never the baseline or the tuned offset
+            offsets = [tuned[c]]
+            for q in (0.75, 0.5, 0.25):
+                o = base + (1 if tuned[c] > base else -1) * int(abs(tuned[c] - base) * q / fine) * fine
+                if o not in offsets and o != base:
+                    offsets.append(o)
+            self.log("info", c, f"Core {c} gains {p['gain_mhz']:.0f} MHz at {tuned[c]}; the other cores gain about {p['_rate']:.1f} MHz per step, "
+                                f"so about {p['expected_mhz']:.0f} MHz was expected. Checking whether it is slowing its own clock: "
+                                f"{len(offsets)} short benchmarks.")
+            for i, o in enumerate(offsets):
+                res = yield self.T(f"clock check: core {c} alone at {o}, the others idle", {"kind": "bench"}, [c], {**tuned, c: o},
+                                   cfg["bench_single_core_seconds"])
+                self._replan_if(res)
+                r = self.single_result(c, o, run=i + 1)
+                p["clock_check"].append({"offset": o, "score": r["score"], "effective_mhz": r["effective_mhz"]})
+            first = bench["tuned"]["single_core"][str(c)]["score"]
+            at_tuned = max(first, p["clock_check"][0]["score"])
+            between = p["clock_check"][1:]
+            best = max((m["score"] for m in between), default=0)
+            stock = mhz("stock", c)
+            if best > at_tuned * (1 + PERF_FASTER_PCT / 100):
+                # equal speed, more margin: the least aggressive measured offset within 0.5 % of the best score
+                pick = min((m for m in between if m["score"] >= best * (1 - PERF_EQUAL_PCT / 100)), key=lambda m: abs(m["offset"] - base))
+                p["recommended"] = pick["offset"]
+                self.log("warn", c, f"Core {c} is fastest at {pick['offset']} (+{pick['effective_mhz'] - stock:.0f} MHz), faster than at {tuned[c]} "
+                                    f"(+{p['gain_mhz']:.0f} MHz): it slows its own clock at deeper offsets. Recommended: {pick['offset']}.")
+            else:
+                again = p["clock_check"][0]["effective_mhz"] - stock
+                self.log("info", c, f"Core {c} measured normally when its benchmark ran again (+{again:.0f} MHz at {tuned[c]}): "
+                                    "the first run was a one-off. Its value stays.")
+            p["checked"] = True
+
+    def recheck_script(self):
+        """POST /api/session/check-performance: the tuned benchmark and the clock check again, then complete again."""
+        s = self.s
+        s["phase"] = {"kind": "validating", "stage": 7, "of": 7, "index": 7}
+        self.log("info", None, "Performance check asked for from a paired device: the tuned benchmark runs again.")
+        yield from self.tuned_stage()
+
+    def check_performance(self, who=WHO):
+        s = self.s
+        if self.chk:
+            raise ApiError(409, "A test of your own is running. Stop it first.")
+        if s and s["status"] in ("running", "paused", "quarantined"):
+            raise ApiError(409, "A session is active. The performance check runs on a completed session.")
+        if not s or s["status"] != "completed":
+            raise ApiError(409, "There is no completed session on this machine to check.")
+        if s.get("unvalidated"):
+            raise ApiError(409, "The session finished without validation, so there are no validated values to measure.")
+        if not s["cfg"]["benchmark"] or not s["bench"]["stock"]:
+            raise ApiError(409, "This session has no stock benchmark to compare with: the benchmark was switched off.")
+        s["status"], s["status_reason"] = "running", None
+        s["bench"]["tuned"], s["perf"] = None, {}
+        s["poweroff_when_done"] = False  # a re-check never powers off unless the owner switches it on again
+        s["script"] = self.recheck_script()
+        self._advance(None)
+        return {}
 
     def machine_rows(self):
         out = []
@@ -754,6 +934,202 @@ class Sim:
         self.bump()
         return {}
 
+    # ----------------------------------------------------------------- "Run a test": POST/DELETE /api/check, GET /api/checks
+    def _seed_checks(self):
+        """One earlier run on record: Prime95 on every core alone, passed."""
+        t, n = now_ms() - 26 * 3600000, self.n
+        co = {str(c): EVIDENCE[c][0] for c in range(n)} if n == 8 else {str(c): -20 for c in range(n)}
+        steps = [{"core": c, "state": "passed", "started_at": t + c * 300000, "ended_at": t + (c + 1) * 300000, "ran_s": 300.0,
+                  "failed_cores": [], "message": None} for c in range(n)]
+        self.checks.append({"id": self.next_check, "machine": self.machine_id, "cores": list(range(n)), "co": co, "mode": "each",
+                            "keep_others": False, "minutes": 5,
+                            "workload": {"kind": "stress", "spec": {"backend": "mprime", "mode": "avx2", "fft": "small"}, "shape": "sustained"},
+                            "restore": {str(c): 0 for c in range(n)}, "state": "passed", "reason": None,
+                            "started_at": t, "ended_at": t + n * 300000, "steps": steps})
+        self.next_check += 1
+
+    def check_current(self):
+        """What every core holds right now."""
+        if self.chk_act:
+            return dict(self.chk_act["co"])
+        return {str(c): 0 for c in range(self.n)}
+
+    def check_rows(self, limit=20):
+        return {"current": self.check_current(), "checks": copy.deepcopy(self.checks[:limit])}
+
+    def check_start(self, body, who=WHO):
+        n = self.n
+        if not isinstance(body, dict):
+            raise ApiError(400, "The request has no body.")
+        cores = body.get("cores")
+        if cores is None:
+            cores = list(range(n))
+        if not isinstance(cores, list) or not cores or any(not is_int(c) or not 0 <= c < n for c in cores) or len(set(cores)) != len(cores):
+            raise ApiError(400, "Choose at least one core of this CPU, each of them once.")
+        co = body.get("co")
+        co = {} if co is None else co
+        if not isinstance(co, dict):
+            raise ApiError(400, "The offsets must be given per core.")
+        for k, v in co.items():
+            if not (isinstance(k, str) and k.isdigit() and int(k) < n):
+                raise ApiError(400, f"There is no core {k} on this CPU.")
+            if not is_int(v) or not -50 <= v <= 30:
+                raise ApiError(400, f"Core {k}: the offset must be a whole number from -50 to 30.")
+        mode = body.get("mode")
+        if mode not in ("each", "together"):
+            raise ApiError(400, "The mode must be each or together.")
+        keep = body.get("keep_others", False)
+        if not isinstance(keep, bool):
+            raise ApiError(400, "keep_others must be true or false.")
+        w = body.get("workload")
+        if isinstance(w, dict) and w.get("kind") == "memory":
+            w = {"kind": "memory"}
+        elif isinstance(w, dict) and w.get("kind") == "stress" and isinstance(w.get("spec"), dict):
+            spec, shape = w["spec"], w.get("shape", "sustained")
+            if spec.get("backend") not in CHECK_SHAPES or spec.get("mode") not in ENUMS["stress_mode"] or spec.get("fft") not in ENUMS["fft_preset"]:
+                raise ApiError(400, "The tuner does not know this test.")
+            if shape not in CHECK_SHAPES[spec["backend"]]:
+                raise ApiError(400, "This test cannot run with this kind of load.")
+            if shape == "spectrum" and mode != "each":
+                raise ApiError(400, "Bursts with an idle watch run on one core at a time: choose each core alone.")
+            w = {"kind": "stress", "spec": {k: spec[k] for k in ("backend", "mode", "fft")}, "shape": shape}
+        else:
+            raise ApiError(400, "The tuner does not know this test.")
+        minutes = body.get("minutes")
+        if not is_int(minutes) or not 1 <= minutes <= 120:
+            raise ApiError(400, "The minutes must be a whole number from 1 to 120.")
+        s = self.s
+        if self.power_at:
+            raise ApiError(409, "The machine is about to reboot or power off.")
+        if self.error_reason:
+            raise ApiError(412, self.error_reason)
+        if s and s["status"] in ("running", "paused", "quarantined"):
+            raise ApiError(409, "A tuning session is active. A test of your own runs with a completed session or none.")
+        if self.chk:
+            raise ApiError(409, "A test of your own already runs. Stop it first.")
+        if self.act and self.act["kind"] == "complete" and self.act.get("poweroff_at"):
+            raise ApiError(409, "The machine is about to power off.")
+        if not self.tools_ok():
+            raise ApiError(412, "The stress tools are not downloaded and verified yet.")
+        cores = sorted(cores)
+        steps = [{"core": c, "state": "pending", "started_at": None, "ended_at": None, "ran_s": None, "failed_cores": [], "message": None}
+                 for c in (cores if mode == "each" else [None])]
+        rec = {"id": self.next_check, "machine": self.machine_id, "cores": cores, "co": {str(k): v for k, v in sorted((int(k), v) for k, v in co.items())},
+               "mode": mode, "keep_others": keep if mode == "each" else False, "workload": w, "minutes": minutes,
+               "restore": {str(c): 0 for c in range(n)}, "state": "running", "reason": None,
+               "started_at": now_ms(), "ended_at": None, "steps": steps}
+        self.next_check += 1
+        self.checks.insert(0, rec)
+        self.chk = rec
+        name = "memory" if w["kind"] == "memory" else SPEC_NAMES.get(w["spec"]["backend"], "zencurve")
+        self.log("info", None, f"Check asked for from {who}: {name}, " + (f"cores {core_ranges(cores)} one at a time, {minutes} min each."
+                                                                         if mode == "each" else f"cores {core_ranges(cores)} together for {minutes} min."))
+        self._check_begin(0)
+        return {"id": rec["id"]}
+
+    def _check_limit(self, c, w):
+        """The offset from which core `c` is unstable under workload `w` (hidden from the tuner)."""
+        sustained = EVIDENCE_LIMITS[c] if self.n == 8 else (-8 if c == self.n - 2 else -30)
+        if w["kind"] == "memory":
+            return sustained
+        if w["spec"]["backend"] == "zencurve":
+            return BURST_LIMITS[c] if self.n == 8 else (0 if c == self.n - 2 else -22 if c == 3 else -28)
+        return sustained + (0 if w["shape"] == "sustained" else 1)
+
+    def _check_begin(self, i):
+        rec, t = self.chk, time.time()
+        step, w, each = rec["steps"][i], rec["workload"], rec["mode"] == "each"
+        loaded = [step["core"]] if each else rec["cores"]
+        co = dict(rec["restore"])
+        for k, v in rec["co"].items():
+            if not each or rec["keep_others"] or int(k) == step["core"]:
+                co[k] = v
+        # what this step will show: a wrong result at the limit, a reset two counts past it
+        depth = {c: self._check_limit(c, w) - co[str(c)] for c in loaded}
+        crash = [c for c in loaded if depth[c] >= 2]
+        failed = [c for c in loaded if 0 <= depth[c] < 2]
+        outcome, frac = ("crash", 0.63) if crash else ("fail", 0.44) if failed else ("pass", 1.0)
+        if w["kind"] == "memory":
+            workload = {"kind": "memory", "mb_per_core": 1024}
+        elif w["shape"] == "transitions":
+            workload = {"kind": "transitions", "spec": w["spec"]}
+        elif each:
+            workload = {"kind": "single", "spectrum": w["shape"] == "spectrum", "spec": w["spec"]}
+        else:
+            workload = {"kind": "parallel", "spec": w["spec"]}
+        label = (f"Check: core {step['core']} alone at {co[str(step['core'])]}, the others idle" if each
+                 else f"Check: core{'s' if len(loaded) > 1 else ''} {core_ranges(loaded)} together")
+        dur = self.real(rec["minutes"] * 60)
+        step.update(state="running", started_at=now_ms())
+        self.chk_act = {"i": i, "id": self.next_test, "label": label, "workload": workload, "stressed": loaded, "co": co,
+                        "started": t, "started_at": now_ms(), "duration": dur, "end": t + dur * frac,
+                        "outcome": outcome, "frac": frac, "failed": failed}
+        self.next_test += 1
+        self.bump()
+
+    def _check_end(self, state, reason):
+        rec = self.chk
+        for st in rec["steps"]:
+            if st["state"] == "pending":
+                st["state"] = "not_run"
+        rec.update(state=state, reason=reason, ended_at=now_ms())
+        self.chk, self.chk_act = None, None
+        self.log("info" if state == "passed" else "warn" if state == "stopped" else "error", None,
+                 "Check passed. Every core is back at the value it had before." if state == "passed"
+                 else f"Check ended: {reason} Every core is back at the value it had before.")
+        self.bump()
+
+    def _check_tick(self, t):
+        a, rec = self.chk_act, self.chk
+        if self.chk_down:  # the machine is back after a reset during a step: the check is recorded as crashed
+            rec, step = self.chk_down
+            self.chk_down = None
+            self.boot()
+            self.verify_tools()
+            ran = sum(s["ran_s"] or 0 for s in rec["steps"])
+            mins = int(ran // 60)
+            into = "less than a minute" if mins == 0 else f"{mins} minute{'' if mins == 1 else 's'}"
+            under = f"core {step['core']} under test" if step["core"] is not None else f"cores {core_ranges(rec['cores'])} under test"
+            self.chk = rec
+            self.log("warn", None, "Recovering from a crash: a check never finished and the machine rebooted")
+            self._check_end("crashed", f"The machine crashed {into} into the check, {under}.")
+            return
+        if not a or t < a["end"]:
+            return
+        step = rec["steps"][a["i"]]
+        nominal = rec["minutes"] * 60 * a["frac"]
+        step.update(ran_s=round(nominal, 1))
+        if a["outcome"] == "crash":
+            step.update(state="crashed", failed_cores=[step["core"]] if step["core"] is not None else [])
+            self.chk, self.chk_act, self.chk_down = None, None, (rec, step)
+            self.down_until = t + self.a.downtime
+            self.bump()  # wakes SSE handlers so they drop their connections
+            return
+        if a["outcome"] == "fail":
+            backend = "memory" if rec["workload"]["kind"] == "memory" else rec["workload"]["spec"]["backend"]
+            step.update(state="failed", ended_at=now_ms(), failed_cores=list(a["failed"]),
+                        message=CHECK_FAIL[backend].format(c=a["failed"][0]))
+            self.log("error", a["failed"][0], f"{a['label']}: failed. {step['message']}")
+        else:
+            step.update(state="passed", ended_at=now_ms())
+        if a["i"] + 1 < len(rec["steps"]):
+            self._check_begin(a["i"] + 1)
+            return
+        bad = sorted({c for s in rec["steps"] for c in s["failed_cores"]})
+        if any(s["state"] == "failed" for s in rec["steps"]):
+            self._check_end("failed", f"Core{'s' if len(bad) > 1 else ''} {core_ranges(bad)} failed.")
+        else:
+            self._check_end("passed", None)
+
+    def check_stop(self, who=WHO, reason="Stopped by the owner."):
+        if not self.chk:
+            raise ApiError(409, "No test of your own is running.")
+        a, rec = self.chk_act, self.chk
+        step = rec["steps"][a["i"]]
+        step.update(state="stopped", ended_at=now_ms(), ran_s=round((time.time() - a["started"]) * self.a.speed, 1))
+        self._check_end("stopped", reason)
+        return {}
+
     def boot(self, fresh=False):
         t = time.time()
         if not fresh:  # a daemon start: new clock epoch, new console code, kernel options take effect
@@ -788,6 +1164,8 @@ class Sim:
             return "error"
         if time.time() < self.boot_until or (self.act and self.act["kind"] in ("down", "recover")):
             return "starting"
+        if self.chk:  # a check runs: it outranks idle and complete
+            return "checking"
         if not self.s or self.s["status"] == "stopped":  # a stopped session stays for display
             return "idle" if self.tools_ok() else "fetching_tools"
         kind = self.act["kind"] if self.act else "complete"
@@ -809,6 +1187,11 @@ class Sim:
             test = {"id": a["id"], "label": r["label"], "workload": r["workload"], "stressed": r["stressed"],
                     "co": r["co"], "freq_cap_mhz": r["freq_cap_mhz"], "started_at": a["started_at"],
                     "duration_s": round(a["duration"], 1), "elapsed_s": round(min(t - a["started"], a["duration"]), 1)}
+        if self.chk_act:  # a step of a check, shown as any test
+            c = self.chk_act
+            test = {"id": c["id"], "label": c["label"], "workload": c["workload"], "stressed": c["stressed"], "co": c["co"],
+                    "freq_cap_mhz": None, "started_at": c["started_at"], "duration_s": round(c["duration"], 1),
+                    "elapsed_s": round(min(t - c["started"], c["duration"]), 1)}
         if s and a and a["kind"] == "wait":
             wait = {"reason": a["reason"], "until_at": int(a["end"] * 1000)}
         if s and a and a["kind"] == "complete" and a.get("poweroff_at"):
@@ -835,6 +1218,8 @@ class Sim:
                                            "direction": ("negative" if s["cfg"]["direction"] < 0 else "positive") if "cfg" in s else None},
             "test": test,
             "wait": wait,
+            # this machine's newest check, running or ended (target/round-h-api-draft.md)
+            "check": copy.deepcopy(self.checks[0]) if self.checks else None,
             "cores": [] if not s else [dict(r) for r in s["rows"]],
             "telemetry": self.tel,
             "tools": [{k: v for k, v in tl.items() if not k.startswith("_")} for tl in self.tools],
@@ -929,6 +1314,7 @@ class Sim:
             self.power_boot = False
             self.boot()
             self.verify_tools()
+        self._check_tick(t)
         if a and a["kind"] == "complete" and a.get("poweroff_at") and a["poweroff_at"] <= t:
             a["poweroff_at"] = None
             self.log("info", None, "simulated poweroff" if self.a.simulate_flag else "Powering off.")
@@ -985,6 +1371,8 @@ class Sim:
     def _telemetry(self):
         a = self.act
         stressed, kind, cap = [], None, None
+        if self.chk_act:
+            stressed, kind = self.chk_act["stressed"], self.chk_act["workload"]["kind"]
         if a and a["kind"] == "test":
             r = a["req"]
             stressed, kind, cap = r["stressed"], r["workload"]["kind"], r["freq_cap_mhz"]
@@ -1011,6 +1399,117 @@ class Sim:
                     "core_mhz": {str(c): round(self.mhz[c], 0) for c in range(self.n)}}
         self.fans.tick(self.tel["tctl_c"])
         self.tel["fans"] = self.fans.telemetry()
+        clk = [self.tel["core_mhz"][str(c)] for c in (stressed or range(self.n))]
+        self._keep_telemetry({"at": self.tel["at"], "boot_id": self.boot_id, "tctl_c": self.tel["tctl_c"],
+                              "tctl_max_c": self.tel["tctl_c"], "package_w": self.tel["package_w"],
+                              "vcore_v": self.tel["vcore_v"], "clock_mhz": max(clk) if clk else None,
+                              "core_mhz": dict(self.tel["core_mhz"]), "core": stressed[0] if len(stressed) == 1 else None,
+                              "fans": [{"id": f["id"], "rpm": f["rpm"], "duty_pct": f["duty_pct"]} for f in self.tel["fans"]]})
+
+    # ----------------------------------------------------------------- telemetry history (GET /api/telemetry)
+    def _keep_telemetry(self, row):
+        self.tel_rows.append(row)
+        span = self.tel_boots.setdefault(row["boot_id"], [row["at"], row["at"]])
+        span[1] = row["at"]
+        cut = row["at"] - 14 * 86400_000
+        while self.tel_rows and self.tel_rows[0]["at"] < cut:
+            self.tel_rows.pop(0)
+
+    def _seed_telemetry(self):
+        """25 hours of 5 s rows before the mock started: a quiet night, a tuning session, a crash on
+        core 3 about 3 h ago (the machine is dark for 2.5 min), then the session again in the
+        current boot. The crash leaves its log lines, backdated, at the start of the event log."""
+        rng, n, step = random.Random(self.a.seed + 5), self.n, 5000
+        self.tel_rows, self.tel_boots = [], {}
+        end = now_ms() - 1000
+        self.tel_live_from = end  # from here on 1 s rows, as the daemon's memory holds them
+        start = end - 25 * 3600_000
+        crash_at = end - (3 * 3600 + 600) * 1000
+        back_at = crash_at + 150_000
+        old_boot = str(uuid.UUID(int=rng.getrandbits(128)))
+        tctl, mhz = 42.0, [3000.0] * n
+        t = start
+        while t < end:
+            if crash_at <= t < back_at:
+                t = back_at
+                tctl = 40.0
+                continue
+            boot = old_boot if t < crash_at else self.boot_id
+            ago = end - t
+            session = (ago < 16 * 3600_000 and t < crash_at) or t >= back_at + 600_000
+            slot = (t // 1000) % 300  # 4 min of test, 1 min of cooldown
+            if session and t < crash_at and crash_at - t < 600_000:
+                loaded = [3]  # the fine search on core 3 that ends in the crash
+            elif session and slot < 240:
+                k = (t // 300_000) % (n + 2)
+                loaded = list(range(n)) if k >= n else [int(k)]
+            else:
+                loaded = []
+            frac = len(loaded) / n
+            for c in range(n):
+                target = (self.max_mhz[c] - 30 if len(loaded) == 1 else 5150 - 60 * frac) if c in loaded else rng.choice((600.0, 3000.0, 4800.0))
+                mhz[c] += (target - mhz[c]) * 0.6
+            target_t = 44 + (38 * min(1.0, 0.45 + frac) if loaded else 0)
+            tctl += (target_t - tctl) * 0.5 + rng.uniform(-0.8, 0.8)
+            watts = 32 + (35 + 105 * frac if loaded else 0) + rng.uniform(-3, 3)
+            vcore = (1.28 if len(loaded) == 1 else 1.16) if loaded else 0.95
+            fans = []
+            for h in self.fans.headers:
+                duty = float(h["fixed_pct"]) if h["mode"] == "fixed" else max(28.0, min(100.0, 28 + (tctl - 40) * 1.6))
+                fans.append({"id": h["id"], "rpm": int(h["_max"] * (0.12 + 0.88 * duty / 100) + rng.uniform(-18, 18)), "duty_pct": round(duty)})
+            clk = [mhz[c] for c in (loaded or range(n))]
+            self._keep_telemetry({"at": t, "boot_id": boot, "tctl_c": round(tctl, 1),
+                                  "tctl_max_c": round(tctl + (rng.uniform(0.5, 3.5) if loaded else rng.uniform(0, 1)), 1),
+                                  "package_w": None if self.a.null_sensors else round(watts, 1),
+                                  "vcore_v": None if self.a.null_sensors else round(vcore + rng.uniform(-0.01, 0.01), 3),
+                                  "clock_mhz": round(max(clk)), "core_mhz": {str(c): round(mhz[c]) for c in range(n)},
+                                  "core": loaded[0] if len(loaded) == 1 else None, "fans": fans})
+            t += step
+        older = [{"id": 0, "session": None, "at": back_at + 40_000, "level": "info", "core": None,
+                  "message": f"zencurved 0.1.0 started (boot {self.boot_id[:8]})."},
+                 {"id": 0, "session": None, "at": back_at + 45_000, "level": "warn", "core": None,
+                  "message": "Recovering from a crash: test 212 (Core 3: fine search at -24) never finished and the machine rebooted."},
+                 {"id": 0, "session": None, "at": back_at + 45_000, "level": "error", "core": 3,
+                  "message": "The system rebooted. Offset -24 caused a hard crash on core 3 (it was the only core under test). Penalty applied: the offset is now -21."}]
+        self.events = older + self.events
+        for i, e in enumerate(self.events, 1):
+            e["id"] = i
+        self.next_event = len(self.events) + 1
+
+    def telemetry_range(self, frm, to, points):
+        """GET /api/telemetry: the rows in [frm, to], averaged into at most `points` buckets of one boot each."""
+        if self.a.no_telemetry_file:  # memory only, as the daemon without its telemetry file: the last 60 min
+            frm = max(frm, now_ms() - 3600_000)
+        rows = [r for r in self.tel_rows if frm <= r["at"] <= to]
+        native = 5000 if any(r["at"] < self.tel_live_from for r in rows) else 1000
+        step = max(native, -(-(to - frm) // points))
+        out = rows
+        if step > native:
+            groups = {}
+            for r in rows:
+                groups.setdefault(((r["at"] - frm) // step, r["boot_id"]), []).append(r)
+            out = []
+            for g in groups.values():
+                def avg(key, g=g):
+                    v = [r[key] for r in g if r[key] is not None]
+                    return round(sum(v) / len(v), 3) if v else None
+                maxes = [r["tctl_max_c"] for r in g if r["tctl_max_c"] is not None]
+                cores = {r["core"] for r in g}
+                fans = {}
+                for r in g:
+                    for f in r["fans"]:
+                        fans.setdefault(f["id"], []).append(f)
+                out.append({"at": g[0]["at"], "boot_id": g[0]["boot_id"], "tctl_c": avg("tctl_c"),
+                            "tctl_max_c": max(maxes) if maxes else None, "package_w": avg("package_w"),
+                            "vcore_v": avg("vcore_v"), "clock_mhz": avg("clock_mhz"),
+                            "core_mhz": {c: round(sum(r["core_mhz"].get(c, 0) for r in g) / len(g), 1) for c in g[0]["core_mhz"]},
+                            "core": cores.pop() if len(cores) == 1 else None,
+                            "fans": [{"id": i, "rpm": round(sum(f["rpm"] or 0 for f in fs) / len(fs)),
+                                      "duty_pct": round(sum(f["duty_pct"] or 0 for f in fs) / len(fs))} for i, fs in fans.items()]})
+            out.sort(key=lambda r: r["at"])
+        boots = sorted(({"boot_id": b, "first_at": s[0], "last_at": s[1]} for b, s in self.tel_boots.items()
+                        if s[0] <= to and s[1] >= frm), key=lambda b: b["first_at"])
+        return {"from": frm, "to": to, "step_ms": step, "persistent": not self.a.no_telemetry_file, "rows": out, "boots": boots}
 
     # ----------------------------------------------------------------- activities
     def _advance(self, result):
@@ -1069,9 +1568,19 @@ class Sim:
         nominal = r["nominal"] if self.ff else (time.time() - a["started"]) * self.a.speed
         for c in r["stressed"]:
             self.s["rows"][c]["tested_s"] = round(self.s["rows"][c]["tested_s"] + nominal)
+        # docs/api.md, /api/sessions/{id}: each stressed core's own verdict, and the core the failure or crash was charged to
+        cores, blame = r["stressed"], r.get("blame")
+        if verdict in ("crash", "interrupted"):
+            per_core, blamed = None, cores[0] if verdict == "crash" and len(cores) == 1 else None
+        elif len(cores) == 1 or verdict != "fail":
+            per_core, blamed = {str(c): verdict for c in cores}, cores[0] if verdict == "fail" and len(cores) == 1 else None
+        else:  # a failed test of several cores: the tool names one of them; `blame` None = the tuner could charge nobody
+            named = blame if blame is not None else cores[min(5, len(cores) - 1)]
+            per_core, blamed = {str(c): "fail" if c == named else "pass" for c in cores}, blame
         self.s["tests"].append({"id": a["id"], "label": r["label"], "verdict": verdict, "cores": r["stressed"],
                                 "co": r["co"], "started_at": a["started_at"],
-                                "ended_at": None if verdict in ("crash", "interrupted") else now_ms(), "message": message})
+                                "ended_at": None if verdict in ("crash", "interrupted") else now_ms(), "message": message,
+                                "per_core": per_core, "blamed": blamed})
         self.s["updated_at"] = now_ms()
 
     def _finish(self, outcome):
@@ -1107,16 +1616,23 @@ class Sim:
         self.bump()
 
     # ----------------------------------------------------------------- the tuner script
-    def T(self, label, workload, stressed, co, nominal, outcome="pass", cap=None, msg=None):
+    def T(self, label, workload, stressed, co, nominal, outcome="pass", cap=None, msg=None, blame=None):
         # docs/api.md: a label is a heading, capital first and no full stop ("Core 2: fine search at -22")
         return ("test", {"label": label[:1].upper() + label[1:], "workload": workload, "stressed": list(stressed),
                          "co": {str(k): v for k, v in co.items()}, "freq_cap_mhz": cap,
-                         "nominal": nominal, "outcome": outcome, "msg": msg})
+                         "nominal": nominal, "outcome": outcome, "msg": msg, "blame": blame})
 
     def outcome(self, c, off, stage):
         """Hidden truth: each core is stable down to its limit; a few scripted surprises."""
         s = self.s
         unstable = (off - self.limits[c]) * s["cfg"]["direction"] > 0
+        if self.n == 8:  # the evidence session: the crash comes in the fine search, so the second core ends on its table value
+            if unstable and stage == "fine_search" and not s["crash_done"] and c == s["order"][min(1, self.n - 1)]:
+                s["crash_done"] = True
+                return "crash"
+            unstable_crash = False
+        else:
+            unstable_crash = unstable
         if stage == "coarse_search" and not s["thermal_done"] and c == s["order"][0] and off == s["cfg"]["start_offset"] + 2 * s["cfg"]["direction"] * s["cfg"]["coarse_step"]:
             s["thermal_done"] = True
             return "thermal"
@@ -1125,7 +1641,7 @@ class Sim:
             return "fail"
         if stage == "curve" and c in s["curve_weak"] and (off - self.limits[c] + s["cfg"]["direction"]) * s["cfg"]["direction"] > 0:
             return "fail"  # low on the V/f curve this core tolerates one step less
-        if unstable and not s["crash_done"] and c == s["order"][min(1, self.n - 1)]:
+        if unstable_crash and not s["crash_done"] and c == s["order"][min(1, self.n - 1)]:
             s["crash_done"] = True
             return "crash"
         return "fail" if unstable else "pass"
@@ -1292,9 +1808,22 @@ class Sim:
                     self._replan_if(res)
                 elif stage == 6:
                     self.log("info", None, f"Validation stage 6: memory load on all {len(order)} cores at the same time.")
+                    # Once, the memory load finds an error on the first core: the tool names it, so the tuner charges it,
+                    # backs it off one step and validates again (no crash hunt: the culprit is known).
+                    weak = active[0] if active and not s.get("memory_fail_done") else None
                     res = yield self.T("validation stage 6: memory load, all cores",
-                                       {"kind": "memory", "mb_per_core": 1024}, order, live, vd)
+                                       {"kind": "memory", "mb_per_core": 1024}, order, live, vd, "pass" if weak is None else "fail",
+                                       msg=None if weak is None else f"stressapptest: miscompare on CPU {weak}", blame=weak)
                     self._replan_if(res)
+                    if res != "pass" and weak is not None:
+                        s["memory_fail_done"] = True
+                        clean = False
+                        rows[weak]["best"] -= cfg["direction"] * cfg["fine_step"]
+                        rows[weak]["current"] = rows[weak]["best"]
+                        s["validation_dirty"] = True
+                        self.log("error", weak, f"Validation stage 6 failed: the memory load found an error on core {weak} at {live[weak]}.")
+                        self.log("info", weak, f"Backed off core {weak}: offset {rows[weak]['best']} (was {live[weak]}).")
+                        break
                 elif stage == 7:
                     self.log("info", None, f"Validation stage 7: soak. Watching for hardware errors for {cfg['soak_duration_seconds']} s with no synthetic load.")
                     res = yield self.T("validation stage 7: soak, no synthetic load, watching for hardware errors",
@@ -1360,13 +1889,7 @@ class Sim:
                 s["validated_once"] = True
                 yield from self.validation()
                 if cfg["benchmark"]:
-                    # the values the results page recommends by default: each validated best, `bench_margin_steps` fine steps toward baseline
-                    back = cfg["bench_margin_steps"] * cfg["fine_step"]
-                    tuned = {}
-                    for c in order:
-                        best, base = rows[c]["best"], rows[c]["baseline"]
-                        tuned[c] = base if best is None or rows[c]["phase"] == "excluded" else (min(base, best + back) if best < base else max(base, best - back))
-                    yield from self.bench_stage("tuned", tuned)
+                    yield from self.tuned_stage()
                 return
             except Replan:
                 self.log("info", None, "The plan was rebuilt after a change to a core.")
@@ -1409,6 +1932,10 @@ class Sim:
         rng = random.Random(self.a.seed * 1000 + sid)
         self.limits = {c: rng.randint(-46, -14) for c in range(self.n)}
         self.limits[order[-1]] = -8  # one weak core
+        if self.n == 8:
+            self.limits = dict(EVIDENCE_LIMITS)
+        elif len(order) > 3:  # the last core is the one that slows its clock, the one before it the weak one
+            self.limits[order[-1]], self.limits[order[-2]] = -32, -8
         rows = [{"core": c, "phase": "not_started", "current": 0, "best": None, "baseline": 0, "provisional": True,
                  "in_test": False, "crash_count": 0, "thermal_aborts": 0, "tested_s": 0, "hardening_tier": None}
                 for c in range(self.n)]
@@ -1438,6 +1965,8 @@ class Sim:
             raise ApiError(409, "answer first whether this is the same CPU (POST /api/machine)")
         if self.error_reason:
             raise ApiError(412, self.error_reason)
+        if self.chk:
+            raise ApiError(409, "A test of your own is running. Stop it before you start a session.")
         if self.s and self.s["status"] in ("running", "paused", "quarantined"):
             raise ApiError(409, f"session {self.s['id']} is active; stop it first")
         if not self.tools_ok():
@@ -1571,6 +2100,8 @@ class Sim:
         if self.power_at:
             raise ApiError(409, f"a {self.power_at[0]} is under way already")
         word = "Reboot" if action == "reboot" else "Power-off"
+        if self.chk:  # a power action stops a check first: the cores are restored before the machine goes down
+            self.check_stop(who, f"Stopped for the {word.lower()} asked for from {who}.")
         if self.s and self.act and self.act["kind"] in ("test", "wait"):
             self.pause(who, f"{word} requested from {who}.")
         if self.act and self.act["kind"] == "complete":
@@ -1586,6 +2117,9 @@ class Sim:
             if self.s and self.s["status"] in ("running", "paused", "quarantined"):
                 self.s["status"], self.s["status_reason"] = "stopped", "Stopped by the owner."
             self.s, self.act, self.error_reason, self.down_until = None, None, None, 0.0
+            if self.chk:
+                self.check_stop(WHO)
+            self.chk_down = None
             self.boot_until = 0.0
             self.undecided = False
             self.fans.blind = set()
@@ -1613,6 +2147,52 @@ class Sim:
         rows = lambda: self.s["rows"] if self.s else []
         phase = lambda: (self.s or {}).get("phase", {}).get("kind")
         self.net_down = False
+        if to.startswith("check"):  # "Run a test": on top of a completed session
+            self.jump("complete")
+            self.checks = self.checks[-1:]  # the one seeded run stays as history
+            sheet = {str(r["core"]): r["best"] + 2 for r in rows() if r["best"] is not None}
+            if self.n == 8:
+                sheet["7"] = -15  # the clock check's value
+            zen = {"kind": "stress", "spec": {"backend": "zencurve", "mode": "avx2", "fft": "small"}, "shape": "sustained"}
+            ask = {"co": sheet, "mode": "each", "workload": zen, "minutes": 5}
+            weak = self.n - 2
+
+            def run(body, until=None):
+                """Runs a check to its end (or until `until()`), without the wall-clock wait."""
+                self.check_start(body)
+                for _ in range(1000):
+                    if not self.chk_act or (until and until()):
+                        break
+                    self.chk_act["end"] = 0.0
+                    self._check_tick(time.time())
+                if self.chk_down:
+                    self.down_until = 0.0
+                    self._check_tick(time.time())
+                    self.boot_until = 0.0
+
+            if to == "checks_none":
+                self.checks = []
+            elif to == "check_running":  # a third of the way: a pass, the failing core, then the rest live
+                run(ask, lambda: self.chk_act["i"] >= min(4, self.n - 1))
+            elif to == "check_crashed":
+                run(ask)
+            elif to == "check_failed":
+                run({**ask, "co": {**sheet, str(weak): 0}})
+            elif to == "check_passed":
+                run({**ask, "workload": {**zen, "spec": {**zen["spec"], "backend": "mprime"}}})
+            elif to == "check_together":
+                run({**ask, "mode": "together", "co": {**sheet, str(weak): 0}, "minutes": 30})
+            elif to == "check_error":  # a thermal stop on one core: the step ends in error, the others still run
+                run({**ask, "workload": {**zen, "spec": {**zen["spec"], "backend": "mprime"}}})
+                rec = self.checks[0]
+                rec["steps"][min(2, self.n - 1)].update(state="error", ran_s=41.0, message="Stopped: the CPU reached 96.0 °C, above the limit of 95 °C.")
+                rec.update(state="error", reason=f"Core {min(2, self.n - 1)} could not be tested: the CPU got too hot.")
+            else:
+                raise ApiError(400, f"unknown jump target {to!r}; the check targets are checks_none, check_running, check_crashed, "
+                                    "check_failed, check_passed, check_together, check_error")
+            self.state_now = None
+            self.bump()
+            return {"jumped": to}
         if to == "boot":
             reset(True)
             self.boot(fresh=True)
@@ -1659,6 +2239,10 @@ class Sim:
                 "bench_tuned": lambda: phase() == "validating" and self.act["kind"] == "test" and self.act["req"]["workload"]["kind"] == "bench"
                 and len(self.act["req"]["stressed"]) == 1 and self.act["req"]["stressed"][0] >= min(2, self.n - 1),
                 "complete_nobench": lambda: False,
+                "complete_oneoff": lambda: False,
+                "complete_nostretch": lambda: False,
+                "clock_check": lambda: self.act["kind"] == "test" and self.act["req"]["label"].startswith("Clock check")
+                and len(self.s["perf"][self.act["req"]["stressed"][0]]["clock_check"]) == 2,
                 "search": lambda: sum(r["phase"] == "hardened" for r in rows()) >= min(2, self.n - 1)
                 and any(r["phase"] == "fine_search" for r in rows()),
                 "backoff": lambda: any(r["phase"].startswith("backoff") for r in rows()),
@@ -1691,6 +2275,7 @@ class Sim:
                 cfg["auto_validate"] = False
             if to == "complete_nobench":
                 cfg["benchmark"] = False
+            self.stretch_mode = {"complete_oneoff": "oneoff", "complete_nostretch": "none"}.get(to, "real")
             if to in ("preflight", "bench_stock", "paused"):  # these show the stock check itself: it has to run
                 self.stock_check = None
             self.new_session(cfg)
@@ -1909,6 +2494,12 @@ class Handler(BaseHTTPRequestHandler):
                 return {"devices": [SIM.device_row(d, dev) for d in SIM.devices.values()], "max": MAX_DEVICES}
             if path == "/api/fans":
                 return SIM.fans.body()
+            if path == "/api/telemetry":
+                to = qint("to", now_ms(), 0, 2**53)
+                frm = qint("from", to - 600_000, 0, 2**53)
+                if frm > to:
+                    raise ApiError(400, "from must not be after to")
+                return SIM.telemetry_range(frm, to, min(qint("points", 600, 1, 2**31), 2000))
             if path == "/dev/console":
                 host = self.headers.get("Host") or f"127.0.0.1:{SIM.a.port}"
                 return {"code": SIM.console_code, "url": f"http://{host}/#pair={SIM.console_code}"}
@@ -1916,6 +2507,8 @@ class Handler(BaseHTTPRequestHandler):
                 return self.results(qint("margin", None, 0, 10), qint("session", None, 0, 2**53))
             if path == "/api/machines":
                 return SIM.machine_rows()
+            if path == "/api/checks":
+                return SIM.check_rows(qint("limit", 20, 1, 200))
             if path == "/api/sessions":
                 keys = ("id", "machine", "created_at", "updated_at", "status", "status_reason", "cpu_model", "bios_version", "cores_done", "cores_total")
                 machine = qint("machine", None, 0, 2**31)
@@ -2004,6 +2597,9 @@ class Handler(BaseHTTPRequestHandler):
             SIM.config = cfg
             SIM.log("info", None, "Tuner config updated; it applies to the next session")
             return {"config": cfg, "warnings": warnings}
+        if path == "/api/check" and method in ("POST", "DELETE"):
+            self.signed(method)
+            return SIM.check_start(self.body(), WHO) if method == "POST" else SIM.check_stop(WHO)
         if method == "POST" and path == "/api/power":
             self.signed(method)
             return 202, SIM.power(self.body(), WHO)
@@ -2021,6 +2617,8 @@ class Handler(BaseHTTPRequestHandler):
                 return SIM.options(body, WHO)
             if action in ("pause", "resume", "stop"):
                 return getattr(SIM, action)(WHO)
+            if action == "check-performance":
+                return SIM.check_performance(WHO)
         if path == "/dev/jump" and method in ("GET", "POST"):
             return SIM.jump(q.get("to", [""])[0])
         if path == "/dev/devices" and method == "POST":  # fake devices for a populated list
@@ -2117,8 +2715,13 @@ class Handler(BaseHTTPRequestHandler):
                 continue
             v = r["best"] if r["phase"] == "hardened" else None
             rec = None if v is None else (min(v + margin, 0) if v < 0 else max(v - margin, 0))
+            perf = (s.get("perf") or {}).get(r["core"])
+            if perf and perf["recommended"] is not None and rec is not None:
+                # the clock check's offset is the sheet value; a larger margin than the benchmark's still moves it toward 0
+                rec = max(rec, perf["recommended"]) if perf["recommended"] <= 0 else min(rec, perf["recommended"])
             rows.append({"core": r["core"], "phase": r["phase"], "validated": v, "provisional": r["provisional"],
-                         "recommended_bios": rec})
+                         "recommended_bios": rec,
+                         "perf": None if not perf else {k: x for k, x in perf.items() if not k.startswith("_")}})
             shown = "(excluded)" if r["phase"] == "excluded" else "(not finished)" if rec is None else \
                 f"{rec}{' (provisional)' if r['provisional'] else ''}"  # as zencurved writes it
             lines.append(f"Core {r['core']}: {shown}")
@@ -2211,6 +2814,8 @@ def main():
     p.add_argument("--supervisor-lost", action="store_true", help="report supervisor.lost = true")
     p.add_argument("--no-stock-check", action="store_true", help="this machine has no stock check on record: the first session runs it")
     p.add_argument("--diag-seconds", type=float, default=2.5, help="how long GET /api/diagnostics takes")
+    p.add_argument("--no-telemetry-file", action="store_true",
+                   help="GET /api/telemetry answers persistent: false and only the last 60 min, as without telemetry.db")
     p.add_argument("--undecided", action="store_true",
                    help="start with machine.undecided: same board and CPU model, other per-core ratings")
     p.add_argument("--verbose", action="store_true", help="log every request")

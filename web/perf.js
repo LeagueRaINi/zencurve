@@ -2,7 +2,11 @@
 // at the tuned values (docs/api.md, `session.bench`). Stock alone while the session runs,
 // nothing when a session has no benchmark. Scores are throughput on this machine and mean
 // nothing on another one, so only their change is put forward.
-import { h, isObj, obj, num } from './util.js';
+// Round G: the tuner also compares what each core gained alone with what the others gained
+// per count (`perf` per core in /api/results). A core far below that is checked again at
+// shallower offsets ("clock check"), and if it is faster there, that offset is its value.
+import { h, isObj, obj, arr, num, fmtOff } from './util.js';
+import { setWhy } from './state.js';
 
 const THIN = '\u202f'; // groups thousands without breaking the number
 
@@ -51,13 +55,67 @@ export function benchModel(bench) {
   return stock || tuned ? { stock, tuned, margin: num(bench.margin) } : null;
 }
 
-/** One line for the copied text, when both runs exist. */
-export function benchLine(bench) {
+/** The lines for the copied text: the benchmark when both runs exist, and every value the clock check changed. */
+export function benchLine(bench, cores) {
   const b = benchModel(bench);
   if (!b?.stock || !b.tuned) return '';
   const part = (name, from, to) => (from && to ? `${name} ${fmtScore(from.score)} → ${fmtScore(to.score)} (${pctText(from.score, to.score)})` : '');
   const parts = [part('all cores', b.stock.all, b.tuned.all), part('best single core', b.stock.best?.[1], b.tuned.best?.[1])].filter(Boolean);
-  return parts.length ? `Benchmark, stock → tuned${b.margin != null ? ` at margin ${b.margin}` : ''}: ${parts.join('; ')}.` : '';
+  const lines = parts.length ? [`Benchmark, stock → tuned${b.margin != null ? ` at margin ${b.margin}` : ''}: ${parts.join('; ')}.`] : [];
+  for (const p of perfRows(cores)) {
+    if (p.recommended != null) lines.push(`Core ${p.core}: ${fmtOff(p.recommended)} instead of ${fmtOff(p.offset)}, because the benchmark measured it faster there.`);
+  }
+  return lines.join('\n');
+}
+
+/** The `perf` objects of a sheet's rows, read defensively: [{ core, offset, gain, expected, suspect, checked, recommended, checks }]. */
+export function perfRows(cores) {
+  return arr(cores).filter((c) => isObj(c) && isObj(c.perf) && num(c.core) != null).map((c) => ({
+    core: num(c.core), offset: num(c.perf.offset), gain: num(c.perf.gain_mhz), expected: num(c.perf.expected_mhz),
+    suspect: c.perf.suspect === true, checked: c.perf.checked === true, recommended: num(c.perf.recommended),
+    checks: arr(c.perf.clock_check).filter((m) => isObj(m) && num(m.offset) != null && num(m.score) != null),
+  }));
+}
+
+const mhzGain = (v) => (v == null ? '—' : signedText(Math.abs(v).toFixed(0), v));
+const WHAT_IT_MEANS = 'Slowing its own clock: with too little voltage a core keeps itself stable by running slower, so a deeper offset makes it slower instead of faster.';
+
+/** The clock check of one suspect core: what was found in plain words, and the measurements. */
+function clockCheck(p, stock, tuned, running) {
+  const at = fmtOff(p.offset), stockMhz = num(stock?.effective_mhz);
+  const found = `At ${at} it gained ${mhzGain(p.gain).replace('+', '')} MHz over stock where about ${p.expected?.toFixed(0) ?? '?'} MHz was expected from the other cores.`;
+  // every measurement: the tuned benchmark's own run first, then the clock check's
+  const runs = [...(num(tuned?.score) != null ? [{ offset: p.offset, score: tuned.score, effective_mhz: tuned.effective_mhz, first: true }] : []), ...p.checks];
+  const best = runs.reduce((top, m) => (num(m.score) > (num(top?.score) ?? -Infinity) ? m : top), null);
+  let head, text, quiet = false;
+  if (p.recommended != null) {
+    head = `Core ${p.core} is faster at ${fmtOff(p.recommended)} than at ${at}`;
+    text = `${found} Measured again at shallower offsets, it was fastest at ${fmtOff(p.recommended)}: it had been slowing its own clock. The sheet gives ${fmtOff(p.recommended)} for this core.`;
+  } else if (p.checked) {
+    const again = num(p.checks[0]?.effective_mhz), gainAgain = again != null && stockMhz != null ? again - stockMhz : null;
+    const normal = gainAgain != null && p.expected != null && gainAgain >= 0.4 * p.expected;
+    quiet = true;
+    head = normal ? `Core ${p.core} was measured again: normal` : `Core ${p.core} gains less than the other cores`;
+    text = normal
+      ? `${found} Measured again it gained ${mhzGain(gainAgain).replace('+', '')} MHz, so the first run was a one-off. Its value stays.`
+      : `${found} No shallower offset was more than 1 % faster, so it is not slowing its own clock and its value stays.`;
+  } else {
+    head = `Core ${p.core} gained less than expected`;
+    text = running ? `${found} The tuner now measures it at shallower offsets, to see whether it is slowing its own clock.`
+      : `${found} The check at shallower offsets did not finish, so its value is unchanged. “Check performance again” runs it.`;
+  }
+  const table = runs.length > 1 ? h('table', { class: 'perf__table perf__table--check' },
+    h('thead', {}, h('tr', {}, th('Offset'), th('MHz'), th('Gain'), th('Score'))),
+    h('tbody', {}, runs.map((m) => {
+      const mhz = num(m.effective_mhz), on = p.recommended != null && m.offset === p.recommended;
+      return h('tr', { 'data-on': on ? 'true' : null },
+        h('th', { scope: 'row' }, fmtOff(m.offset), m.first ? h('small', {}, 'first run') : on ? h('small', {}, 'on the sheet') : ''),
+        td(mhz == null ? '—' : mhz.toFixed(0)), td(mhz == null || stockMhz == null ? '—' : mhzGain(mhz - stockMhz)),
+        td(fmtScore(m.score), { class: 'perf__delta', 'data-tone': m === best ? 'up' : null }));
+    }))) : '';
+  return h('div', { class: 'perf__check', 'data-quiet': quiet ? 'true' : null },
+    h('strong', { class: 'perf__check-head' }, head), h('p', {}, text),
+    p.recommended != null || !p.checked ? h('p', { class: 'hint' }, WHAT_IT_MEANS) : '', table);
 }
 
 const METRICS = [
@@ -93,15 +151,18 @@ function stat(label, from, to, both, sub) {
  * Fills `box` (hidden when there is no benchmark).
  * `ctx`: `sheetMargin` the margin the sheet shows; `running` the session can still produce
  * a tuned run; `final` the sheet's values are final (I9: a tuned run of values that became
- * provisional again says so).
+ * provisional again says so); `cores` the sheet's rows (their `perf`); `recheck` null or
+ * `{ off, seconds, perCore }` for the "Check performance again" hold, which calls `onRecheck`.
  */
-export function renderPerformance(box, bench, ctx) {
+export function renderPerformance(box, bench, ctx, onRecheck) {
   const b = benchModel(bench);
   const key = JSON.stringify([b ? [bench.stock, bench.tuned, b.margin] : null, ctx]);
   if (box.dataset.key === key) return;
   box.dataset.key = key;
   box.hidden = !b;
   if (!b) return box.replaceChildren();
+  const perf = new Map(perfRows(ctx.cores).map((p) => [p.core, p]));
+  const suspects = [...perf.values()].filter((p) => p.suspect);
   const both = !!(b.stock && b.tuned);
   const one = b.stock ?? b.tuned, other = both ? b.tuned : null;
   const which = b.stock ? 'stock' : 'tuned';
@@ -116,25 +177,42 @@ export function renderPerformance(box, bench, ctx) {
     if (b.margin != null && ctx.sheetMargin != null && ctx.sheetMargin !== b.margin) {
       notes.push(`This sheet shows margin ${ctx.sheetMargin}: ${ctx.sheetMargin > b.margin ? 'closer to stock than' : 'further from stock than'} the values the tuned run measured.`);
     }
-    if (!ctx.final) notes.push('The values on this sheet are provisional again: the tuned run measured an earlier set.');
+    if (!ctx.final && !ctx.running) notes.push('The values on this sheet are provisional again: the tuned run measured an earlier set.');
   } else if (b.stock) {
     notes.push(ctx.running
-      ? 'The stock run of the tuner’s benchmark. The tuned run follows once validation has passed in one clean pass.'
+      ? (ctx.rechecking ? 'The stock run of the tuner’s benchmark. The tuned run is being measured again.'
+        : 'The stock run of the tuner’s benchmark. The tuned run follows once validation has passed in one clean pass.')
       : 'The stock run of the tuner’s benchmark. This session has no tuned run: that takes a clean validation pass.');
   }
 
+  // Every core alone. With both runs: what each gained in clock over stock, at which offset; a core that
+  // gained much less than the others expect carries a quiet mark and is explained under the table.
   const cores = [...new Set([...one.single.keys(), ...(other?.single.keys() ?? [])])].sort((x, y) => x - y);
-  const perCore = cores.length ? h('details', { class: 'perf__cores disc' },
+  const gains = both && cores.some((c) => perf.get(c)?.gain != null);
+  const perCore = cores.length ? h('details', { class: 'perf__cores disc', open: suspects.length > 0 },
     h('summary', {}, `Every core alone (${cores.length})`),
-    h('table', { class: 'perf__table perf__table--cores' },
-      h('thead', {}, h('tr', {}, th('Core'), both ? [th('Stock'), th('Tuned'), th('Change')] : th(which === 'stock' ? 'Stock' : 'Tuned'), th('MHz'))),
+    h('table', { class: `perf__table perf__table--cores${gains ? ' perf__table--gains' : ''}` },
+      h('thead', {}, h('tr', {}, th('Core'), gains ? th('Offset') : '',
+        both ? [th('Stock'), th('Tuned'), th('Change')] : th(which === 'stock' ? 'Stock' : 'Tuned'), th(gains ? 'Gain' : 'MHz'))),
       h('tbody', {}, cores.map((c) => {
-        const a = one.single.get(c), z = other?.single.get(c);
+        const a = one.single.get(c), z = other?.single.get(c), p = perf.get(c);
         const sa = num(a?.score), sz = num(z?.score), mhz = num((z ?? a)?.effective_mhz);
-        return h('tr', {}, h('th', { scope: 'row' }, String(c)), td(fmtScore(sa)),
+        return h('tr', { 'data-suspect': p?.suspect ? 'true' : null }, h('th', { scope: 'row' }, String(c)),
+          gains ? td(p?.offset == null ? '—' : fmtOff(p.offset)) : '', td(fmtScore(sa)),
           both ? [td(fmtScore(sz)), td(pctText(sa, sz) ?? '', { class: 'perf__delta', 'data-tone': tone(sa, sz) })] : '',
-          td(mhz == null ? '—' : mhz.toFixed(0)));
-      })))) : '';
+          gains ? td([p?.suspect ? h('i', { class: 'perf__mark', role: 'img', 'aria-label': 'much less than expected' }) : '', mhzGain(p?.gain ?? null)])
+            : td(mhz == null ? '—' : mhz.toFixed(0)));
+      }))),
+    gains ? h('p', { class: 'hint' }, `Gain: how many MHz faster the core’s clock ran alone, tuned over stock.${suspects.length ? ' The marked core gained much less than the others did per count of offset.' : ''}`) : '') : '';
+
+  const recheck = ctx.recheck ? h('div', { class: 'rowline rowline--stack perf__recheck' },
+    h('div', { class: 'switch__text' }, h('span', { class: 'switch__label' }, 'Check performance again'),
+      h('span', { class: 'switch__desc' }, `Runs the tuned benchmark again${ctx.recheck.seconds ? ` (about ${Math.ceil(ctx.recheck.seconds / 60)} min on these ${cores.length} cores)` : ''} `
+        + `and, for a core that gains much less than the others, a check at shallower offsets${ctx.recheck.perCore ? ` (about ${Math.ceil(ctx.recheck.perCore / 60)} min each)` : ''}. `
+        + 'A value changes only where a core turns out faster at a shallower offset. Until it has finished, the values count as not final.')),
+    h('div', { class: 'rowline__ctl' }, h('button', { type: 'button', class: 'btn', 'data-hold': '', disabled: !!ctx.recheck.off, onhold: onRecheck },
+      h('span', { class: 'hold-fill' }), h('span', { class: 'btn__label' }, 'Hold to check performance again'))),
+    h('p', { class: 'why perf__why' })) : '';
 
   box.replaceChildren(
     h('header', { class: 'card__header' }, h('h3', { class: 'card__title' }, 'Performance'),
@@ -147,5 +225,8 @@ export function renderPerformance(box, bench, ctx) {
       block('All cores', one.all, other?.all, both),
       block(`Best single core · ${bestName}`, bestFrom?.[1], bestTo?.[1], both)),
     perCore,
-    ...notes.map((n) => h('p', { class: 'hint' }, n)));
+    ...suspects.map((p) => clockCheck(p, one.single.get(p.core), other?.single.get(p.core), ctx.running)),
+    ...notes.map((n) => h('p', { class: 'hint' }, n)),
+    recheck);
+  if (ctx.recheck) setWhy(box.querySelector('.perf__why'), ctx.recheck.off === true ? '' : ctx.recheck.off); // "pair this device" with its link
 }

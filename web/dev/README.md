@@ -82,13 +82,36 @@ y-cruncher fails its checksum once and retries), then `idle`. **Start** runs a s
 3. **Validation** stages 1-7; stage 2 fails without attribution once, a **crash hunt**
    finds the core, backs it off and validation restarts (`validation_dirty`).
 4. **Tuned benchmark** at each validated offset less `bench_margin_steps` (config
-   `benchmark` off: none, and `session.bench` stays empty).
+   `benchmark` off: none, and `session.bench` stays empty), then the **performance check**:
+   every core's single-core clock gain is compared with what the others gained per count
+   (`perf` per core in `/api/results`). With 8 cores the session reproduces the numbers of
+   a measured run: tuned offsets −23/−31/−30/−23/−28/−27/−3/−30, and core 7 gains 46 MHz at
+   −30 where about 195 MHz is expected. It is the mock's one core that slows its own clock
+   at deep offsets (the last core at any `--cores`), so a **clock check** follows: core 7
+   alone at −30 again, then −22, −15 and −7 (`test.label` `Clock check: …`,
+   `workload.kind` `bench`). It is fastest at −15, which becomes its `recommended_bios`.
 5. **Complete**: results are final (`provisional: false`). With `auto_validate` off the
    session finishes after the search without validation: `complete` state, every core
    still `provisional`, `/api/results` `complete: false`, the reason in `session.reason`.
 
+**Run a test** (`target/round-h-api-draft.md`): `POST /api/check`, `DELETE /api/check` and
+`GET /api/checks` run a load the owner chose at offsets he chose, with a completed session or
+none (`daemon.state` `checking`, the newest run in `status.check`, each step a `test`). One
+passed run is on record at start. Each core has a hidden limit under bursty load
+(zc-torture) a few counts shallower than under sustained load: at the limit or one count
+deeper the step fails, two or more counts deeper the machine resets (the API goes dark for
+`--downtime` seconds, then the run is recorded `crashed`). With the sheet values, zencurve
+bursts on each core fail core 3 and crash on core 6; Prime95 passes. A reboot or power off
+stops a running test first.
+
+Validation stage 6 (memory) fails once with the error named on core 0: that row of
+`/api/sessions/{id}` has `blamed: 0` and `per_core` with every other core `pass`; core 0
+backs off one count and validation runs again. Stage 2's first failure is charged to
+nobody (`blamed: null`, `per_core` naming core 5 only), which starts the crash hunt.
+
 Everything signed behaves as `docs/api.md` describes, error codes included: session
-start/pause/resume/stop, core exclude/include/retest (the plan is rebuilt, results become
+start/pause/resume/stop, `check-performance` on a completed session (the tuned benchmark
+and the clock check run again; 409 with a sentence otherwise), core exclude/include/retest (the plan is rebuilt, results become
 provisional again), `poweroff_when_done` with its grace countdown (`--grace`), reboot and
 power off (the API goes dark and comes back; with `--simulate-flag` only the log line),
 config PUT with `TunerConfig::validate()` (`errors: [{ field, message }]`), devices (rename, revoke, add-device codes with
@@ -102,6 +125,13 @@ identify (8 s) and the stall detection work; PUT validates like the contract and
 this one); `POST /api/machine` answers the undecided question. **Diagnostics:**
 `GET /api/diagnostics` (signed) answers `text/plain` after `--diag-seconds`, 503 with
 `Retry-After` while another run is in progress.
+
+**Telemetry history:** `GET /api/telemetry` starts with 25 hours of 5 s rows before the
+mock started: a quiet night, a tuning session, a crash on core 3 about 3 h 10 min ago (the
+machine dark for 2.5 min, a new `boot_id`, and the recovery lines backdated at the start of
+the event log), then the session again. From the start on it keeps a 1 s row per live
+sample (a simulated crash makes a new boot there too) and downsamples to `points` like the
+daemon (averages, the Tctl maximum of maxima, never two boots in one row).
 
 ## Options
 
@@ -124,6 +154,7 @@ this one); `POST /api/machine` answers the undecided question. **Diagnostics:**
 | `--undecided` | off | Start with `machine.undecided` (same board and CPU model, other per-core ratings) |
 | `--no-stock-check` | off | This machine has no stock check on record: the first session runs it |
 | `--diag-seconds S` | 2.5 | How long `GET /api/diagnostics` takes |
+| `--no-telemetry-file` | off | `GET /api/telemetry` answers `persistent: false` and only the last 60 minutes, as a daemon that cannot write `telemetry.db` |
 | `--chaos P` | 0 | Replace each field of status, log, results, system and session JSON with `null` or a wrong type with probability P; the UI must keep rendering without errors |
 | `--verbose` | off | Log every request |
 
@@ -155,7 +186,17 @@ Mock only, unsigned. All answer JSON.
 | `quarantined` | The PC crashed 3 times in a row right after resuming |
 | `stopped` | A stopped session (stays in status, daemon idle) |
 | `foreign` | A session this machine cannot load: stopped, `phase` null, no cores |
-| `complete` | Session complete, results final |
+| `complete` | Session complete, results final; the clock check recommends −15 for core 7 |
+| `complete_oneoff` | Complete; core 7's low gain was a one-off: checked, measured normally, nothing changes |
+| `complete_nostretch` | Complete; no core gains too little: no clock check |
+| `clock_check` | The clock check of core 7 under way (2 of 4 runs done; `--speed 1` to see it) |
+| `checks_none` | Complete, and no test of the owner's own on record ("Run a test" empty) |
+| `check_running` | Complete, and a test of the owner's own runs: zencurve bursts on each core at the sheet values, core 3 already failed |
+| `check_crashed` | That test to its end: core 3 fails, core 6 crashes the machine (recorded after the reboot), core 7 not run |
+| `check_failed` | The same with core 6 at 0: cores 3 and 6 fail, no crash |
+| `check_passed` | Prime95 AVX2 on each core: passed |
+| `check_together` | zencurve bursts on all cores together for 30 min: failed, cores 3 and 6 named |
+| `check_error` | Prime95 on each core, core 2 stopped by a thermal limit: `error` |
 | `complete_unvalidated` | Session finished without validation (switched off in the settings): values stay provisional |
 | `complete_nobench` | Session complete with `benchmark` off: no `session.bench` runs |
 | `grace` | Complete with power off when finished: the grace countdown |

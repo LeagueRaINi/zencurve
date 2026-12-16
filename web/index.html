@@ -141,7 +141,12 @@
           <article class="card tele" id="tele">
             <header class="card__header">
               <h2 class="card__title">Telemetry</h2>
-              <span class="card__note" id="tele-note"></span>
+              <div class="segmented segmented--sm" role="radiogroup" aria-label="Time shown" id="tele-range">
+                <button type="button" class="segmented__item" role="radio" data-range="10m" aria-checked="true">10 min</button>
+                <button type="button" class="segmented__item" role="radio" data-range="1h" aria-checked="false">1 h</button>
+                <button type="button" class="segmented__item" role="radio" data-range="6h" aria-checked="false">6 h</button>
+                <button type="button" class="segmented__item" role="radio" data-range="24h" aria-checked="false">24 h</button>
+              </div>
             </header>
             <div class="scope" id="scope">
               <canvas class="scope__canvas" id="scope-canvas" aria-hidden="true"></canvas>
@@ -161,6 +166,7 @@
                 <span class="scope__range num" id="t-clock-range" aria-hidden="true"><span></span><span></span></span>
               </div>
             </div>
+            <p class="tele__keep" id="tele-keep" hidden>Only the last hour is kept: the box cannot write its telemetry file.</p>
             <div class="fans">
               <div class="fanread"><span class="fanread__name">Vcore</span><span class="fanread__val"><span class="num" id="t-vcore">—</span><span class="unit">V</span></span><span class="fanread__duty"></span></div>
               <ul class="fans__list" id="tele-fans" aria-label="Fan and pump speeds" hidden></ul>
@@ -200,7 +206,7 @@
 
       <!-- ============================== Results ============================== -->
       <section class="view" id="v-results" aria-label="Results">
-        <div class="page page--narrow">
+        <div class="page page--narrow" id="sheet-page">
           <header class="page-header">
             <div class="page-header__titles">
               <h2 class="page-title" id="results-title">BIOS entry sheet</h2>
@@ -232,10 +238,108 @@
           <ol class="sheet-rows" id="results-rows"></ol>
           <p class="hint" id="results-entered" role="status" hidden></p>
           <section class="perf" id="results-perf" aria-label="Performance" hidden></section>
+          <div class="rowline golink">
+            <div class="switch__text">
+              <span class="switch__label">Run a test</span>
+              <span class="switch__desc">A load you choose, on the cores and at the offsets you choose: these values or the ones in your BIOS. No BIOS change needed.</span>
+            </div>
+            <div class="rowline__ctl"><a class="btn" href="#/results/test">Run a test</a></div>
+          </div>
           <details class="raw disc" id="results-text-box" hidden>
             <summary>Plain text, as copied</summary>
             <pre id="results-text"></pre>
           </details>
+        </div>
+
+        <!-- Run a test (#/results/test): the tuner's "check" -->
+        <div class="page page--narrow" id="test-page" hidden>
+          <header class="page-header">
+            <div class="page-header__titles">
+              <a class="crumb" href="#/results"><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m14.5 6-6 6 6 6"/></svg>Results</a>
+              <h2 class="page-title">Run a test</h2>
+              <p class="page-subtitle">Chosen cores, offsets and load. No BIOS change needed.</p>
+            </div>
+          </header>
+          <section class="trun" id="trun" aria-label="The newest run" aria-live="polite" hidden></section>
+          <form class="tform" id="tform" novalidate hidden>
+            <p class="hint" id="tform-busy" hidden>A new test can be set up once this one has finished or was stopped.</p>
+            <div class="tform__body" id="tform-body">
+              <section class="tgroup" aria-label="Cores and offsets">
+                <header class="card__header"><h3 class="card__title">Cores and offsets</h3><span class="card__note" id="t-count"></span></header>
+                <div class="tbar">
+                  <div class="segmented" role="radiogroup" aria-label="Fill in the offsets" id="t-source">
+                    <button type="button" class="segmented__item" role="radio" data-source="sheet" aria-checked="false">Sheet</button>
+                    <button type="button" class="segmented__item" role="radio" data-source="bios" aria-checked="false">My BIOS</button>
+                    <button type="button" class="segmented__item" role="radio" data-source="now" aria-checked="false">As now</button>
+                    <button type="button" class="segmented__item" role="radio" data-source="zero" aria-checked="false">0</button>
+                  </div>
+                  <div class="actions">
+                    <button type="button" class="btn btn--sm" id="t-all">All cores</button>
+                    <button type="button" class="btn btn--sm" id="t-none">None</button>
+                  </div>
+                </div>
+                <p class="hint" id="t-source-note"></p>
+                <ol class="tcores" id="t-cores"></ol>
+                <p class="hint">Tap a core to load it or leave it idle.</p>
+              </section>
+              <div class="rowline rowline--stack">
+                <label class="field">
+                  <span class="switch__label">Test</span>
+                  <select class="select" id="t-test"></select>
+                  <span class="switch__desc" id="t-test-desc"></span>
+                </label>
+                <div class="tshape" id="t-shape-row" hidden>
+                  <div class="segmented" role="radiogroup" aria-label="Kind of load" id="t-shape">
+                    <button type="button" class="segmented__item" role="radio" data-shape="sustained" aria-checked="true">Sustained</button>
+                    <button type="button" class="segmented__item" role="radio" data-shape="spectrum" aria-checked="false">Bursts</button>
+                    <button type="button" class="segmented__item" role="radio" data-shape="transitions" aria-checked="false">On/off</button>
+                  </div>
+                  <span class="switch__desc" id="t-shape-desc"></span>
+                </div>
+              </div>
+              <div class="rowline rowline--stack">
+                <div class="tmode">
+                  <span class="switch__label">Cores loaded</span>
+                  <div class="segmented" role="radiogroup" aria-label="Cores loaded" id="t-mode">
+                    <button type="button" class="segmented__item" role="radio" data-mode="each" aria-checked="true">Each alone</button>
+                    <button type="button" class="segmented__item" role="radio" data-mode="together" aria-checked="false">Together</button>
+                  </div>
+                </div>
+                <span class="switch__desc" id="t-mode-desc"></span>
+                <label class="switch" id="t-keep-row">
+                  <span class="switch__text">
+                    <span class="switch__label">The other cores keep their offsets</span>
+                    <span class="switch__desc">As with these values in the BIOS: every core holds its offset while one is loaded. Off: only the core under test has its offset.</span>
+                  </span>
+                  <input type="checkbox" class="switch__input" id="t-keep">
+                  <span class="switch__track"><span class="switch__thumb"></span></span>
+                </label>
+              </div>
+              <div class="rowline">
+                <div class="switch__text">
+                  <span class="switch__label" id="t-minutes-label">Minutes per core</span>
+                  <span class="switch__desc" id="t-total"></span>
+                </div>
+                <div class="stepper" role="group" aria-label="Minutes">
+                  <button type="button" class="btn btn--icon" id="t-min-dec" aria-label="Shorter">−</button>
+                  <output class="stepper__val num" id="t-minutes" aria-live="polite">5</output>
+                  <button type="button" class="btn btn--icon" id="t-min-inc" aria-label="Longer">+</button>
+                </div>
+              </div>
+              <div class="rowline rowline--stack">
+                <p class="hint">The machine can crash during a test: it restarts by itself, and the crash is recorded as the result. Afterwards every core has the value it had before.</p>
+                <div class="rowline__ctl">
+                  <button type="button" class="btn btn--lg" id="t-start" data-hold disabled><span class="hold-fill"></span><span class="btn__label">Hold to start the test</span></button>
+                </div>
+                <p class="why" id="t-why"></p>
+                <p class="hint" id="t-note" role="status"></p>
+              </div>
+            </div>
+          </form>
+          <section class="thist-box" id="thist-box" aria-label="Earlier runs" hidden>
+            <header class="card__header"><h3 class="card__title">Earlier runs <span class="num" id="thist-count"></span></h3></header>
+            <ol class="thist" id="thist"></ol>
+          </section>
         </div>
       </section>
 
@@ -578,6 +682,13 @@
         <button type="button" class="btn btn--danger" id="cs-exclude" data-hold disabled><span class="hold-fill"></span><span class="btn__label">Hold to exclude</span></button>
         <button type="button" class="btn" id="cs-include" hidden>Include again</button>
       </div>
+    </div>
+    <div class="rowline">
+      <div class="switch__text">
+        <span class="switch__label">Test this core</span>
+        <span class="switch__desc">Run a load you choose on this core, at an offset you choose.</span>
+      </div>
+      <div class="rowline__ctl"><a class="btn" id="cs-test" href="#/results/test">Run a test</a></div>
     </div>
     <p class="why" id="cs-why"></p>
     <dl class="kv kv--tiles" id="cs-meta"></dl>

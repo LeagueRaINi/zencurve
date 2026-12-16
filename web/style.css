@@ -466,6 +466,7 @@ textarea.input { height: auto; padding: var(--s-12); resize: vertical; }
 .segmented__item:hover { color: var(--text); }
 .segmented__item[aria-checked='true'] { background-color: var(--press); color: var(--text); }
 .segmented__item:disabled { opacity: 0.4; cursor: not-allowed; }
+.segmented--sm .segmented__item { height: var(--control-sm); padding: 0 var(--s-4); font-family: var(--mono); font-size: var(--m-12); font-variant-numeric: tabular-nums; }
 
 /* One stepper: the value between its two buttons. */
 .stepper { display: inline-flex; align-items: center; gap: var(--s-4); }
@@ -546,7 +547,7 @@ textarea.input { height: auto; padding: var(--s-12); resize: vertical; }
    scale (max above min) in a gutter on the right. Nothing in here may shrink or overlap:
    the left column is wider than its longest label. */
 .tele { flex: none; }
-.scope { --val-w: 124px; --axis-w: 48px; --band-h: 64px; position: relative; display: grid; grid-auto-rows: var(--band-h); flex: none; }
+.scope { --val-w: 124px; --axis-w: 48px; --band-h: 64px; position: relative; display: grid; grid-auto-rows: var(--band-h); flex: none; padding-bottom: var(--s-16); } /* the bottom 16 px: the canvas's time labels */
 .scope__canvas { position: absolute; top: 0; left: var(--val-w); width: calc(100% - var(--val-w) - var(--axis-w)); height: 100%; }
 .scope__row { position: relative; display: flex; flex-direction: column; justify-content: center; min-width: 0; padding-right: var(--axis-w); border-top: 1px solid var(--line-faint); }
 .scope__row:first-of-type { border-top: 0; }
@@ -558,6 +559,7 @@ textarea.input { height: auto; padding: var(--s-12); resize: vertical; }
 .scope__range[data-note] { justify-content: center; font-family: var(--font); }
 .tele__foot { color: var(--danger); font-size: var(--t-small); }
 .tele__foot:empty { display: none; }
+.tele__keep { color: var(--text-3); font-size: var(--t-small); }
 .fans { display: grid; grid-template-columns: repeat(auto-fill, minmax(96px, 1fr)); gap: var(--s-12) var(--s-16); padding-top: var(--s-12); border-top: 1px solid var(--line-faint); }
 .fans__list { display: contents; }
 /* A name of up to 24 characters wraps to a second line instead of being cut; the values stay on one line. */
@@ -727,6 +729,7 @@ textarea.input { height: auto; padding: var(--s-12); resize: vertical; }
 .hist .v[data-v='pass'] { color: var(--accent); }
 .hist .v[data-v='fail'], .hist .v[data-v='crash'] { color: var(--danger); }
 .hist .v[data-v='thermal'] { color: var(--warning); }
+.hist .v[data-v='other'] { color: var(--text-3); } /* a failure another core was charged with: this core passed */
 .hist .what { color: var(--text-2); min-width: 0; overflow-wrap: anywhere; }
 .hist .what small { display: block; color: var(--text-3); font-size: var(--t-small); }
 .hist li.empty { display: block; }
@@ -758,7 +761,7 @@ button.sr { width: calc(100% + var(--s-16)); }
 .sr__core { color: var(--text-2); white-space: nowrap; }
 .sr__core b { font-family: var(--mono); font-size: var(--m-14); font-weight: 500; color: var(--text); margin-left: var(--s-4); }
 .sr__num { font-family: var(--mono); font-variant-numeric: tabular-nums; font-size: var(--m-34); font-weight: 500; line-height: 1; letter-spacing: -0.03em; text-align: right; white-space: nowrap; }
-.sr__tag { min-width: 0; display: flex; }
+.sr__tag { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-4) var(--s-8); }
 .sr__side { font-family: var(--mono); color: var(--text-3); font-size: var(--m-12); text-align: right; white-space: nowrap; }
 /* Provisional values are amber and say so on every row; only final values are white (I9). */
 .sr[data-kind='prov'] .sr__num { color: var(--warning); }
@@ -787,6 +790,79 @@ button.sr { width: calc(100% + var(--s-16)); }
 .perf__table--cores th:first-child { width: 16%; }
 .perf__table--cores tbody th { font-family: var(--mono); font-size: var(--m-12); color: var(--text); }
 .perf__cores > summary { color: var(--text-2); font-weight: 500; }
+.perf__cores > .hint { padding-top: var(--s-8); }
+/* With the offset column the table has six: the core and its offset are narrow. */
+.perf__table--gains th:first-child { width: 10%; }
+.perf__table--gains th:nth-child(2) { width: 14%; }
+/* The quiet mark of a core that gained much less than the others: a small amber ring before its number. */
+.perf__mark { display: inline-block; width: 6px; height: 6px; margin-right: var(--s-8); border: 1px solid var(--warning); border-radius: 50%; vertical-align: 1px; }
+.perf__table tr[data-suspect='true'] td:last-child { color: var(--warning); }
+/* The clock check of such a core: what was found, in words, then the measurements. */
+.perf__check { display: flex; flex-direction: column; gap: var(--s-8); padding-left: var(--s-12); border-left: 2px solid var(--warning); }
+.perf__check[data-quiet='true'] { border-left-color: var(--line-strong); }
+.perf__check-head { font-weight: 600; }
+.perf__table--check th:first-child { width: 36%; }
+.perf__table--check tbody th { font-family: var(--mono); font-size: var(--m-12); color: var(--text); }
+.perf__table--check th small { margin-left: var(--s-8); color: var(--text-3); font-family: var(--font); font-size: var(--t-caps); font-weight: 400; }
+.perf__table--check tr[data-on='true'] th { color: var(--accent); }
+.perf__table--check tr[data-on='true'] th small { color: var(--accent); }
+.perf__recheck { padding-top: var(--s-16); border-top: 1px solid var(--line-faint); }
+
+/* ---- Run a test (#/results/test): the form, the newest run, the earlier ones */
+.golink { align-items: flex-start; }
+.crumb { display: inline-flex; align-items: center; gap: var(--s-4); min-height: var(--control-sm); margin-left: calc(var(--s-4) * -1); color: var(--text-2); font-size: var(--t-small); }
+.crumb .ico { width: 18px; height: 18px; }
+.tform, .tgroup, .trun, .thist-box, .trun__live { display: flex; flex-direction: column; gap: var(--s-12); }
+.tform__body { display: flex; flex-direction: column; gap: var(--s-16); }
+.tform__body > .rowline:first-of-type { border-top: 1px solid var(--line-faint); padding-top: var(--s-12); }
+.tbar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-8) var(--s-12); }
+.tcores { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--s-8) var(--s-24); }
+.tcore { display: flex; align-items: center; gap: var(--s-12); }
+/* The core is a switch: a filled dot when it is loaded. */
+.tcore__pick { flex: 1; height: var(--control-h); font-size: var(--t-body); font-weight: 500; }
+.tcore__pick::before { content: ''; flex: none; width: 8px; height: 8px; border: 1px solid var(--line-strong); border-radius: 50%; }
+.tcore__pick[aria-pressed='true']::before { border-color: var(--accent); background: var(--accent); }
+.tcore__pick[aria-pressed='false'] { color: var(--text-3); }
+.tcore__in { width: 72px; padding-inline: var(--s-4); text-align: center; -moz-appearance: textfield; appearance: textfield; }
+.tcore__in::-webkit-outer-spin-button, .tcore__in::-webkit-inner-spin-button { -webkit-appearance: none; margin: 0; }
+.tcore__in::placeholder { color: var(--text-3); font-family: var(--font); font-size: var(--t-small); }
+.tcore__in:disabled { opacity: 0.4; }
+.tshape { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-8); }
+.tmode { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-8) var(--s-12); }
+.trun { padding-bottom: var(--s-20); border-bottom: 1px solid var(--line); }
+.trun__now { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--s-4) var(--s-12); }
+.trun__head { font-size: var(--t-lead); font-weight: 600; }
+.trun__left { color: var(--text-2); font-size: var(--m-14); }
+.trun__ctl { display: flex; flex-direction: column; align-items: flex-end; gap: var(--s-12); }
+.trun__ctl .hint { align-self: stretch; }
+/* One line per step: the core, its offset, how it ended; the tool's own words under it. */
+.tsteps { display: flex; flex-direction: column; }
+.tstep { display: grid; grid-template-columns: 64px 40px minmax(0, 1fr); gap: var(--s-4) var(--s-12); align-items: baseline; padding: var(--s-8) 0; border-top: 1px solid var(--line-faint); }
+.tstep:first-child { border-top: 0; }
+.tstep__what { color: var(--text-2); font-size: var(--t-small); }
+.tstep__what:has(+ .tstep__off:empty) { grid-column: 1 / 3; }
+.tstep__what:has(+ .tstep__off:empty) + .tstep__off { display: none; }
+.tstep__what b { margin-left: var(--s-4); font-family: var(--mono); font-size: var(--m-14); font-weight: 500; color: var(--text); }
+.tstep__off { color: var(--text-2); font-size: var(--m-14); text-align: right; }
+.tstep__state { min-width: 0; color: var(--text-3); overflow-wrap: anywhere; }
+.tstep__state small { display: block; color: var(--text-3); font-size: var(--t-small); }
+.tstep[data-tone='ok'] .tstep__state { color: var(--accent); }
+.tstep[data-tone='bad'] .tstep__state { color: var(--danger); }
+.tstep[data-tone='warn'] .tstep__state { color: var(--warning); }
+.tstep[data-tone='live'] .tstep__state { color: var(--text); }
+.tfold > summary { color: var(--text-2); font-weight: 500; }
+.thist { display: flex; flex-direction: column; }
+.thist > li { border-top: 1px solid var(--line-faint); }
+.thist > li:first-child { border-top: 0; }
+.trow > summary { gap: var(--s-12); padding: var(--s-8) 0; }
+.trow__text { flex: 1; display: flex; flex-direction: column; min-width: 0; }
+.trow__title { font-weight: 500; }
+.trow__sub { color: var(--text-3); font-size: var(--t-small); }
+.trow__body { display: flex; flex-direction: column; gap: var(--s-12); padding-bottom: var(--s-16); }
+.trow__reason { color: var(--text-2); }
+@media (min-width: 560px) {
+  .tcores { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+}
 
 .raw { display: flex; flex-direction: column; border-top: 1px solid var(--line); padding-top: var(--s-12); }
 .raw > summary { color: var(--text-2); font-weight: 500; }

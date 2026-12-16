@@ -12,11 +12,12 @@ import {
   powerOffGrace, valuesFinal, generalGate, setWhy, machineInfo,
 } from './state.js';
 import { isPaired, isRefused, onAuthChange, setClock } from './auth.js';
-import { initScope, scopeKick, scopeWindow } from './scope.js';
+import { initScope, scopeKick, scopeWindow, scopeSample } from './scope.js';
 import { initLanes, renderLanes, watchHistory, openCore, closeCore, phaseLabel } from './lanes.js';
 import { initConfig } from './config.js';
-import { renderPerformance, benchLine } from './perf.js';
+import { renderPerformance, benchLine, perfRows } from './perf.js';
 import { initDiagnostics, renderDiagnostics, tickDiagnostics } from './diag.js';
+import { initCheck, renderCheck, tickCheck, openCheck, closeCheck, checkLine, checkNotice, stopCheck } from './check.js';
 import { initDevices, renderDevices, renderPairView, takePairFragment, loadDevices, leaveDevices, tickAdd } from './devices.js';
 import { loadFans, watchFans, renderCooling, renderFanReadouts, tickCooling, fanAlerts } from './cooling.js';
 import {
@@ -27,8 +28,6 @@ import {
 const MARGIN_KEY = 'zencurve.margin';
 const SHEET_KEY = 'zencurve.sheet'; // the last final BIOS entry sheet, for when the tuner is unreachable
 const TICKS_KEY = 'zencurve.entered'; // the rows ticked off as entered, per session and margin
-const SAMPLES_KEY = 'zencurve.samples'; // sessionStorage: the scope survives a reload
-const HISTORY_MS = 10 * 60 * 1000; // telemetry kept in memory
 const STALE_MS = 6000; // no status for this long = connection lost
 const POLL_MS = 2000;
 const POLL_BUSY_MS = 5000; // while the daemon refuses the event stream: do not hammer it
@@ -58,6 +57,7 @@ const STATES = {
   starting: ['Starting', 'wait'], fetching_tools: ['Fetching tools', 'wait'], idle: ['Idle', ''],
   running: ['Running', 'ok'], waiting: ['Cooling down', 'warn'], paused: ['Paused', 'warn'],
   quarantined: ['Quarantined', 'bad'], complete: ['Complete', 'ok'], error: ['Cannot operate', 'bad'],
+  checking: ['Running your test', 'ok'], // a test the owner started himself (docs: "check"), with a session complete or none
 };
 
 /** [label, tone] of the daemon as a whole, with the cases the bare state does not tell apart. */
@@ -86,11 +86,15 @@ const stepName = (p) => (Object.hasOwn(STEPS, str(obj(p).kind)) ? STEPS[str(p.ki
  * says which step runs and how far it is.
  */
 function sessionLine() {
+  const own = checkLine(); // a test of the owner's own is no part of a session
+  if (own) return own;
   const sess = session();
   if (!sess || sessionStopped()) return '';
   const p = obj(sess.phase), kind = str(p.kind);
   // The benchmark has no phase of its own: its tests say what they are (`workload.kind`).
   if (str(obj(obj(S.status?.test).workload).kind) === 'bench') {
+    // a core that gained much less than the others is measured again at shallower offsets (the tuner's label says so)
+    if (/^clock check/i.test(str(S.status.test.label))) return 'Clock check: is this core slowing its own clock at its offset?';
     return kind === 'preflight' || kind === 'searching' ? 'Benchmark at stock, before the search' : 'Benchmark at the tuned values, before the session finishes';
   }
   if (kind === 'preflight') return 'Step 1 of 3: stock check, every core at its baseline';
@@ -111,6 +115,7 @@ const BACKENDS = { mprime: 'mprime', y_cruncher: 'y-cruncher', stressapptest: 's
 function specText(sp) {
   if (!isObj(sp)) return '';
   const b = str(sp.backend);
+  if (b === 'zencurve') return 'zencurve bursts'; // its own load: instruction set and FFT size do not apply
   return [Object.hasOwn(BACKENDS, b) ? BACKENDS[b] : b, str(sp.mode).toUpperCase(),
     sp.fft ? `${str(sp.fft).replace(/_/g, ' ')} FFT` : ''].filter(Boolean).join(' ');
 }
@@ -308,7 +313,7 @@ function onStatus(s) {
   const at = num(s.at);
   if (at != null) S.skew = at - Date.now();
   setClock(s.clock); // signed requests name the daemon's clock
-  sample(s);
+  scopeSample(s);
   announceChanges(prev, s);
   if (S.stale) {
     S.stale = false;
@@ -342,41 +347,6 @@ function onStatus(s) {
   scheduleRender();
   scopeKick();
 }
-
-function sample(s) {
-  const t = obj(s.telemetry);
-  const at = num(t.at);
-  if (at == null) return;
-  if (!S.samples.length && !samplesRestored) { // a reload: take the traces up where they were
-    samplesRestored = true;
-    try {
-      const kept = arr(JSON.parse(sessionStorage.getItem(SAMPLES_KEY) || '[]')).filter((x) => isObj(x) && num(x.at) != null && x.at < at && x.at > at - 130000);
-      S.samples = kept.map((x) => ({ at: x.at, tctl: num(x.tctl), w: num(x.w), v: num(x.v), clk: num(x.clk) }));
-    } catch { /* no stored samples */ }
-  }
-  const last = S.samples[S.samples.length - 1];
-  if (last && at <= last.at) {
-    if (at < last.at - 60000) S.samples = []; // server clock went back (reboot): start over
-    else return;
-  }
-  const mhz = isObj(t.core_mhz) ? t.core_mhz : {};
-  const stressed = arr(obj(s.test).stressed);
-  let clk = null;
-  for (const c of stressed.length ? stressed : Object.keys(mhz)) {
-    const v = num(mhz[String(c)]);
-    if (v != null && (clk == null || v > clk)) clk = v;
-  }
-  S.samples.push({ at, tctl: num(t.tctl_c), w: num(t.package_w), v: num(t.vcore_v), clk });
-  const cut = at - HISTORY_MS;
-  let drop = 0;
-  while (drop < S.samples.length && S.samples[drop].at < cut) drop++;
-  if (drop) S.samples.splice(0, drop);
-}
-
-let samplesRestored = false;
-window.addEventListener('pagehide', () => {
-  try { sessionStorage.setItem(SAMPLES_KEY, JSON.stringify(S.samples.slice(-130))); } catch { /* storage unavailable */ }
-});
 
 function announceChanges(prev, s) {
   const a = obj(prev?.daemon), b = obj(s.daemon);
@@ -572,7 +542,7 @@ function scheduleRender() {
   renderQueued = true;
   requestAnimationFrame(() => {
     renderQueued = false;
-    for (const fn of [renderTop, renderNotices, renderHero, renderControls, renderLanes, renderTelemetry, renderFanReadouts, renderTools, renderSystem, renderCoreFilter, renderPower, renderStockCheck, renderCooling, renderMachines, renderDiagnostics]) {
+    for (const fn of [renderTop, renderNotices, renderHero, renderControls, renderLanes, renderTelemetry, renderFanReadouts, renderTools, renderSystem, renderCoreFilter, renderPower, renderStockCheck, renderCooling, renderMachines, renderDiagnostics, renderCheck]) {
       try { fn(); } catch (e) { console.warn(`zencurve: ${fn.name} skipped`, e); }
     }
   });
@@ -585,9 +555,9 @@ function remaining() {
   if (t) {
     const dur = num(t.duration_s), base = num(t.elapsed_s);
     if (dur == null || base == null) return null;
-    const ticking = daemonState() === 'running' && !S.stale;
+    const ticking = testing() && !S.stale;
     // without a signal the countdown stops where it stood when the signal was lost
-    const upTo = S.stale && daemonState() === 'running' ? Math.max(S.statusPerf, S.stalePerf) : performance.now();
+    const upTo = S.stale && testing() ? Math.max(S.statusPerf, S.stalePerf) : performance.now();
     const el = Math.min(dur, base + (ticking || S.stale ? (upTo - S.statusPerf) / 1000 : 0));
     return { left: dur - el, el, dur };
   }
@@ -600,14 +570,17 @@ function remaining() {
   return null;
 }
 
+/** The tuner runs tests: a session's, or one the owner started himself. */
+const testing = () => daemonState() === 'running' || daemonState() === 'checking';
+
 function renderTop() {
   const [label, tone] = stateInfo();
   const d = obj(S.status?.daemon);
   const top = $('#top-state');
   // the time beside the state is the running test's, and says so
-  setText($('#top-state-text'), isObj(S.status?.test) ? `${label} · test` : label);
+  setText($('#top-state-text'), isObj(S.status?.test) && daemonState() !== 'checking' ? `${label} · test` : label);
   setAttr(top, 'data-tone', tone || null);
-  setAttr(top, 'data-live', daemonState() === 'running' && !S.stale ? 'true' : null);
+  setAttr(top, 'data-live', testing() && !S.stale ? 'true' : null);
   const since = num(d.since_at);
   setAttr(top, 'title', since != null ? `since ${fmtTime(since)}` : null);
   show($('#top-sim'), d.simulate === true);
@@ -625,7 +598,7 @@ function renderClock() {
   setText($('#top-state-time'), left);
   const s = S.status ?? {};
   const t = isObj(s.test) ? s.test : null, w = !t && isObj(s.wait) ? s.wait : null;
-  document.title = S.status ? `${stateInfo()[0]}${left ? `${t ? ', test' : ''} ${left}` : ''} · zencurve` : 'zencurve';
+  document.title = S.status ? `${stateInfo()[0]}${left ? `${t && daemonState() !== 'checking' ? ', test' : ''} ${left}` : ''} · zencurve` : 'zencurve';
   if (!t && !w) return;
   const numEl = $('#stat-b-num');
   setText(numEl, r?.left == null ? (w ? '∞' : '—') : left);
@@ -695,6 +668,8 @@ function renderNotices() {
       close: () => { S.homeScreenHint = false; renderNotices(); } });
   }
   items.push(...fanAlerts()); // a stopped pump is the reason the session paused; a blind curve runs at 100 % (I8)
+  const own = checkNotice(); // a test of the owner's own that ended while nobody watched it: a crash above all
+  if (own) items.push(own);
   if (streamBusy && !S.stale) {
     items.push({ tone: 'quiet', fold: true, head: 'Live stream busy', text: `The tuner already serves its maximum of live viewers. This page fetches the status every ${POLL_BUSY_MS / 1000} s instead and keeps retrying the stream.` });
   }
@@ -754,6 +729,7 @@ const IDLE_TEXT = {
   waiting: ['Waiting', ''],
   paused: ['Paused', 'No test runs.'],
   quarantined: ['Quarantined', 'No test runs until you resume or stop.'],
+  checking: ['Your test is starting…', ''],
   complete: ['Complete: validated', 'Every validation stage passed in one clean pass. The values on the BIOS entry sheet are final.'],
   error: ['Cannot operate', 'The tuner gave no reason.'],
 };
@@ -802,10 +778,10 @@ function renderHero() {
   show($('#hero-test'), now);
 
   const phase = $('#hero-phase');
-  const ptext = sess ? `Session ${str(sess.id) || '?'}${sessionStopped() ? ', stopped' : ''}` : '';
+  const ptext = st === 'checking' ? 'Your test' : sess ? `Session ${str(sess.id) || '?'}${sessionStopped() ? ', stopped' : ''}` : '';
   setText($('#hero-phase-text'), ptext);
-  setAttr(phase, 'data-tone', sess && !sessionStopped() ? tone || null : null);
-  setAttr(phase, 'data-live', st === 'running' && !S.stale ? 'true' : null);
+  setAttr(phase, 'data-tone', st === 'checking' || (sess && !sessionStopped()) ? tone || null : null);
+  setAttr(phase, 'data-live', testing() && !S.stale ? 'true' : null);
   show(phase, !!ptext);
   const line = sessionLine();
   setText($('#hero-session'), line);
@@ -883,6 +859,9 @@ function controlsModel() {
         hint: st === 'paused' && str(obj(S.status?.daemon).reason) === OWNER_PAUSE
           ? 'Resume continues the session. Stop ends it and puts every core back to its stock offset.'
           : 'Read the reason above and fix its cause before you resume. The session stays paused across a reboot. Stop ends it and puts every core back to its stock offset.' };
+    case 'checking': // a test the owner started on "Run a test": it is watched and stopped there, and from here
+      return { main: { label: 'Open the test', href: '#/results/test' }, side: { label: 'Hold to stop the test', action: 'stop-check' }, stack: true,
+        hint: 'A test of your own runs. When it ends, every core has the value it had before.' };
     case 'idle':
       return { main: start('Start'), hint: 'Start runs a new session with the saved tuner config.' };
     case 'complete': // a new session replaces the sheet of this one: never one tap away, in either outcome
@@ -938,6 +917,7 @@ async function runAction(action) {
   busy = true;
   renderControls();
   if (action === 'cancel-poweroff') await command('POST', '/api/session/options', { poweroff_when_done: false }, DONE[action]);
+  else if (action === 'stop-check') await stopCheck();
   else await command('POST', `/api/session/${action}`, {}, DONE[action]);
   busy = false;
   renderControls();
@@ -1006,6 +986,19 @@ async function runPower(action) {
   refreshStatus();
 }
 
+// ---- "Check performance again": the tuned benchmark and the clock check on a completed session
+
+let recheckBusy = false;
+async function recheckPerformance() {
+  if (recheckBusy) return;
+  recheckBusy = true;
+  renderResults();
+  await command('POST', '/api/session/check-performance', {}, 'The performance check runs: the tuned benchmark first. Its progress is on Status.');
+  recheckBusy = false;
+  await refreshStatus();
+  queueResults(0);
+}
+
 // ---- the stock check: once per machine, until the owner asks for it again
 
 let stockBusy = false;
@@ -1042,9 +1035,13 @@ function renderTelemetry() {
   const from = S.samples.length ? S.samples[S.samples.length - 1].at - span : 0;
   const win = S.samples.filter((x) => x.at >= from);
   // each band's scale: the highest value of the window above the lowest, beside the trace
-  const scale = (el, known, get, digits) => {
+  const scale = (el, known, get, digits, getHi = get) => {
     let lo = Infinity, hi = -Infinity;
-    for (const x of win) { const v = get(x); if (v != null) { if (v < lo) lo = v; if (v > hi) hi = v; } }
+    for (const x of win) {
+      const v = get(x), m = getHi(x);
+      if (v != null && v < lo) lo = v;
+      if (m != null && m > hi) hi = m;
+    }
     const a = el.children[0], b = el.children[1];
     const note = !known && S.status ? 'no sensor' : '';
     setAttr(el, 'data-note', note ? '' : null);
@@ -1053,7 +1050,7 @@ function renderTelemetry() {
   };
   const tctl = num(t.tctl_c), power = num(t.package_w), last = S.samples[S.samples.length - 1];
   setText($('#t-tctl'), fmtNum(tctl, 1));
-  scale($('#t-tctl-range'), tctl != null, (x) => x.tctl, 1);
+  scale($('#t-tctl-range'), tctl != null, (x) => x.tctl, 1, (x) => x.tmax);
   setText($('#t-power'), fmtNum(power, power != null && power >= 100 ? 0 : 1));
   scale($('#t-power-range'), power != null, (x) => x.w, 0);
   setText($('#t-clock'), fmtNum(last?.clk, 0));
@@ -1064,7 +1061,6 @@ function renderTelemetry() {
   setText(clockEl, stressed.length === 1 ? `Core ${str(stressed[0])} clock` : 'Fastest core');
   setAttr(clockEl, 'title', stressed.length > 1 ? 'The fastest of the cores under load' : null);
   setText($('#t-vcore'), fmtNum(t.vcore_v, 3));
-  setText($('#tele-note'), S.stale ? 'no signal' : `last ${span >= 119000 ? '2 min' : fmtDur(span / 1000)}`);
   setText($('#tele-age'), S.stale && S.lastData ? `No signal: these are the values of ${fmtDur((Date.now() - S.lastData) / 1000)} ago.` : '');
 }
 
@@ -1283,6 +1279,9 @@ function renderResults() {
   const final = hist || copy ? r.complete === true && rows.length > 0 && rows.every((c) => c.provisional === false) : valuesFinal();
   const stopped = !hist && sessionStopped();
   const finished = !hist && str(obj(sess?.phase).kind) === 'complete';
+  // A completed session whose values are measured again: every row is validated, but the session runs.
+  const rechecking = !hist && !copy && !final && sessionLive() && str(obj(sess?.phase).kind) === 'validating'
+    && rows.some((c) => num(c.recommended_bios) != null) && rows.every((c) => str(c.phase) === 'excluded' || c.provisional === false);
   if (foreign) {
     setAttr(state, 'data-tone', 'bad');
     setText($('#results-head'), 'History of another machine: not for this BIOS');
@@ -1298,6 +1297,11 @@ function renderResults() {
     setAttr(state, 'data-tone', 'quiet');
     setText($('#results-head'), [`Stored copy from ${fmtDateTime(copy.at)}`, str(copy.cpu), `Session ${str(r.session_id)}`].filter(Boolean).join(' · '));
     setText($('#results-why'), 'This browser kept the final sheet of that session: every validation stage had passed in one clean pass. The tuner cannot be asked right now whether it is still the current one. Enter each value in the BIOS Curve Optimizer menu, per core. Tap a row to tick it off.');
+  } else if (rechecking) {
+    // validated values, measured again: they count as not final until the check has finished (I9)
+    setAttr(state, 'data-tone', 'warn');
+    setText($('#results-head'), 'Not final yet: the performance check is running');
+    setText($('#results-why'), 'These values passed validation and are being measured again. One of them changes if its core turns out faster at a shallower offset. Wait for the check to finish before you enter them in the BIOS.');
   } else {
     setAttr(state, 'data-tone', final ? 'ok' : 'warn');
     setText($('#results-head'), final ? 'Final: validated' : stopped ? 'Provisional: the session was stopped' : finished ? 'Not validated: provisional' : 'Provisional: not final yet');
@@ -1324,7 +1328,17 @@ function renderResults() {
   // Performance: the benchmark of the session this sheet belongs to.
   const bench = hist ? R.histBench : copy ? copy.bench : sess?.bench;
   const sheetMargin = num(r.margin) ?? R.margin;
-  renderPerformance($('#results-perf'), rows.length ? bench : null, { sheetMargin, final, running: !hist && !copy && sessionLive() && !finished });
+  // "Check performance again": on the current session's final sheet, when there is a stock run to compare with.
+  // How long it takes follows from the benchmark lengths the tuner reports (its saved config).
+  let recheck = null;
+  if (!hist && !copy && final && isObj(obj(bench).stock)) {
+    const c = obj(obj(S.cfg).config), all = num(c.bench_all_core_seconds), one = num(c.bench_single_core_seconds);
+    const tuned = rows.filter((x) => num(x.recommended_bios) != null).length;
+    recheck = { off: generalGate() || (S.stale ? 'No connection to the tuner right now.' : '') || (recheckBusy ? true : ''),
+      seconds: all != null && one != null ? all + tuned * one : null, perCore: one != null ? 4 * one : null }; // a clock check: 4 runs of a core alone
+  }
+  renderPerformance($('#results-perf'), rows.length ? bench : null,
+    { sheetMargin, final, running: !hist && !copy && sessionLive() && !finished, rechecking, cores: rows.map((x) => ({ core: x.core, perf: x.perf ?? null })), recheck }, recheckPerformance);
   const tunedAt = num(obj(bench).margin); // counts, as the stepper beside it
   setText($('#margin-desc'), `Counts taken off each validated offset, toward 0.${isObj(obj(bench).tuned) && tunedAt != null ? ` The tuned benchmark ran at ${tunedAt}.` : ''}`);
   // The text that is copied says what it is in its first line; the tuner marks each provisional value in its own.
@@ -1340,7 +1354,7 @@ function renderResults() {
           // a session that finished without validation says why in the tuner's words (e.g. validation switched off)
           : finished ? `${mine}: NOT VALIDATED. ${typo(sess?.reason) || 'The session finished without a complete validation.'} Do not enter these values in the BIOS as final.`
             : `${mine}: PROVISIONAL, validation is not finished. Do not enter these values in the BIOS as final.`;
-  const perf = hist && foreign ? '' : benchLine(bench);
+  const perf = hist && foreign ? '' : benchLine(bench, rows);
   R.text = rows.length ? `${head}\n${str(r.text)}${perf ? `\n${perf}` : ''}` : '';
   setText($('#results-text'), R.text);
   $('#copy-results').disabled = !R.text;
@@ -1357,8 +1371,11 @@ function renderResults() {
     if (had && sameSession) saveTicks();
   }
   const ticking = final && !hist;
+  const checked = new Map(perfRows(rows).map((p) => [p.core, p]));
   body.replaceChildren(...(rows.length ? rows.map((c) => {
     const phase = str(c.phase), rec = num(c.recommended_bios), validated = num(c.validated);
+    // the clock check put this core on a shallower offset than its validated one: the row says why in a few words
+    const p = checked.get(num(c.core)), moved = p && p.recommended != null && rec === p.recommended && !foreign;
     const kind = phase === 'excluded' ? 'excluded' : rec == null ? 'none' : foreign ? 'foreign' : final && c.provisional === false ? (hist ? 'past' : 'final') : 'prov';
     const core = str(c.core);
     const value = kind === 'excluded' || kind === 'none' ? '—' : fmtOff(rec);
@@ -1367,11 +1384,12 @@ function renderResults() {
       h('span', { class: 'sr__core' }, 'Core', h('b', {}, core)),
       h('span', { class: 'sr__num' }, value),
       h('span', { class: 'sr__tag' },
-        kind === 'prov' ? h('span', { class: 'badge badge--warning' }, 'provisional')
+        kind === 'prov' ? h('span', { class: 'badge badge--warning' }, rechecking && c.provisional === false ? 'not final yet' : 'provisional')
           : kind === 'foreign' ? h('span', { class: 'badge badge--danger' }, 'other machine')
             : kind === 'past' ? h('span', { class: 'badge' }, 'validated then')
               : kind === 'final' ? h('span', { class: `badge${done ? '' : ' badge--accent'}` }, done ? 'entered' : 'final')
-                : h('span', { class: 'sr__note' }, kind === 'excluded' ? 'excluded: stays at stock' : phase === 'not_started' ? 'not started' : `not finished: ${phaseLabel(phase)}`)),
+                : h('span', { class: 'sr__note' }, kind === 'excluded' ? 'excluded: stays at stock' : phase === 'not_started' ? 'not started' : `not finished: ${phaseLabel(phase)}`),
+        moved ? h('span', { class: 'sr__note sr__why' }, `faster here than at ${fmtOff(p.offset)}`) : ''),
       h('span', { class: 'sr__side' }, validated == null ? '' : fmtOff(validated)),
     ];
     if (kind !== 'final') return h('li', {}, h('div', { class: 'sr', 'data-kind': kind }, cells));
@@ -1513,6 +1531,9 @@ function route() {
   const view = parts[0] === 'pair' || TABS.includes(parts[0]) ? parts[0] : 'status';
   let sub = view === 'settings' && SUBS.includes(parts[1]) ? parts[1] : '';
   if (view === 'settings' && !sub && desktop.matches) sub = 'devices';
+  // #/results/test[/<core>]: "Run a test", a second page of Results; a core's detail sends its core along
+  const test = view === 'results' && parts[1] === 'test';
+  if (test) sub = 'test';
   const core = view === 'cores' && /^\d{1,4}$/.test(parts[1] ?? '') ? Number(parts[1]) : null;
   // #/results/<id>: a past session's sheet as history; the current session has the plain route
   let past = view === 'results' && /^\d{1,15}$/.test(parts[1] ?? '') ? Number(parts[1]) : null;
@@ -1546,6 +1567,10 @@ function route() {
   if (view === 'settings' && sub === 'machines') loadMachines();
   if (view === 'settings' && sub === 'system') renderDevice();
   if (view === 'settings' && sub === 'diagnostics') renderDiagnostics();
+  if (test !== !$('#test-page').hidden) $('#v-results').scrollTop = 0; // the two pages share the view's scroll
+  show($('#sheet-page'), !test);
+  show($('#test-page'), test);
+  if (test) openCheck(/^\d{1,4}$/.test(parts[2] ?? '') ? Number(parts[2]) : null); else closeCheck();
   if (view === 'log') {
     L.flag = null;
     renderLogFlag();
@@ -1571,7 +1596,7 @@ function tick() {
     renderResults(); // the sheet says whether it is live or what was last received
   }
   renderStale();
-  try { renderClock(); tickAdd(); tickCooling(); tickDiagnostics(); } catch (e) { console.warn('zencurve: clock skipped', e); }
+  try { renderClock(); tickAdd(); tickCooling(); tickDiagnostics(); tickCheck(); } catch (e) { console.warn('zencurve: clock skipped', e); }
   if (stale) try { renderTelemetry(); } catch { /* next tick */ }
 }
 
@@ -1590,7 +1615,7 @@ function init() {
   initHold();
   initLanes();
   initDevices();
-  initScope($('#scope-canvas'));
+  initScope($('#scope-canvas'), { picker: $('#tele-range'), logs: () => L.logs, onChange: scheduleRender });
 
   $('#primary').addEventListener('click', (e) => runAction(e.currentTarget.dataset.action));
   $('#secondary').addEventListener('hold', (e) => runAction(e.currentTarget.dataset.action));
@@ -1610,6 +1635,7 @@ function init() {
   $('#reload-app').addEventListener('click', reloadApp);
   $('#stock-forget').addEventListener('hold', forgetStockCheck); // a hold: an accidental tap would cost the next start its 20 minutes
   initDiagnostics();
+  initCheck();
   window.addEventListener('resize', () => { if (S.view === 'settings' && S.sub === 'system') renderDevice(); });
   $('#copy-results').addEventListener('click', () => {
     const text = str(R.text);

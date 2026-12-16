@@ -173,11 +173,25 @@ export function renderLanes() {
   if (S.core != null) renderCore();
 }
 
-/** A finished test plays on its lanes: a sweep of the accent for a pass, a glitch for a failure. */
+/**
+ * One core's verdict in a test (docs/api.md, /api/sessions/{id}): a single-core test's
+ * verdict is that core's; in a test of several cores it is the core's own `per_core` entry,
+ * and a failure or crash charged to another core (`blamed`) is not this one's.
+ * `other`: the core that was charged instead, or null.
+ */
+export function coreVerdict(t, core) {
+  const v = str(t.verdict), cores = arr(t.cores).map(num).filter((c) => c != null);
+  if (cores.length <= 1) return { v, other: null };
+  const own = str(obj(t.per_core)[String(core)]), blamed = num(t.blamed);
+  if (blamed != null && blamed !== core && (v === 'fail' || v === 'crash')) return { v: own || 'pass', other: blamed };
+  return { v: own || v, other: null };
+}
+
+/** A finished test plays on its lanes: a sweep of the accent for a pass, a glitch for a failure, each core by its own verdict. */
 function animateTest(t) {
-  const v = str(t.verdict);
-  if (v !== 'pass' && v !== 'fail' && v !== 'crash') return;
-  arr(t.cores).slice(0, 128).forEach((c, i) => {
+  arr(t.cores).map(num).filter((c) => c != null).slice(0, 128).forEach((c, i) => {
+    const { v } = coreVerdict(t, c);
+    if (v !== 'pass' && v !== 'fail' && v !== 'crash') return;
     const k = lanes.get(c);
     if (!k) return;
     setTimeout(() => (v === 'pass' ? flash(k.t.el, 'sweep') : flash(k.btn, 'glitch')), Math.min(i, 24) * 14);
@@ -212,11 +226,13 @@ async function loadHistory() {
   for (const t of arr(d.tests).filter(isObj)) {
     const cores = arr(t.cores).map(num).filter((c) => c != null), v = str(t.verdict), id = num(t.id);
     if (id != null && !seenTests.has(id)) { seenTests.add(id); if (!first) fresh.push(t); }
-    if (cores.length !== 1 || !TICK_VERDICTS.has(v)) continue; // only a single-core test pins an offset
-    const off = num(obj(t.co)[String(cores[0])]);
+    // A single-core test pins an offset on its core; a test of several cores only on the core it was charged to.
+    const core = cores.length === 1 ? cores[0] : num(t.blamed);
+    if (core == null || !cores.includes(core) || !TICK_VERDICTS.has(v)) continue;
+    const off = num(obj(t.co)[String(core)]);
     if (off == null) continue;
-    if (!byCore.has(cores[0])) byCore.set(cores[0], []);
-    byCore.get(cores[0]).push({ off, v });
+    if (!byCore.has(core)) byCore.set(core, []);
+    byCore.get(core).push({ off, v });
   }
   S.hist = { sid, byCore };
   renderLanes();
@@ -319,6 +335,7 @@ export function renderCore() {
   if (core == null) return;
   const d = ensureDetail(), r = rowOf(core);
   setText($('#cs-title'), `Core ${core}`);
+  setAttr($('#cs-test'), 'href', `#/results/test/${core}`); // "Run a test" opens with this core chosen
   const phase = str(r?.phase), excluded = phase === 'excluded', testing = r?.in_test === true;
   const final = valuesFinal(), stopped = sessionStopped();
   setText($('#cs-phase-text'), !r ? 'not part of the current session' : `${phaseLabel(phase)}${testing ? ' · in test now' : ''}`);
@@ -404,11 +421,14 @@ export function renderCore() {
       : !d.tests ? [h('li', { class: 'empty' }, session() ? 'Loading…' : 'No session.')]
         : !d.tests.length ? [h('li', { class: 'empty' }, 'No test has stressed this core yet.')]
           : d.tests.map((t) => {
-            const v = str(t.verdict) || 'unknown';
+            // this core's own verdict; a failure charged to another core is that core's, said quietly
+            const { v: own, other } = coreVerdict(t, core);
+            const v = own || 'unknown';
             return h('li', {},
               h('time', {}, fmtTime(t.started_at)),
               h('span', { class: 'off' }, fmtOff(obj(t.co)[String(core)])),
-              h('span', { class: 'v', 'data-v': v }, v),
+              other != null ? h('span', { class: 'v', 'data-v': 'other' }, `core ${other} ${str(t.verdict) === 'crash' ? 'crashed' : 'failed'}`)
+                : h('span', { class: 'v', 'data-v': v }, v),
               h('span', { class: 'what' }, typo(t.label) || `Test ${str(t.id)}`, t.message ? h('small', {}, typo(t.message)) : ''));
           })));
   }
