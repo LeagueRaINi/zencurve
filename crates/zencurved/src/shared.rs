@@ -43,6 +43,28 @@ pub enum Activity {
     PoweringOff {
         until_at: UnixMillis,
     },
+    /// The owner's test run (`POST /api/check`) is under way.
+    Checking,
+}
+
+/// The owner's test runs, as the status shows them.
+#[derive(Debug, Clone, Default)]
+pub struct CheckView {
+    /// This machine's newest check (also after it ended).
+    pub newest: Option<zc_store::CheckRecord>,
+    /// The test of the step running now, and when it started.
+    pub step: Option<(zc_core::TestRequest, UnixMillis)>,
+    /// Why the running check is being stopped (the owner, a power action, a stalled fan):
+    /// set before its test is cancelled, taken when the check ends.
+    pub stop: Option<String>,
+}
+
+impl CheckView {
+    pub fn running(&self) -> bool {
+        self.newest
+            .as_ref()
+            .is_some_and(|c| c.state == zc_store::CheckState::Running)
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -260,6 +282,10 @@ pub enum Owner {
     Resume,
     /// `POST /api/session/check-performance`.
     CheckPerformance,
+    /// `POST /api/check`: the owner's own test run.
+    Check(crate::check::Ask),
+    /// `DELETE /api/check` (the reason is in `CheckView::stop`).
+    StopCheck,
     Stop,
     Core {
         core: CoreId,
@@ -279,6 +305,9 @@ pub enum Owner {
     /// `POST /api/machine`: the owner's answer when the CPU cannot be proven the same.
     Machine(zc_store::CpuAnswer),
 }
+
+/// Any session command while the owner's test run is under way.
+pub const CHECK_RUNS: &str = "A test run is under way: stop it first.";
 
 /// The performance check's answer while the session is not complete.
 pub const CHECK_NEEDS_COMPLETE: &str = "The session is still active (running, waiting, paused or quarantined): its performance can be checked again once it has completed.";
@@ -378,6 +407,8 @@ pub struct Shared {
     pub deadline_ms: AtomicU64,
     /// The telemetry of the last 60 minutes, and of 14 days in `telemetry.db`.
     pub history: crate::telemetry_history::History,
+    /// The owner's test runs (`/api/check`).
+    pub check: Mutex<CheckView>,
 }
 
 /// `s` with its first letter in upper case (a reason is a sentence).

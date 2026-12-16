@@ -52,11 +52,12 @@ command -v cargo >/dev/null || die "cargo not found (install rustup for root)"
 version=$(python3 -c 'import sys, tomllib; print(tomllib.load(open(sys.argv[1], "rb"))["workspace"]["package"]["version"])' \
     "$repo/Cargo.toml")
 
-log "building zencurved and zc-torture $version (CARGO_TARGET_DIR=$CARGO_TARGET_DIR)"
-(cd "$repo" && cargo build --release -p zencurved -p zc-torture)
+log "building zencurved, zc-torture and zencurve-console $version (CARGO_TARGET_DIR=$CARGO_TARGET_DIR)"
+(cd "$repo" && cargo build --release -p zencurved -p zc-torture -p zc-console)
 bin=$CARGO_TARGET_DIR/release/zencurved
 torture=$CARGO_TARGET_DIR/release/zc-torture
-for b in "$bin" "$torture"; do
+console=$CARGO_TARGET_DIR/release/zencurve-console
+for b in "$bin" "$torture" "$console"; do
     needed=$(objdump -T "$b" 2>/dev/null | grep -o 'GLIBC_[0-9.]*' | cut -d_ -f2 | sort -uV | tail -n 1 || true)
     if [[ -n $needed && $(printf '%s\n' "$needed" "$IMAGE_GLIBC" | sort -V | tail -n 1) != "$IMAGE_GLIBC" ]]; then
         die "$(basename "$b") requires glibc $needed but the image has $IMAGE_GLIBC"
@@ -77,6 +78,9 @@ fi
 install -D -m 0755 "$bin" "$work/src/mkosi.extra/usr/bin/zencurved"
 # zencurve's own load-transition workload; the daemon's `zencurve` stress backend runs it.
 install -D -m 0755 "$torture" "$work/src/mkosi.extra/usr/bin/zc-torture"
+# The keyboard UI on tty1 (zencurve-console.service); it reaches zencurved over its local
+# socket.
+install -D -m 0755 "$console" "$work/src/mkosi.extra/usr/bin/zencurve-console"
 # mkosi's sandbox binds /etc/resolv.conf without following it. WSL makes it a symlink to
 # /mnt/wsl/resolv.conf, which the sandbox lacks: provide the target through the sandbox tree.
 resolv=$(readlink -f /etc/resolv.conf)

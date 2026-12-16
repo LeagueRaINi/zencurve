@@ -301,12 +301,14 @@ fn a_curve_point_that_cannot_run_skips_the_tier_instead_of_pausing() {
     let mut t = hardening_at(&topo_single_ccd(), vec![curve_tier(), avx2], -20);
     let req = run(&mut t);
     assert_eq!(req.freq_cap_mhz, Some(2970));
-    let story = t.record(&report(
-        req.id,
-        Verdict::Startup {
-            message: "frequency cap of 2970 MHz not applied (fail closed)".into(),
-        },
-    ));
+    let story = t
+        .record(&report(
+            req.id,
+            Verdict::Startup {
+                message: "frequency cap of 2970 MHz not applied (fail closed)".into(),
+            },
+        ))
+        .narrative;
     let req = run(&mut t);
     assert_eq!(req.freq_cap_mhz, None);
     assert_eq!(

@@ -69,7 +69,7 @@ fn finish(t: &mut Tuner) -> (Command, Vec<Narrative>) {
     let mut story = Vec::new();
     loop {
         match t.next() {
-            Command::Run(req) => story.extend(t.record(&answer(&req))),
+            Command::Run(req) => story.extend(t.record(&answer(&req)).narrative),
             other => return (other, story),
         }
     }
@@ -119,7 +119,7 @@ fn a_core_that_slows_its_own_clock_is_checked_across_a_restart() {
                 continue;
             }
         }
-        story.extend(t.record(&answer(&req)));
+        story.extend(t.record(&answer(&req)).narrative);
         if clock && checks.len() == 2 {
             t = round_trip(&t);
         }
@@ -171,7 +171,8 @@ fn a_core_that_slows_its_own_clock_is_checked_across_a_restart() {
 fn a_crash_during_the_clock_check_is_blamed_at_the_step_offset() {
     let mut t = ready();
     let req = until_clock_step(&mut t, -27);
-    t.recover(&crash_evidence(&req, true, Vec::new()));
+    let outcome = t.recover(&crash_evidence(&req, true, Vec::new()));
+    assert_eq!(outcome.charged, Some(c(7)));
     let core7 = cs(&t, c(7));
     assert_eq!((core7.best_offset, core7.crash_count), (Some(-24), 1));
     assert_eq!(core7.phase, Phase::BackoffPreconfirm);
@@ -232,6 +233,12 @@ fn check_performance_refuses_or_reopens_validation_on_a_failure() {
     let status = t.status();
     assert!(status.validation_dirty && status.cores.iter().all(|c| c.provisional));
     assert!(t.check_performance().is_err(), "no longer complete");
+    let before = t.snapshot();
+    assert!(
+        !t.cancel_performance_check(),
+        "the values moved: a stop is a stop"
+    );
+    assert_eq!(t.snapshot(), before);
     let next = run(&mut t);
     assert!(
         next.label.starts_with("Validation stage 1"),
@@ -247,6 +254,40 @@ fn check_performance_refuses_or_reopens_validation_on_a_failure() {
     let p = perf_of(&t, 7).unwrap();
     assert!(!p.suspect && p.recommended.is_none() && p.clock_check.is_empty());
     assert!(t.status().cores.iter().all(|c| !c.provisional));
+}
+
+/// Stopping a performance check while nothing moved: the session is complete again with
+/// the results it had before (also after a restart mid-check), nothing outstanding. Without
+/// a check under way there is nothing to cancel.
+#[test]
+fn stopping_a_performance_check_restores_the_completed_session() {
+    let mut done = ready();
+    let Command::Complete { profile } = finish(&mut done).0 else {
+        panic!("not completed");
+    };
+    let before = done.snapshot().results();
+    assert_eq!(
+        before.cores[7].perf.as_ref().unwrap().recommended,
+        Some(-27)
+    );
+    for mut t in [ready(), done.clone()] {
+        let snap = t.snapshot();
+        assert!(!t.cancel_performance_check());
+        assert_eq!(t.snapshot(), snap, "nothing to cancel, nothing changed");
+    }
+
+    let mut t = done;
+    t.check_performance().unwrap();
+    // Mid-check: the new tuned benchmark is done, a clock-check step is running.
+    until_clock_step(&mut t, -37);
+    let mut t = round_trip(&t);
+    assert!(t.cancel_performance_check());
+    assert_eq!(t.next(), Command::Complete { profile });
+    assert_eq!(t.snapshot().results(), before);
+    assert_eq!(t.status().phase, SessionPhase::Complete);
+    assert!(t.status().outstanding.is_none());
+    assert!(!t.cancel_performance_check(), "once");
+    check_invariants(&t, "after the cancel");
 }
 
 /// A test report as earlier builds stored it (`clock_stretch_pct` included).

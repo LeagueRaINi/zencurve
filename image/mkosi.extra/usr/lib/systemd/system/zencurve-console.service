@@ -1,0 +1,30 @@
+[Unit]
+Description=zencurve console on tty1 (status and control at the machine)
+# Without the data partition zencurved cannot run and zencurve-data-check.service says so
+# on tty1: the console must not draw over that message.
+RequiresMountsFor=/var/lib/zencurve
+# The console waits for the daemon by itself (it says when it cannot reach it); after it
+# only so a normal boot does not open with "not answering".
+After=zencurved.service
+Conflicts=getty@tty1.service
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/bin/zencurve-console
+# The Linux console: the program sets its palette to the web UI's colours.
+Environment=TERM=linux
+StandardInput=tty
+StandardOutput=tty
+StandardError=journal
+TTYPath=/dev/tty1
+TTYReset=yes
+TTYVHangup=yes
+Restart=always
+RestartSec=1s
+# I4: off the cores under test like every process that is not the test. Its cgroup sits
+# next to the daemon's; zencurved sets this unit's AllowedCPUs= (systemctl set-property
+# --runtime) to the daemon's own CPUs for every test and clears it afterwards.
+Slice=zencurve.slice
+
+[Install]
+WantedBy=multi-user.target

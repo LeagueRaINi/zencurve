@@ -16,7 +16,7 @@ systemd-sysusers
 systemd-hwdb update --usr
 # /etc is current: keep ConditionNeedsUpdate=/etc units from trying to write it at boot.
 touch /etc/.updated
-# tty1 is the zencurved status screen: no getty there (the preset enables getty@tty2 only).
+# tty1 is zencurve-console: no getty there (the preset enables getty@tty2 only).
 rm -f /etc/systemd/system/getty.target.wants/getty@tty1.service
 # Nothing at runtime needs the ESP; keep systemd-gpt-auto-generator from mounting the FAT
 # partition (a reset with it mounted leaves it dirty).

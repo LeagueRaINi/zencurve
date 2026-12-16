@@ -251,7 +251,7 @@ fn a_benchmark_that_cannot_measure_is_skipped() {
             match t.next() {
                 Command::Run(req) if req.workload == Workload::Bench => {
                     if step == at {
-                        story = t.record(&special(req.id));
+                        story = t.record(&special(req.id)).narrative;
                     } else {
                         t.record(&bench_pass(req.id));
                     }

@@ -1,4 +1,5 @@
-//! zencurved: orchestrator, isolation, console, HTTP API and web UI. See DESIGN.md.
+//! zencurved: orchestrator, isolation, HTTP API (LAN and the console's local socket) and
+//! web UI. See DESIGN.md.
 //!
 //! ```text
 //! zencurved                                   serve on 0.0.0.0:80 (the image's service)
@@ -9,11 +10,13 @@
 
 mod api;
 mod auth;
+mod check;
 mod console;
 mod diagnostics;
 mod fans;
 mod http;
 mod isolation;
+mod local;
 mod notify;
 mod orchestrator;
 mod platform;
@@ -59,6 +62,8 @@ struct ServeOpts {
     sim_board: String,
     sim_cpu_serial: Option<String>,
     sim_ratings: u32,
+    /// The simulated BIOS version (a BIOS update).
+    sim_bios: String,
 }
 
 #[derive(Debug, PartialEq)]
@@ -91,6 +96,7 @@ usage: zencurved [--listen ADDR]              serve (default 0.0.0.0:80)
   --sim-board NAME         another board: another machine profile (default A)
   --sim-cpu-serial HEX     the CPU has a serial number (PPIN); default: none
   --sim-ratings N          per-core ratings, the fingerprint without a serial (default 166)
+  --sim-bios VERSION       the BIOS version (default simulated): another one is a BIOS update
 
 --simulate trigger files in DIR (read while the daemon runs unless noted):
   sim-no-network           while it exists the machine has no network: the stress tools
@@ -111,6 +117,7 @@ usage: zencurved [--listen ADDR]              serve (default 0.0.0.0:80)
                            reboot's loss of per-boot state";
 const SIM_BOARD: &str = "A";
 const SIM_RATINGS: u32 = 166;
+const SIM_BIOS: &str = "simulated";
 
 const POWEROFF_GRACE_MS: u64 = 60_000;
 
@@ -134,6 +141,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Mode, String> {
         sim_board: SIM_BOARD.into(),
         sim_cpu_serial: None,
         sim_ratings: SIM_RATINGS,
+        sim_bios: SIM_BIOS.into(),
     };
     let mut first = true;
     while let Some(arg) = it.next() {
@@ -188,6 +196,7 @@ fn parse_args(args: Vec<OsString>) -> Result<Mode, String> {
                     .map_err(|e| format!("--poweroff-grace-ms {v}: {e}"))?;
             }
             "--sim-board" => opts.sim_board = value("--sim-board")?,
+            "--sim-bios" => opts.sim_bios = value("--sim-bios")?,
             "--sim-cpu-serial" => opts.sim_cpu_serial = Some(value("--sim-cpu-serial")?),
             "--sim-ratings" => {
                 let v = value("--sim-ratings")?;
@@ -202,7 +211,8 @@ fn parse_args(args: Vec<OsString>) -> Result<Mode, String> {
             || opts.poweroff_grace_ms != POWEROFF_GRACE_MS
             || opts.sim_board != SIM_BOARD
             || opts.sim_cpu_serial.is_some()
-            || opts.sim_ratings != SIM_RATINGS)
+            || opts.sim_ratings != SIM_RATINGS
+            || opts.sim_bios != SIM_BIOS)
     {
         return Err("--seed, --pace-ms, --poweroff-grace-ms and --sim-* need --simulate".into());
     }
@@ -451,6 +461,8 @@ fn spawn_keeper(shared: Arc<Shared>, rx: mpsc::Receiver<shared::OwnerMsg>, conne
                     | shared::Owner::Pause
                     | shared::Owner::Resume
                     | shared::Owner::CheckPerformance
+                    | shared::Owner::Check(_)
+                    | shared::Owner::StopCheck
                     | shared::Owner::Stop
                     | shared::Owner::Core { .. }
                     | shared::Owner::Options { .. }
@@ -588,7 +600,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
     let bios = if simulate {
         sysinfo::Bios {
             vendor: Some("zc-sim".into()),
-            version: Some("simulated".into()),
+            version: Some(opts.sim_bios.clone()),
             date: None,
             board: Some("simulated".into()),
         }
@@ -715,6 +727,8 @@ fn serve(opts: ServeOpts) -> ExitCode {
         fans_tick_ms: AtomicU64::new(0),
         deadline_ms: AtomicU64::new(0),
         history,
+        // (The orchestrator fills it in at startup.)
+        check: Mutex::new(shared::CheckView::default()),
         data_dir,
     });
     if let Some(reason) = store_fault.clone().or(fatal) {
@@ -760,11 +774,8 @@ fn serve(opts: ServeOpts) -> ExitCode {
     let history_writer = telemetry_history::spawn_writer(shared.clone());
     // The fans follow their settings whether or not anything else works (I10).
     let fan_control = fans::spawn_control(shared.clone());
-    if !simulate {
-        if let Some(t) = platform.tools.filter(|_| store_fault.is_none()) {
-            tools::spawn_fetcher(shared.clone(), t);
-        }
-        console::spawn(shared.clone());
+    if !simulate && let Some(t) = platform.tools.filter(|_| store_fault.is_none()) {
+        tools::spawn_fetcher(shared.clone(), t);
     }
     notify::spawn_watchdog(shared.clone(), orchestrator.is_some());
     console::spawn_auth_watch(shared.clone());
@@ -774,12 +785,18 @@ fn serve(opts: ServeOpts) -> ExitCode {
         console::announce(&shared);
     }
     let app = http::router(shared.clone());
+    let local_socket = local::path(&shared.run_dir);
+    let local_listener = local::bind(&local_socket)
+        .map_err(|e| tracing::error!("local socket {}: {e}", local_socket.display()))
+        .ok();
+    let local_app = local::router(shared.clone());
     let served = runtime.block_on(async {
         if let Err(e) = notify::notify("READY=1") {
             tracing::warn!("sd_notify READY=1: {e}");
         }
         tokio::select! {
             r = http::serve(listener, app, http::WRITE_IDLE) => r,
+            () = local::run(local_listener, local_app) => Ok(()),
             () = terminated() => Ok(()),
         }
     });

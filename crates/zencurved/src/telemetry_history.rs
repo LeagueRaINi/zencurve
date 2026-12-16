@@ -6,6 +6,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -571,6 +572,41 @@ impl Source for Db {
     }
 }
 
+const CORRUPT_PREFIX: &str = "telemetry.db.corrupt-";
+
+fn is_corrupt(e: &rusqlite::Error) -> bool {
+    matches!(
+        e.sqlite_error_code(),
+        Some(rusqlite::ErrorCode::NotADatabase | rusqlite::ErrorCode::DatabaseCorrupt)
+    )
+}
+
+/// Renames the broken file to `telemetry.db.corrupt-<unix ms>`, dropping an older copy
+/// and the file's journal; returns the new name.
+fn set_aside(dir: &Path, path: &Path) -> std::io::Result<std::path::PathBuf> {
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        if entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(CORRUPT_PREFIX))
+        {
+            std::fs::remove_file(entry.path())?;
+        }
+    }
+    let old = dir.join(format!("{CORRUPT_PREFIX}{}", UnixMillis::now().0));
+    std::fs::rename(path, &old)?;
+    for journal in ["-wal", "-shm"] {
+        let mut p = path.as_os_str().to_owned();
+        p.push(journal);
+        match std::fs::remove_file(p) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+            Ok(()) | Err(_) => {}
+        }
+    }
+    Ok(old)
+}
+
 /// A value as u16 (little-endian); `u16::MAX`: none.
 fn u16_le(v: f64) -> [u8; 2] {
     let v = if v.is_finite() {
@@ -625,6 +661,25 @@ impl Grouper {
     }
 }
 
+static QUERYING: AtomicBool = AtomicBool::new(false);
+
+/// The right to read the history: one query at a time. Reads are open to the LAN, and a
+/// burst of long ones must not take every blocking worker from the signed commands.
+#[derive(Debug)]
+pub struct QueryTurn(());
+
+impl QueryTurn {
+    pub fn take() -> Option<Self> {
+        (!QUERYING.swap(true, Ordering::SeqCst)).then_some(Self(()))
+    }
+}
+
+impl Drop for QueryTurn {
+    fn drop(&mut self) {
+        QUERYING.store(false, Ordering::SeqCst);
+    }
+}
+
 /// The history: memory, and the file while it works.
 #[derive(Debug)]
 pub struct History {
@@ -640,14 +695,33 @@ impl History {
     /// cannot be used.
     pub fn open(dir: &Path, boot: Option<&BootId>) -> Self {
         let path = dir.join(FILE);
-        let db = Db::open(&path)
-            .map_err(|e| {
-                tracing::warn!(
-                    "telemetry history {}: {e}; only the last hour is kept (in memory)",
-                    path.display()
-                );
-            })
-            .ok();
+        let off = |e: &dyn std::fmt::Display| {
+            tracing::warn!(
+                "telemetry history {}: {e}; only the last hour is kept (in memory)",
+                path.display()
+            );
+            None
+        };
+        let db = match Db::open(&path) {
+            Ok(db) => Some(db),
+            // A broken file would keep the history off on every boot: set it aside (the
+            // newest one only) and start anew.
+            Err(e) if is_corrupt(&e) => match set_aside(dir, &path) {
+                Ok(old) => match Db::open(&path) {
+                    Ok(db) => {
+                        tracing::warn!(
+                            "telemetry history {}: {e}; moved to {}, the history starts anew",
+                            path.display(),
+                            old.display()
+                        );
+                        Some(db)
+                    }
+                    Err(e) => off(&e),
+                },
+                Err(io) => off(&format!("{e}, and it cannot be moved aside: {io}")),
+            },
+            Err(e) => off(&e),
+        };
         Self::with(db, boot)
     }
 
@@ -1073,11 +1147,38 @@ mod tests {
     }
 
     #[test]
-    fn a_corrupt_file_leaves_memory_working() {
+    fn a_corrupt_file_is_set_aside_and_the_history_starts_anew() {
         let dir = tempfile::tempdir().unwrap();
         let junk = b"this is not a database ".repeat(400);
         std::fs::write(dir.path().join(FILE), &junk).unwrap();
+        let older = dir.path().join(format!("{CORRUPT_PREFIX}1"));
+        std::fs::write(&older, b"an older broken copy").unwrap();
         let h = History::open(dir.path(), Some(&boot("a")));
+        feed(&h, T0, 120, |_| 50.0);
+        h.flush(true);
+        drop(h);
+        let copies: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| {
+                p.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.starts_with(CORRUPT_PREFIX))
+            })
+            .collect();
+        assert_eq!(copies.len(), 1, "{copies:?}");
+        assert_eq!(std::fs::read(&copies[0]).unwrap(), junk);
+        // The fresh file holds the rows: a restarted daemon sees them.
+        let h = History::open(dir.path(), Some(&boot("b")));
+        let a = h.query(T0, T0 + 120_000, 2000);
+        assert!(a.persistent);
+        assert_eq!(a.rows.len(), 24);
+    }
+
+    #[test]
+    fn an_unusable_file_leaves_memory_working() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = History::open(&dir.path().join("missing"), Some(&boot("a")));
         feed(&h, T0, 120, |_| 50.0);
         h.prune(T0 + 120_000);
         h.flush(true);
@@ -1086,6 +1187,5 @@ mod tests {
         assert_eq!(a.rows.len(), 120);
         assert_eq!(a.step_ms, 1000);
         assert_eq!(a.boots.len(), 1);
-        assert_eq!(std::fs::read(dir.path().join(FILE)).unwrap(), junk);
     }
 }

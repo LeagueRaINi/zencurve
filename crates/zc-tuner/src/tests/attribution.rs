@@ -482,6 +482,67 @@ fn foreign_evidence_groups_by_core_and_severity() {
     assert!(foreign[&c(6)].corrected);
 }
 
+/// A pass with machine checks (corrected) naming `cores`.
+fn pass_with_mce(id: u64, cores: &[u16]) -> TestReport {
+    let mut r = pass(id);
+    r.foreign_mce = cores
+        .iter()
+        .map(|&k| mce(Some(c(k)), None, true, "m"))
+        .collect();
+    r
+}
+
+/// `charged` is the core the tuner held responsible, not the core the report names:
+/// validation stage 4 backs off the deepest core, a machine check about another core
+/// charges that core even on a pass, and failures or machine checks at stock settings, a
+/// crash with every offset live, or machine checks naming several cores charge nobody.
+#[test]
+fn the_charged_core_is_the_one_held_responsible() {
+    let preflight = || tuner(&topo_dual_ccd(), cfg_with(|c| c.preflight = true));
+    let searching = || tuner(&topo_dual_ccd(), base());
+    let cases: [(&str, Tuner, fn(&TestRequest) -> TestReport, Option<CoreId>); 6] = [
+        (
+            "search failure",
+            searching(),
+            |r| fail(r.id, c(0)),
+            Some(c(0)),
+        ),
+        (
+            "stage 4 batch failure",
+            validating(4),
+            |r| fail(r.id, c(0)),
+            Some(c(7)),
+        ),
+        (
+            "machine check on an idle core",
+            validating(1),
+            |r| pass_with_mce(r.id, &[5]),
+            Some(c(5)),
+        ),
+        (
+            "machine checks on two idle cores",
+            validating(1),
+            |r| pass_with_mce(r.id, &[5, 6]),
+            None,
+        ),
+        (
+            "machine check on a core at stock",
+            searching(),
+            |r| pass_with_mce(r.id, &[1]),
+            None,
+        ),
+        ("preflight failure", preflight(), |r| fail(r.id, c(0)), None),
+    ];
+    for (name, mut t, answer, charged) in cases {
+        let req = run(&mut t);
+        assert_eq!(t.record(&answer(&req)).charged, charged, "{name}");
+    }
+    let mut t = validating(2);
+    let req = run(&mut t);
+    let outcome = t.recover(&crash_evidence(&req, true, Vec::new()));
+    assert_eq!(outcome.charged, None, "the crash hunt decides");
+}
+
 fn stage1_with_foreign(corrected: bool, core: u16) -> Tuner {
     let mut t = validating(1);
     let req = run(&mut t);
@@ -529,7 +590,7 @@ fn error_at_stock_changes_no_state() {
     assert_eq!(req.co[&c(4)], 0);
     let mut r = pass(req.id);
     r.foreign_mce = vec![mce(Some(c(4)), None, true, "m")];
-    let story = t.record(&r);
+    let story = t.record(&r).narrative;
     assert_eq!(cs(&t, c(4)).best_offset, Some(0));
     assert_eq!(cs(&t, c(4)).phase, Phase::Hardened);
     assert_eq!(cs(&t, c(4)).evidence.mce_rows, 1, "recorded, loudly");

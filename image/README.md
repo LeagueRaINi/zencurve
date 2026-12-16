@@ -44,8 +44,11 @@ PASS/FAIL per check (about 25 minutes). Scenarios:
 - a 4 GiB USB stick, booted twice (then grown to 5 GiB): boot, partitions, journal,
   watchdog, network, the daemon (API, restart, stop, watchdog), its cgroup layout with a
   cpuset-confined stressapptest payload, the `acpi_enforce_resources=lax` add-on round trip;
-  then the pinned mprime build in a chroot of the image's root; then a third boot with the
-  data partition wiped (the on-screen message);
+  the console on tty1 (its pairing code and QR, decoded from a screenshot, match the
+  daemon's; a device pairs with the code read off the screen; `q` shows a fresh code), the
+  local socket (root only), and a test run refused at once without a usable SMU; then the
+  pinned mprime build in a chroot of the image's root; then a third boot with the data
+  partition wiped (the on-screen message);
 - an 8 GiB stick that carried another GPT (backup header at its end) and old FAT32/ext4
   file systems, with the image written over its start as imaging tools do;
 - a stick of the minimum size, and one with no room for the data partition;
@@ -171,8 +174,9 @@ UI or a Linux system to look at it.
 
 ## Running system
 
-- **tty1** (default console): zencurved status screen with the pairing code as QR and
-  text. No login prompt.
+- **tty1** (default console): `zencurve-console`, a keyboard UI over the daemon's local
+  socket: status with the pairing code as QR and text, session control, test runs,
+  results, the log (number keys switch screens). No login prompt.
 - **tty2** (Alt+F2): root shell, logged in automatically, for debugging.
 - **Network**: DHCP on every wired NIC (client identifier = MAC, so a router reservation
   works); mDNS name `zencurve.local` via avahi. Web UI on port 80 (plain HTTP).

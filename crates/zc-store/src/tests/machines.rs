@@ -183,13 +183,14 @@ fn machine_totals_count_only_their_own_history() {
             store
                 .begin_test(sid, &req, &BootId("b".into()), UnixMillis(start))
                 .unwrap();
-            let narrative = t.record(&pass_report(req.id));
+            let narrative = t.record(&pass_report(req.id)).narrative;
             store
                 .finish_test(
                     sid,
                     &pass_report(req.id),
                     &t.snapshot(),
                     &narrative,
+                    None,
                     UnixMillis(start + 30_000),
                 )
                 .unwrap();
@@ -277,13 +278,14 @@ fn results_survive_a_snapshot_version_bump() {
                 store
                     .begin_test(sid, &req, &BootId("b".into()), UnixMillis(2_000))
                     .unwrap();
-                let narrative = t.record(&pass_report(req.id));
+                let narrative = t.record(&pass_report(req.id)).narrative;
                 store
                     .finish_test(
                         sid,
                         &pass_report(req.id),
                         &t.snapshot(),
                         &narrative,
+                        None,
                         UnixMillis(3_000),
                     )
                     .unwrap();
@@ -409,7 +411,10 @@ fn schema_3_databases_upgrade_to_machine_profiles() {
         );
     }
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        store.schema_versions().unwrap(),
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+    );
     assert_eq!(
         dump(
             &store.conn,
@@ -512,7 +517,10 @@ fn a_stock_check_holds_for_one_machine_and_one_fingerprint() {
         .unwrap();
     }
     let mut store = Store::open(&path).unwrap();
-    assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4, 5, 6]);
+    assert_eq!(
+        store.schema_versions().unwrap(),
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+    );
     let a = store
         .identify(&identity("uuid-a", "ppin:0xa"), UnixMillis(5))
         .unwrap();

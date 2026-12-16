@@ -328,6 +328,8 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/session/pause", post(pause))
         .route("/api/session/resume", post(resume))
         .route("/api/session/check-performance", post(check_performance))
+        .route("/api/check", post(start_check).delete(stop_check))
+        .route("/api/checks", get(checks))
         .route("/api/session/stop", post(stop))
         .route("/api/session/cores/{core}", post(core_action))
         .route("/api/session/options", post(options))
@@ -386,6 +388,10 @@ async fn host_check(
     req: Request,
     next: axum::middleware::Next,
 ) -> Response {
+    // The local socket is not reachable through DNS rebinding.
+    if req.extensions().get::<crate::local::Local>().is_some() {
+        return next.run(req).await;
+    }
     let host = req
         .headers()
         .get(HOST)
@@ -424,6 +430,10 @@ async fn signed_with(
     durable: bool,
 ) -> Result<(Signed, Bytes), ApiError> {
     let (parts, body) = req.into_parts();
+    // The machine's own console (crate::local): no pairing, no signature.
+    if parts.extensions.get::<crate::local::Local>().is_some() {
+        return Ok((Signed::console(), read_body(body).await?));
+    }
     let header = parts
         .headers
         .get(AUTHORIZATION)
@@ -769,6 +779,20 @@ async fn put_config(State(shared): AppState, req: Request) -> ApiResult {
 
 /// Sends `cmd` to the orchestrator and waits for its answer.
 async fn command(shared: &Shared, cmd: Owner) -> ApiResult {
+    // A test run's step holds the orchestrator for minutes: refuse here, at once, what it
+    // would refuse anyway.
+    if !matches!(
+        cmd,
+        Owner::StopCheck | Owner::Power { .. } | Owner::FanStall { .. }
+    ) && let Err(refused) = refuse_while_checking(shared)
+    {
+        // A cancel asked for on its behalf is nobody's now (the orchestrator, which
+        // consumes it, never sees the command): left set, it would cancel the next test.
+        if matches!(cmd, Owner::Pause | Owner::Stop | Owner::Core { .. }) {
+            lock(&shared.cancel).requested = false;
+        }
+        return Err(refused);
+    }
     let (tx, rx) = oneshot::channel();
     if !shared.send(OwnerMsg {
         cmd,
@@ -792,6 +816,71 @@ async fn command(shared: &Shared, cmd: Owner) -> ApiResult {
 
 fn running(shared: &Shared) -> bool {
     lock(&shared.view).activity == Activity::Running
+}
+
+fn refuse_while_checking(shared: &Shared) -> Result<(), ApiError> {
+    if lock(&shared.check).running() {
+        return Err(ApiError::new(409, crate::shared::CHECK_RUNS));
+    }
+    Ok(())
+}
+
+/// `POST /api/check`: the owner's own test run (`check.rs`).
+async fn start_check(State(shared): AppState, req: Request) -> ApiResult {
+    let (_, body) = signed(&shared, req).await?;
+    let ask = crate::check::parse(&body, &shared.topo, shared.co_range)?;
+    refuse_while_checking(&shared)?;
+    // A test runs on the orchestrator thread: answer without waiting for it.
+    if running(&shared) {
+        return Err(ApiError::new(
+            409,
+            "A tuning session is active (running, waiting, paused or quarantined): stop it, or let it complete, first.",
+        ));
+    }
+    command(&shared, Owner::Check(ask)).await
+}
+
+/// `DELETE /api/check`: the running step ends now, every core gets its value from before.
+async fn stop_check(State(shared): AppState, req: Request) -> ApiResult {
+    signed_with(&shared, req, false).await?;
+    {
+        let mut check = lock(&shared.check);
+        if !check.running() {
+            return Err(ApiError::new(409, "No test run is under way."));
+        }
+        check.stop = Some("Stopped by the owner.".into());
+    }
+    shared.request_cancel();
+    let reply = command(&shared, Owner::StopCheck).await;
+    persist_after(&shared);
+    reply
+}
+
+/// `GET /api/checks?limit=20`: this machine's test runs, newest first, and what every
+/// core holds now.
+async fn checks(State(shared): AppState, Query(q): Query<HashMap<String, String>>) -> ApiResult {
+    let limit = parse_query(&q, "limit", 20_usize)?.clamp(1, 100);
+    let list = match shared.profile() {
+        Some(p) => store(&shared)?.checks(p.id, limit).map_err(internal)?,
+        None => Vec::new(),
+    };
+    // (A transaction with the SMU per core: off the async workers.)
+    let reader = Arc::clone(&shared);
+    let current = tokio::task::spawn_blocking(move || {
+        let co = reader.co.as_ref()?;
+        crate::platform::read_all(co.0.as_ref(), &reader.topo)
+            .ok()
+            .map(|v| v.into_iter().collect::<BTreeMap<CoreId, i32>>())
+    })
+    .await
+    .map_err(internal)?;
+    // (How long a recheck takes, for the UI to say so.)
+    let presets = json!({ "recheck": {
+        "alone_minutes": crate::check::RECHECK_ALONE_MINUTES,
+        "together_minutes": crate::check::RECHECK_TOGETHER_MINUTES,
+        "control_minutes": crate::check::RECHECK_CONTROL_MINUTES,
+    } });
+    json_ok(json!({ "current": current, "checks": list, "presets": presets }))
 }
 
 async fn start(State(shared): AppState, req: Request) -> ApiResult {
@@ -825,6 +914,8 @@ async fn start(State(shared): AppState, req: Request) -> ApiResult {
 
 async fn pause(State(shared): AppState, req: Request) -> ApiResult {
     signed_with(&shared, req, false).await?;
+    // (Not a test run's test: that one is stopped by `DELETE /api/check`.)
+    refuse_while_checking(&shared)?;
     // Also catches a test starting right now; consumed when the orchestrator handles it.
     shared.request_cancel();
     let reply = command(&shared, Owner::Pause).await;
@@ -865,6 +956,7 @@ async fn check_performance(State(shared): AppState, req: Request) -> ApiResult {
 
 async fn stop(State(shared): AppState, req: Request) -> ApiResult {
     signed_with(&shared, req, false).await?;
+    refuse_while_checking(&shared)?;
     shared.request_cancel();
     let reply = command(&shared, Owner::Stop).await;
     persist_after(&shared);
@@ -883,6 +975,7 @@ async fn core_action(State(shared): AppState, Path(core): Path<String>, req: Req
     // N8: the test runs on the orchestrator thread. If the tuner says it involves this
     // core, cancel it so the command is read now (the action re-plans it). Registering
     // the core first lets the orchestrator cancel a test that starts right now itself.
+    refuse_while_checking(&shared)?;
     lock(&shared.core_requests).push(core);
     if lock(&shared.view).involved.contains(&core) {
         shared.request_cancel();
@@ -935,7 +1028,16 @@ async fn power(State(shared): AppState, req: Request) -> ApiResult {
     {
         return Err(ApiError::new(409, "a power action is already under way"));
     }
-    // Step 1 pauses a running session: its test ends now.
+    // Step 0 stops a test run, step 1 pauses a running session: its test ends now.
+    {
+        let mut check = lock(&shared.check);
+        if check.running() {
+            check.stop = Some(format!(
+                "Stopped for the {} requested from {BY}.",
+                action.noun()
+            ));
+        }
+    }
     shared.request_cancel();
     // The orchestrator, or without a store the keeper thread, runs it.
     if !shared.send(OwnerMsg {
@@ -1092,11 +1194,19 @@ async fn telemetry(State(shared): AppState, Query(q): Query<HashMap<String, Stri
     if points == 0 {
         return Err(ApiError::new(400, "points must be at least 1"));
     }
+    let Some(turn) = crate::telemetry_history::QueryTurn::take() else {
+        return Err(
+            ApiError::new(503, "The telemetry history is answering another request.")
+                .with_retry_after(1),
+        );
+    };
     let s = shared.clone();
-    let answer =
-        tokio::task::spawn_blocking(move || s.history.query(from, to, points.min(MAX_POINTS)))
-            .await
-            .map_err(internal)?;
+    let answer = tokio::task::spawn_blocking(move || {
+        let _turn = turn;
+        s.history.query(from, to, points.min(MAX_POINTS))
+    })
+    .await
+    .map_err(internal)?;
     json_ok(answer)
 }
 

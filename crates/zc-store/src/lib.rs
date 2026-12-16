@@ -19,7 +19,12 @@ use zc_tuner::{
     Level, Narrative, RecoverOutcome, ResultSummary, SnapshotError, TunerConfig, TunerSnapshot,
 };
 
+mod checks;
 mod machines;
+pub use checks::{
+    CheckMode, CheckRecord, CheckRequest, CheckState, CheckStep, CheckWorkload, LoadShape, Preset,
+    StepRole, StepState,
+};
 pub use machines::{
     BoardSummary, CpuAnswer, CpuSummary, MachineId, MachineMatch, MachineSummary, StockProof,
 };
@@ -173,6 +178,41 @@ const MIGRATIONS: &[(i64, &str)] = &[
         // itself). NULL: nobody, or recorded before this column.
         "ALTER TABLE test_log ADD COLUMN crash_charged INTEGER;",
     ),
+    (
+        7,
+        // Test runs the owner starts by hand (`checks.rs`); a `running` row is the
+        // write-ahead record of one.
+        "CREATE TABLE checks (
+            id INTEGER PRIMARY KEY,
+            machine INTEGER NOT NULL REFERENCES machines(id),
+            request_json TEXT NOT NULL,
+            restore_json TEXT NOT NULL,
+            state TEXT NOT NULL,
+            reason TEXT,
+            steps_json TEXT NOT NULL,
+            boot_id TEXT NOT NULL,
+            started_at INTEGER NOT NULL,
+            ended_at INTEGER
+        );
+        CREATE INDEX checks_machine ON checks (machine, id);",
+    ),
+    (
+        8,
+        // What the machine was when a session started (BIOS, memory speed, CPU: the
+        // stock check's fingerprint): its values hold for that machine only. NULL: a
+        // session from before.
+        "ALTER TABLE sessions ADD COLUMN stock_fingerprint TEXT;",
+    ),
+    (
+        9,
+        // The core the tuner charged with any test's result (a failure, a machine check,
+        // a crash), not only a crash's: `charged_recorded` 1 for rows that say (NULL
+        // `charged` = nobody), 0 for rows from before. Crash rows that named a core
+        // already said.
+        "ALTER TABLE test_log RENAME COLUMN crash_charged TO charged;
+        ALTER TABLE test_log ADD COLUMN charged_recorded INTEGER NOT NULL DEFAULT 0;
+        UPDATE test_log SET charged_recorded = 1 WHERE charged IS NOT NULL;",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -272,6 +312,9 @@ pub struct MachineInfo {
     pub cpu_model: String,
     pub bios_version: String,
     pub kernel: String,
+    /// What the machine is (BIOS, memory speed, CPU: `Store::stock_check`'s
+    /// fingerprint): the session's values hold for it only.
+    pub stock_fingerprint: String,
 }
 
 /// One session row, without its config/snapshot blobs.
@@ -352,9 +395,9 @@ pub struct TestLogRow {
     pub boot: BootId,
     pub started_at: UnixMillis,
     pub ended_at: Option<UnixMillis>,
-    /// A crash row: the core the tuner charged with it (None: nobody, or recorded before
-    /// the store kept it).
-    pub crash_charged: Option<CoreId>,
+    /// The core the tuner charged with the result (`Some(None)`: nobody); None for a row
+    /// recorded before the store kept it.
+    pub charged: Option<Option<CoreId>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -475,8 +518,8 @@ impl Store {
         let tx = self.conn.transaction()?;
         machines::ensure_machine(&tx, machine)?;
         tx.execute(
-            "INSERT INTO sessions (created_at, updated_at, status, config_json, cpu_model, bios_version, kernel, machine, snapshot_json, results_json)
-             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            "INSERT INTO sessions (created_at, updated_at, status, config_json, cpu_model, bios_version, kernel, machine, snapshot_json, results_json, stock_fingerprint)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
             params![
                 millis(at),
                 SessionStatus::Running.as_str(),
@@ -486,7 +529,8 @@ impl Store {
                 info.kernel,
                 machine.0,
                 snapshot_json,
-                results_json
+                results_json,
+                info.stock_fingerprint
             ],
         )?;
         let id = SessionId(tx.last_insert_rowid());
@@ -559,12 +603,14 @@ impl Store {
 
     /// Commit a finished test: log row, MCE rows, narrative, the tuner's new snapshot, and
     /// the deletion of the pending row, in one transaction.
+    /// `charged`: the core the tuner charged with the result (`RecordOutcome::charged`).
     pub fn finish_test(
         &mut self,
         session: SessionId,
         report: &TestReport,
         snapshot: &TunerSnapshot,
         narrative: &[Narrative],
+        charged: Option<CoreId>,
         at: UnixMillis,
     ) -> Result<()> {
         snapshot.validate()?;
@@ -577,8 +623,8 @@ impl Store {
             .filter_map(|c| req.co.get(c).map(|v| (*c, *v)))
             .collect();
         tx.execute(
-            "INSERT INTO test_log (session, test_id, request_json, report_json, verdict, cores, offsets, boot_id, started_at, ended_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO test_log (session, test_id, request_json, report_json, verdict, cores, offsets, boot_id, started_at, ended_at, charged, charged_recorded)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, 1)",
             params![
                 session.0,
                 id_i64(req.id),
@@ -590,6 +636,7 @@ impl Store {
                 pending.boot.0,
                 millis(pending.started_at),
                 millis(at),
+                charged.map(|c| c.0),
             ],
         )?;
         let attribution = format!("foreign during test {}", req.id);
@@ -624,8 +671,8 @@ impl Store {
             .filter_map(|c| req.co.get(c).map(|v| (*c, *v)))
             .collect();
         tx.execute(
-            "INSERT INTO test_log (session, test_id, request_json, crash_json, verdict, cores, offsets, boot_id, started_at, ended_at, crash_charged)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10)",
+            "INSERT INTO test_log (session, test_id, request_json, crash_json, verdict, cores, offsets, boot_id, started_at, ended_at, charged, charged_recorded)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL, ?10, 1)",
             params![
                 session.0,
                 id_i64(req.id),
@@ -689,6 +736,32 @@ impl Store {
             return Err(StoreError::UnknownSession(session.0));
         }
         Ok(())
+    }
+
+    /// What the machine was when `session` started (`Store::stock_check`'s fingerprint).
+    pub fn set_session_fingerprint(&mut self, session: SessionId, fingerprint: &str) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE sessions SET stock_fingerprint = ?2 WHERE id = ?1",
+            params![session.0, fingerprint],
+        )?;
+        if n == 0 {
+            return Err(StoreError::UnknownSession(session.0));
+        }
+        Ok(())
+    }
+
+    /// What the machine was when `session` started (or was resumed); None only for a
+    /// session from before the store kept it.
+    pub fn session_fingerprint(&self, session: SessionId) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT stock_fingerprint FROM sessions WHERE id = ?1",
+                [session.0],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
     }
 
     /// Record the BIOS the owner accepted for a session (resume after a BIOS change).
@@ -945,7 +1018,7 @@ impl Store {
             .filter(|s| s.validate().is_ok());
         let results = results_json.map(|j| serde_json::from_str(&j)).transpose()?;
         let mut stmt = self.conn.prepare(
-            "SELECT id, request_json, report_json, crash_json, verdict, cores, offsets, boot_id, started_at, ended_at, crash_charged
+            "SELECT id, request_json, report_json, crash_json, verdict, cores, offsets, boot_id, started_at, ended_at, charged, charged_recorded
              FROM test_log WHERE session = ?1 ORDER BY id",
         )?;
         let rows = stmt.query_map([session.0], |r| {
@@ -961,12 +1034,25 @@ impl Store {
                 r.get::<_, i64>(8)?,
                 r.get::<_, Option<i64>>(9)?,
                 r.get::<_, Option<u16>>(10)?,
+                r.get::<_, bool>(11)?,
             ))
         })?;
         let mut tests = Vec::new();
         for row in rows {
-            let (id, req, report, crash, verdict, cores, offsets, boot, started, ended, charged) =
-                row?;
+            let (
+                id,
+                req,
+                report,
+                crash,
+                verdict,
+                cores,
+                offsets,
+                boot,
+                started,
+                ended,
+                charged,
+                said,
+            ) = row?;
             let outcome = match (report, crash) {
                 (Some(r), _) => TestOutcome::Report {
                     report: serde_json::from_str(&r)?,
@@ -989,7 +1075,7 @@ impl Store {
                 boot: BootId(boot),
                 started_at: from_millis(started),
                 ended_at: ended.map(from_millis),
-                crash_charged: charged.map(CoreId),
+                charged: said.then(|| charged.map(CoreId)),
             });
         }
         Ok(Some(SessionDetail {

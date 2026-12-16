@@ -1,11 +1,12 @@
 # Applied by mkosi (systemctl preset-all) at build time. First match wins, so these
 # override Debian's and systemd's defaults.
 enable zencurved.service
+enable zencurve-console.service
 enable zencurve-data-check.service
 enable systemd-networkd.service
 enable systemd-resolved.service
 enable avahi-daemon.service
-# tty2 only: tty1 is left to the zencurved status screen.
+# tty2 only: tty1 is left to zencurve-console.
 enable getty@.service tty2
 disable systemd-networkd-wait-online.service
 # dracut only satisfies linux-image's initramfs dependency (see mkosi.postinst.chroot).

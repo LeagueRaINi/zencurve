@@ -1,6 +1,7 @@
 //! Controller isolation (DESIGN.md I4): the daemon lives in `<own cgroup>/ctl`, stress
 //! payloads under `<own cgroup>/test`, and during a test `ctl`'s cpuset excludes every CPU
-//! of every stressed core.
+//! of every stressed core. The machine's console (`zencurve-console.service`) gets the
+//! same CPUs as `ctl`.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -9,6 +10,11 @@ use zc_core::CpuId;
 use zc_stress::containment::{cpu_list, parse_cpu_ranges};
 
 pub const CGROUP_MOUNT: &str = "/sys/fs/cgroup";
+
+/// Units outside the daemon's cgroup that are kept off the cores under test like the
+/// daemon: the machine's console. systemd owns their cgroups, so their cpuset goes through
+/// it (`AllowedCPUs=`, until the next boot; a restarted console keeps it).
+const FENCED_UNITS: &[&str] = &["zencurve-console.service"];
 
 /// The unified-hierarchy (`0::`) path of `/proc/self/cgroup` content. A path that already
 /// ends in `/ctl` (the daemon re-entered its own controller cgroup) maps back to the unit's
@@ -99,7 +105,11 @@ impl Isolation {
     /// core under test) `ctl` keeps every CPU: an empty cpuset would mean "inherit".
     pub fn exclude(&self, stressed: &[CpuId]) -> Result<(), String> {
         match ctl_cpus(&self.all_cpus, stressed) {
-            Some(list) => write(&self.ctl().join("cpuset.cpus"), &list),
+            Some(list) => {
+                write(&self.ctl().join("cpuset.cpus"), &list)?;
+                fence_units(&list);
+                Ok(())
+            }
             None => {
                 tracing::warn!("every CPU is under test: the controller shares them");
                 self.restore()
@@ -109,7 +119,28 @@ impl Isolation {
 
     /// `ctl` := every CPU of the unit.
     pub fn restore(&self) -> Result<(), String> {
-        write(&self.ctl().join("cpuset.cpus"), &self.all_cpus)
+        write(&self.ctl().join("cpuset.cpus"), &self.all_cpus)?;
+        fence_units("");
+        Ok(())
+    }
+}
+
+/// `FENCED_UNITS` := `cpus` (a cpuset list; empty: every CPU). A failure is logged: the
+/// fence that keeps the judge off the cores under test is `ctl`'s.
+fn fence_units(cpus: &str) {
+    for unit in FENCED_UNITS {
+        let out = std::process::Command::new("systemctl")
+            .args(["set-property", "--runtime", unit])
+            .arg(format!("AllowedCPUs={cpus}"))
+            .output();
+        match out {
+            Ok(o) if o.status.success() => {}
+            Ok(o) => tracing::warn!(
+                "{unit}: AllowedCPUs={cpus}: {}",
+                String::from_utf8_lossy(&o.stderr).trim()
+            ),
+            Err(e) => tracing::warn!("{unit}: AllowedCPUs={cpus}: systemctl: {e}"),
+        }
     }
 }
 

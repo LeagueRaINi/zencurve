@@ -1,17 +1,19 @@
 //! `zencurved probe`: READ-ONLY hardware report for the smoke test, also the first part of
 //! `GET /api/diagnostics`. Never writes a Curve Optimizer value, a cgroup or a cpufreq
-//! setting; every check degrades to a line saying what is missing.
+//! setting; every check degrades to a line saying what is missing. The SMU is only asked
+//! questions: SMU version, Curve Optimizer values, PBO state (zc-smu `pbo`, "Get" messages).
 
 use std::fmt::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 use std::time::Duration;
 
-use zc_core::{CoControl, KernelEvents, TelemetrySource, UnixMillis};
+use zc_core::{CoControl, KernelEvents, TelemetrySource, Topology, UnixMillis};
 use zc_hw::kernel::Journalctl;
-use zc_hw::{DebugfsSmn, JournalKernelEvents, SysTelemetry, discover, read_boot_id};
+use zc_hw::{Codename, DebugfsSmn, JournalKernelEvents, SysTelemetry, discover, read_boot_id};
 use zc_smu::SmuCo;
-use zc_smu::mailbox::is_mailbox_wedged;
+use zc_smu::mailbox::{DEFAULT_POLL_ATTEMPTS, is_mailbox_wedged};
+use zc_smu::pbo::{PboQuery, read_pbo};
 use zc_stress::Tools;
 
 use crate::isolation::{CGROUP_MOUNT, own_cgroup};
@@ -96,6 +98,57 @@ fn previous_boot_id() -> Result<Option<String>, String> {
 pub fn run() -> ExitCode {
     print!("{}", report(None));
     ExitCode::SUCCESS
+}
+
+/// What the PBO queries are sent through. Its own SMN handle, also inside the daemon (which
+/// hands the probe only its type-erased Curve Optimizer): the SMN sequence and mailbox locks
+/// are process-wide statics plus file locks (zc-hw `smn`, zc-smu `mailbox`), so a second
+/// handle cannot interleave with the daemon's.
+fn pbo_state(codename: Codename, queries: &[PboQuery]) -> Result<Vec<String>, String> {
+    let smn = DebugfsSmn::open(Path::new("/")).map_err(|e| e.to_string())?;
+    Ok(read_pbo(&smn, codename, queries, DEFAULT_POLL_ATTEMPTS)
+        .iter()
+        .map(ToString::to_string)
+        .collect())
+}
+
+/// The "PBO state (read-only)" section: every query zc-smu knows, with the raw response words
+/// in hex and what is known of their meaning; only messages whose firmware handler is
+/// confirmed to be a pure getter are sent, the others say why not.
+fn pbo_section(out: &mut String, codename: Option<Codename>) {
+    say!(
+        out,
+        "PBO state (read-only; only messages confirmed read-only on this firmware are sent; Curve Shaper margins have no read-back):"
+    );
+    let Some(codename) = codename else {
+        say!(out, "  not asked: unknown CPU");
+        return;
+    };
+    match pbo_state(codename, &PboQuery::ALL) {
+        Ok(lines) => {
+            for line in lines {
+                say!(out, "  {line}");
+            }
+        }
+        Err(e) => say!(out, "  not asked: {e}"),
+    }
+}
+
+/// One journal line at the first daemon start of a boot (real hardware only): the OC
+/// capability mask (bit 2: the Curve Shaper capability on Raphael) and the boost limit as
+/// the BIOS left them, raw words and decode, so every boot's journal records them without
+/// the owner opening Diagnostics. (Curve Shaper margins cannot be read back.)
+pub fn log_pbo_at_startup(topo: &Topology) {
+    let Some(codename) = Codename::detect(topo.family, topo.model, &topo.cpu_model) else {
+        return;
+    };
+    match pbo_state(codename, &[PboQuery::OcCapabilities, PboQuery::BoostLimit]) {
+        Ok(lines) => tracing::info!(
+            "PBO state at startup (as the BIOS left it, read-only): {}.",
+            lines.join("; ")
+        ),
+        Err(e) => tracing::warn!("PBO state at startup: not read ({e})."),
+    }
 }
 
 /// The report. `held`: the running daemon's own view (`None`: the CLI, which opens the
@@ -213,6 +266,7 @@ pub fn report(held: Option<&Held<'_>>) -> String {
             own.as_ref().map(|co| co as &dyn CoControl)
         }
     };
+    pbo_section(&mut out, hw.as_ref().and_then(|h| h.codename));
 
     if let Some(hw) = &hw {
         let t = &hw.topology;

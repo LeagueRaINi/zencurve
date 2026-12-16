@@ -50,9 +50,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use zc_core::{
-    BenchResult, BootId, CancelFlag, CoControl, CoOffset, CoreId, CoreInfo, CpuId, CrashEvidence,
-    FailClass, Generation, HwError, KernelEvents, MceEvent, StressMode, Telemetry, TelemetrySource,
-    TestReport, TestRequest, Topology, UnixMillis, Verdict, Workload, WorkloadRunner,
+    Backend, BenchResult, BootId, CancelFlag, CoControl, CoOffset, CoreId, CoreInfo, CpuId,
+    CrashEvidence, FailClass, Generation, HwError, KernelEvents, MceEvent, StressMode, Telemetry,
+    TelemetrySource, TestReport, TestRequest, Topology, UnixMillis, Verdict, Workload,
+    WorkloadRunner,
 };
 
 /// Process exit code of a simulated crash in `--simulate` mode.
@@ -133,13 +134,19 @@ pub struct SimConfig {
     /// it: none.)
     #[serde(default)]
     pub stretch: BTreeMap<CoreId, CoOffset>,
+    /// Cores that crash the machine under zencurve's own bursty load (zc-torture) at or
+    /// beyond an offset their sustained limits call stable: what Prime95 passes and a
+    /// desktop in light use does not. (Absent in a machine saved before: none.)
+    #[serde(default)]
+    pub bursty: BTreeMap<CoreId, CoOffset>,
 }
 
 impl SimConfig {
     /// A 7700X-like machine (8 cores, SMT, one CCD) with limits drawn from `seed`: sustained
     /// in -40..=-12, spectrum and combined up to two counts weaker. Its last core is
     /// stable deep down (sustained at -30 or below) but slows its clock from half of that
-    /// on, as one core of the 7700X this model is drawn from did.
+    /// on, as one core of the 7700X this model is drawn from did. Its fourth core crashes
+    /// under zencurve's own bursty load from 8 counts short of its sustained limit on.
     pub fn seeded(seed: u64) -> SimConfig {
         let topology = ryzen_7700x();
         let mut rng = SplitMix64(seed ^ 0x5eed_11a1_75ab_c0de);
@@ -164,6 +171,12 @@ impl SimConfig {
             lim.combined += deeper;
             stretch.insert(*core, lim.sustained / 2);
         }
+        let bursty = limits
+            .iter()
+            .nth(3)
+            .map(|(core, lim)| (*core, lim.sustained + 8))
+            .into_iter()
+            .collect();
         SimConfig {
             seed,
             topology,
@@ -175,6 +188,7 @@ impl SimConfig {
             idle_factor: 0.05,
             thermal_trip_prob: 0.0,
             stretch,
+            bursty,
         }
     }
 
@@ -521,6 +535,23 @@ impl SimMachine {
             }
         };
 
+        // zencurve's own load finds a core that crashes under bursts, whatever its limits.
+        let bursts = match &req.workload {
+            Workload::Single { spec, .. }
+            | Workload::Parallel { spec }
+            | Workload::Transitions { spec } => spec.backend == Backend::Zencurve,
+            Workload::Memory { .. } | Workload::Soak | Workload::Bench => false,
+        };
+        let unstable = req.stressed.iter().find(|c| {
+            self.cfg
+                .bursty
+                .get(c)
+                .is_some_and(|from| st.co.get(c).copied().unwrap_or(0) <= *from)
+        });
+        if bursts && let Some(core) = unstable.copied() {
+            let events = vec![self.mce_event(&boot, wall(), core, false)];
+            return self.reboot(&mut st, req, start, events);
+        }
         if let Some(inj) = st.injections.pop_front() {
             let first = req.stressed.first().copied();
             return match inj {

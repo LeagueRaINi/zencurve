@@ -48,6 +48,7 @@ fn info() -> MachineInfo {
         cpu_model: CPU.into(),
         bios_version: "3854".into(),
         kernel: "6.16".into(),
+        stock_fingerprint: "bios=3854;memory_mhz=6000;cpu=test".into(),
     }
 }
 
@@ -186,7 +187,8 @@ fn finish_test_is_atomic() {
         unattributed_mce: false,
         bench: None,
     };
-    let story = t.record(&report);
+    let outcome = t.record(&report);
+    let (story, charged) = (outcome.narrative, outcome.charged);
     assert!(!story.is_empty());
 
     // Wrong test id: refused, nothing written.
@@ -195,7 +197,14 @@ fn finish_test_is_atomic() {
         ..report.clone()
     };
     assert!(matches!(
-        store.finish_test(sid, &wrong, &t.snapshot(), &story, UnixMillis(3_000)),
+        store.finish_test(
+            sid,
+            &wrong,
+            &t.snapshot(),
+            &story,
+            charged,
+            UnixMillis(3_000)
+        ),
         Err(StoreError::PendingMismatch { .. })
     ));
     // Insane snapshot: refused at the persistence boundary, nothing written.
@@ -203,7 +212,7 @@ fn finish_test_is_atomic() {
     bad["state"]["cores"]["0"]["current_offset"] = serde_json::json!(500);
     let bad: TunerSnapshot = serde_json::from_value(bad).unwrap();
     assert!(matches!(
-        store.finish_test(sid, &report, &bad, &story, UnixMillis(3_000)),
+        store.finish_test(sid, &report, &bad, &story, charged, UnixMillis(3_000)),
         Err(StoreError::Snapshot(_))
     ));
     for table in ["test_log", "events", "mce_events"] {
@@ -213,7 +222,14 @@ fn finish_test_is_atomic() {
     assert_eq!(store.session_snapshot(sid).unwrap().unwrap(), before);
 
     store
-        .finish_test(sid, &report, &t.snapshot(), &story, UnixMillis(3_000))
+        .finish_test(
+            sid,
+            &report,
+            &t.snapshot(),
+            &story,
+            charged,
+            UnixMillis(3_000),
+        )
         .unwrap();
     assert!(store.pending(A).unwrap().is_none());
     assert_eq!(store.session_snapshot(sid).unwrap().unwrap(), t.snapshot());
@@ -223,6 +239,11 @@ fn finish_test_is_atomic() {
     assert_eq!(
         (row.verdict.as_str(), row.cores.clone()),
         ("fail", vec![CoreId(0)])
+    );
+    assert_eq!(
+        row.charged,
+        Some(Some(CoreId(0))),
+        "the core the tuner charged"
     );
     assert_eq!(
         row.offsets,
@@ -385,7 +406,10 @@ fn migrations_are_idempotent() {
     };
     for _ in 0..2 {
         let mut store = open(&dir);
-        assert_eq!(store.schema_versions().unwrap(), vec![1, 2, 3, 4, 5, 6]);
+        assert_eq!(
+            store.schema_versions().unwrap(),
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+        );
         assert_eq!(store.latest_session().unwrap().unwrap().id, sid);
         store
             .set_status(sid, SessionStatus::Paused, Some("owner"), UnixMillis(7))

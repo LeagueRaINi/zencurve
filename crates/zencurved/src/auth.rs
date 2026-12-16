@@ -434,9 +434,22 @@ impl std::fmt::Debug for Claim {
 
 /// An accepted signed request.
 pub struct Signed {
+    /// Empty for the machine's console.
     pub device_id: String,
     pub counter: u64,
-    key: Key,
+    /// `None` for the machine's console: it has no key.
+    key: Option<Key>,
+}
+
+impl Signed {
+    /// A request of the machine's own console (the local socket): no device, no key.
+    pub fn console() -> Self {
+        Self {
+            device_id: String::new(),
+            counter: 0,
+            key: None,
+        }
+    }
 }
 
 impl std::fmt::Debug for Signed {
@@ -894,7 +907,7 @@ impl Auth {
         Ok(Signed {
             device_id: claim.device_id,
             counter: claim.counter,
-            key: claim.key,
+            key: Some(claim.key),
         })
     }
 
@@ -974,7 +987,13 @@ impl Auth {
                 format!("wrapped must be {} hex characters", 2 * CODE_LEN),
             )
         })?;
-        let code = wrap(&by.key, by.counter, &wrapped);
+        let Some(key) = &by.key else {
+            return Err(ApiError::new(
+                409,
+                "The machine's console cannot add a device: scan the code on its screen with the new device.",
+            ));
+        };
+        let code = wrap(key, by.counter, &wrapped);
         if !code.iter().all(|b| ALPHABET.contains(b)) {
             return Err(ApiError::new(
                 400,

@@ -29,7 +29,6 @@ tower-service = "0.3"
 rustix = { version = "1.1", features = ["fs", "process"] }
 sha2 = "0.11"
 hmac = "0.13"
-qrcode = { version = "0.14", default-features = false }
 getrandom = "0.4"
 unicode-general-category = "1"
 

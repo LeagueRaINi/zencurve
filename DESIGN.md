@@ -45,7 +45,11 @@ Every slice upholds these; each is backed by a test where it can be.
   stages every core is stressed and `ctl` keeps all CPUs (an empty cpuset means
   "inherit"); in per-core validation stages the unstressed cores, where `ctl` runs, hold
   their tuned offsets. There the judge relies on the recovery ladder (I6) and on the
-  persisted state, not on isolation.
+  persisted state, not on isolation. The machine's console (`zencurve-console.service`, a
+  separate unit next to the daemon in `zencurve.slice`) follows `ctl`: the daemon sets its
+  `AllowedCPUs=` to `ctl`'s CPUs with every fence (`systemctl set-property --runtime`, so a
+  restarted console keeps it) and clears it when the fence is lifted. Other system
+  services (journald, networkd, the tty2 shell) are not fenced.
   The unit uses `DelegateSubgroup=ctl`, so a restarted daemon starts inside `ctl`.
 - **I5 Total outcomes.** Every external result (exit code, signal, parse, timeout, stall,
   I/O error) maps to exactly one `Verdict`. `Verdict`/`Command` matches are exhaustive,
@@ -97,8 +101,11 @@ Every slice upholds these; each is backed by a test where it can be.
  │                      └── zc-stress (WorkloadRunner: mprime, y-cruncher, stressapptest)
  ├── telemetry thread ── zc-hw (hwmon, cpufreq, RAPL) + zc-hw::kernel (MCE from journal)
  ├── supervisor thread ── zc-supervisor (ESP32 heartbeat, optional)
- ├── console ── /dev/tty1 status screen (URL, pairing QR + code, per-core table)
- └── HTTP :80 (axum) ── JSON API + SSE + embedded static web UI (web/)
+ ├── HTTP :80 (axum) ── JSON API + SSE + embedded static web UI (web/)
+ └── HTTP on /run/zencurve/local.sock ── the same API for the machine's own console
+
+ zencurve-console (root, tty1, Restart=always) ── keyboard UI over local.sock: status,
+                   pairing QR + code, session control, test runs, results, log
 ```
 
 ### Crates
@@ -114,7 +121,8 @@ Every slice upholds these; each is backed by a test where it can be.
 | `zc-store` | SQLite schema + migrations, write-ahead pending row, test log, events, sessions, results | core, tuner |
 | `zc-sim` | Simulated CPU for tests and `zencurved --simulate`: `CoControl`, `TelemetrySource`, `KernelEvents`, `WorkloadRunner` with hidden per-core limits and crash injection | core |
 | `zc-supervisor` | ESP32 serial protocol client, device discovery, heartbeat | core |
-| `zencurved` | Daemon: orchestrator loop, isolation cgroups, sd_notify watchdog, console, HTTP API, embedded web UI | all |
+| `zencurved` | Daemon: orchestrator loop, isolation cgroups, sd_notify watchdog, HTTP API (LAN and the local socket), embedded web UI | all |
+| `zc-console` | `zencurve-console`, the keyboard UI on tty1 (ratatui): talks to the daemon only through its HTTP API over the local socket | - |
 
 ### zc-tuner API (contract for the daemon)
 
@@ -139,12 +147,19 @@ impl Tuner {
     /// record() returns the same Run request (same id).
     pub fn next(&mut self) -> Command;
     /// Feed the report of the outstanding Run request (report.test_id must match).
-    pub fn record(&mut self, report: &TestReport) -> Vec<Narrative>;
+    /// `RecordOutcome { narrative, charged }`: `charged` is the core the tuner held
+    /// responsible (and backed off), None when nobody was charged.
+    pub fn record(&mut self, report: &TestReport) -> RecordOutcome;
     /// After a crash mid-test (store had a pending row).
-    pub fn recover(&mut self, evidence: &CrashEvidence) -> Vec<Narrative>;
+    /// `RecoverOutcome { narrative, crash, charged }`.
+    pub fn recover(&mut self, evidence: &CrashEvidence) -> RecoverOutcome;
     /// Owner actions.
     pub fn pause(&mut self, reason: &str);
     pub fn resume(&mut self);
+    /// The owner's "check performance again" on a completed, validated session, and its
+    /// cancel before the verdict (true: complete again with the results from before).
+    pub fn check_performance(&mut self) -> Result<(), String>;
+    pub fn cancel_performance_check(&mut self) -> bool;
     /// Read model for console and UI.
     pub fn status(&self) -> TunerStatus;
 }
@@ -202,9 +217,10 @@ Settings that must work without the database live in files next to it:
 | Table | Content |
 |---|---|
 | `machines` | id, key, name, board (vendor, name, id and how strong it is), cpu (model, family/model/stepping, id kind, id), first/last seen; the stock check it passed (the tuner's `StockCheck`, when, and the fingerprint of BIOS version, memory speed and CPU it holds for) |
-| `sessions` | id, machine, created/updated, status, status_reason, config_json, cpu_model, bios_version, kernel, snapshot_json (TunerSnapshot) |
+| `sessions` | id, machine, created/updated, status, status_reason, config_json, cpu_model, bios_version, kernel, snapshot_json (TunerSnapshot), the machine's fingerprint (BIOS, memory speed, CPU) its values hold for |
 | `pending_test` | at most one row: session, request_json, boot_id, started_at |
 | `test_log` | every finished test: session, request_json, report_json (or crash_json), verdict kind, core(s), offset(s), started/ended, the core a recovered crash was charged to |
+| `checks` | the owner's test runs: machine, request, every core's value before it (restored after it), state, reason, steps, the boot it ran in; a `running` row is its write-ahead record (a crash is recorded on the next boot) |
 | `events` | narrative log: id, session, at, level, core, message |
 | `mce_events` | decoded machine checks with boot id and attribution |
 
@@ -223,6 +239,15 @@ after 30 days without use and can all be dropped at the machine. No service work
 or install prompt for the same reason; the UI ships a web manifest and icons for a
 home-screen shortcut only.
 
+The machine's own console (`zencurve-console` on tty1) uses the same API over a Unix
+socket, `/run/zencurve/local.sock`: mode 0600, owned by root, and the daemon serves only
+peers whose user id (`SO_PEERCRED`) is its own or root. A request on that socket counts as
+the owner at the machine and needs no pairing and no signature. That gives nothing away:
+whoever sits at the console already has a root shell on tty2 (Alt+F2, autologin) and with
+it `devices.json`, the database and the hardware; the socket is not reachable from the
+network. The pairing code and the paired devices' names are served on it
+(`GET /api/console`) and never over TCP.
+
 | Method | Path | Body / result |
 |---|---|---|
 | GET | `/api/status` | session phase + reason, outstanding test (label, workload, cores, started, duration), per-core rows, telemetry, supervisor, watchdog |
@@ -239,6 +264,8 @@ home-screen shortcut only.
 | GET/PUT | `/api/config` | TunerConfig for the next session (PUT signed) |
 | POST | `/api/session/start` `/pause` `/resume` `/stop` | signed |
 | POST | `/api/session/check-performance` | signed: a completed session measures its tuned values again (tuned benchmark, clock check) and completes again |
+| POST/DELETE | `/api/check` | signed: the owner's own test run (chosen cores, offsets, load, minutes) outside any session; stop it |
+| GET | `/api/checks` | this machine's test runs, newest first, and every core's current value |
 | POST | `/api/session/cores/{core}` | signed: exclude, include, retest from an offset |
 | POST | `/api/session/options` | signed: power off when the session completes |
 | POST | `/api/power` | signed: reboot / power off (pauses, disarms the supervisor first) |
@@ -263,7 +290,8 @@ home-screen shortcut only.
   starts until they verify). It starts before the network is up: it waits for a default
   route and for the download hosts to resolve before the first attempt (the tools show
   "waiting for network" meanwhile), and retries a failed download after 10 s, 20 s, 40 s
-  and then every minute. No login on tty1; root shell on tty2 for debugging.
+  and then every minute. `zencurve-console.service` on tty1 (no login there; it needs the
+  data partition, like the daemon); root shell on tty2 for debugging.
 - Daemon CLI: `zencurved` (serve), `zencurved --simulate` (zc-sim instead of hardware, state
   under a given directory), `zencurved probe` (read-only hardware report for smoke tests;
   the same report is the first part of `GET /api/diagnostics`).

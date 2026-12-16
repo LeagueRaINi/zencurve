@@ -11,8 +11,8 @@ use zc_core::{
 use zc_hw::kernel::Journalctl;
 use zc_hw::{DebugfsSmn, JournalKernelEvents, SysTelemetry, discover};
 use zc_sim::{SimConfig, SimMachine, SimRunner};
-use zc_smu::SmuCo;
 use zc_smu::mailbox::is_mailbox_wedged;
+use zc_smu::{NOT_ANALYSED, SmuCo, co_vetted};
 use zc_stress::{ContainHelper, RunnerConfig, StressRunner, Tools};
 
 use crate::isolation::{CGROUP_MOUNT, Isolation};
@@ -489,6 +489,12 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
         if hw.codename.and_then(|c| c.generation()).is_none() {
             return Err(format!(
                 "Unsupported CPU: {} (family {:#x}, model {:#x}) has no supported per-core Curve Optimizer.",
+                topo.cpu_model, topo.family, topo.model
+            ));
+        }
+        if hw.codename.is_some_and(|c| !co_vetted(c)) {
+            return Err(format!(
+                "Unsupported CPU: {} (family {:#x}, model {:#x}): {NOT_ANALYSED}.",
                 topo.cpu_model, topo.family, topo.model
             ));
         }

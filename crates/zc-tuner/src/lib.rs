@@ -106,6 +106,20 @@ pub struct Narrative {
     pub message: String,
 }
 
+/// Result of [`Tuner::record`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecordOutcome {
+    pub narrative: Vec<Narrative>,
+    /// The core the result was charged to: the core the tuner held responsible for a
+    /// failure or a machine check (and backed off, where anything was left to give). That
+    /// is not always the core the report names: validation stage 4 backs off the most
+    /// aggressive core, and a failure at stock settings, a machine check of a core at
+    /// stock, or a failure streak blamed on the test setup charges nobody. When several
+    /// cores were charged, it is the one charged with the test's own failure; None when
+    /// nobody was charged, or when several were by machine checks alone.
+    pub charged: Option<CoreId>,
+}
+
 /// Result of [`Tuner::recover`] / [`Tuner::recover_unreadable`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RecoverOutcome {
@@ -113,6 +127,10 @@ pub struct RecoverOutcome {
     /// The interruption counted as a hardware crash (the machine rebooted, or a crash
     /// penalty was charged); false = the daemon died and the step simply re-runs.
     pub crash: bool,
+    /// The core the crash was charged to, as [`RecordOutcome::charged`] (the crash's own
+    /// core: the crash hunt's, or the only core under test).
+    #[serde(default)]
+    pub charged: Option<CoreId>,
 }
 
 /// A session's results as history keeps them: readable for any session, also one whose

@@ -463,6 +463,7 @@ fn interrupted_session(
         cpu_model: sim.topology().cpu_model.clone(),
         bios_version: "simulated".into(),
         kernel: String::new(),
+        stock_fingerprint: String::new(),
     };
     let id = sim_machine(&mut store, sim.topology());
     let session = store
@@ -491,7 +492,7 @@ fn started(d: &Daemon) -> Value {
 }
 
 /// Every control endpoint, with what an attacker on the LAN can send.
-const CONTROL: [(&str, &str); 20] = [
+const CONTROL: [(&str, &str); 22] = [
     ("PATCH", "/api/machines/1"),
     ("POST", "/api/machine"),
     ("DELETE", "/api/machine/stock-check"),
@@ -503,6 +504,8 @@ const CONTROL: [(&str, &str); 20] = [
     ("POST", "/api/session/pause"),
     ("POST", "/api/session/resume"),
     ("POST", "/api/session/check-performance"),
+    ("POST", "/api/check"),
+    ("DELETE", "/api/check"),
     ("POST", "/api/session/stop"),
     ("PUT", "/api/config"),
     ("POST", "/api/session/cores/0"),
@@ -1106,7 +1109,8 @@ fn a_dead_pump_pauses_any_session_also_after_a_restart() {
 }
 
 /// A stick that no longer takes the request counter: every signed route refuses (500,
-/// nothing acted on), except pause and stop, which must never wait for a dying stick.
+/// nothing acted on), except pause and stop (of a session or a test run), which must
+/// never wait for a dying stick.
 #[test]
 fn only_pause_and_stop_act_when_the_counter_cannot_be_stored() {
     let (_t, dir) = tmp();
@@ -1118,9 +1122,13 @@ fn only_pause_and_stop_act_when_the_counter_cannot_be_stored() {
     // A directory where `devices.json` goes: its replacement fails from now on.
     std::fs::remove_file(dir.join("devices.json")).unwrap();
     std::fs::create_dir(dir.join("devices.json")).unwrap();
-    let acts_anyway = ["/api/session/pause", "/api/session/stop"];
+    let acts_anyway = [
+        ("POST", "/api/session/pause"),
+        ("POST", "/api/session/stop"),
+        ("DELETE", "/api/check"),
+    ];
     for (method, path) in CONTROL {
-        if acts_anyway.contains(&path) {
+        if acts_anyway.contains(&(method, path)) {
             continue;
         }
         let (status, body) = phone.call(&d, method, path, "{}");
@@ -1128,7 +1136,10 @@ fn only_pause_and_stop_act_when_the_counter_cannot_be_stored() {
     }
     let (_, s) = d.call("GET", "/api/status", None, "");
     assert_eq!(s["session"]["status"], json!("running"), "{s}");
-    for path in acts_anyway {
+    // (No test run to stop: answered, not refused for the counter.)
+    let (status, body) = phone.call(&d, "DELETE", "/api/check", "");
+    assert_eq!(status, 409, "{body}");
+    for path in ["/api/session/pause", "/api/session/stop"] {
         let (status, body) = phone.call(&d, "POST", path, "{}");
         assert_eq!(status, 200, "{path}: {body}");
     }
@@ -1716,6 +1727,289 @@ fn a_completed_session_checks_its_performance_again() {
         1,
         "the performance check powered the machine off"
     );
+
+    // Stopped before its verdict: the session stays complete with what it had, not
+    // stopped with its validated values thrown away.
+    drop(d);
+    let d = Daemon::start_with(&dir, &["--pace-ms", "60000"]);
+    let (code, body) = phone.call(&d, "POST", "/api/session/check-performance", "{}");
+    assert_eq!(code, 200, "{body}");
+    eventually("the performance check did not start", 10, || {
+        let s = d.call("GET", "/api/status", None, "").1;
+        (s["daemon"]["state"] == json!("running"), s)
+    });
+    let (code, body) = phone.call(&d, "POST", "/api/session/stop", "{}");
+    assert_eq!(code, 200, "{body}");
+    let s = eventually("the stopped check did not complete the session", 10, || {
+        let s = d.call("GET", "/api/status", None, "").1;
+        (s["daemon"]["state"] == json!("complete"), s)
+    });
+    assert_eq!(s["session"]["status"], json!("completed"), "{s}");
+    let (code, results) = d.call("GET", "/api/results", None, "");
+    assert_eq!(
+        (code, &results["complete"]),
+        (200, &json!(true)),
+        "{results}"
+    );
+    let kept = results["cores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|r| r["core"] == json!(slow.0))
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&kept["validated"], &kept["recommended_bios"]),
+        (&row["validated"], &json!(recommended)),
+        "{kept}"
+    );
+
+    // A BIOS update since: these values (and the stock benchmark) are another firmware's.
+    drop(d);
+    let d = Daemon::start_with(&dir, &["--sim-bios", "2.0"]);
+    let (code, body) = phone.call(&d, "POST", "/api/session/check-performance", "{}");
+    assert_eq!(code, 409, "{body}");
+    assert!(body.to_string().contains("BIOS changed"), "{body}");
+}
+
+/// A test run of the owner's ("Run a test"): `workload` on `cores` one at a time.
+fn test_run(cores: &[u16], co: &Value, workload: &Value) -> String {
+    json!({ "cores": cores, "co": co, "mode": "each", "workload": workload, "minutes": 1 })
+        .to_string()
+}
+
+/// A test run's offsets are only ever the run's: whatever it ends with (a pass, a
+/// failure, a crash the next boot records), every core gets back what it had. The
+/// owner's case: values that pass Prime95 and crash the machine under light bursty load.
+#[test]
+fn a_test_run_gives_every_core_its_value_back_and_a_crash_is_recorded_on_the_next_boot() {
+    let (_t, dir) = tmp();
+    let sim = SimConfig::seeded(SEED);
+    let (&core, &bursty) = sim.bursty.iter().next().unwrap();
+    let sustained = sim.limits[&core].sustained;
+    let d = Daemon::start(&dir);
+    let phone = d.pair("Pixel 8");
+    let run = |co: i32, workload: Value| {
+        let body = test_run(&[core.0], &json!({ core.0.to_string(): co }), &workload);
+        let (code, body) = phone.call(&d, "POST", "/api/check", &body);
+        assert_eq!(code, 200, "{body}");
+        let id = body["id"].clone();
+        eventually("the test run did not end", 30, || {
+            let s = d.call("GET", "/api/status", None, "").1;
+            (
+                s["check"]["id"] == id && s["check"]["state"] != json!("running"),
+                s,
+            )
+        })["check"]
+            .clone()
+    };
+    let all_back = |what: &str| {
+        let (_, checks) = d.call("GET", "/api/checks", None, "");
+        let current = &checks["current"];
+        assert_eq!(current, &checks["checks"][0]["restore"], "{what}: {checks}");
+    };
+    let zencurve = json!({ "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" } });
+    let prime95 =
+        json!({ "kind": "stress", "spec": { "backend": "mprime", "mode": "sse", "fft": "small" } });
+
+    let crashed = run(bursty, zencurve);
+    assert_eq!(d.crashes.load(Ordering::SeqCst), 1, "{crashed}");
+    assert_eq!(crashed["state"], json!("crashed"), "{crashed}");
+    let reason = crashed["reason"].as_str().unwrap();
+    assert!(
+        reason.contains(&format!("core {} under test", core.0)),
+        "{crashed}"
+    );
+    assert_eq!(crashed["steps"][0]["state"], json!("crashed"), "{crashed}");
+    assert_eq!(
+        crashed["steps"][0]["failed_cores"],
+        json!([core.0]),
+        "{crashed}"
+    );
+
+    let passed = run(bursty, prime95.clone());
+    assert_eq!(passed["state"], json!("passed"), "{passed}");
+    all_back("after a pass");
+
+    // Two counts past its limit: a failure, never a crash.
+    let failed = run(sustained - 2, prime95);
+    assert_eq!(failed["state"], json!("failed"), "{failed}");
+    assert_eq!(
+        failed["reason"],
+        json!(format!("Core {} failed.", core.0)),
+        "{failed}"
+    );
+    all_back("after a failure");
+}
+
+/// "Recheck these values": the session's sheet values each core alone under zencurve's
+/// own load, then all cores together, or Prime95 on a core that failed, at its value.
+#[test]
+fn a_recheck_tries_the_sessions_values_and_compares_a_failure_with_prime95() {
+    let (_t, dir) = tmp();
+    let sim = SimConfig::seeded(SEED);
+    let d = Daemon::start(&dir);
+    let phone = d.pair("Pixel 8");
+    let recheck = |body: Value| {
+        let (code, body) = phone.call(&d, "POST", "/api/check", &body.to_string());
+        if code != 200 {
+            return (code, body);
+        }
+        let id = body["id"].clone();
+        let check = eventually("the recheck did not end", 30, || {
+            let s = d.call("GET", "/api/status", None, "").1;
+            (
+                s["check"]["id"] == id && s["check"]["state"] != json!("running"),
+                s,
+            )
+        })["check"]
+            .clone();
+        (code, check)
+    };
+    let (code, body) = recheck(json!({ "preset": "recheck" }));
+    assert_eq!(code, 409, "nothing to recheck yet: {body}");
+
+    let cfg = json!({ "config": { "cores_to_test": [0, 1] } });
+    let (code, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
+    assert_eq!(code, 200, "{body}");
+    eventually("the session did not complete", 60, || {
+        let s = d.call("GET", "/api/status", None, "").1;
+        (s["daemon"]["state"] == json!("complete"), s)
+    });
+    let (_, results) = d.call("GET", "/api/results", None, "");
+    let sheet: BTreeMap<String, Value> = results["cores"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|c| (c["core"].to_string(), c["recommended_bios"].clone()))
+        .collect();
+
+    let (_, passed) = recheck(json!({ "preset": "recheck" }));
+    assert_eq!(passed["state"], json!("passed"), "{passed}");
+    assert_eq!(
+        passed["co"],
+        json!(sheet),
+        "not the sheet's values: {passed}"
+    );
+    let roles: Vec<&Value> = passed["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| &s["role"])
+        .collect();
+    assert_eq!(
+        roles,
+        [&json!("alone"), &json!("alone"), &json!("together")],
+        "{passed}"
+    );
+
+    // Core 0 two counts past its limit: it fails alone, and so does Prime95.
+    let past = sim.limits[&CoreId(0)].sustained - 1;
+    let (_, failed) = recheck(json!({ "preset": "recheck", "co": { "0": past } }));
+    assert_eq!(failed["state"], json!("failed"), "{failed}");
+    let steps = failed["steps"].as_array().unwrap();
+    let control = &steps[2];
+    assert_eq!(
+        (steps.len(), &control["role"], &control["core"]),
+        (3, &json!("control"), &json!(0)),
+        "{failed}"
+    );
+    assert_eq!(
+        control["workload"]["spec"]["backend"],
+        json!("mprime"),
+        "{failed}"
+    );
+    let reason = failed["reason"].as_str().unwrap();
+    assert!(
+        reason.starts_with("Core 0 failed under zencurve's load after")
+            && reason.contains(&format!("under Prime95 at the same value ({past})")),
+        "{reason}"
+    );
+}
+
+/// A test run and a tuning session never share the machine, and a run the owner stops
+/// ends at once with every core back.
+#[test]
+fn a_test_run_and_a_session_exclude_each_other_and_a_stopped_run_puts_the_cores_back() {
+    let (_t, dir) = tmp();
+    let d = Daemon::start_with(&dir, &["--pace-ms", "60000"]);
+    let phone = d.pair("Pixel 8");
+    let status = || d.call("GET", "/api/status", None, "").1;
+    let prime95 = json!({ "kind": "stress", "spec": { "backend": "mprime", "mode": "avx2", "fft": "small" } });
+    let run = test_run(&[0, 1], &json!({ "0": -5, "1": -5 }), &prime95);
+
+    let cfg = json!({ "config": { "cores_to_test": [0], "preflight": false } });
+    let (code, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
+    assert_eq!(code, 200, "{body}");
+    let (code, body) = phone.call(&d, "POST", "/api/check", &run);
+    assert_eq!(code, 409, "a test run beside a session: {body}");
+    let (code, body) = phone.call(&d, "POST", "/api/session/stop", "{}");
+    assert_eq!(code, 200, "{body}");
+
+    let (code, body) = phone.call(&d, "POST", "/api/check", &run);
+    assert_eq!(code, 200, "{body}");
+    let s = eventually("the test run's first step did not start", 10, || {
+        let s = status();
+        (
+            s["test"]["label"]
+                .as_str()
+                .is_some_and(|l| l.contains("core 0")),
+            s,
+        )
+    });
+    assert_eq!(s["daemon"]["state"], json!("checking"), "{s}");
+    let (_, checks) = d.call("GET", "/api/checks", None, "");
+    assert_eq!(checks["current"]["0"], json!(-5), "{checks}");
+    let (code, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
+    assert_eq!(code, 409, "a session beside a test run: {body}");
+    // The session's Pause and Stop are refused, and touch the run's test neither.
+    for path in ["/api/session/pause", "/api/session/stop"] {
+        let (code, body) = phone.call(&d, "POST", path, "{}");
+        assert_eq!(code, 409, "{path}: {body}");
+    }
+    std::thread::sleep(Duration::from_millis(300));
+    let s = status();
+    assert_eq!(
+        s["check"]["state"],
+        json!("running"),
+        "a refused stop stopped the run: {s}"
+    );
+    assert_eq!(s["check"]["steps"][0]["state"], json!("running"), "{s}");
+
+    let (code, body) = phone.call(&d, "DELETE", "/api/check", "");
+    assert_eq!((code, &body), (200, &json!({})), "{body}");
+    let check = status()["check"].clone();
+    assert_eq!(
+        (&check["state"], &check["reason"]),
+        (&json!("stopped"), &json!("Stopped by the owner.")),
+        "{check}"
+    );
+    assert_eq!(
+        (&check["steps"][0]["state"], &check["steps"][1]["state"]),
+        (&json!("stopped"), &json!("not_run")),
+        "{check}"
+    );
+    let (_, checks) = d.call("GET", "/api/checks", None, "");
+    assert_eq!(checks["current"], check["restore"], "{checks}");
+    let (code, body) = phone.call(&d, "DELETE", "/api/check", "");
+    assert_eq!(code, 409, "{body}");
+
+    // Nothing of those refused requests is left over to cancel the next session's tests.
+    let (code, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
+    assert_eq!(code, 200, "{body}");
+    let session = body["session_id"].clone();
+    eventually("the new session's first test did not start", 10, || {
+        let s = status();
+        (s["daemon"]["state"] == json!("running"), s)
+    });
+    std::thread::sleep(Duration::from_millis(500));
+    let (_, detail) = d.call("GET", &format!("/api/sessions/{session}"), None, "");
+    assert_eq!(
+        detail["tests"],
+        json!([]),
+        "a test of the new session ended at once: {detail}"
+    );
+    assert_eq!(status()["daemon"]["state"], json!("running"));
 }
 
 /// Polls `f` until it holds (`what` names it in the failure).

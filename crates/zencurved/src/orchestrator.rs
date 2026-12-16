@@ -16,7 +16,8 @@ use zc_core::{
     Topology, UnixMillis, Verdict,
 };
 use zc_store::{
-    CpuAnswer, MachineId, MachineInfo, PendingTest, SessionId, SessionStatus, SessionSummary, Store,
+    CheckRecord, CheckRequest, CheckState, CpuAnswer, MachineId, MachineInfo, PendingTest,
+    SessionId, SessionStatus, SessionSummary, StepState, Store,
 };
 use zc_tuner::{
     ActionError, Command, ConfigError, CoreAction, Level, Narrative, SNAPSHOT_VERSION,
@@ -27,8 +28,8 @@ use crate::api::phase_json;
 use crate::isolation::Isolation;
 use crate::platform::{CoFault, Machine, WEDGED, apply, read_all};
 use crate::shared::{
-    Activity, ApiError, BY, Owner, OwnerMsg, PowerAction, Profile, Reply, SessionView, Shared,
-    capitalized, lock, log_line, sentence,
+    Activity, ApiError, BY, CHECK_RUNS, CheckView, Owner, OwnerMsg, PowerAction, Profile, Reply,
+    SessionView, Shared, capitalized, lock, log_line, sentence,
 };
 use crate::supervisor::SupervisorCtl;
 use crate::{store_failures, tools};
@@ -48,6 +49,36 @@ const OFFSETS_MARKER: &str = "offsets-maybe-applied";
 const POWEROFF_MARKER: &str = "poweroff-pending";
 /// The boot in which a daemon start already read the Curve Optimizer (`say_offsets`).
 const OFFSETS_READ_MARKER: &str = "offsets-read-at-start";
+/// The owner's test run that is under way, and when it was last known alive (in the data
+/// directory: after a crash it says how far the run got).
+const CHECK_ALIVE: &str = "check-alive";
+/// How often a running check says it is alive.
+const CHECK_ALIVE_EVERY: Duration = Duration::from_secs(30);
+
+#[derive(Debug, Serialize, Deserialize)]
+struct CheckAlive {
+    check: i64,
+    at: UnixMillis,
+}
+
+fn write_alive(data_dir: &std::path::Path, check: i64) {
+    let alive = CheckAlive {
+        check,
+        at: UnixMillis::now(),
+    };
+    if let Ok(text) = serde_json::to_string(&alive) {
+        write_marker(data_dir, CHECK_ALIVE, &text);
+    }
+}
+
+/// When check `check` was last known alive, if the file says.
+fn read_alive(data_dir: &std::path::Path, check: i64) -> Option<UnixMillis> {
+    std::fs::read(data_dir.join(CHECK_ALIVE))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<CheckAlive>(&b).ok())
+        .filter(|a| a.check == check)
+        .map(|a| a.at)
+}
 /// F3: the test whose write-ahead row the daemon left behind when it exited over a store
 /// failure. It lives in the data directory, not under `/run`: after the reboot `recover`
 /// must still know that the daemon abandoned that test, the machine did not crash in it.
@@ -67,32 +98,6 @@ struct PoweroffPending {
 struct AbandonedTest {
     boot: String,
     test: u64,
-}
-
-/// `tuner.recover(evidence)`, and the core it charged with the crash: the one whose crash
-/// count rose (none when nobody was charged, or when several were).
-fn recover_charged(
-    tuner: &mut Tuner,
-    evidence: &CrashEvidence,
-) -> (zc_tuner::RecoverOutcome, Option<CoreId>) {
-    let crashes = |t: &Tuner| -> BTreeMap<CoreId, u32> {
-        t.status()
-            .cores
-            .iter()
-            .map(|c| (c.core, c.crash_count))
-            .collect()
-    };
-    let before = crashes(tuner);
-    let outcome = tuner.recover(evidence);
-    let mut charged = crashes(tuner)
-        .into_iter()
-        .filter(|(core, n)| before.get(core).is_some_and(|b| n > b))
-        .map(|(core, _)| core);
-    let core = match (charged.next(), charged.next()) {
-        (Some(core), None) => Some(core),
-        (Some(_), Some(_)) | (None, _) => None,
-    };
-    (outcome, core)
 }
 
 fn write_marker(run_dir: &std::path::Path, name: &str, text: &str) {
@@ -231,6 +236,10 @@ pub struct Orchestrator {
     grace_until: Option<UnixMillis>,
     /// The runner's self-test has not run in this process yet (`self_test`).
     self_test_owed: bool,
+    /// The owner's test run under way (`POST /api/check`).
+    check: Option<CheckRecord>,
+    /// After a thermal stop in a test run: its next step not before this.
+    check_cool_until: Option<Instant>,
 }
 
 impl std::fmt::Debug for Orchestrator {
@@ -456,6 +465,8 @@ impl Orchestrator {
             grace: false,
             grace_until: None,
             self_test_owed: true,
+            check: None,
+            check_cool_until: None,
         }
     }
 
@@ -552,6 +563,12 @@ impl Orchestrator {
             Err(e) => tracing::warn!("{what}: could not be read. {e}"),
         }
         if let Some(boot) = boot.filter(|_| !again) {
+            // OC capabilities and boost limit as the BIOS left them (read-only getters). Only
+            // at the first start of a boot: nothing of zencurve's is applied yet, should a
+            // query leave the SMU without an answer.
+            if !self.shared.simulate {
+                crate::probe::log_pbo_at_startup(&self.topo);
+            }
             write_marker(&self.shared.run_dir, OFFSETS_READ_MARKER, boot);
         }
     }
@@ -560,6 +577,11 @@ impl Orchestrator {
     /// session.
     fn startup(&mut self) -> Result<(), String> {
         self.say_offsets();
+        // A test run the machine went down in, before anything else writes an offset.
+        self.recover_check();
+        lock(&self.shared.check).newest = must_read(self.store.checks(self.machine_id, 1))
+            .into_iter()
+            .next();
         let pending = self.store.pending(self.machine_id);
         // A row of this boot is the daemon's own doing (no reboot in between): a store
         // failure while it is recovered leaves it abandoned (F3). A row of an earlier
@@ -780,7 +802,7 @@ impl Orchestrator {
             kernel_errors,
             cold_cycle,
         };
-        let (mut outcome, charged) = recover_charged(&mut tuner, &evidence);
+        let mut outcome = tuner.recover(&evidence);
         narrative.append(&mut outcome.narrative);
         outcome.narrative = narrative;
         must(self.store.finish_recovery(
@@ -788,7 +810,7 @@ impl Orchestrator {
             &evidence,
             &tuner.snapshot(),
             &outcome,
-            charged,
+            outcome.charged,
             UnixMillis::now(),
         ));
         if abandoned {
@@ -839,7 +861,7 @@ impl Orchestrator {
             kernel_errors: Vec::new(),
             cold_cycle: None,
         };
-        let (mut outcome, charged) = recover_charged(&mut tuner, &evidence);
+        let mut outcome = tuner.recover(&evidence);
         let mut narrative = vec![Narrative {
             level: Level::Warn,
             core: None,
@@ -856,7 +878,7 @@ impl Orchestrator {
             &evidence,
             &tuner.snapshot(),
             &outcome,
-            charged,
+            outcome.charged,
             UnixMillis::now(),
         ));
         if abandoned {
@@ -1093,6 +1115,9 @@ impl Orchestrator {
     /// may resume. `new`: a new profile; the old one's sessions become history and this
     /// machine starts clean (fans on `bios`, default config).
     fn answer_machine(&mut self, answer: CpuAnswer) -> Reply {
+        if self.check.is_some() {
+            return Err(ApiError::new(409, CHECK_RUNS));
+        }
         let Some(profile) = self.shared.profile().filter(|p| p.undecided) else {
             return Err(ApiError::new(409, "nothing is undecided"));
         };
@@ -1252,6 +1277,24 @@ impl Orchestrator {
             }
             if self.shared.shutdown.is_cancelled() {
                 return;
+            }
+            // A test run cooling down after a thermal stop: owner commands meanwhile.
+            if let Some(left) = self
+                .check_cool_until
+                .filter(|_| self.check.is_some())
+                .map(|until| until.saturating_duration_since(Instant::now()))
+                .filter(|left| !left.is_zero())
+            {
+                match self.rx.recv_timeout(left.min(Duration::from_secs(1))) {
+                    Ok(msg) => self.handle(msg),
+                    Err(RecvTimeoutError::Timeout) => {}
+                    Err(RecvTimeoutError::Disconnected) => self.shared.shutdown.cancel(),
+                }
+                continue;
+            }
+            if let Some(check) = self.check.take() {
+                self.check_step(check);
+                continue;
             }
             if !self.runnable() {
                 self.supervisor.disarm();
@@ -1414,6 +1457,13 @@ impl Orchestrator {
             format!("{noun}: the session completed with power off when done.")
         };
         self.log(Level::Info, &capitalized(&reason));
+        // 0. A test run stops first: every core back to its value from before it.
+        if let Some(check) = self.check.take() {
+            let stop = lock(&self.shared.check).stop.take();
+            let why =
+                stop.unwrap_or_else(|| format!("Stopped for the {noun} requested from {BY}."));
+            self.end_check(check, Some(why));
+        }
         // 1. Paused, not stopped: it stays paused after the next boot (no auto-resume).
         if let Some(s) = self.session.as_mut().filter(|s| s.active()) {
             s.tuner.pause(&capitalized(&reason));
@@ -1559,7 +1609,8 @@ impl Orchestrator {
         {
             tracing::error!("restoring the controller cpuset: {e}");
         }
-        let mut narrative = s.tuner.record(&report);
+        let recorded = s.tuner.record(&report);
+        let mut narrative = recorded.narrative;
         match reverted {
             Ok(()) => {}
             // Nothing gets through the SMU any more: stop here, reboot required.
@@ -1577,6 +1628,7 @@ impl Orchestrator {
             &report,
             &s.tuner.snapshot(),
             &narrative,
+            recorded.charged,
             UnixMillis::now(),
         ));
         failsafe_pending(None);
@@ -1642,6 +1694,7 @@ impl Orchestrator {
             msg.cmd,
             Owner::Pause
                 | Owner::Stop
+                | Owner::StopCheck
                 | Owner::Core { .. }
                 | Owner::Power { .. }
                 | Owner::FanStall { .. }
@@ -1651,6 +1704,14 @@ impl Orchestrator {
             Owner::Pause => self.pause(),
             Owner::Resume => self.resume(),
             Owner::CheckPerformance => self.check_performance(),
+            Owner::Check(req) => self.start_check(req),
+            Owner::StopCheck => {
+                if let Some(check) = self.check.take() {
+                    let reason = lock(&self.shared.check).stop.take();
+                    self.end_check(check, Some(reason.unwrap_or_else(|| OWNER_STOP.into())));
+                }
+                Ok(json!({}))
+            }
             Owner::Stop => self.stop(),
             Owner::Core { core, action } => {
                 let mut pending = lock(&self.shared.core_requests);
@@ -1685,6 +1746,9 @@ impl Orchestrator {
     /// gives every header back to the BIOS.
     fn fan_stall(&mut self, reason: &str) {
         self.log(Level::Error, reason);
+        if let Some(check) = self.check.take() {
+            self.end_check(check, Some(sentence(reason.to_owned())));
+        }
         let Some(s) = self.session.as_mut().filter(|s| s.active()) else {
             return;
         };
@@ -1702,6 +1766,9 @@ impl Orchestrator {
     /// thread runs them): a test on `core` was cancelled by the HTTP side before the
     /// command was sent and recorded as cancelled, so `cancel_outstanding` cannot be set.
     fn core_action(&mut self, core: CoreId, action: &CoreAction) -> Reply {
+        if self.check.is_some() {
+            return Err(ApiError::new(409, CHECK_RUNS));
+        }
         // I11: an action would put the session's resting offsets on a CPU that is not
         // proven to be its own.
         if self.undecided() {
@@ -1734,6 +1801,9 @@ impl Orchestrator {
 
     /// `POST /api/session/options`.
     fn set_options(&mut self, on: bool) -> Reply {
+        if self.check.is_some() {
+            return Err(ApiError::new(409, CHECK_RUNS));
+        }
         let grace = self.grace;
         let Some(s) = self.session.as_mut().filter(|s| {
             !s.stopped()
@@ -1772,6 +1842,9 @@ impl Orchestrator {
     fn start(&mut self, cfg: Option<TunerConfig>) -> Reply {
         if let Some(reason) = self.shared.fatal() {
             return Err(ApiError::new(412, reason));
+        }
+        if self.check.is_some() {
+            return Err(ApiError::new(409, CHECK_RUNS));
         }
         if self.shared.power_busy.load(Ordering::SeqCst) {
             return Err(ApiError::new(409, "a power action is under way"));
@@ -1839,6 +1912,7 @@ impl Orchestrator {
             cpu_model: self.topo.cpu_model.clone(),
             bios_version: self.shared.bios.version.clone().unwrap_or_default(),
             kernel: self.shared.kernel.clone().unwrap_or_default(),
+            stock_fingerprint: self.shared.stock_fingerprint.clone(),
         };
         let id = self
             .store
@@ -1884,6 +1958,9 @@ impl Orchestrator {
     }
 
     fn resume(&mut self) -> Reply {
+        if self.check.is_some() {
+            return Err(ApiError::new(409, CHECK_RUNS));
+        }
         let Some(s) = self.session.as_mut().filter(|s| {
             !s.stopped() && matches!(s.phase(), SessionPhase::Paused | SessionPhase::Quarantined)
         }) else {
@@ -1903,7 +1980,11 @@ impl Orchestrator {
         }
         s.tuner.resume();
         self.shared.fans.clear_stalls();
-        // The owner accepts the current BIOS for this session's offsets.
+        // The owner accepts the machine as it is now for this session's offsets.
+        must(
+            self.store
+                .set_session_fingerprint(s.id, &self.shared.stock_fingerprint),
+        );
         if let Some(bios) = self
             .shared
             .bios
@@ -1927,6 +2008,9 @@ impl Orchestrator {
     fn check_performance(&mut self) -> Reply {
         if let Some(reason) = self.shared.fatal() {
             return Err(ApiError::new(412, reason));
+        }
+        if self.check.is_some() {
+            return Err(ApiError::new(409, CHECK_RUNS));
         }
         if self.machine.is_none() {
             return Err(ApiError::new(412, "no machine to tune"));
@@ -1963,6 +2047,19 @@ impl Orchestrator {
         if s.phase() != SessionPhase::Complete {
             return Err(ApiError::new(409, crate::shared::CHECK_NEEDS_COMPLETE));
         }
+        // The values and the stock benchmark hold for the machine they were found on: a
+        // BIOS update (or another memory speed or CPU) needs a new session, not a re-run.
+        let bios_changed = self.shared.bios.version.as_deref().is_some_and(|now| {
+            !now.is_empty() && !s.bios_version.is_empty() && s.bios_version != now
+        });
+        let machine_changed = must_read(self.store.session_fingerprint(s.id))
+            .is_some_and(|then| then != self.shared.stock_fingerprint);
+        if bios_changed || machine_changed {
+            return Err(ApiError::new(
+                409,
+                "The BIOS changed since these values were validated: start a new session.",
+            ));
+        }
         tools::ready(&self.shared).map_err(|e| ApiError::new(412, e))?;
         if !self.shared.has_temperature && !s.tuner.config().allow_missing_thermal_sensor {
             return Err(ApiError::new(
@@ -1974,17 +2071,6 @@ impl Orchestrator {
         s.tuner
             .check_performance()
             .map_err(|reason| ApiError::new(409, reason))?;
-        // The owner accepts the current BIOS for this session's offsets, as on resume.
-        if let Some(bios) = self
-            .shared
-            .bios
-            .version
-            .clone()
-            .filter(|b| *b != s.bios_version)
-        {
-            must(self.store.set_bios_version(s.id, &bios, UnixMillis::now()));
-            s.bios_version = bios;
-        }
         // "Power off when done" was for the completion that happened. This one powers
         // the machine off only if the owner switches it on again.
         let was_on = std::mem::take(&mut s.poweroff_when_done);
@@ -2014,6 +2100,431 @@ impl Orchestrator {
         Ok(json!({}))
     }
 
+    /// One line of the event log outside any session (the owner's test runs).
+    fn log_outside(&mut self, level: Level, message: &str) {
+        let message = &log_line(message);
+        match level {
+            Level::Info => tracing::info!("{message}"),
+            Level::Warn => tracing::warn!("{message}"),
+            Level::Error => tracing::error!("{message}"),
+        }
+        must(
+            self.store
+                .append_event(None, level, None, message, UnixMillis::now()),
+        );
+        self.shared.bump_events();
+    }
+
+    /// The values `/api/results` shows (at the session's own margin) for this machine's
+    /// newest session, when it completed: what a recheck tries.
+    fn sheet(&self) -> Result<BTreeMap<CoreId, CoOffset>, ApiError> {
+        let none = || {
+            ApiError::new(
+                409,
+                "There is no completed session with values to recheck: complete a session first, or choose the values yourself.",
+            )
+        };
+        let values: BTreeMap<CoreId, CoOffset> = match (&self.session, &self.unloadable) {
+            (Some(s), _) if !s.stopped() && s.phase() == SessionPhase::Complete => {
+                crate::api::sheet(
+                    &s.tuner.status(),
+                    crate::api::bench_margin(s.tuner.config()),
+                )
+            }
+            (Some(_), _) | (None, None) => return Err(none()),
+            // (Saved by another version: its results are kept as history.)
+            (None, Some(view)) => {
+                let stored = must_read(self.store.session_results(view.id)).ok_or_else(none)?;
+                let results = stored.results.filter(|r| r.completed).ok_or_else(none)?;
+                crate::api::stored_results(
+                    view.id.0,
+                    stored.summary.machine,
+                    results,
+                    &stored.baselines,
+                    stored.default_margin,
+                )
+                .cores
+                .into_iter()
+                .filter_map(|c| Some((c.core, c.recommended_bios?)))
+                .collect()
+            }
+        };
+        if values.is_empty() {
+            return Err(none());
+        }
+        Ok(values)
+    }
+
+    /// `POST /api/check`: the owner's own test run, on a machine no tuning session is
+    /// using (a recheck: of the session's values). Every core's value is read first (what
+    /// it gets back afterwards), and the run is on record as running before any offset
+    /// of it is written.
+    fn start_check(&mut self, ask: crate::check::Ask) -> Reply {
+        if let Some(reason) = self.shared.fatal() {
+            return Err(ApiError::new(412, reason));
+        }
+        if self.check.is_some() {
+            return Err(ApiError::new(409, CHECK_RUNS));
+        }
+        if self.shared.power_busy.load(Ordering::SeqCst) {
+            return Err(ApiError::new(409, "A power action is under way."));
+        }
+        if self.grace {
+            return Err(ApiError::new(
+                409,
+                "The machine is about to power off: cancel that first.",
+            ));
+        }
+        if self.undecided() {
+            return Err(undecided_conflict());
+        }
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| !s.stopped() && s.phase() != SessionPhase::Complete)
+        {
+            return Err(ApiError::new(
+                409,
+                "A tuning session is active (running, waiting, paused or quarantined): stop it, or let it complete, first.",
+            ));
+        }
+        let req: CheckRequest = match ask {
+            crate::check::Ask::Run(req) => req,
+            crate::check::Ask::Recheck { co } => {
+                let mut values = self.sheet()?;
+                values.extend(co);
+                crate::check::recheck(values)
+            }
+        };
+        let Some(machine) = &self.machine else {
+            return Err(ApiError::new(412, "There is no machine to test."));
+        };
+        tools::ready(&self.shared).map_err(|e| ApiError::new(412, e))?;
+        let cfg = lock(&self.shared.next_config).clone();
+        if !self.shared.has_temperature && !cfg.allow_missing_thermal_sensor {
+            return Err(ApiError::new(
+                412,
+                "No readable CPU temperature sensor: refusing to stress (I7).",
+            ));
+        }
+        let restore: BTreeMap<CoreId, CoOffset> = match read_all(machine.co.as_ref(), &self.topo) {
+            Ok(v) => v.into_iter().collect(),
+            Err(f) => {
+                if f == CoFault::Wedged {
+                    self.shared.set_fatal(WEDGED.to_owned());
+                }
+                return Err(ApiError::new(412, f.to_string()));
+            }
+        };
+        let boot = machine.kernel.current_boot();
+        // (zencurve's own load runs only once its self-test passed; the cores are as the
+        // BIOS or the session left them now.)
+        self.self_test();
+        let check = self
+            .store
+            .create_check(
+                self.machine_id,
+                &req,
+                &restore,
+                crate::check::steps(&req),
+                &boot,
+                UnixMillis::now(),
+            )
+            .map_err(internal)?;
+        let id = check.id;
+        self.log_outside(
+            Level::Info,
+            &format!(
+                "Test run {id} started by {BY}: {}.",
+                crate::check::describe(&req)
+            ),
+        );
+        *lock(&self.shared.check) = CheckView {
+            newest: Some(check.clone()),
+            step: None,
+            stop: None,
+        };
+        // (A session parked as found at boot stays so: the run gives the cores back what
+        // they had, and nothing puts the session's resting values on them afterwards.)
+        self.check = Some(check);
+        self.publish(Activity::Checking, None);
+        Ok(json!({ "id": id }))
+    }
+
+    /// The next step of the owner's test run: on record as running (write-ahead), the
+    /// test, every core back to its value from before, the outcome on record.
+    fn check_step(&mut self, mut check: CheckRecord) {
+        if self.shared.fatal().is_some() || self.machine.is_none() {
+            let why = "Stopped: the daemon cannot operate (see its error).".to_owned();
+            self.end_check(check, Some(why));
+            return;
+        }
+        let Some(index) = check
+            .steps
+            .iter()
+            .position(|s| s.state == StepState::Pending)
+        else {
+            self.end_check(check, None);
+            return;
+        };
+        let cfg = lock(&self.shared.next_config).clone();
+        let req = crate::check::step_request(&check, index, &cfg);
+        let started = UnixMillis::now();
+        check.steps[index].state = StepState::Running;
+        check.steps[index].started_at = Some(started);
+        // On record before the first offset of the step is written.
+        must(self.store.save_check(&check));
+        write_alive(&self.shared.data_dir, check.id);
+        self.supervisor.arm();
+        let cancel = CancelFlag::new();
+        {
+            let mut slot = lock(&self.shared.cancel);
+            if slot.requested {
+                cancel.cancel();
+            }
+            slot.flag = Some(cancel.clone());
+        }
+        {
+            let mut view = lock(&self.shared.check);
+            view.newest = Some(check.clone());
+            view.step = Some((req.clone(), started));
+        }
+        self.publish(Activity::Checking, Some(started));
+        let Some(machine) = &self.machine else {
+            return;
+        };
+        // (How long the load ran, as the owner lived it: a stopped or refused test's
+        // report may say 0, a simulated one its nominal length.)
+        let ran = Instant::now();
+        let report = std::thread::scope(|scope| {
+            let (done, ticks) = std::sync::mpsc::channel::<()>();
+            let data_dir = &self.shared.data_dir;
+            let id = check.id;
+            scope.spawn(move || {
+                while let Err(RecvTimeoutError::Timeout) = ticks.recv_timeout(CHECK_ALIVE_EVERY) {
+                    write_alive(data_dir, id);
+                }
+            });
+            let report = execute(
+                machine,
+                &self.topo,
+                self.isolation.as_ref(),
+                &self.shared,
+                &check.restore,
+                &req,
+                &cancel,
+            );
+            drop(done);
+            report
+        });
+        lock(&self.shared.cancel).flag = None;
+        // Every core back BEFORE the controller may use the loaded cores again (I4).
+        let reverted = apply(machine.co.as_ref(), &check.restore);
+        if let Some(iso) = &self.isolation
+            && let Err(e) = iso.restore()
+        {
+            tracing::error!("restoring the controller cpuset: {e}");
+        }
+        let (state, failed_cores, message) = crate::check::step_outcome(&report);
+        // The next core is loaded once the CPU has cooled down, as after a tuner test.
+        self.check_cool_until = matches!(report.verdict, Verdict::Thermal { .. }).then(|| {
+            Instant::now()
+                + Duration::try_from_secs_f64(cfg.thermal_cooldown_seconds).unwrap_or_default()
+        });
+        let step = &mut check.steps[index];
+        step.state = state;
+        step.ended_at = Some(UnixMillis::now());
+        step.ran_s = Some(ran.elapsed().as_secs_f64());
+        step.failed_cores = failed_cores;
+        step.message = message;
+        lock(&self.shared.check).step = None;
+        if let Err(f) = reverted {
+            // `end_check` puts them back once more and says so if it cannot.
+            tracing::error!("restoring the offsets after a test run step: {f}");
+            self.end_check(check, None);
+            return;
+        }
+        if state == StepState::Stopped {
+            let stop = lock(&self.shared.check).stop.take();
+            let why = stop.unwrap_or_else(|| {
+                if self.shared.shutdown.is_cancelled() {
+                    "Stopped: the daemon was stopped.".into()
+                } else {
+                    OWNER_STOP.into()
+                }
+            });
+            self.end_check(check, Some(why));
+        } else {
+            // (A recheck goes on once each core ran alone.)
+            if !check.steps.iter().any(|s| s.state == StepState::Pending) {
+                check.steps.extend(crate::check::follow_up(&check));
+            }
+            if check.steps.iter().any(|s| s.state == StepState::Pending) {
+                must(self.store.save_check(&check));
+                lock(&self.shared.check).newest = Some(check.clone());
+                self.check = Some(check);
+                self.publish(Activity::Checking, None);
+            } else {
+                self.end_check(check, None);
+            }
+        }
+    }
+
+    /// The owner's test run ends (`stopped`: why it was stopped): every core back to its
+    /// value from before, the steps it did not come to `not_run`, the outcome on record
+    /// and in the log.
+    fn end_check(&mut self, mut check: CheckRecord, stopped: Option<String>) {
+        let restored = match &self.co {
+            Some(co) => apply(co.as_ref(), &check.restore),
+            None => Err(CoFault::Other("the Curve Optimizer is not usable".into())),
+        };
+        for step in &mut check.steps {
+            match step.state {
+                StepState::Pending => step.state = StepState::NotRun,
+                // (Ended between its record and its test.)
+                StepState::Running => {
+                    step.state = StepState::Stopped;
+                    step.ended_at = Some(UnixMillis::now());
+                }
+                StepState::Passed
+                | StepState::Failed
+                | StepState::Crashed
+                | StepState::Stopped
+                | StepState::Error
+                | StepState::NotRun => {}
+            }
+        }
+        check.state = if stopped.is_some() {
+            CheckState::Stopped
+        } else {
+            crate::check::final_state(&check.steps)
+        };
+        let outcome = crate::check::outcome_words(&check);
+        let mut reason: Vec<String> = stopped.into_iter().chain(outcome).collect();
+        match restored {
+            Ok(()) => {}
+            Err(f) => {
+                let why = sentence(format!(
+                    "The cores could not be put back to their values from before the test run ({f}): reboot to clear them"
+                ));
+                // N6: every start of this boot says so again (and reverts when it can).
+                write_marker(&self.shared.run_dir, OFFSETS_MARKER, &why);
+                if f == CoFault::Wedged {
+                    self.shared.set_fatal(WEDGED.to_owned());
+                } else {
+                    self.shared.amend_fatal(&why);
+                }
+                reason.push(why);
+                if check.state == CheckState::Passed {
+                    check.state = CheckState::Error;
+                }
+            }
+        }
+        check.reason = (!reason.is_empty()).then(|| reason.join(" "));
+        check.ended_at = Some(UnixMillis::now());
+        must(self.store.save_check(&check));
+        clear_marker(&self.shared.data_dir, CHECK_ALIVE);
+        self.supervisor.disarm();
+        let (level, line) = match &check.reason {
+            None => (Level::Info, format!("Test run {} passed.", check.id)),
+            Some(why) => (
+                if check.state == CheckState::Stopped {
+                    Level::Info
+                } else {
+                    Level::Warn
+                },
+                format!("Test run {} ended: {why}", check.id),
+            ),
+        };
+        self.log_outside(level, &line);
+        *lock(&self.shared.check) = CheckView {
+            newest: Some(check),
+            step: None,
+            stop: None,
+        };
+        self.check_cool_until = None;
+        self.publish(Activity::Idle, None);
+    }
+
+    /// A test run this machine was running when the daemon or the machine went down. A
+    /// reboot since is a crash: recorded now, with what the crashed boot's machine checks
+    /// say (its offsets are gone with the reboot). The same boot: the daemon stopped
+    /// during it, and its cores get their values from before back.
+    fn recover_check(&mut self) {
+        let Some(mut check) = must_read(self.store.running_check(self.machine_id)) else {
+            return;
+        };
+        // (Without a boot id nothing tells a crash from a restart: it waits for one.)
+        let Some(boot) = self.shared.boot.clone() else {
+            return;
+        };
+        let alive = read_alive(&self.shared.data_dir, check.id);
+        let running = check
+            .steps
+            .iter()
+            .position(|s| s.state == StepState::Running);
+        if boot != check.boot {
+            // (Without a working machine the crashed boot's kernel log is not read.)
+            let mce = match self
+                .machine
+                .as_ref()
+                .map(|m| m.kernel.previous_boot(&check.boot))
+            {
+                Some(Ok((mce, _))) => mce,
+                Some(Err(e)) => {
+                    tracing::warn!("the kernel log of the crashed boot is unreadable: {e}");
+                    Vec::new()
+                }
+                None => Vec::new(),
+            };
+            // Only the machine checks of the run (earlier ones of that boot are older).
+            let mce: Vec<_> = mce
+                .into_iter()
+                .filter(|e| e.boot != check.boot || e.at >= check.started_at)
+                .collect();
+            let started = running
+                .and_then(|i| check.steps[i].started_at)
+                .unwrap_or(check.started_at);
+            let last = alive.map_or(started, |a| UnixMillis(a.0.max(started.0)));
+            let reason =
+                crate::check::crash_reason(&check, last, running.map(|i| &check.steps[i]), &mce);
+            if let Some(i) = running {
+                let step = &mut check.steps[i];
+                step.state = StepState::Crashed;
+                step.ran_s = Some(last.0.saturating_sub(started.0) as f64 / 1000.0);
+                step.failed_cores = step.core.into_iter().collect();
+            }
+            for step in &mut check.steps {
+                if step.state == StepState::Pending {
+                    step.state = StepState::NotRun;
+                }
+            }
+            check.state = CheckState::Crashed;
+            check.reason = Some(reason.clone());
+            check.ended_at = Some(UnixMillis::now());
+            must(self.store.save_check(&check));
+            clear_marker(&self.shared.data_dir, CHECK_ALIVE);
+            self.log_outside(Level::Warn, &format!("Test run {}: {reason}", check.id));
+            return;
+        }
+        // The same boot: the daemon went down during it, and the run's offsets may still
+        // be applied. `end_check` gives every core its value back (through the Curve
+        // Optimizer control even when the machine is not usable otherwise), or says that
+        // it could not.
+        if let Some(i) = running {
+            let step = &mut check.steps[i];
+            step.state = StepState::Stopped;
+            step.ran_s = match (step.started_at, alive) {
+                (Some(s), Some(a)) => Some(a.0.saturating_sub(s.0) as f64 / 1000.0),
+                _ => None,
+            };
+        }
+        self.end_check(
+            check,
+            Some("Stopped: the daemon restarted during the test run.".into()),
+        );
+    }
+
     fn stop(&mut self) -> Reply {
         let Some(s) = self
             .session
@@ -2022,6 +2533,28 @@ impl Orchestrator {
         else {
             return Err(ApiError::new(409, "no session to stop"));
         };
+        // A performance check stopped before its verdict, its values untouched: the
+        // session is complete again with the results it had (not stopped, which would
+        // throw its validated values away).
+        if s.tuner.cancel_performance_check() {
+            s.completion_seen = true;
+            self.supervisor.disarm();
+            if !self.undecided()
+                && let Err(e) = self.rest()
+            {
+                self.shared.set_fatal(e);
+            }
+            self.persist_aside();
+            self.set_status(SessionStatus::Completed, None);
+            self.log(
+                Level::Info,
+                &format!(
+                    "Performance check stopped by {BY}: the session is complete with its results from before."
+                ),
+            );
+            self.publish(Activity::Complete, None);
+            return Ok(json!({}));
+        }
         let mut narrative = s.tuner.take_narrative();
         narrative.push(Narrative {
             level: Level::Info,
@@ -2059,6 +2592,13 @@ impl Orchestrator {
     /// Clean shutdown (SIGTERM): no test runs any more; cores at rest, supervisor
     /// disarmed, controller cpuset whole.
     fn shutdown(&mut self) {
+        if let Some(check) = self.check.take() {
+            let reason = lock(&self.shared.check).stop.take();
+            self.end_check(
+                check,
+                Some(reason.unwrap_or_else(|| "Stopped: the daemon was stopped.".into())),
+            );
+        }
         if !self.boot_parked
             && self.session.as_ref().is_some_and(|s| !s.stopped())
             && let Err(e) = self.rest()
@@ -2228,6 +2768,7 @@ mod tests {
             fans_tick_ms: AtomicU64::new(0),
             deadline_ms: AtomicU64::new(0),
             history: crate::telemetry_history::History::memory(None),
+            check: Mutex::new(crate::shared::CheckView::default()),
         })
     }
 
@@ -2609,6 +3150,63 @@ mod tests {
                 "{core} not at rest"
             );
         }
+    }
+
+    /// The daemon restarts in the boot of a test run and has no usable machine (state
+    /// `error`): the run's offsets must not stay on the cores for the rest of the boot,
+    /// nor the run stay "running" (refusing every start) to be called a crash after the
+    /// next reboot.
+    #[test]
+    fn a_test_run_cut_short_in_this_boot_gives_the_cores_back_without_a_machine() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("zencurve.db");
+        let co = Arc::new(RecCo {
+            db: db.clone(),
+            now: Mutex::new(BTreeMap::new()),
+            sets: Mutex::new(Vec::new()),
+        });
+        let script = Arc::new(Script {
+            co: co.clone(),
+            verdicts: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+            self_tests: Mutex::new(Vec::new()),
+        });
+        let mut o = orchestrator(&db, &co, script);
+        let req: CheckRequest = serde_json::from_value(json!({
+            "cores": [0], "co": { "0": -30 }, "mode": "each", "keep_others": false,
+            "workload": { "kind": "memory" }, "minutes": 1
+        }))
+        .unwrap();
+        o.start_check(crate::check::Ask::Run(req)).unwrap();
+        // The daemon dies in the step: on record as running, its offset applied.
+        let mut check = o.check.take().unwrap();
+        check.steps[0].state = StepState::Running;
+        check.steps[0].started_at = Some(UnixMillis::now());
+        o.store.save_check(&check).unwrap();
+        lock(&co.now).insert(CoreId(0), -30);
+        let (shared, machine_id) = (o.shared.clone(), o.machine_id);
+        drop(o);
+
+        let (_tx, rx) = mpsc::channel();
+        let control: Arc<dyn CoControl> = co.clone();
+        let mut o = Orchestrator::new(
+            shared,
+            None,
+            Some(control),
+            Store::open(&db).unwrap(),
+            rx,
+            None,
+            false,
+            machine_id,
+        );
+        o.startup().unwrap();
+        assert_eq!(
+            lock(&co.now).get(&CoreId(0)).copied().unwrap_or(0),
+            0,
+            "the run's offset stayed applied"
+        );
+        let check = o.store.checks(machine_id, 1).unwrap().remove(0);
+        assert_eq!(check.state, CheckState::Stopped, "{check:?}");
     }
 
     /// A machine's proof of stability at stock must not outlive a failure at stock: a

@@ -184,6 +184,8 @@ pub struct StatusJson {
     /// The clock signed requests name (`epoch`, `ms`).
     pub clock: crate::auth::Clock,
     pub machine: MachineJson,
+    /// This machine's newest test run (`/api/checks`), also after it ended.
+    pub check: Option<zc_store::CheckRecord>,
 }
 
 /// `machine` of `/api/status` and `/api/system`: this boot's profile.
@@ -232,6 +234,7 @@ pub fn daemon_state(
         Activity::Paused(r) => ("paused", Some(r.clone())),
         Activity::Quarantined(r) => ("quarantined", Some(r.clone())),
         Activity::Complete | Activity::PoweringOff { .. } => ("complete", None),
+        Activity::Checking => ("checking", None),
     }
 }
 
@@ -278,11 +281,16 @@ pub fn status(shared: &Shared) -> StatusJson {
             .map(|t| BenchJson::new(t.bench.clone(), s.default_margin)),
     });
     let tuner = view.session.as_ref().and_then(|s| s.tuner.as_ref());
+    let check = lock(&shared.check).clone();
     let test = match (&view.activity, tuner, view.test_started_at) {
         (Activity::Running, Some(t), Some(started)) => t
             .outstanding
             .as_ref()
             .map(|req| test_json(req, started, now)),
+        (Activity::Checking, _, _) => check
+            .step
+            .as_ref()
+            .map(|(req, started)| test_json(req, *started, now)),
         _ => None,
     };
     let wait = match &view.activity {
@@ -299,7 +307,8 @@ pub fn status(shared: &Shared) -> StatusJson {
         | Activity::Running
         | Activity::Paused(_)
         | Activity::Quarantined(_)
-        | Activity::Complete => None,
+        | Activity::Complete
+        | Activity::Checking => None,
     };
     let cores = tuner
         .map(|t| t.cores.iter().map(CoreJson::from).collect())
@@ -327,6 +336,7 @@ pub fn status(shared: &Shared) -> StatusJson {
         watchdog: shared.watchdog.clone(),
         clock: shared.auth.clock(),
         machine: machine(shared),
+        check: check.newest,
     }
 }
 
@@ -340,6 +350,22 @@ pub fn recommended_bios(validated: CoOffset, margin: u32, baseline: CoOffset) ->
     } else {
         validated.saturating_sub(m).max(baseline)
     }
+}
+
+/// The values `/api/results` recommends for the BIOS at `margin`, per core that has one
+/// (an excluded or unfinished core has none).
+pub fn sheet(tuner: &TunerStatus, margin: u32) -> BTreeMap<CoreId, CoOffset> {
+    tuner
+        .cores
+        .iter()
+        .filter_map(|c| {
+            let validated = c.best?;
+            Some((
+                c.core,
+                sheet_value(validated, margin, c.baseline, c.perf.as_ref()),
+            ))
+        })
+        .collect()
 }
 
 /// The value for the BIOS: `validated` backed off by `margin`, or the offset the clock
@@ -548,26 +574,29 @@ fn test_row(t: &TestLogRow) -> TestRowJson {
             "the daemon restarted during the test".into()
         }),
     };
-    let (per_core, blamed) = match &t.outcome {
-        TestOutcome::Report { report } => (
-            (!report.per_core.is_empty()).then(|| {
-                report
-                    .per_core
-                    .iter()
-                    .map(|(core, v)| (*core, zc_store::verdict_kind(v)))
-                    .collect()
-            }),
-            match &report.verdict {
-                Verdict::Fail { core, .. } => Some(*core),
-                Verdict::Pass
-                | Verdict::Thermal { .. }
-                | Verdict::Startup { .. }
-                | Verdict::Apparatus { .. }
-                | Verdict::Cancelled => None,
-            },
-        ),
-        TestOutcome::Crash { .. } => (None, t.crash_charged),
+    let per_core = match &t.outcome {
+        TestOutcome::Report { report } => (!report.per_core.is_empty()).then(|| {
+            report
+                .per_core
+                .iter()
+                .map(|(core, v)| (*core, zc_store::verdict_kind(v)))
+                .collect()
+        }),
+        TestOutcome::Crash { .. } => None,
     };
+    // The core the tuner charged. A row from before the store kept it: the core a failure
+    // named (the best there is), nobody for a crash.
+    let blamed = t.charged.unwrap_or(match &t.outcome {
+        TestOutcome::Report { report } => match &report.verdict {
+            Verdict::Fail { core, .. } => Some(*core),
+            Verdict::Pass
+            | Verdict::Thermal { .. }
+            | Verdict::Startup { .. }
+            | Verdict::Apparatus { .. }
+            | Verdict::Cancelled => None,
+        },
+        TestOutcome::Crash { .. } => None,
+    });
     TestRowJson {
         id: t.request.id,
         label: t.request.label.clone(),
@@ -770,7 +799,8 @@ mod tests {
 
     /// The owner's memory stage failed 11 times on core 0 and core 0's history showed
     /// none of it: a test of several cores must say which core failed (and which passed),
-    /// not only that the test failed.
+    /// not only that the test failed. The blame is the tuner's charge, not the report's
+    /// word: a failure at stock settings charges nobody.
     #[test]
     fn a_test_of_several_cores_names_the_core_it_failed_on() {
         let cores = [CoreId(0), CoreId(1), CoreId(2)];
@@ -808,7 +838,7 @@ mod tests {
             unattributed_mce: false,
             bench: None,
         };
-        let row = TestLogRow {
+        let mut row = TestLogRow {
             id: 1,
             session: zc_store::SessionId(1),
             request,
@@ -819,17 +849,21 @@ mod tests {
             boot: zc_core::BootId("b".into()),
             started_at: UnixMillis(0),
             ended_at: Some(UnixMillis(80_000)),
-            crash_charged: None,
+            charged: Some(Some(CoreId(0))),
         };
-        let json = serde_json::to_value(test_row(&row)).expect("a test row serializes");
+        let json = |row: &TestLogRow| serde_json::to_value(test_row(row)).expect("serializes");
+        let j = json(&row);
         assert_eq!(
-            (&json["per_core"], &json["blamed"]),
+            (&j["per_core"], &j["blamed"]),
             (
                 &serde_json::json!({ "0": "fail", "1": "pass", "2": "pass" }),
                 &serde_json::json!(0)
             ),
-            "{json}"
+            "{j}"
         );
+        // At stock (the preflight): the same failure, nobody charged.
+        row.charged = Some(None);
+        assert_eq!(json(&row)["blamed"], serde_json::Value::Null);
     }
 
     /// A core that is no faster beyond -15 gets -15 for the BIOS, whatever margin its

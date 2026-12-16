@@ -17,8 +17,8 @@ use crate::perf::{self, Decision};
 use crate::state::{CoreState, Phase};
 use crate::{
     ActionError, ActionOutcome, ClockPoint, Command, ConfigError, CoreAction, CorePerf, CoreResult,
-    CoreStatus, Level, Narrative, RecoverOutcome, ResultSummary, SessionBench, SessionPhase,
-    SnapshotError, StockCheck, TunerStatus,
+    CoreStatus, Level, Narrative, RecordOutcome, RecoverOutcome, ResultSummary, SessionBench,
+    SessionPhase, SnapshotError, StockCheck, TunerStatus,
 };
 use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
@@ -171,6 +171,19 @@ pub(crate) struct BenchState {
     /// The clock check under way.
     #[serde(default)]
     pub(crate) check: Option<ClockRun>,
+    /// A performance check of a completed session is under way: what it had before.
+    #[serde(default)]
+    pub(crate) recheck: Option<Recheck>,
+}
+
+/// A completed session's results kept aside while its performance check runs again
+/// ([`Tuner::check_performance`]), for [`Tuner::cancel_performance_check`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(crate) struct Recheck {
+    /// The completed (validated) profile.
+    pub(crate) completed: BTreeMap<CoreId, CoOffset>,
+    pub(crate) tuned: Option<BenchSummary>,
+    pub(crate) perf: BTreeMap<CoreId, CorePerf>,
 }
 
 /// A clock check of the suspect cores, one after the other.
@@ -573,13 +586,15 @@ impl TunerSnapshot {
             return corrupt("a survived offset outside the CO range".into());
         }
         // The stock check and the benchmarks: this session's cores, sane values.
+        let recheck = st.bench.recheck.as_ref();
         let summaries = st
             .bench
             .stock
             .iter()
             .chain(&st.bench.tuned)
             .chain(st.bench.run.as_ref().map(|r| &r.summary))
-            .chain(st.stock_check.as_ref().and_then(|s| s.bench.as_ref()));
+            .chain(st.stock_check.as_ref().and_then(|s| s.bench.as_ref()))
+            .chain(recheck.and_then(|r| r.tuned.as_ref()));
         for summary in summaries {
             let results = summary.all_core.iter().chain(summary.single_core.values());
             if summary.single_core.keys().any(|c| !known(c))
@@ -626,7 +641,19 @@ impl TunerSnapshot {
         {
             return corrupt("the clock check under way names an unknown core, an offset outside the CO range or a step past its end".into());
         }
-        if st.bench.perf.iter().any(|(c, p)| {
+        if recheck.is_some_and(|r| r.completed.iter().any(|(c, v)| !known(c) || !in_range(*v))) {
+            return corrupt(
+                "the profile kept during a performance check names an unknown core or an offset outside \
+                 the CO range"
+                    .into(),
+            );
+        }
+        let mut perf = st
+            .bench
+            .perf
+            .iter()
+            .chain(recheck.iter().flat_map(|r| &r.perf));
+        if perf.any(|(c, p)| {
             !known(c)
                 || !in_range(p.offset)
                 || p.recommended.is_some_and(|v| !in_range(v))
@@ -710,6 +737,24 @@ struct Foreign {
     messages: Vec<String>,
 }
 
+/// The cores the current `record`/`recover` call charged (see [`RecordOutcome::charged`]).
+#[derive(Debug, Clone, Default)]
+struct Charges {
+    /// Charged with the test's own failure or crash.
+    own: Option<CoreId>,
+    /// Every core charged, machine checks included.
+    all: Vec<CoreId>,
+}
+
+impl Charges {
+    fn core(&self) -> Option<CoreId> {
+        self.own.or(match self.all.as_slice() {
+            [one] => Some(*one),
+            [] | [_, _, ..] => None,
+        })
+    }
+}
+
 /// A test result reduced to the classes upstream routes on.
 #[derive(Debug, Clone)]
 enum Outcome {
@@ -727,6 +772,8 @@ pub struct Tuner {
     st: State,
     ccd_of: BTreeMap<CoreId, u8>,
     topo: Topology,
+    /// Not persisted: what the call under way charged.
+    charges: Charges,
 }
 
 /// The workload in words for test labels, which the UI shows verbatim and the test log
@@ -1046,6 +1093,7 @@ impl Tuner {
             st,
             ccd_of: ccd_map(topo),
             topo: topo.clone(),
+            charges: Charges::default(),
         };
         if let Some(m) = inherited {
             t.info(None, m);
@@ -1174,6 +1222,7 @@ impl Tuner {
             st: snap.state,
             ccd_of: ccd_map(topo),
             topo: topo.clone(),
+            charges: Charges::default(),
         })
     }
 
@@ -1231,6 +1280,19 @@ impl Tuner {
 
     fn rules(&self) -> Rules<'_> {
         Rules::new(&self.st.cfg)
+    }
+
+    /// `core` is charged with the test's own failure or crash.
+    fn charge_own(&mut self, core: CoreId) {
+        self.charges.own = Some(core);
+        self.charge(core);
+    }
+
+    /// `core` is charged (also by a machine check that names it).
+    fn charge(&mut self, core: CoreId) {
+        if !self.charges.all.contains(&core) {
+            self.charges.all.push(core);
+        }
     }
 
     fn with_core<R>(
@@ -2461,6 +2523,7 @@ impl Tuner {
     /// tuned benchmark's results no longer describe them.
     fn values_changed(&mut self) {
         self.st.validated = false;
+        self.st.bench.recheck = None;
         self.drop_tuned_results();
     }
 
@@ -2503,7 +2566,12 @@ impl Tuner {
         if self.st.bench.stock.is_none() {
             return Err("This session has no benchmark at stock settings to compare with.".into());
         }
-        self.st.completed = None;
+        let completed = self.st.completed.take().unwrap_or_default();
+        self.st.bench.recheck = Some(Recheck {
+            completed,
+            tuned: self.st.bench.tuned.take(),
+            perf: std::mem::take(&mut self.st.bench.perf),
+        });
         self.st.provisional_reason = None;
         let v = &mut self.st.val;
         v.stage = 8;
@@ -2521,11 +2589,55 @@ impl Tuner {
         Ok(())
     }
 
+    /// Stop a performance check started by [`Self::check_performance`] without its verdict:
+    /// the session is complete again, with the benchmark and performance results it had
+    /// before the check. Only while nothing moved, i.e. the values are still the validated
+    /// ones the check started from; false otherwise (no check under way, or a failure, crash
+    /// or owner action changed the values: the session then stops like any other). A test
+    /// still outstanding is dropped: the caller cancels it, and its report is ignored.
+    pub fn cancel_performance_check(&mut self) -> bool {
+        let profile = self.profile();
+        let clean = self.st.validated && !self.st.val.dirty;
+        let Some(kept) = self
+            .st
+            .bench
+            .recheck
+            .take_if(|r| clean && r.completed == profile)
+        else {
+            return false;
+        };
+        self.st.outstanding = None;
+        self.st.wait = None;
+        self.st.paused = None;
+        self.st.interrupted_streak = 0;
+        self.clear_all_in_test();
+        let b = &mut self.st.bench;
+        b.run = None;
+        b.check = None;
+        b.tuned = kept.tuned;
+        b.perf = kept.perf;
+        let v = &mut self.st.val;
+        v.stage = 0;
+        v.in_requeue = false;
+        v.requeue.clear();
+        v.thermal_aborts = 0;
+        self.save_validation_pos();
+        self.st.flow = Flow::Idle;
+        self.st.completed = Some(kept.completed);
+        self.info(
+            None,
+            "Performance check stopped: the session is complete again, with the benchmark results it had \
+             before the check.",
+        );
+        true
+    }
+
     /// A tuned benchmark step failed: a validation failure of that core. Validation's back-off
     /// applied to the value that failed (so the profile never keeps it or anything more
     /// aggressive), then one final clean validation pass and the benchmark again. Also a
     /// failed clock-check step (`what` names it), at the step's offset.
     fn on_tuned_bench_failed(&mut self, core: CoreId, failed: CoOffset, message: &str, what: &str) {
+        self.charge_own(core);
         self.values_changed();
         let Some((ok, old, new)) = self.with_core(core, |rules, cs| {
             let old = cs.best_offset;
@@ -2654,6 +2766,8 @@ impl Tuner {
         self.st.val.requeue.clear();
         self.save_validation_pos();
         self.st.flow = Flow::Idle;
+        // A performance check that finished replaces what the session had before it.
+        self.st.bench.recheck = None;
         self.info(
             None,
             format!("Tuning complete: {} confirmed.", core_count(profile.len())),
@@ -3240,6 +3354,7 @@ impl Tuner {
                 return;
             }
             self.st.val.dirty = true;
+            self.charge_own(core);
             if !self.backoff_core(core) {
                 self.finalize_exhausted();
                 return;
@@ -3288,6 +3403,9 @@ impl Tuner {
             4 => self.find_most_aggressive_core(),
             _ => Some(core),
         };
+        if let Some(t) = target {
+            self.charge_own(t);
+        }
         let Some(target) = target.filter(|&t| self.backoff_core(t)) else {
             self.finalize_exhausted();
             return;
@@ -3458,6 +3576,7 @@ impl Tuner {
             self.st.cont = Cont::HuntSlot;
             return;
         }
+        self.charge_own(core);
         self.warn(
             Some(core),
             format!("Crash hunt: {core} failed alone at {resident}. Culprit found."),
@@ -3504,6 +3623,7 @@ impl Tuner {
             self.error(Some(core), why);
             return;
         }
+        self.charge(core);
         let now = self
             .with_core(core, |rules, cs| {
                 cs.current_offset = resident;
@@ -3669,7 +3789,8 @@ impl Tuner {
     // ----------------------------------------------------------------------------------
 
     /// Feed the report of the outstanding Run request (`report.test_id` must match).
-    pub fn record(&mut self, report: &TestReport) -> Vec<Narrative> {
+    pub fn record(&mut self, report: &TestReport) -> RecordOutcome {
+        self.charges = Charges::default();
         match self.st.outstanding.take() {
             None => {
                 self.warn(
@@ -3696,7 +3817,10 @@ impl Tuner {
                 self.on_test_finished(out, report);
             }
         }
-        self.take_narrative()
+        RecordOutcome {
+            narrative: self.take_narrative(),
+            charged: self.charges.core(),
+        }
     }
 
     /// The reported core and its outcome. A failure on any stressed core outranks a pass
@@ -4148,6 +4272,9 @@ impl Tuner {
             return;
         }
 
+        if !passed {
+            self.charge_own(core);
+        }
         let elapsed = report.elapsed.as_secs_f64();
         // The hardening tier before the verdict, for its narrative.
         let tier = self.st.cores.get(&core).and_then(|cs| {
@@ -4576,6 +4703,7 @@ impl Tuner {
     /// After a crash mid-test (the store had a pending row). `RecoverOutcome::crash` tells
     /// whether the interruption counted as a hardware crash (a reboot, or a crash penalty).
     pub fn recover(&mut self, evidence: &CrashEvidence) -> RecoverOutcome {
+        self.charges = Charges::default();
         // The snapshot predates the crashed test's `next()`; replaying the plan (deterministic)
         // restores the flow context that issued it.
         if self.st.outstanding.is_none()
@@ -4811,6 +4939,7 @@ impl Tuner {
     /// The store's pending row exists but cannot be read: a test was interrupted, nothing
     /// about it is known. Penalize nobody, owe a clean validation pass, pause with the reason.
     pub fn recover_unreadable(&mut self, detail: &str) -> RecoverOutcome {
+        self.charges = Charges::default();
         self.st.outstanding = None;
         self.st.wait = None;
         self.clear_all_in_test();
@@ -4837,6 +4966,7 @@ impl Tuner {
         RecoverOutcome {
             narrative: self.take_narrative(),
             crash,
+            charged: self.charges.core(),
         }
     }
 
@@ -4906,6 +5036,7 @@ impl Tuner {
                 self.error(Some(core), why);
                 continue;
             }
+            self.charge(core);
             let now = self
                 .with_core(core, |rules, cs| {
                     cs.current_offset = resident;
@@ -5000,6 +5131,7 @@ impl Tuner {
             }) else {
                 continue;
             };
+            self.charge_own(core);
             self.error(
                 Some(core),
                 format!("The system rebooted. Offset {was} caused a hard crash on {core} ({reason}). Penalty applied: the offset is now {now}."),
@@ -5029,6 +5161,7 @@ impl Tuner {
             if !self.rules().is_more_aggressive(value, survived) {
                 continue;
             }
+            self.charge(core);
             let now = self
                 .with_core(core, |rules, cs| {
                     cs.current_offset = value;

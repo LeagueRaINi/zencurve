@@ -1,6 +1,6 @@
 # Run by zencurve-data-check.service when /var/lib/zencurve is not mounted after boot:
-# say so on the console (tty1, where the zencurved status screen would be) and in the
-# journal.
+# say so on the console (tty1, where zencurve-console would be; it does not start without
+# the partition) and in the journal.
 unit=var-lib-zencurve.mount
 state=$(systemctl show "$unit" -p ActiveState -p Result --value | paste -sd /)
 detail=$(journalctl -b -q --no-pager -o cat -n 1 -u "$unit" \

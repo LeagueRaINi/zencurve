@@ -1279,7 +1279,9 @@ pub fn spawn_control(
                 shared.fans_alive();
                 let tick = shared.fans.tick(Instant::now());
                 shared.fans_alive();
-                let session_runs = {
+                // (A test run of the owner's stops for a stall too.)
+                let checking = lock(&shared.check).running();
+                let session_runs = checking || {
                     let v = lock(&shared.view);
                     matches!(v.activity, Activity::Running | Activity::Waiting { .. })
                         && v.session
@@ -1301,6 +1303,10 @@ pub fn spawn_control(
                 match tick.stall.filter(|_| session_runs) {
                     Some(reason) if due => {
                         stall_sent = Some(Instant::now());
+                        if checking {
+                            lock(&shared.check).stop =
+                                Some(crate::shared::sentence(reason.clone()));
+                        }
                         shared.request_cancel();
                         shared.send(OwnerMsg {
                             cmd: Owner::FanStall { reason },

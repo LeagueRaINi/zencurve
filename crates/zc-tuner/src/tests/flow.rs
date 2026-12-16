@@ -420,7 +420,7 @@ fn search_isolates_the_tested_core() {
 fn a_report_for_another_test_is_ignored() {
     let mut t = tuner(&topo_dual_ccd(), base());
     let req = run(&mut t);
-    let story = t.record(&pass(req.id + 5));
+    let story = t.record(&pass(req.id + 5)).narrative;
     assert!(story.iter().any(|n| n.message.contains("ignored")));
     assert_eq!(run(&mut t).id, req.id);
 }
@@ -952,7 +952,7 @@ fn every_reason_and_narrative_line_is_a_sentence_for_the_owner() {
             }
             _ => pass(req.id),
         };
-        prose.lines(t.record(&report));
+        prose.lines(t.record(&report).narrative);
     }
     assert!(prose.has("The system is unstable at stock Curve Optimizer settings (core 3, "));
     assert!(prose.has("Cooling down after core 0 hit the temperature limit."));
@@ -961,7 +961,7 @@ fn every_reason_and_narrative_line_is_a_sentence_for_the_owner() {
 
     let mut t = one_core(|c| c.auto_validate = false);
     while let Command::Run(req) = prose.next(&mut t) {
-        prose.lines(t.record(&pass(req.id)));
+        prose.lines(t.record(&pass(req.id)).narrative);
     }
     assert_eq!(
         t.status().reason.as_deref(),
@@ -991,7 +991,7 @@ fn every_reason_and_narrative_line_is_a_sentence_for_the_owner() {
     t.start_hunt();
     loop {
         match prose.next(&mut t) {
-            Command::Run(req) => prose.lines(t.record(&pass(req.id))),
+            Command::Run(req) => prose.lines(t.record(&pass(req.id)).narrative),
             Command::Paused { .. } => break,
             other => panic!("{other:?}"),
         }

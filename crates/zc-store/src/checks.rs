@@ -1,0 +1,308 @@
+//! Test runs the owner starts by hand ("checks", `POST /api/check`): chosen cores at
+//! chosen offsets under a chosen load, outside any tuning session. A check's row is its
+//! write-ahead record too: it says `running`, with the boot it runs in, before the first
+//! offset is written, so a crash during it is found and recorded on the next boot.
+
+use super::{MachineId, Result, Store, StoreError, from_millis, millis};
+use rusqlite::{OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use zc_core::{BootId, CoOffset, CoreId, StressSpec, UnixMillis};
+
+/// `each`: one chosen core at a time, the others idle; `together`: every chosen core at once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckMode {
+    Each,
+    Together,
+}
+
+/// How the load is laid on (stress loads only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoadShape {
+    #[default]
+    Sustained,
+    /// Load bursts, then an idle watch (one core at a time only).
+    Spectrum,
+    /// Rapid load/idle switching.
+    Transitions,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum CheckWorkload {
+    Stress {
+        spec: StressSpec,
+        #[serde(default)]
+        shape: LoadShape,
+    },
+    /// stressapptest on the chosen cores.
+    Memory,
+}
+
+/// A run whose steps the daemon chooses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Preset {
+    /// The session's sheet values: each core alone under zencurve's own load; then all
+    /// cores together if every one passed, else a Prime95 control of each core that
+    /// failed, at the same value.
+    Recheck,
+}
+
+/// What a step is for in a preset run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepRole {
+    /// One core alone at its value.
+    Alone,
+    /// Every core together at its value.
+    Together,
+    /// The same core at the same value under Prime95, after it failed alone.
+    Control,
+}
+
+/// What the owner asked for, with the defaults filled in ("run again" posts it back).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CheckRequest {
+    pub cores: Vec<CoreId>,
+    /// The offsets asked for; a core not listed keeps its value from the start.
+    pub co: BTreeMap<CoreId, CoOffset>,
+    pub mode: CheckMode,
+    /// `each`: every core carries its `co` value during every step, not only the core
+    /// under test.
+    pub keep_others: bool,
+    pub workload: CheckWorkload,
+    /// Per core in `each`, in all in `together`.
+    pub minutes: u32,
+    /// A run whose steps the daemon chose (`workload` and `minutes` are its first
+    /// steps').
+    #[serde(default)]
+    pub preset: Option<Preset>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckState {
+    Running,
+    /// Every step passed.
+    Passed,
+    /// A step failed and none ended worse.
+    Failed,
+    /// The machine went down during it (recorded on the next boot).
+    Crashed,
+    Stopped,
+    /// A step could not run, or was cut short (startup, apparatus or thermal problem).
+    Error,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepState {
+    Pending,
+    Running,
+    Passed,
+    Failed,
+    Crashed,
+    Stopped,
+    Error,
+    /// The check ended before it.
+    NotRun,
+}
+
+/// One step: one core in `each` (`core` set), all chosen cores in `together`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CheckStep {
+    pub core: Option<CoreId>,
+    /// The load and its length (a preset's steps differ from each other).
+    #[serde(default)]
+    pub workload: Option<CheckWorkload>,
+    #[serde(default)]
+    pub minutes: Option<u32>,
+    /// A preset run's step: what it is for.
+    #[serde(default)]
+    pub role: Option<StepRole>,
+    pub state: StepState,
+    pub started_at: Option<UnixMillis>,
+    pub ended_at: Option<UnixMillis>,
+    /// Seconds the load ran (a crash: as far as known).
+    pub ran_s: Option<f64>,
+    /// The cores the tool blamed, or the core under test of a crash.
+    pub failed_cores: Vec<CoreId>,
+    /// The tool's words for a failure, the sentence for an error.
+    pub message: Option<String>,
+}
+
+impl CheckStep {
+    pub fn pending(
+        core: Option<CoreId>,
+        workload: CheckWorkload,
+        minutes: u32,
+        role: Option<StepRole>,
+    ) -> Self {
+        Self {
+            core,
+            workload: Some(workload),
+            minutes: Some(minutes),
+            role,
+            state: StepState::Pending,
+            started_at: None,
+            ended_at: None,
+            ran_s: None,
+            failed_cores: Vec::new(),
+            message: None,
+        }
+    }
+}
+
+/// A check as kept, and as `/api/checks` shows it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct CheckRecord {
+    pub id: i64,
+    pub machine: MachineId,
+    #[serde(flatten)]
+    pub request: CheckRequest,
+    /// Every core's value when the check started (what the BIOS left): what every core
+    /// has again after it.
+    pub restore: BTreeMap<CoreId, CoOffset>,
+    pub state: CheckState,
+    pub reason: Option<String>,
+    pub started_at: UnixMillis,
+    pub ended_at: Option<UnixMillis>,
+    pub steps: Vec<CheckStep>,
+    /// The boot it runs (ran) in: a `running` check of another boot crashed with it.
+    #[serde(skip)]
+    pub boot: BootId,
+}
+
+impl Store {
+    /// A new check, `running` in `boot`, every step pending: durable before the first
+    /// offset of it is written.
+    pub fn create_check(
+        &mut self,
+        machine: MachineId,
+        request: &CheckRequest,
+        restore: &BTreeMap<CoreId, CoOffset>,
+        steps: Vec<CheckStep>,
+        boot: &BootId,
+        at: UnixMillis,
+    ) -> Result<CheckRecord> {
+        self.conn.execute(
+            "INSERT INTO checks (machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at)
+             VALUES (?1, ?2, ?3, 'running', NULL, ?4, ?5, ?6, NULL)",
+            params![
+                machine.0,
+                serde_json::to_string(request)?,
+                serde_json::to_string(restore)?,
+                serde_json::to_string(&steps)?,
+                boot.0,
+                millis(at),
+            ],
+        )?;
+        Ok(CheckRecord {
+            id: self.conn.last_insert_rowid(),
+            machine,
+            request: request.clone(),
+            restore: restore.clone(),
+            state: CheckState::Running,
+            reason: None,
+            started_at: at,
+            ended_at: None,
+            steps,
+            boot: boot.clone(),
+        })
+    }
+
+    /// Its state, reason, steps and end as they are now.
+    pub fn save_check(&mut self, check: &CheckRecord) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE checks SET state = ?2, reason = ?3, steps_json = ?4, ended_at = ?5 WHERE id = ?1",
+            params![
+                check.id,
+                serde_json::to_value(check.state)?
+                    .as_str()
+                    .unwrap_or_default(),
+                check.reason,
+                serde_json::to_string(&check.steps)?,
+                check.ended_at.map(millis),
+            ],
+        )?;
+        if n == 0 {
+            return Err(StoreError::Corrupt(format!("no check {}", check.id)));
+        }
+        Ok(())
+    }
+
+    /// `machine`'s checks, newest first.
+    pub fn checks(&self, machine: MachineId, limit: usize) -> Result<Vec<CheckRecord>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at
+             FROM checks WHERE machine = ?1 ORDER BY id DESC LIMIT ?2",
+        )?;
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let rows = stmt.query_map(params![machine.0, limit], check_row)?;
+        rows.map(|r| r.map_err(StoreError::from).and_then(RawCheck::parse))
+            .collect()
+    }
+
+    /// `machine`'s check that never ended, if one: it was running when the daemon or the
+    /// machine went down.
+    pub fn running_check(&self, machine: MachineId) -> Result<Option<CheckRecord>> {
+        self.conn
+            .query_row(
+                "SELECT id, machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at
+                 FROM checks WHERE machine = ?1 AND state = 'running' ORDER BY id DESC LIMIT 1",
+                [machine.0],
+                check_row,
+            )
+            .optional()?
+            .map(RawCheck::parse)
+            .transpose()
+    }
+}
+
+struct RawCheck {
+    id: i64,
+    machine: i64,
+    request: String,
+    restore: String,
+    state: String,
+    reason: Option<String>,
+    steps: String,
+    boot: String,
+    started_at: i64,
+    ended_at: Option<i64>,
+}
+
+fn check_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawCheck> {
+    Ok(RawCheck {
+        id: r.get(0)?,
+        machine: r.get(1)?,
+        request: r.get(2)?,
+        restore: r.get(3)?,
+        state: r.get(4)?,
+        reason: r.get(5)?,
+        steps: r.get(6)?,
+        boot: r.get(7)?,
+        started_at: r.get(8)?,
+        ended_at: r.get(9)?,
+    })
+}
+
+impl RawCheck {
+    fn parse(self) -> Result<CheckRecord> {
+        Ok(CheckRecord {
+            id: self.id,
+            machine: MachineId(self.machine),
+            request: serde_json::from_str(&self.request)?,
+            restore: serde_json::from_str(&self.restore)?,
+            state: serde_json::from_value(serde_json::Value::String(self.state))?,
+            reason: self.reason,
+            started_at: from_millis(self.started_at),
+            ended_at: self.ended_at.map(from_millis),
+            steps: serde_json::from_str(&self.steps)?,
+            boot: BootId(self.boot),
+        })
+    }
+}

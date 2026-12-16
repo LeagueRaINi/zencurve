@@ -23,7 +23,7 @@ Strings below are hashed as UTF-8; `‖` is concatenation; all hex is lowercase.
 The secret `S` is the 20 ASCII bytes of the normalized code. `pairing_id` = first 16 hex
 chars of `SHA-256("zc-pair-id-v1\n" ‖ S)`.
 
-- **Console code:** always one, shown on tty1 as text and as a QR of
+- **Console code:** always one, shown on tty1 (zencurve-console) as text and as a QR of
   `http://<primary IPv4>/#pair=<code without dashes>`. A URL fragment is not sent to the
   server. It is replaced at daemon start, when used, and every 5 minutes; the code it
   replaced stays valid for 60 s more, so a scan in progress still works.
@@ -33,9 +33,9 @@ chars of `SHA-256("zc-pair-id-v1\n" ‖ S)`.
 - **Device keys** expire after 30 days without an accepted request. `last_seen_at` never
   moves backwards, and while the machine's clock reads earlier than a device's
   `last_seen_at` (dead clock battery) nothing expires.
-- **Recovery at the machine:** tty1 lists the paired devices (name, last seen);
-  `zencurved forget-devices` in the tty2 root shell removes them all, at once, also from
-  the running daemon.
+- **Recovery at the machine:** tty1 lists the paired devices (name, last seen) next to the
+  pairing code (Status screen, `q`); `zencurved forget-devices` in the tty2 root shell
+  removes them all, at once, also from the running daemon.
 
 ### POST /api/pair (open)
 
@@ -129,11 +129,36 @@ Test vector (code `K7QF-2M5X-PD4T-HW3A-Z6BN`, `epoch` `9f3a1c20`):
 `devices.json` that cannot be read or parsed: the daemon starts with no devices and says
 so on tty1 and in the log (I8); it does not exit.
 
+### Local socket (the machine's console)
+
+The daemon serves the same API on the Unix socket `/run/zencurve/local.sock`
+(`<DIR>/run/local.sock` with `--simulate DIR`) for `zencurve-console` on tty1. The socket
+has mode 0600 and is bound under a temporary name and renamed into place, so it is never
+reachable with a wider mode; a connection whose peer (`SO_PEERCRED`) is neither root nor
+the daemon's own user is closed unanswered. Requests on it are the owner at the machine
+(DESIGN.md §5):
+
+- every signed endpoint accepts them without `Authorization` (no pairing, no counter, no
+  clock); the body limits and timeouts stay. `POST /api/devices/pairing` answers 409: the
+  console has no device key to wrap a code with (a new device scans the console code);
+- the `Host` header is not checked;
+- `GET /api/console` (only here; 404 over TCP) →
+  `{ "url": "http://<primary IPv4>/#pair=<code>" | null, "address": "http://<primary IPv4>/" | null,
+  "code": "XXXX-XXXX-XXXX-XXXX-XXXX", "devices": [ { "name", "last_seen_at": ms|null } ],
+  "max_devices": 16, "problem": null | "<sentence>" }`: what the console shows to pair a
+  phone. `url` and `address` are null without a network address; `name` is printable
+  ASCII (`?` for anything else, the console font has little more); `problem` says why
+  the list is empty (`devices.json` unreadable, or every device removed by
+  `forget-devices`).
+
+Actions over the socket are logged as every owner action is ("… from a paired device",
+below): the log does not tell the console from a phone.
+
 ### Host header
 
 Requests whose `Host` is not an IP literal, the machine's hostname or `<hostname>.local`
 get 421 with a body that says to use the address shown on the machine. That keeps another
-website from reading the open endpoints through DNS rebinding.
+website from reading the open endpoints through DNS rebinding. (Not on the local socket.)
 
 ### Log lines and device names
 
@@ -256,7 +281,8 @@ fine) and loads nothing from other origins.
   runs) | `waiting` (cooldown, see `wait`) | `paused` | `quarantined` | `complete` |
   `error` (cannot operate; `reason` says why, e.g. unsupported CPU, Secure Boot on).
   `reason` is non-null for `paused`, `quarantined`, `error`. `fetching_tools`: no session
-  yet and a tool is downloading or waits for the network.
+  yet and a tool is downloading or waits for the network. `checking`: the owner's test run
+  (`POST /api/check`) is under way; the session, if any, stays as it is.
 - `session`: null when no session exists. It stays set after `stop` and after completion,
   until the next `start`. `status` / `status_reason`: as in `/api/sessions` (the stop or
   pause reason stays visible, I8). A session this build or machine cannot load (another
@@ -317,6 +343,11 @@ fine) and loads nothing from other origins.
 - `machine`: the same object as in `/api/system`, repeated here so an open page learns
   about an undecided CPU, or its answer, from the stream. `id` null without a store.
   `stock_check`: see "Stock check" below.
+- `check`: this machine's newest test run (see "Test runs"), the same object as in
+  `/api/checks`, or null when it has none. It stays after the run ended, so every open
+  page learns the outcome, and a crash, from the stream. While one of its steps runs,
+  `test` is that step's test (label `Check: core 3 alone at -22, the others idle` or
+  `Check: cores 0-7 together`) and `cores[]` (the session's rows) do not change.
 - Every `reason` and `status_reason` is one or more sentences for the owner: capital
   letter, full stop, no configuration key or internal identifier, and no state name as a
   prefix (`Quarantined: …`): the state is its own field.
@@ -418,7 +449,8 @@ The telemetry the box kept, also while no page was open and across restarts: eve
 sample of the last 60 minutes in memory, and 5 s rows for 14 days in `telemetry.db` next
 to the store (a crash loses at most the last 10 s of the file). `to` defaults to now,
 `from` to `to` − 10 min; `points` defaults to 600, at most 2000. 400 when `from` is after
-`to`, `points` is below 1, or a value is not a number.
+`to`, `points` is below 1, or a value is not a number. One request is answered at a time:
+503 with `Retry-After: 1` while another one is.
 
 ```json
 {
@@ -447,8 +479,10 @@ to the store (a crash loses at most the last 10 s of the file). `to` defaults to
   daemon was not running, or the box was off).
 - `boots`: every boot with samples in the range, oldest first, with its first and last
   sample time (not cut to the range): a new `boot_id` is a restart of the machine.
-- `persistent`: false when `telemetry.db` cannot be used (broken file, full disk: one
-  warning in the log); then only the last 60 minutes exist.
+- `persistent`: false when `telemetry.db` cannot be used (full disk, a write that failed:
+  one warning in the log); then only the last 60 minutes exist. A file found broken when
+  the daemon starts is renamed to `telemetry.db.corrupt-<unix ms>` (the newest such copy
+  only) and a new one started.
 
 ## GET /api/sessions, GET /api/sessions/{id}
 
@@ -466,11 +500,16 @@ null|"...", "per_core": null|{ "<core>": "pass"|"fail"|... }, "blamed": null|<co
 reboot); `interrupted`: the daemon restarted mid-test without a reboot. Both have
 `ended_at: null`. `verdict` is the whole test's; in a test of several cores `per_core`
 says how each stressed core did (the verdict names as above, from the test's report;
-null for `crash` and `interrupted`), and `blamed` is the core the failure or crash was
-charged to: for `fail` the core the tool named, for `crash` the core the tuner charged
-with it. `blamed` is null when nobody was charged (a pass, a crash nobody could be
-blamed for or one charged to several cores, an interruption), and for crashes recorded
-before this field existed. `cores_done`/`cores_total` are null when the session's saved state does
+null for `crash` and `interrupted`). It lists only the cores the tool judged: when one
+core fails, the others' loads are stopped at once and those cores are absent (not
+judged, neither passed nor failed). `blamed` is the core the tuner charged with the
+result: the core it backed off for a failure, a machine check or a crash. That is not
+always the core the report names (validation stage 4 charges the most aggressive core; a
+machine check naming another core charges that core, even on a pass). `blamed` is null
+when nobody was charged: a pass, a failure or machine check at stock settings (preflight,
+stock benchmark), a crash the tuner cannot pin on one core yet, machine checks alone
+naming several cores, an interruption. Rows recorded before this version: the core a
+`fail` named, null for a crash. `cores_done`/`cores_total` are null when the session's saved state does
 not fit this machine. `GET /api/sessions/{id}?core=<n>` limits `tests` to the newest 200
 that stressed that core (the per-core offset history). Detail also carries `"bench"`, as
 `session.bench` in `/api/status`.
@@ -654,6 +693,129 @@ before it completes.
 - 412 when the daemon cannot operate or the tools are not verified, as for `start`.
 - "Power off when done" is switched off by it: it belonged to the completion that
   happened. Switch it on again (`/api/session/options`) to power off after the check.
+
+## Test runs: POST /api/check, DELETE /api/check, GET /api/checks
+
+The owner's own test: chosen cores at chosen offsets under a chosen load, outside any
+tuning session ("Run a test" in the UI). The offsets are applied by the daemon at runtime,
+so values meant for the BIOS can be tried without entering them there. The machine may
+crash during one: that is a result, recorded on the next boot.
+
+`POST /api/check` (signed):
+
+```json
+{ "cores": [0, 1, 2, 3, 4, 5, 6, 7],
+  "co": { "0": -22, "1": -30, "3": -22 },
+  "mode": "each",
+  "keep_others": false,
+  "workload": { "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" }, "shape": "sustained" },
+  "minutes": 5 }
+```
+
+- `cores`: the cores to load, each a core of this CPU, no duplicates; omitted or null:
+  all cores.
+- `co`: offsets within `smu.co_range`, any core; a core not listed keeps the value it had
+  when the run started (`restore`). Omitted: `{}`.
+- `mode` (default `each`): `each` = one chosen core at a time, in ascending order, every
+  other core idle; `together` = every chosen core loaded at once, the others idle at their
+  `co` values (as the BIOS would have them).
+- `keep_others` (default false; `each` only): false = only the core under test carries
+  its `co` value, every other core its `restore` value; true = every core carries its
+  `co` value during every step.
+- `workload`: `{ "kind": "stress", "spec": <stress spec as in test.workload>, "shape" }`
+  with `backend` `mprime` | `y_cruncher` | `zencurve` (`mode` and `fft` only matter for
+  `mprime`), and `shape` `sustained` (default) | `spectrum` (load bursts, then an idle
+  watch; `each` only) | `transitions` (rapid load/idle); or `{ "kind": "memory" }`
+  (stressapptest). Each step runs the tuner's test of that kind: `single` (+ `spectrum`)
+  in `each`, `parallel` in `together`, `transitions` or `memory` in either.
+- `minutes`: 1-120, per core in `each`, in all in `together`.
+- 200 `{ "id": n }`; 400 with the sentence in `error` for a body that breaks these rules;
+  409 while a tuning session is running, waiting, paused or quarantined (a completed or
+  stopped one is fine), while a run is under way, during the power-off countdown or a
+  power action, and while the CPU is undecided; 412 when the daemon cannot operate, the
+  tools are not verified or no temperature can be read.
+- Before the first offset is written, every core's value is read (`restore`) and the run
+  is on record as running in this boot. After the run (passed, failed, stopped, any
+  error) every core has its `restore` value again; after a crash the reboot did that,
+  and the next start records the crash.
+- While a run is under way every session command (`/api/session/*`, `POST /api/machine`)
+  answers 409 `A test run is under way: stop it first.`
+
+**Recheck** (`POST /api/check` with `{ "preset": "recheck" }`, optionally `"co": {
+"<core>": offset }`): the daemon builds the run. The offsets are the values
+`/api/results` shows for this machine's newest session at its own margin (`co`
+overrides the cores it names, and may add cores); 409 `There is no completed session
+with values to recheck: …` when that session is not complete or has no values. The run
+is `each` with `keep_others` false and `preset` `"recheck"`; its steps, each with its own
+`workload`, `minutes` and `role`:
+1. `role` `alone`: every core with a value alone at it, zencurve's own load, 5 minutes;
+2. once those ended: if every one passed, one `together` step (all those cores at once,
+   zencurve, 20 minutes); else one `control` step per core that failed (not one that
+   could not run): that core alone at the same value under Prime95 AVX2, small FFT,
+   sustained, 5 minutes. A crash ends the run as always.
+The `reason` of a recheck names each core that failed with what its control did: `Core
+3 failed under zencurve's load after 2 min 10 s; under Prime95 at the same value (-22)
+it passed 5 min.` (`…; under Prime95 at the same value (-22) it failed too, after 40
+s.`). `GET /api/checks` carries the lengths as `"presets": { "recheck": {
+"alone_minutes": 5, "together_minutes": 20, "control_minutes": 5 } }`.
+
+`DELETE /api/check` (signed) → 200 `{}` once the run has stopped and every core has its
+value back; 409 when no run is under way. The run ends `stopped` with `reason`
+`Stopped by the owner.`, its running step `stopped`, later steps `not_run`.
+`POST /api/power` stops a run the same way first (`Stopped for the reboot requested from
+a paired device.`), and so does a stalled fan header (its sentence) or the daemon
+stopping.
+
+`GET /api/checks?limit=20` (open; 1-100): `{ "current": { "<core>": offset } | null,
+"checks": [ <run>, … ], "presets": { … } }`: `current` is what every core holds right
+now (null when it cannot be read), `checks` this machine's runs, newest first.
+
+```json
+{
+  "id": 4, "machine": 2,
+  "cores": [0, 3, 6, 7], "co": { "0": -22, "3": -22, "6": -2, "7": -29 },
+  "mode": "each", "keep_others": false,
+  "workload": { "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" }, "shape": "sustained" },
+  "minutes": 5, "preset": null,
+  "restore": { "0": 0, "1": 0, "2": 0, "3": 0, "4": 0, "5": 0, "6": 0, "7": 0 },
+  "state": "crashed",
+  "reason": "The machine crashed 9 minutes into the check, core 6 under test. The crashed boot logged a machine check on core 6.",
+  "started_at": 1765750000000, "ended_at": 1765750800000,
+  "steps": [
+    { "core": 0, "workload": { "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" }, "shape": "sustained" }, "minutes": 5, "role": null,
+      "state": "passed", "started_at": 1765750000000, "ended_at": 1765750300000, "ran_s": 300.0, "failed_cores": [], "message": null },
+    { "core": 3, "state": "failed", "started_at": 1765750300000, "ended_at": 1765750432000, "ran_s": 132.0, "failed_cores": [3], "message": "zc-torture: wrong result on CPU 3 (pattern chatter)" },
+    { "core": 6, "state": "crashed", "started_at": 1765750432000, "ended_at": null, "ran_s": 115.0, "failed_cores": [6], "message": null },
+    { "core": 7, "state": "not_run", "started_at": null, "ended_at": null, "ran_s": null, "failed_cores": [], "message": null }
+  ]
+}
+```
+
+- `cores` … `minutes`: as asked for, defaults filled in (a "run again" posts these six
+  back; a recheck's again is `{ "preset": "recheck", "co": <its co> }`). `preset`:
+  `"recheck"` or null. `restore`: every core's value when the run started, and again
+  after it.
+- `state`: `running` | `passed` (every step passed) | `failed` (a step failed, none ended
+  worse; `each` goes on with the next core) | `crashed` (the machine went down during it,
+  recorded on the next boot) | `stopped` | `error` (a step could not run or was cut short:
+  the tool did not start, a problem of the test apparatus, a thermal stop; `each` goes on
+  with the next core). A machine check during a load that otherwise passed is a failure.
+- `reason`: null for `running` and `passed`; otherwise sentences: why it stopped, which
+  cores failed (`Core 3 failed.`), which could not be tested and why, or for a crash
+  `The machine crashed N minutes into the check, core c under test.` (`cores 0-7` in
+  `together`) and what the machine checks of the crashed boot name. "N minutes" counts to
+  the run's last sign of life (it says so every 30 s).
+- `ended_at`: null while it runs; for `crashed` when the next start recorded it.
+- `steps`: one per chosen core in `each`, one with `core` null in `together` (a recheck:
+  see above). Every step has its `workload` and `minutes`; `role` is null outside a
+  preset. `state`:
+  `pending` | `running` | `passed` | `failed` | `crashed` | `stopped` | `error` |
+  `not_run`. `ran_s`: seconds the step ran, on the daemon's clock (a crash: up to the
+  run's last sign of life, so within 30 s), null before it started. `failed_cores`: the
+  cores the tool blamed (none when it could not tell), for a crash the core under test
+  (`each`) or none (`together`). `message`: the tool's words for `failed`, the sentence
+  for `error`, else null.
+- A run's log lines carry `session: null`.
 
 ## POST /api/session/cores/{core} (signed)
 

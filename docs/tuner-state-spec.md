@@ -151,6 +151,10 @@ other instead. The constants are first values from one machine (the owner's 7700
   stock benchmark present. Their earlier results are replaced, and the session completes
   again. Any back-off on the way (failure, crash, hardware evidence) makes the values
   provisional and re-opens validation.
+  - Stopping the check while nothing moved (`Tuner::cancel_performance_check`) completes the
+    session again with the results it had before. These are kept aside in
+    `bench.recheck` while the check runs.
+  - After a back-off, the session stops like any other.
 
 ## Crash attribution on resume (`Tuner::recover`)
 
