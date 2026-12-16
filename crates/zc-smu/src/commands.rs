@@ -214,14 +214,22 @@ pub struct CommandSet {
     pub ccd_fuse: Option<CcdFuse>,
     /// SetDldoPsmMargin (per core).
     pub set_co: u32,
-    /// SetAllDldoPsmMargin.
-    pub set_all_co: u32,
     /// GetDldoPsmMargin.
     pub get_co: u32,
 }
 
 /// Zen 4 desktop CO commands on RSMU: [ZS] Zen4Settings.cs `Rsmu.SMU_MSG_SetDldoPsmMargin = 0x6`,
-/// `SetAllDldoPsmMargin = 0x7`, `GetDldoPsmMargin = 0xD5`.
+/// `GetDldoPsmMargin = 0xD5`.
+///
+/// Confirmed on Raphael by a disassembly of the 7700X's SMU firmware 4.84.4.0 (BIOS 3854,
+/// RSMU dispatch table at 0x6fdc): both forward the whole argument to the addressed CCD's
+/// mailbox, which picks the core from bits 23:20; neither stores into SMU RAM nor
+/// broadcasts. 0xD5 (handler 0x2A080) answers status 0xFF without data unless core < 8,
+/// ccd < 12 and the core is in the CCD's present mask, else the core's sign-extended i16
+/// margin. 0x06 (handler 0x29FFC) checks core < 8, ccd < 12 and that the CCD is present but
+/// NOT that the core exists, may clamp the margin to [-50, +30], and answers status 1 without
+/// waiting for the core: [`crate::SmuCo::set`] reads the core first and reads every write
+/// back.
 fn raphael_class(
     codename: Codename,
     co_range: RangeInclusive<CoOffset>,
@@ -238,13 +246,12 @@ fn raphael_class(
         chiplet: true,
         ccd_fuse: None,
         set_co: 0x06,
-        set_all_co: 0x07,
         get_co: 0xD5,
     }
 }
 
-/// Vermeer-class CO on MP1: [ZS] Zen3Settings.cs `Mp1Smu.SMU_MSG_SetDldoPsmMargin = 0x35`,
-/// `SetAllDldoPsmMargin = 0x36`; the read is MP1 0x48 per [UP].
+/// Vermeer-class CO on MP1: [ZS] Zen3Settings.cs `Mp1Smu.SMU_MSG_SetDldoPsmMargin = 0x35`;
+/// the read is MP1 0x48 per [UP].
 fn vermeer_class(codename: Codename) -> CommandSet {
     CommandSet {
         codename,
@@ -257,13 +264,12 @@ fn vermeer_class(codename: Codename) -> CommandSet {
         chiplet: true,
         ccd_fuse: None,
         set_co: 0x35,
-        set_all_co: 0x36,
         get_co: 0x48,
     }
 }
 
 /// Phoenix-class APU CO: set on MP1 [ZS] APUSettings1_Phoenix.cs `Mp1Smu.SMU_MSG_SetDldoPsmMargin
-/// = 0x4B`, `SetAllDldoPsmMargin = 0x4C`; read on RSMU with a per-die id, taking the bare
+/// = 0x4B`; read on RSMU with a per-die id, taking the bare
 /// core index: [ZS] Cpu.cs `GetPsmMarginSingleCore(core)` for `SMU_TYPE` TYPE_APU0..TYPE_APU2
 /// (lines 2122-2129; Phoenix is TYPE_APU2, Rembrandt and Strix inherit it).
 fn phoenix_class(
@@ -284,12 +290,50 @@ fn phoenix_class(
         chiplet,
         ccd_fuse: None,
         set_co: 0x4B,
-        set_all_co: 0x4C,
         get_co,
     }
 }
 
-/// CO command set of `codename`; `None` for Zen 2 (no Curve Optimizer).
+/// Why a die zencurve does not drive is refused (after its name).
+pub const NOT_ANALYSED: &str =
+    "this CPU's SMU has not been analysed yet: zencurve does not write to it";
+
+/// Whether zencurve drives `codename`'s Curve Optimizer at all. A ZenStates-Core table alone
+/// is not enough: the die's SMU firmware must have been disassembled, or [UP] must report
+/// these exact messages working on it in the field. The other dies keep their (cited)
+/// tables below, unused, until one of those exists; [`crate::SmuCo::new`] refuses them
+/// before any SMN access.
+pub fn co_vetted(codename: Codename) -> bool {
+    match codename {
+        // Firmware analysis of the 7700X's SMU 4.84.4.0 (see `raphael_class`). Dragon Range
+        // (mobile HX) shares the CPUID model and cannot be told apart, so it rides along.
+        Codename::Zen4Raphael => true,
+        // [UP] issue #11 (5600X): MP1 CO read 0x48 answered on every slot of its CCDs
+        // (docs/hardware.md; pinned live in tests/test_hardware_contracts.py), writes
+        // resolved through the core-disable fuse (CHANGELOG 2026-08-05, 2026-08-07).
+        Codename::Zen3Vermeer => true,
+        // [UP] issue #18 (5600GE): set MP1 0x54, read RSMU 0xC3 by bare slot, fuse map at
+        // SMN 0x5D448 confirmed against the PM table (CHANGELOG 2026-09-23).
+        Codename::Zen3Cezanne => true,
+        // [UP] README: "actively developed and tested on an AMD Ryzen 9 9950X3D"; field
+        // sessions in its CHANGELOG (2026-07-09 and 2026-07-16, ryzen-9950x3d logs).
+        Codename::Zen5GraniteRidge => true,
+        Codename::Zen2Matisse
+        | Codename::Zen2CastlePeak
+        | Codename::Zen3Chagall
+        | Codename::Zen3Rembrandt
+        | Codename::Zen3dWarhol
+        | Codename::Zen4Phoenix
+        | Codename::Zen4Phoenix2
+        | Codename::Zen4StormPeak
+        | Codename::Zen5StrixPoint
+        | Codename::Zen5StrixHalo
+        | Codename::Zen5ShimadaPeak => false,
+    }
+}
+
+/// CO command set of `codename`; `None` for Zen 2 (no Curve Optimizer). Whether zencurve
+/// uses it is [`co_vetted`].
 ///
 /// CO ranges [UP]: Zen 3 -30..=30, Zen 4 -50..=30, Zen 5 -50..=10 (firmware clamps at -50).
 pub fn command_set(codename: Codename) -> Option<CommandSet> {
@@ -298,7 +342,7 @@ pub fn command_set(codename: Codename) -> Option<CommandSet> {
         Codename::Zen3Vermeer | Codename::Zen3Chagall | Codename::Zen3dWarhol => {
             vermeer_class(codename)
         }
-        // [ZS] APUSettings1.cs Mp1 SetDldoPsmMargin 0x54 / SetAll 0x55; APUSettings1_Cezanne.cs
+        // [ZS] APUSettings1.cs Mp1 SetDldoPsmMargin 0x54; APUSettings1_Cezanne.cs
         // Rsmu GetDldoPsmMargin 0xC3 (taking the bare slot, [UP]).
         Codename::Zen3Cezanne => CommandSet {
             codename,
@@ -311,7 +355,6 @@ pub fn command_set(codename: Codename) -> Option<CommandSet> {
             chiplet: false,
             ccd_fuse: None,
             set_co: 0x54,
-            set_all_co: 0x55,
             get_co: 0xC3,
         },
         // [ZS] APUSettings1_Rembrandt.cs Rsmu GetDldoPsmMargin 0x2F.
@@ -334,7 +377,7 @@ pub fn command_set(codename: Codename) -> Option<CommandSet> {
         // [ZS] APUSettings1_Strix.cs Rsmu GetDldoPsmMargin 0xAF; Strix Halo shares it.
         Codename::Zen5StrixPoint => phoenix_class(codename, -50..=10, 0xAF, false, false),
         Codename::Zen5StrixHalo => phoenix_class(codename, -50..=10, 0xAF, false, true),
-        // [ZS] Zen5Settings_ShimadaPeak.cs: Set 0x6, SetAll 0x7, Get 0xA3 (not 0xD5); no
+        // [ZS] Zen5Settings_ShimadaPeak.cs: Set 0x6, Get 0xA3 (not 0xD5); no
         // verified fuse address (ZenStates marks it uncertain).
         Codename::Zen5ShimadaPeak => CommandSet {
             get_co: 0xA3,

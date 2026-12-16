@@ -13,8 +13,8 @@ use zc_core::{CoControl, CoOffset, CoreId, HwError};
 use zc_hw::{HwTopology, SmnAccess};
 
 use crate::commands::{
-    CMD_GET_SMU_VERSION, CommandSet, MailboxAddrs, MailboxKind, command_set, decode_co_arg,
-    encode_co_arg, mailbox_addrs,
+    CMD_GET_SMU_VERSION, CommandSet, MailboxAddrs, MailboxKind, NOT_ANALYSED, co_vetted,
+    command_set, decode_co_arg, encode_co_arg, mailbox_addrs,
 };
 use crate::coremap::{SlotAddr, build_core_map};
 use crate::mailbox::{DEFAULT_POLL_ATTEMPTS, SMU_ARGS, send};
@@ -54,7 +54,8 @@ fn args1(arg0: u32) -> [u32; SMU_ARGS] {
 
 impl<S: SmnAccess> SmuCo<S> {
     /// Resolves the die's commands and mailboxes and discovers the core-slot map. Refuses
-    /// (`Unsupported`) an unknown die, a die without CO, or an unresolvable core map (I7).
+    /// (`Unsupported`) an unknown die, a die without CO, a die whose SMU zencurve has not
+    /// vetted ([`co_vetted`]; before any SMN access), or an unresolvable core map (I7).
     pub fn new(smn: S, hw: &HwTopology) -> Result<Self, HwError> {
         let t = &hw.topology;
         let codename = hw.codename.ok_or_else(|| {
@@ -69,6 +70,9 @@ impl<S: SmnAccess> SmuCo<S> {
                 t.cpu_model
             ))
         })?;
+        if !co_vetted(codename) {
+            return Err(HwError::Unsupported(format!("{codename}: {NOT_ANALYSED}")));
+        }
         let mb = |kind: MailboxKind| {
             mailbox_addrs(codename, kind).ok_or_else(|| {
                 HwError::Unsupported(format!(
@@ -165,6 +169,10 @@ impl<S: SmnAccess> CoControl for SmuCo<S> {
             return Err(HwError::OutOfRange(offset));
         }
         let a = self.addr(core)?;
+        // The SMU must answer a read of this core first: Raphael's write handler checks only
+        // the CCD and hands a core that does not exist to the CCD as is (effect unknown),
+        // while its read refuses such a core (see `commands::raphael_class`).
+        self.get(core)?;
         send(
             &self.smn,
             self.set_mb,
@@ -190,7 +198,7 @@ impl<S: SmnAccess> CoControl for SmuCo<S> {
 mod tests {
     use super::*;
     use crate::emulator::{Fault, SmuEmulator};
-    use crate::mailbox::{STATUS_NO_RESPONSE, STATUS_REJECTED_PREREQ};
+    use crate::mailbox::{STATUS_FAILED, STATUS_NO_RESPONSE, STATUS_REJECTED_PREREQ};
     use crate::testutil::hw_topology;
     use zc_hw::Codename;
     use zc_hw::smn::SmnOp;
@@ -217,14 +225,6 @@ mod tests {
                 0x0030_0000,
             ),
             (
-                Codename::Zen3dWarhol,
-                MailboxKind::Mp1,
-                MailboxKind::Mp1,
-                0x35,
-                0x48,
-                0x0030_0000,
-            ),
-            (
                 Codename::Zen3Cezanne,
                 MailboxKind::Mp1,
                 MailboxKind::Rsmu,
@@ -232,33 +232,8 @@ mod tests {
                 0xC3,
                 3,
             ),
-            // Phoenix-class APUs read by bare core index (ZenStates TYPE_APU0..2).
-            (
-                Codename::Zen3Rembrandt,
-                MailboxKind::Mp1,
-                MailboxKind::Rsmu,
-                0x4B,
-                0x2F,
-                3,
-            ),
-            (
-                Codename::Zen4Phoenix,
-                MailboxKind::Mp1,
-                MailboxKind::Rsmu,
-                0x4B,
-                0xE1,
-                3,
-            ),
             (
                 Codename::Zen4Raphael,
-                MailboxKind::Rsmu,
-                MailboxKind::Rsmu,
-                0x06,
-                0xD5,
-                0x0030_0000,
-            ),
-            (
-                Codename::Zen4StormPeak,
                 MailboxKind::Rsmu,
                 MailboxKind::Rsmu,
                 0x06,
@@ -273,14 +248,6 @@ mod tests {
                 0xD5,
                 0x0030_0000,
             ),
-            (
-                Codename::Zen5ShimadaPeak,
-                MailboxKind::Rsmu,
-                MailboxKind::Rsmu,
-                0x06,
-                0xA3,
-                0x0030_0000,
-            ),
         ];
         for (codename, set_mb, get_mb, set_id, get_id, get_arg) in cases {
             let co = one_ccd(codename)?;
@@ -290,9 +257,14 @@ mod tests {
             assert_eq!(emu.co(0, 2), 0, "{codename}: neighbours untouched");
             assert_eq!(co.get(CoreId(3))?, -20, "{codename}");
             let sent = emu.sent();
-            let [set, get, ..] = sent.as_slice() else {
+            let [first, set, get, ..] = sent.as_slice() else {
                 panic!("{codename}: {sent:?}")
             };
+            assert_eq!(
+                (first.mailbox, first.cmd, first.args[0]),
+                (get_mb, get_id, get_arg),
+                "{codename}: the core is read before it is written"
+            );
             assert_eq!(
                 (set.mailbox, set.cmd, set.args[0]),
                 (set_mb, set_id, 0x0030_FFEC),
@@ -351,7 +323,9 @@ mod tests {
             (15, 1),
         ];
         let hw = hw_topology(Codename::Zen4Raphael, &cores, true);
-        let co = SmuCo::new(SmuEmulator::new(Codename::Zen4Raphael)?, &hw)?.with_poll_attempts(32);
+        let emu = SmuEmulator::new(Codename::Zen4Raphael)?
+            .with_live_slots(&[(0, &[0, 1, 2, 4, 5, 6]), (1, &[0, 1, 2, 4, 5, 7])]);
+        let co = SmuCo::new(emu, &hw)?.with_poll_attempts(32);
         co.set(CoreId(3), -7)?;
         co.set(CoreId(6), -15)?;
         co.set(CoreId(11), -30)?;
@@ -432,7 +406,7 @@ mod tests {
         assert!(matches!(
             co.set(CoreId(0), -5),
             Err(HwError::Smu {
-                cmd: 0x06,
+                cmd: 0xD5,
                 status: STATUS_REJECTED_PREREQ
             })
         ));
@@ -449,10 +423,59 @@ mod tests {
         assert!(matches!(
             co.set(CoreId(0), -5),
             Err(HwError::Smu {
-                cmd: 0x06,
+                cmd: 0xD5,
                 status: STATUS_NO_RESPONSE
             })
         ));
+        Ok(())
+    }
+
+    /// Raphael's write handler does not check that the core exists; its read does. A core the
+    /// SMU does not confirm is never written, even when the topology claims it.
+    #[test]
+    fn a_core_the_smu_does_not_confirm_is_never_written() -> Result<(), HwError> {
+        let cores: Vec<(u32, u8)> = (0..8).map(|c| (c, 0)).collect();
+        let hw = hw_topology(Codename::Zen4Raphael, &cores, true);
+        let emu = SmuEmulator::new(Codename::Zen4Raphael)?
+            .with_live_slots(&[(0, &[0, 1, 2, 3, 4, 5, 6])]);
+        let co = SmuCo::new(emu, &hw)?.with_poll_attempts(32);
+        assert!(matches!(
+            co.set(CoreId(7), -5),
+            Err(HwError::Smu {
+                cmd: 0xD5,
+                status: STATUS_FAILED
+            })
+        ));
+        assert!(co.smn.sent().iter().all(|c| c.cmd != 0x06));
+        co.set(CoreId(6), -5)?;
+        assert_eq!(co.smn.co(0, 6), -5);
+        Ok(())
+    }
+
+    /// A die whose SMU is not vetted is refused before any SMN access, although its
+    /// ZenStates-Core table exists.
+    #[test]
+    fn a_refused_die_sends_nothing() -> Result<(), HwError> {
+        let cores: Vec<(u32, u8)> = (0..8).map(|c| (c, 0)).collect();
+        for codename in [
+            Codename::Zen3Chagall,
+            Codename::Zen3Rembrandt,
+            Codename::Zen3dWarhol,
+            Codename::Zen4Phoenix,
+            Codename::Zen4Phoenix2,
+            Codename::Zen4StormPeak,
+            Codename::Zen5StrixPoint,
+            Codename::Zen5StrixHalo,
+            Codename::Zen5ShimadaPeak,
+        ] {
+            let emu = SmuEmulator::new(codename)?;
+            let co = SmuCo::new(&emu, &hw_topology(codename, &cores, true));
+            assert!(
+                matches!(&co, Err(HwError::Unsupported(m)) if m.contains(NOT_ANALYSED)),
+                "{codename}"
+            );
+            assert!(emu.ops().is_empty(), "{codename}");
+        }
         Ok(())
     }
 
@@ -478,13 +501,6 @@ mod tests {
         assert_eq!(SmuVersion(0x0025_3B00).to_string(), "37.59.0");
         co.smn.set_version(0xFE);
         assert!(co.smu_version().is_err());
-        // Shimada Peak has no documented MP1 mailbox: RSMU.
-        let shimada = one_ccd(Codename::Zen5ShimadaPeak)?;
-        shimada.smu_version()?;
-        assert_eq!(
-            shimada.smn.sent().first().map(|c| c.mailbox),
-            Some(MailboxKind::Rsmu)
-        );
         Ok(())
     }
 

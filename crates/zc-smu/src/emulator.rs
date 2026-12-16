@@ -2,8 +2,12 @@
 //! given die, holds per-slot Curve Optimizer values and the core-disable fuses, and injects
 //! faults (no response, failure status, ignored writes, SMN I/O errors).
 //!
-//! Like the real silicon (upstream issue #11), the CO commands answer on every in-range
-//! slot, fused-off ones included: only the fuse says which slots exist.
+//! Which slots exist is the fuse map ([`SmuEmulator::with_live_slots`]). The CO read differs
+//! per firmware, and the emulator follows it: on Vermeer (upstream issue #11) it answers on
+//! every in-range slot, fused-off ones included; Raphael's firmware 4.84.4.0 (disassembled)
+//! answers status 0xFF without data for a core outside the CCD's present mask, and its
+//! per-core write checks only that the CCD is present. Raphael is emulated that way, every
+//! other die like Vermeer.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Mutex, MutexGuard};
@@ -17,7 +21,7 @@ use crate::commands::{
     CCD_FUSE_SHIFT, CMD_GET_SMU_VERSION, CommandSet, MailboxAddrs, MailboxKind, command_set,
     decode_co_arg, mailbox_addrs,
 };
-use crate::mailbox::{SMU_ARGS, STATUS_OK, STATUS_UNKNOWN_CMD};
+use crate::mailbox::{SMU_ARGS, STATUS_FAILED, STATUS_OK, STATUS_UNKNOWN_CMD};
 
 /// Version the emulator reports by default: 4.84.4.0, what ryzen_smu printed on the target
 /// 7700X ("SMU v4.84.4.0").
@@ -48,8 +52,7 @@ pub struct SentCommand {
 #[derive(Debug)]
 struct State {
     regs: HashMap<u32, u32>,
-    /// All-core value, overridden per (ccd, slot).
-    base: CoOffset,
+    /// Per (ccd, slot); 0 where never written.
     co: BTreeMap<(u8, u8), CoOffset>,
     /// Live physical slots per CCD; a CCD absent here has an unreadable fuse.
     live: BTreeMap<u8, BTreeSet<u8>>,
@@ -58,6 +61,9 @@ struct State {
     ops: Vec<SmnOp>,
     sent: Vec<SentCommand>,
     fuse_reads: Vec<u32>,
+    /// Answers to other (read-only) commands, e.g. the PBO queries; any other command is
+    /// unknown (status 0xFE).
+    queries: HashMap<(MailboxKind, u32), [u32; SMU_ARGS]>,
 }
 
 #[derive(Debug)]
@@ -89,7 +95,6 @@ impl SmuEmulator {
             mailboxes,
             state: Mutex::new(State {
                 regs,
-                base: 0,
                 co: BTreeMap::new(),
                 live,
                 version: DEFAULT_VERSION,
@@ -97,6 +102,7 @@ impl SmuEmulator {
                 ops: Vec::new(),
                 sent: Vec::new(),
                 fuse_reads: Vec::new(),
+                queries: HashMap::new(),
             }),
         })
     }
@@ -135,11 +141,15 @@ impl SmuEmulator {
     /// The stored offset of a physical slot.
     pub fn co(&self, ccd: u8, slot: u8) -> CoOffset {
         let s = self.state();
-        s.co.get(&(ccd, slot)).copied().unwrap_or(s.base)
+        s.co.get(&(ccd, slot)).copied().unwrap_or(0)
     }
     /// Sets a slot as firmware (BIOS) would have.
     pub fn preset_co(&self, ccd: u8, slot: u8, value: CoOffset) {
         self.state().co.insert((ccd, slot), value);
+    }
+    /// Answers `cmd` on `mailbox` with `words` (status OK) from now on.
+    pub fn answer_query(&self, mailbox: MailboxKind, cmd: u32, words: [u32; SMU_ARGS]) {
+        self.state().queries.insert((mailbox, cmd), words);
     }
     /// Sets a plain register (e.g. the CCD fuses) without recording an access.
     pub fn preset_reg(&self, addr: u32, val: u32) {
@@ -210,17 +220,17 @@ impl SmuEmulator {
             #[allow(clippy::cast_possible_truncation)]
             ((((arg >> 28) & 0xF) as u8), (((arg >> 20) & 0xF) as u8))
         };
+        // Raphael firmware 4.84.4.0: presence checks of handlers 0x29FFC / 0x2A080.
+        let raphael = c.codename == Codename::Zen4Raphael;
         if cmd == CMD_GET_SMU_VERSION {
             args[0] = s.version;
         } else if kind == c.mailbox && cmd == c.set_co {
-            if s.fault != Fault::IgnoreCoWrites {
-                let (ccd, slot) = packed(args[0]);
-                s.co.insert((ccd, slot), decode_co_arg(args[0]));
+            let (ccd, slot) = packed(args[0]);
+            if raphael && !s.live.contains_key(&ccd) {
+                return Some(STATUS_FAILED);
             }
-        } else if kind == c.mailbox && cmd == c.set_all_co {
             if s.fault != Fault::IgnoreCoWrites {
-                s.base = decode_co_arg(args[0]);
-                s.co.clear();
+                s.co.insert((ccd, slot), decode_co_arg(args[0]));
             }
         } else if kind == c.get_mailbox && cmd == c.get_co {
             let (ccd, slot) = if c.get_by_slot {
@@ -228,11 +238,15 @@ impl SmuEmulator {
             } else {
                 packed(args[0])
             };
-            let v = s.co.get(&(ccd, slot)).copied().unwrap_or(s.base);
+            if raphael && !s.live.get(&ccd).is_some_and(|l| l.contains(&slot)) {
+                return Some(STATUS_FAILED);
+            }
+            let v = s.co.get(&(ccd, slot)).copied().unwrap_or(0);
             // Sign-extended 32-bit answer; readers decode the low 16 bits.
             args[0] = v.cast_unsigned();
         } else {
-            return None;
+            // Any other command is unknown unless a test gave it an answer.
+            *args = *s.queries.get(&(kind, cmd))?;
         }
         Some(STATUS_OK)
     }

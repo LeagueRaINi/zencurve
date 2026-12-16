@@ -8,11 +8,14 @@ pub mod commands;
 pub mod coremap;
 pub mod emulator;
 pub mod mailbox;
+pub mod pbo;
 #[cfg(test)]
 mod testutil;
 
 pub use co::{SmuCo, SmuVersion};
-pub use commands::{CommandSet, MailboxAddrs, MailboxKind, command_set, mailbox_addrs};
+pub use commands::{
+    CommandSet, MailboxAddrs, MailboxKind, NOT_ANALYSED, co_vetted, command_set, mailbox_addrs,
+};
 pub use coremap::SlotAddr;
 pub use emulator::{Fault, SmuEmulator};
 pub use mailbox::is_mailbox_wedged;

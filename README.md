@@ -49,16 +49,19 @@ control it from a phone or another PC on your LAN.
   network connection with DHCP
 - Internet access on the first boot: the stress tools are downloaded and verified then
 
-| Family | Parts |
-|---|---|
-| Zen 3 | Ryzen 5000 desktop, 5800X3D, 5000 and 6000 APUs, Threadripper 5000 |
-| Zen 4 | Ryzen 7000 desktop and mobile HX, 7040/8040 APUs, Threadripper 7000 |
-| Zen 5 | Ryzen 9000 desktop and mobile HX, Ryzen AI 300 and AI Max, Threadripper 9000 |
+| Family | Parts | Why zencurve trusts its SMU |
+|---|---|---|
+| Zen 3 | Ryzen 5000 desktop (Vermeer), except the 5800X3D | linux-corecycler field reports (5600X) |
+| Zen 3 | Ryzen 5000G APUs (Cezanne) | linux-corecycler field reports (5600GE) |
+| Zen 4 | Ryzen 7000 desktop including X3D, and mobile HX (Raphael) | disassembly of the 7700X's SMU firmware |
+| Zen 5 | Ryzen 9000 desktop including X3D, and mobile HX (Granite Ridge) | linux-corecycler, developed on a 9950X3D |
 
-The SMU commands for these come from ZenStates-Core and linux-corecycler. Only the 7700X
-path has been cross-checked against a working tool on the same chip. zencurve refuses to
-start on a CPU or core layout it does not recognise instead of guessing. Zen 2 and older
-have no Curve Optimizer.
+The SMU commands come from ZenStates-Core and linux-corecycler. zencurve writes to a CPU's
+SMU only when it has been analysed or reported working in the field. It refuses every other
+Zen 3/4/5 part, saying "this CPU's SMU has not been analysed yet": the 5800X3D, Ryzen
+6000, 7040/8040 and 8000G APUs, Ryzen AI 300 and AI Max, and Threadripper 5000/7000/9000. It also
+refuses to start on a CPU or core layout it does not recognise instead of guessing. Zen 2
+and older have no Curve Optimizer.
 
 ## Quick start
 
