@@ -4,9 +4,10 @@
 #   wsl.exe -d co-builder -u root -e bash /mnt/c/Users/RaINi/zencurve/image/boot-test.sh [image]
 #
 # Scenarios (ZC_SCENARIOS="main stale min nvme big second machines sizes update" selects; default all):
-#   main    a 4 GiB USB stick booted twice (grown to 5 GiB in between), the full probe;
-#           then mprime in a chroot of the image's root; then a boot with the data
-#           partition wiped
+#   main    a 4 GiB USB stick booted twice (grown to 5 GiB in between), the full probe
+#           (boot 1 also: the console on tty1, pairing with its code, the local socket, a
+#           test run refused); then mprime in a chroot of the image's root; then a boot
+#           with the data partition wiped
 #   stale   an 8 GiB stick with an old GPT and file systems, the image written over it
 #   min     the minimum stick size, and a stick with no room for the data partition
 #   nvme    the image on an NVMe disk, booted twice
@@ -50,7 +51,8 @@ cp "$img" "$work/disk.img"
 truncate -s 4G "$work/disk.img"
 cp /usr/share/OVMF/OVMF_VARS_4M.fd "$work/vars.fd"
 
-cat >"$work/probe.sh" <<'EOF'
+# The main probe: probe-head.sh, (boot 1 only: the console probe), probe-tail.sh.
+cat >"$work/probe-head.sh" <<'EOF'
 export SYSTEMD_PAGER= SYSTEMD_COLORS=0
 echo "## kernel"; uname -r; cat /proc/cmdline
 echo "## unknown-params"; dmesg | grep -i 'unknown kernel command line' || echo none
@@ -134,12 +136,15 @@ ko_calls() { journalctl -b -t zencurve-kernel-option -o cat | grep -c '^status' 
 ko_before=$(ko_calls)
 touch /run/zencurve/boot-test-marker
 stop_post() { systemctl show zencurved -p ExecStopPost --value | grep -o 'code=[a-z]* ; status=[0-9A-Za-z/]*'; }
-# The store as a fresh process finds it after a SIGKILL and after a clean stop: the files
-# are copied while no daemon runs (checked on the host after this boot), next to what the
-# API reported just before.
+# The store (and the telemetry history) as a fresh process finds it after a SIGKILL and
+# after a clean stop: the files are copied while no daemon runs (checked on the host after
+# this boot), next to what the API reported just before.
 api_body() { http "$1" | sed '1,/^$/d' | tr -d '\n'; }
 store_api() { echo "store api $1: events $(api_body '/api/events?tail=1000') machines $(api_body /api/machines)"; }
-store_snap() { mkdir -p "/var/lib/zencurve/store-snap/$1" && cp /var/lib/zencurve/zencurve.db* "/var/lib/zencurve/store-snap/$1/"; }
+store_snap() {
+    mkdir -p "/var/lib/zencurve/store-snap/$1" &&
+        cp /var/lib/zencurve/zencurve.db* /var/lib/zencurve/telemetry.db* "/var/lib/zencurve/store-snap/$1/"
+}
 # Fan control (I10): the Super I/O drivers the daemon modprobes itself must ship in the
 # image; in QEMU none binds, so /api/fans is unavailable with a reason and nothing fails.
 for m in nct6775 nct6775-core it87 nct6683 asus-ec-sensors; do
@@ -208,6 +213,8 @@ echo "## getty"; for t in tty1 tty2; do echo "getty@$t $(systemctl is-active get
 systemctl show getty@tty2 -p ExecStart
 echo "## binaries"
 echo "zencurve binaries: $(ls /usr/bin /usr/sbin /usr/local/bin | grep -E '^(zencurve|zc-)' | tr '\n' ' ')"
+EOF
+cat >"$work/probe-tail.sh" <<'EOF'
 echo "## delegation"
 # The real zencurved.service (Slice=, Delegate=, DelegateSubgroup=ctl) with only ExecStart
 # swapped for the daemon's cgroup layout: started in <unit>/ctl, enable cpuset, run a
@@ -297,8 +304,151 @@ echo "mounted from other disks: [${others# }]"
 echo "failed units: [$(systemctl --failed --no-legend --plain | tr '\n' ' ')]"
 EOF
 
+# The daemon API from the debug shell: requests over bash's /dev/tcp, pairing and request
+# signatures (docs/api.md, Auth) with openssl, the local socket (the console's) with perl,
+# the image's only client for a Unix socket; screendumps and key presses from the host.
+cat >"$work/apifn.sh" <<'EOF'
+cat >/run/zc-req.sh <<'REQ'
+exec 3<>/dev/tcp/127.0.0.1/80
+{
+    printf '%s %s HTTP/1.0\r\nHost: 127.0.0.1\r\n' "$1" "$2"
+    [ -n "$3" ] && printf 'Authorization: %s\r\n' "$3"
+    if [ -n "$4" ]; then
+        printf 'Content-Type: application/json\r\nContent-Length: %s\r\n\r\n%s' "${#4}" "$4"
+    else
+        printf '\r\n'
+    fi
+} >&3
+cat <&3
+REQ
+cat >/run/zc-local.pl <<'LOCAL'
+use strict;
+use warnings;
+use IO::Socket::UNIX;
+my ($method, $path, $body) = @ARGV;
+$body //= '';
+my $s = IO::Socket::UNIX->new(Peer => '/run/zencurve/local.sock') or die "connect: $!\n";
+my $len = length $body;
+my $type = $len ? "Content-Type: application/json\r\nContent-Length: $len\r\n" : '';
+print $s "$method $path HTTP/1.0\r\nHost: localhost\r\n$type\r\n$body";
+local $/;
+my $answer = <$s>;
+print $answer // '';
+LOCAL
+req() { timeout 20 bash /run/zc-req.sh "$@" | tr -d '\r'; }
+local_req() { LC_ALL=C timeout 20 perl /run/zc-local.pl "$@" | tr -d '\r'; }
+body() { sed '1,/^$/d' | tr -d '\n'; }
+nl='
+'
+hex() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
+sha256() { printf '%s' "$1" | openssl dgst -sha256 -r | cut -d' ' -f1; }
+hmac() { printf '%s' "$2" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$1" -r | cut -d' ' -f1; }
+signed() { # method target [body]: the whole answer; uses $did and $K
+    local clock epoch ms counter sig
+    clock=$(req GET /api/status | body | grep -oE '"clock":\{[^}]*\}')
+    epoch=$(printf '%s' "$clock" | grep -oE '"epoch":"[0-9a-f]+"' | cut -d'"' -f4)
+    ms=$(printf '%s' "$clock" | grep -oE '"ms":[0-9]+' | cut -d: -f2)
+    counter=$(date +%s%3N)
+    sig=$(hmac "$K" "zc1${nl}$1${nl}$2${nl}${counter}${nl}${epoch}${nl}${ms}${nl}$(sha256 "${3:-}")")
+    req "$1" "$2" "ZC1 $did:$counter:$epoch:$ms:$sig" "${3:-}"
+}
+signed_get() { signed GET "$1" | body; }
+tty1_code() { tr -s ' ' </dev/vcs1 | grep -oE '[A-Z2-7]{4}(-[A-Z2-7]{4}){4}' | head -n 1; }
+# Pairs device $1 with the pairing code read off tty1, as the UI does from the QR; sets
+# did, K and paired_code.
+pair() {
+    local code="" S Sh id cn mac answer sn confirm i
+    for i in $(seq 60); do
+        code=$(tty1_code)
+        [ -n "$code" ] && break
+        sleep 2
+    done
+    S=$(printf '%s' "$code" | tr -d -); Sh=$(hex "$S")
+    id=$(sha256 "zc-pair-id-v1${nl}$S" | cut -c1-16)
+    cn=$(openssl rand -hex 16)
+    mac=$(hmac "$Sh" "zc-pair-v1${nl}${id}${nl}${cn}${nl}$1")
+    answer=$(req POST /api/pair "" "{\"pairing_id\":\"$id\",\"client_nonce\":\"$cn\",\"name\":\"$1\",\"mac\":\"$mac\"}" | body)
+    echo "pair: $answer"
+    did=$(printf '%s' "$answer" | grep -oE '"device_id":"[0-9a-f]{16}"' | cut -d'"' -f4)
+    sn=$(printf '%s' "$answer" | grep -oE '"server_nonce":"[0-9a-f]{32}"' | cut -d'"' -f4)
+    K=$(hmac "$Sh" "zc-device-key-v1${nl}${cn}${nl}${sn}")
+    confirm=$(printf '%s' "$answer" | grep -oE '"confirm":"[0-9a-f]{64}"' | cut -d'"' -f4)
+    if [ -n "$did" ] && [ "$confirm" = "$(hmac "$K" "zc-pair-confirm-v1${nl}${did}")" ]; then
+        echo "pair confirm: ok"
+    else
+        echo "pair confirm: failed"
+    fi
+    echo "device: $did key $K"
+    paired_code=$code
+}
+# "screendump NAME" (tty1-<boot>-NAME.png) or "key QCODE" (pressed on tty1): done by drive()
+# on the host, which answers on this shell's input.
+host() {
+    echo "ZC-HOST-$((6 * 7)) $1 $2"
+    read -r -t 120 _ || echo "host $1 $2: no answer"
+}
+EOF
+
+# Boot 1, with the real daemon up again after its restarts: zencurve-console on tty1 shows
+# the daemon's pairing code and its QR (screendump, decoded on the host), a device pairs
+# with the code read off tty1, the console then hides the code and shows a fresh one on
+# `q`. The local socket (the console's way in) is root's only and the only place of
+# GET /api/console. A test run (POST /api/check) without a usable SMU is refused at once.
+cat >"$work/console.sh" <<'EOF'
+echo "## console"
+tty1() { tr -s ' ' </dev/vcs1; }
+console_pid() { systemctl show zencurve-console -p MainPID --value; }
+local_code() { local_req GET /api/console | body | grep -oE '"code":"[^"]*"' | cut -d'"' -f4; }
+# Screendump $1 while tty1 and the daemon agree on the code, before and after it (the
+# daemon replaces its code every 5 minutes; the console reads it every 5 s).
+capture() {
+    local i a b t u
+    for i in 1 2 3 4; do
+        a=$(local_code); t=$(tty1_code)
+        host screendump "$1"
+        u=$(tty1_code); b=$(local_code)
+        [ -n "$a" ] && [ "$a" = "$t" ] && [ "$t" = "$u" ] && [ "$u" = "$b" ] && break
+        sleep 6
+    done
+    echo "tty1 code ($1): ${u:-none}"
+    echo "api-console ($1): $(local_req GET /api/console | body)"
+}
+for i in $(seq 60); do [ -n "$(tty1_code)" ] && break; sleep 1; done
+cpid=$(console_pid)
+echo "console: $(systemctl is-active zencurve-console), pid $cpid, cgroup $(sed -n 's/^0:://p' "/proc/$cpid/cgroup"), tty $(readlink "/proc/$cpid/fd/0")"
+echo "local.sock: $(stat -c '%a %U:%G %F' /run/zencurve/local.sock 2>&1)"
+answer=$(LC_ALL=C setpriv --reuid=65534 --regid=65534 --clear-groups perl /run/zc-local.pl GET /api/status 2>&1 | head -n 1)
+echo "local.sock as nobody: ${answer:-no answer}"
+echo "api-console over TCP: $(http /api/console | head -n 1)"
+capture qr
+pair zcprobe1
+echo "api-devices: $(signed_get /api/devices)"
+spec='{"cores":[0,1],"co":{"0":-5},"mode":"each","keep_others":false,"workload":{"kind":"stress","spec":{"backend":"zencurve","mode":"avx2","fft":"small"},"shape":"sustained"},"minutes":1}'
+dpid=$(main_pid)
+t0=$(date +%s%N)
+answer=$(local_req POST /api/check "$spec")
+t1=$(date +%s%N)
+echo "api-check local: $(printf '%s\n' "$answer" | head -n 1) after $(( (t1 - t0) / 1000000 )) ms: $(printf '%s\n' "$answer" | body)"
+answer=$(signed POST /api/check "$spec")
+echo "api-check signed: $(printf '%s\n' "$answer" | head -n 1): $(printf '%s\n' "$answer" | body)"
+echo "api-checks: $(http /api/checks | sed '1,/^$/d' | tr -d '\n')"
+echo "after the test requests: zencurved $(systemctl is-active zencurved), pid $dpid -> $(main_pid)"
+# The console reads /api/console every 5 s: the device appears, the code goes.
+for i in $(seq 30); do tty1 | grep -q 'devices paired' && break; sleep 1; done
+echo "tty1 after pairing: $(tty1 | grep -oE '[0-9]+ of [0-9]+ devices paired' | head -n 1), code shown: $([ -n "$(tty1_code)" ] && echo yes || echo no)"
+host screendump paired
+host key q
+for i in $(seq 15); do [ -n "$(tty1_code)" ] && break; sleep 1; done
+capture q
+echo "tty1 after q names the device: $(tty1 | grep -c zcprobe1)"
+echo "used code: $paired_code"
+echo "console at the end: pid $cpid -> $(console_pid), $(systemctl is-active zencurve-console), NRestarts=$(systemctl show zencurve-console -p NRestarts --value)"
+EOF
+
 echo 'echo "ZC-PROBE-$((6 * 7))-END"' >"$work/end.sh"
-cat "$work/kopt.sh" "$work/end.sh" >>"$work/probe.sh"
+cat "$work/probe-head.sh" "$work/probe-tail.sh" "$work/kopt.sh" "$work/end.sh" >"$work/probe.sh"
+cat "$work/probe-head.sh" "$work/apifn.sh" "$work/console.sh" "$work/probe-tail.sh" "$work/kopt.sh" \
+    "$work/end.sh" >"$work/probe-1.sh"
 cat "$work/light.sh" "$work/end.sh" >"$work/probe-light.sh"
 cat "$work/light.sh" "$work/kopt.sh" "$work/end.sh" >"$work/probe-nvme.sh"
 
@@ -319,8 +469,9 @@ systemctl --failed --no-legend --plain
 echo "ZC-PROBE-$((6 * 7))-END"
 EOF
 
-# Waits for multi-user and a little settling, runs the probe through the debug
-# shell on ttyS1, then powers the VM off from inside.
+# Waits for multi-user and a little settling, runs the probe through the debug shell on
+# ttyS1 (doing the screendumps and key presses it asks for with host()), takes a screendump
+# of tty1, then powers the VM off from inside.
 drive() {
     python3 - "$@" <<'EOF'
 import json, os, re, socket, sys, time
@@ -339,6 +490,19 @@ while not booted():
         sys.exit("multi-user.target not reached in time")
     time.sleep(2)
 time.sleep(int(settle))
+# QEMU's monitor: screendumps and key presses.
+q = socket.socket(socket.AF_UNIX)
+q.connect(qmp)
+mon = q.makefile("rwb")
+mon.readline()
+def monitor(execute, **arguments):
+    mon.write(json.dumps({"execute": execute, "arguments": arguments}).encode() + b"\n")
+    mon.flush()
+    while True:
+        reply = json.loads(mon.readline())
+        if "return" in reply or "error" in reply:
+            return reply
+monitor("qmp_capabilities")
 s = socket.socket(socket.AF_UNIX)
 s.connect(shell)
 s.settimeout(300)
@@ -349,25 +513,24 @@ time.sleep(2)
 s.sendall(b"cat >/run/zc-probe.sh <<'ZCPROBE'\n" + open(probe, "rb").read() + b"ZCPROBE\n")
 s.sendall(b"bash /run/zc-probe.sh\n")
 buf = b""
+asked = re.compile(rb"ZC-HOST-42 (screendump|key) ([a-z0-9_-]+)\r?\n")
+done = 0
 while b"ZC-PROBE-42-END" not in buf:
     chunk = s.recv(65536)
     if not chunk:
         sys.exit("debug shell closed")
     buf += chunk
+    acts = asked.findall(buf)
+    for action, arg in acts[done:]:
+        if action == b"screendump":
+            monitor("screendump", filename=f"{png[:-4]}-{arg.decode()}.png", format="png")
+        else:
+            monitor("send-key", keys=[{"type": "qcode", "data": arg.decode()}])
+        s.sendall(b"ok\n")
+    done = len(acts)
 open(out, "wb").write(ansi.sub(b"", buf).replace(b"\r", b""))
-# What tty1 shows (the zencurved console), as the owner's screen would.
-q = socket.socket(socket.AF_UNIX)
-q.connect(qmp)
-f = q.makefile("rwb")
-f.readline()
-for cmd in ({"execute": "qmp_capabilities"},
-            {"execute": "screendump", "arguments": {"filename": png, "format": "png"}}):
-    f.write(json.dumps(cmd).encode() + b"\n")
-    f.flush()
-    while True:
-        reply = json.loads(f.readline())
-        if "return" in reply or "error" in reply:
-            break
+# What tty1 shows at the end, as the owner's screen would.
+monitor("screendump", filename=png, format="png")
 q.close()
 # Keep the connection until QEMU closes it at power-off; ask again if nothing happens
 # (input sent just before the client disconnects can get lost).
@@ -421,7 +584,7 @@ boot() { # name [probe script [settle seconds [qemu disk arguments...]]]
     timeout 300 tail --pid="$qemu" -f /dev/null || { kill "$qemu"; die "boot $n: no power-off"; }
     sed 's/\x1b\[[0-9;?]*[A-Za-z]//g; s/\r//g' "$work/serial-$n.log" >"$evidence/serial-$n.log"
     cp "$work/probe-$n.txt" "$evidence/"
-    cp "$work/tty1-$n.png" "$evidence/" 2>/dev/null || true
+    cp "$work/tty1-$n.png" "$work/tty1-$n-"*.png "$evidence/" 2>/dev/null || true
 }
 # The VM's SMBIOS identity (system UUID, board): the machine-profile scenario changes it.
 vm_uuid=7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00
@@ -472,6 +635,7 @@ store_check() {
     losetup -d "$dev"
     for s in kill stop; do
         echo "$s: $(sqlite3 "$work/store-snap/$s/zencurve.db" 'PRAGMA integrity_check; SELECT count(*) FROM events; SELECT count(*) FROM machines;' 2>&1 | tr '\n' ' ')"
+        echo "telemetry $s: $(sqlite3 "$work/store-snap/$s/telemetry.db" 'PRAGMA integrity_check; SELECT count(*) FROM samples; SELECT count(*) FROM boots;' 2>&1 | tr '\n' ' ')"
         ls -l "$work/store-snap/$s"
     done >"$evidence/store-integrity.txt"
 }
@@ -481,9 +645,11 @@ scenarios=" ${ZC_SCENARIOS:-main stale min nvme big second machines sizes update
 want() { [[ $scenarios == *" $1 "* ]]; }
 
 if want main; then
-boot 1
-# The pairing QR on tty1, decoded from the screendump as a phone camera would.
-zbarimg --raw -q "$evidence/tty1-1.png" >"$evidence/qr-1.txt" 2>&1 || true
+boot 1 "$work/probe-1.sh"
+# The pairing QR on tty1, decoded from the screendumps as a phone camera would: before the
+# first device, and after `q` with one.
+zbarimg --raw -q "$evidence/tty1-1-qr.png" >"$evidence/qr-1.txt" 2>&1 || true
+zbarimg --raw -q "$evidence/tty1-1-q.png" >"$evidence/qr-1-q.txt" 2>&1 || true
 store_check
 # The same stick contents on a bigger stick: repart must grow the data partition and
 # x-systemd.growfs the ext4 inside it.
@@ -766,39 +932,9 @@ fi
 # ZC_UPDATE_SH: the update script; ZC_UPDATE_FROM: the previous image.
 update_sh=${ZC_UPDATE_SH:-$repo/target/flash-crucial/update.sh}
 update_from=${ZC_UPDATE_FROM:-$image_dir/out/zencurve-eb20b0a.img}
-# The daemon API from the debug shell: requests over bash's /dev/tcp, pairing and request
-# signatures (docs/api.md, Auth) with openssl.
+# What both boots of the update record (after apifn.sh).
 cat >"$work/api.sh" <<'EOF'
 export SYSTEMD_PAGER= SYSTEMD_COLORS=0
-cat >/run/zc-req.sh <<'REQ'
-exec 3<>/dev/tcp/127.0.0.1/80
-{
-    printf '%s %s HTTP/1.0\r\nHost: 127.0.0.1\r\n' "$1" "$2"
-    [ -n "$3" ] && printf 'Authorization: %s\r\n' "$3"
-    if [ -n "$4" ]; then
-        printf 'Content-Type: application/json\r\nContent-Length: %s\r\n\r\n%s' "${#4}" "$4"
-    else
-        printf '\r\n'
-    fi
-} >&3
-cat <&3
-REQ
-req() { timeout 20 bash /run/zc-req.sh "$@" | tr -d '\r'; }
-body() { sed '1,/^$/d' | tr -d '\n'; }
-nl='
-'
-hex() { printf '%s' "$1" | od -An -v -tx1 | tr -d ' \n'; }
-sha256() { printf '%s' "$1" | openssl dgst -sha256 -r | cut -d' ' -f1; }
-hmac() { printf '%s' "$2" | openssl dgst -sha256 -mac HMAC -macopt "hexkey:$1" -r | cut -d' ' -f1; }
-signed_get() { # target; uses $did and $K
-    local clock epoch ms counter sig
-    clock=$(req GET /api/status | body | grep -oE '"clock":\{[^}]*\}')
-    epoch=$(printf '%s' "$clock" | grep -oE '"epoch":"[0-9a-f]+"' | cut -d'"' -f4)
-    ms=$(printf '%s' "$clock" | grep -oE '"ms":[0-9]+' | cut -d: -f2)
-    counter=$(date +%s%3N)
-    sig=$(hmac "$K" "zc1${nl}GET${nl}$1${nl}${counter}${nl}${epoch}${nl}${ms}${nl}$(sha256 '')")
-    req GET "$1" "ZC1 $did:$counter:$epoch:$ms:$sig" | body
-}
 for i in $(seq 150); do
     [ "$(systemctl is-active zencurved)" = active ] && findmnt -n /var/lib/zencurve >/dev/null && break
     sleep 1
@@ -824,29 +960,7 @@ echo "repart output lines: $(journalctl -b -t systemd-repart -o cat | wc -l)"
 echo "repart created or formatted: $(journalctl -b -t systemd-repart -o cat | grep -cE 'Adding new partition|Formatting future partition|formatted as|wiped file system signatures')"
 EOF
 cat >"$work/update-before.sh" <<'EOF'
-# Pair a device with the console code on tty1, as the UI does from the QR.
-code=""
-for i in $(seq 60); do
-    code=$(tr -s ' ' </dev/vcs1 | grep -oE '[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}-[A-Z2-7]{4}' | head -n 1)
-    [ -n "$code" ] && break
-    sleep 2
-done
-S=$(printf '%s' "$code" | tr -d -); Sh=$(hex "$S")
-pid=$(sha256 "zc-pair-id-v1${nl}$S" | cut -c1-16)
-cn=$(openssl rand -hex 16)
-mac=$(hmac "$Sh" "zc-pair-v1${nl}${pid}${nl}${cn}${nl}boot-test")
-pair=$(req POST /api/pair "" "{\"pairing_id\":\"$pid\",\"client_nonce\":\"$cn\",\"name\":\"boot-test\",\"mac\":\"$mac\"}" | body)
-echo "pair: $pair"
-did=$(printf '%s' "$pair" | grep -oE '"device_id":"[0-9a-f]{16}"' | cut -d'"' -f4)
-sn=$(printf '%s' "$pair" | grep -oE '"server_nonce":"[0-9a-f]{32}"' | cut -d'"' -f4)
-K=$(hmac "$Sh" "zc-device-key-v1${nl}${cn}${nl}${sn}")
-confirm=$(printf '%s' "$pair" | grep -oE '"confirm":"[0-9a-f]{64}"' | cut -d'"' -f4)
-if [ -n "$did" ] && [ "$confirm" = "$(hmac "$K" "zc-pair-confirm-v1${nl}${did}")" ]; then
-    echo "pair confirm: ok"
-else
-    echo "pair confirm: failed"
-fi
-echo "device: $did key $K"
+pair boot-test
 echo "api-devices: $(signed_get /api/devices)"
 marker=$(openssl rand -hex 8)
 printf '%s\n' "$marker" >/var/lib/zencurve/zc-update-marker
@@ -856,6 +970,9 @@ EOF
 cat >"$work/update-after.sh" <<'EOF'
 echo "marker after: $(cat /var/lib/zencurve/zc-update-marker 2>&1) (want $want_marker)"
 echo "api-devices: $(signed_get /api/devices)"
+# The console (new in the updated image) lists the device paired before the update.
+for i in $(seq 30); do tr -s ' ' </dev/vcs1 | grep -q 'devices paired' && break; sleep 1; done
+echo "console: $(systemctl is-active zencurve-console), tty1: $(tr -s ' ' </dev/vcs1 | grep -oE '[0-9]+ of [0-9]+ devices paired' | head -n 1)"
 EOF
 if want update; then
 log "scenario: in-place update ($(basename "$update_from") -> $(basename "$img"))"
@@ -867,7 +984,7 @@ else
     truncate -s 40G "$upd"
     dd if="$update_from" of="$upd" bs=4M conv=notrunc status=none
     upd_nvme=(-drive "if=none,id=upd,format=raw,discard=unmap,file=$upd" -device nvme,serial=ZCUPD,drive=upd,bootindex=1)
-    cat "$work/api.sh" "$work/update-before.sh" "$work/end.sh" >"$work/probe-upd1.sh"
+    cat "$work/apifn.sh" "$work/api.sh" "$work/update-before.sh" "$work/end.sh" >"$work/probe-upd1.sh"
     boot upd1 "$work/probe-upd1.sh" 5 "${upd_nvme[@]}"
     gpt_audit upd-before "$upd"
     # update.sh finds its target by size and type: exactly one loop device of this size.
@@ -889,7 +1006,7 @@ print("new image root: root=PARTUUID=" + [x["uuid"] for x in p if x.get("name") 
     did=$(sed -n 's/^device: \([0-9a-f]*\) key .*/\1/p' "$evidence/probe-upd1.txt")
     K=$(sed -n 's/^device: [0-9a-f]* key \([0-9a-f]*\)$/\1/p' "$evidence/probe-upd1.txt")
     want_marker=$(sed -n 's/^marker: \([0-9a-f]*\)$/\1/p' "$evidence/probe-upd1.txt")
-    { echo "did=$did K=$K want_marker=$want_marker"; cat "$work/api.sh" "$work/update-after.sh" "$work/end.sh"; } >"$work/probe-upd2.sh"
+    { echo "did=$did K=$K want_marker=$want_marker"; cat "$work/apifn.sh" "$work/api.sh" "$work/update-after.sh" "$work/end.sh"; } >"$work/probe-upd2.sh"
     boot upd2 "$work/probe-upd2.sh" 5 "${upd_nvme[@]}"
 fi
 fi
@@ -995,7 +1112,7 @@ check "clean stop: exit status 0"                         probe-1.txt '^stop too
 check "clean stop: no SIGKILL"                            probe-1.txt '^SIGKILL lines since stop: 0$'
 check "started again after the stop"                      probe-1.txt '^started again: active$'
 check_py "started daemon answers /api/status"              probe-1.txt "$(status_error probe-1.txt start)"
-check "zencurved and zc-torture, no separate helper"      probe-1.txt '^zencurve binaries: zc-torture zencurved $'
+check "zencurved, zc-torture, zencurve-console, no helper" probe-1.txt '^zencurve binaries: zc-torture zencurve-console zencurved $'
 check "zencurved --help runs"                             probe-1.txt '^help: usage: zencurved .*\(exit 0\)$'
 check "zc-torture installed in /usr/bin"                  probe-1.txt '^-rwxr-xr-x .* /usr/bin/zc-torture$'
 check "zc-torture --self-test exits 0"                    probe-1.txt '^zc-torture self-test exit 0$'
@@ -1025,7 +1142,54 @@ check "unit has no RuntimeDirectory="                     probe-1.txt '^unit Run
 check "/run/zencurve survives daemon restarts"            probe-1.txt '^marker after restarts: /run/zencurve/boot-test-marker$'
 check "kernel-option status cached for the boot"          probe-1.txt '^kernel-option cache: (allowed|denied)$'
 check "kernel-option not asked again on restarts"         probe-1.txt '^kernel-option status calls: ([1-9]) at start, \1 after'
-check "tty1 pairing QR decodes to a pairing URL"          qr-1.txt '^http://[0-9.]+/#pair=[^ ]{20}$'
+check "console: active on tty1, in zencurve.slice"        probe-1.txt '^console: active, pid [0-9]+, cgroup /zencurve\.slice/zencurve-console\.service, tty /dev/tty1$'
+check "console: same process to the end, never restarted" probe-1.txt '^console at the end: pid ([0-9]+) -> \1, active, NRestarts=0$'
+check "local.sock: mode 0600, owned by root"              probe-1.txt '^local\.sock: 600 root:root socket$'
+check "local.sock: no answer for another user"            probe-1.txt '^local\.sock as nobody: (connect: Permission denied|no answer)$'
+check "GET /api/console over TCP: 404"                    probe-1.txt '^api-console over TCP: HTTP/1\.[01] 404 '
+console_api() { # label: the probe's api-console line as JSON, and what tty1 showed with it
+    cat <<EOF
+import json, re, sys
+d = sys.argv[1]
+t = open(d + "/probe-1.txt").read()
+api = json.loads(re.search(r"^api-console \($1\): (.*)$", t, re.M).group(1))
+shown = re.search(r"^tty1 code \($1\): (\S+)$", t, re.M).group(1)
+EOF
+}
+check_py "console: tty1 shows the daemon's pairing code" probe-1.txt "$(console_api qr)
+print(shown, api['code'], api['devices'])
+sys.exit(not (shown == api['code'] and api['devices'] == []))"
+# (zbarimg's output: the decoded symbols, and its complaints about D-Bus.)
+check_py "console: tty1 QR decodes to the pairing URL" qr-1.txt "$(console_api qr)
+qr = [l for l in open(d + '/qr-1.txt').read().splitlines() if l.startswith('http')]
+print(qr)
+sys.exit(not (qr == [api['url']] and qr[0].endswith('/#pair=' + api['code'].replace('-', ''))))"
+check "console: a device pairs with the code off tty1"    probe-1.txt '^pair confirm: ok$'
+check "console: code hidden once a device is paired"      probe-1.txt '^tty1 after pairing: 1 of 16 devices paired, code shown: no$'
+check_py "console: q shows a fresh code and the device" probe-1.txt "$(console_api q)
+used = re.search(r'^used code: (\S+)$', t, re.M).group(1)
+named = int(re.search(r'^tty1 after q names the device: (\d+)$', t, re.M).group(1))
+names = [x['name'] for x in api['devices']]
+print(shown, 'used', used, names, 'named on tty1' if named else 'not named on tty1')
+sys.exit(not (shown == api['code'] and shown != used and names == ['zcprobe1'] and named))"
+check_py "console: QR after q decodes to the new URL" qr-1-q.txt "$(console_api q)
+qr = [l for l in open(d + '/qr-1-q.txt').read().splitlines() if l.startswith('http')]
+print(qr)
+sys.exit(not (qr == [api['url']] and qr[0].endswith('/#pair=' + api['code'].replace('-', ''))))"
+check_py "test run without a usable SMU: 412 at once" probe-1.txt "
+import json, re, sys
+t = open(sys.argv[1] + '/probe-1.txt').read()
+status, ms, body = re.search(r'^api-check local: HTTP/1\.[01] (\d+) .*? after (\d+) ms: (.*)$', t, re.M).groups()
+error = json.loads(body).get('error')
+print(f'{status} after {ms} ms: {error}')
+sys.exit(not (status == '412' and error and int(ms) < 10000))"
+check "test run from a paired device: 412 too"            probe-1.txt '^api-check signed: HTTP/1\.[01] 412 .*: \{"error":"[^"]+"'
+check_py "no test run on record after the refusals" probe-1.txt "
+import json, re, sys
+d = json.loads(re.search(r'^api-checks: (.*)$', open(sys.argv[1] + '/probe-1.txt').read(), re.M).group(1))
+print(d)
+sys.exit(not (d.get('checks') == [] and d.get('current') is None))"
+check "zencurved unaffected by the refused test runs"     probe-1.txt '^after the test requests: zencurved active, pid ([0-9]+) -> \1$'
 for s in kill stop; do
     check_py "store after a $s: intact, nothing lost" store-integrity.txt "
 import json, re, sys
@@ -1036,6 +1200,7 @@ events, machines = len(json.loads(m.group(1))['events']), len(json.loads(m.group
 db = [l for l in open(d + '/store-integrity.txt') if l.startswith('$s: ')][0].split()
 print(f'api: {events} events, {machines} machines; fresh sqlite: {db[1]}, {db[2]} events, {db[3]} machines')
 sys.exit(not (db[1] == 'ok' and int(db[2]) >= events and int(db[3]) == machines))"
+    check "telemetry history after a $s: intact, rows kept" store-integrity.txt "^telemetry $s: ok [1-9][0-9]* 1 $"
 done
 # Every disk a scenario booted: the data partition is min(free space behind the root,
 # 16 GiB) (within 1 MiB of alignment), and the backup GPT sits at the disk's last LBA.
@@ -1222,5 +1387,6 @@ a, b = get('/probe-upd1.txt'), get('/probe-upd2.txt')
 print(b[:100])
 sys.exit(not (a == b and 'tools verified: 3' in open(d + '/probe-upd2.txt').read()))"
 check "update: no first boot detected after the update"   probe-upd2.txt '^first boot lines: 0$'
+check "update: console lists the device paired before"    probe-upd2.txt '^console: active, tty1: 1 of 16 devices paired$'
 log "image $img, evidence in $evidence"
 ((fails == 0)) || die "$fails check(s) failed"
