@@ -1045,10 +1045,86 @@ fi
 # 40 GiB NVMe disk runs the previous image, gets a paired device, tools and a marker; the
 # disk file then goes through update.sh on a loop device (the image region rewritten, the
 # GPT rebuilt with the old data partition entry); the new image must boot with everything
-# kept and nothing recreated. ZC_UPDATE_SH: the update script; ZC_UPDATE_FROM: the
-# previous image.
+# kept and nothing recreated. Before the update the store also gets test runs written by
+# the previous image's daemon (seed_old_checks): the new daemon must migrate that store and
+# serve them. ZC_UPDATE_SH: the update script; ZC_UPDATE_FROM: the previous image.
 update_sh=${ZC_UPDATE_SH:-$image_dir/update.sh}
-update_from=${ZC_UPDATE_FROM:-$image_dir/out/zencurve-eb20b0a.img}
+update_from=${ZC_UPDATE_FROM:-$image_dir/out/zencurve-5fc1a9b.img}
+# The previous image's own daemon, run with --simulate on this host, makes two test runs;
+# their rows go into the update disk's store as this machine's, as if it had run them
+# before the update (in QEMU the daemon refuses test runs: no Curve Optimizer). Without a
+# local socket in the previous daemon (older than the console), nothing is seeded and the
+# checks that need it SKIP. $1: the update disk file.
+seed_old_checks() {
+    local root=$work/seed-root sim=$work/seed-sim mnt=$work/seed-data dev pid i body state db
+    rm -rf "$sim" "$work/old-zencurved"
+    mkdir -p "$root" "$sim" "$mnt"
+    dev=$(losetup --find --show --partscan --read-only "$update_from")
+    mount -o ro -t erofs "$(part_named "$dev" zencurve-root)" "$root"
+    cp "$root/usr/bin/zencurved" "$work/old-zencurved"
+    umount "$root"
+    losetup -d "$dev"
+    "$work/old-zencurved" --simulate "$sim" --listen 127.0.0.1:0 >"$evidence/update-seed-sim.log" 2>&1 &
+    pid=$!
+    for i in $(seq 100); do [[ -S $sim/run/local.sock ]] && break; sleep 0.2; done
+    sim_req() {
+        curl -s --max-time 20 --unix-socket "$sim/run/local.sock" -X "$1" "http://localhost$2" \
+            ${3:+-H 'Content-Type: application/json' --data "$3"}
+    }
+    last_state() {
+        sim_req GET /api/checks | python3 -c 'import json, sys; c = json.load(sys.stdin)["checks"]; print(c[0]["state"] if c else "none")'
+    }
+    if [[ -S $sim/run/local.sock ]]; then
+        for body in \
+            '{"cores":[0,1],"co":{"0":-5},"mode":"each","workload":{"kind":"stress","spec":{"backend":"zencurve","mode":"avx2","fft":"small"},"shape":"sustained"},"minutes":1}' \
+            '{"cores":[0,1,2],"co":{"1":-10},"mode":"together","workload":{"kind":"memory"},"minutes":1}'; do
+            echo "simulated POST /api/check: $(sim_req POST /api/check "$body")"
+            for i in $(seq 120); do state=$(last_state) && [[ $state != running ]] && break; sleep 1; done
+            echo "simulated run: $state"
+        done >>"$evidence/update-seed-sim.log" 2>&1
+    fi
+    kill -TERM "$pid" 2>/dev/null || true
+    wait "$pid" || true
+    [[ -f $sim/zencurve.db ]] && [[ $(sqlite3 "$sim/zencurve.db" "SELECT count(*) FROM checks WHERE state != 'running'" 2>/dev/null) -gt 0 ]] || {
+        log "update: the previous daemon made no test runs (see update-seed-sim.log): nothing seeded"
+        return 0
+    }
+    dev=$(losetup --find --show --partscan "$1")
+    mount "$(part_named "$dev" zencurve-data)" "$mnt"
+    db=$mnt/zencurve.db
+    local before
+    before=$(sqlite3 "$db" 'SELECT count(*) FROM checks')
+    sqlite3 "$db" "ATTACH '$sim/zencurve.db' AS sim;
+        INSERT INTO main.checks (machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at)
+            SELECT (SELECT id FROM main.machines ORDER BY id LIMIT 1), request_json, restore_json, state, reason,
+                   steps_json, boot_id, started_at, ended_at
+            FROM sim.checks WHERE state != 'running' ORDER BY id;"
+    {
+        echo "seeded: $(sqlite3 "$db" 'SELECT count(*) FROM checks') test runs into a store with $before, ids $(sqlite3 "$db" "SELECT group_concat(id, ' ') FROM checks")"
+        echo "schema before: $(sqlite3 "$db" 'SELECT max(version) FROM schema_migrations')"
+        echo "checks columns before: $(sqlite3 "$db" "SELECT group_concat(name, ' ') FROM pragma_table_info('checks')")"
+        echo "integrity before: $(sqlite3 "$db" 'PRAGMA integrity_check')"
+    } >"$evidence/update-seed.txt"
+    umount "$mnt"
+    losetup -d "$dev"
+}
+# The store after the updated boot, opened by a fresh SQLite (its WAL replayed on a copy).
+store_after_update() { # update disk file
+    local mnt=$work/seed-data dev db=$work/upd-store/zencurve.db
+    dev=$(losetup --find --show --partscan --read-only "$1")
+    mount -o ro,noload "$(part_named "$dev" zencurve-data)" "$mnt"
+    rm -rf "$work/upd-store"
+    mkdir -p "$work/upd-store"
+    cp "$mnt"/zencurve.db* "$work/upd-store/"
+    umount "$mnt"
+    losetup -d "$dev"
+    {
+        echo "integrity after: $(sqlite3 "$db" 'PRAGMA integrity_check')"
+        echo "schema after: $(sqlite3 "$db" 'SELECT max(version) FROM schema_migrations')"
+        echo "checks columns after: $(sqlite3 "$db" "SELECT group_concat(name, ' ') FROM pragma_table_info('checks')")"
+        echo "checks after: $(sqlite3 "$db" 'SELECT count(*) FROM checks'), curve_shaper_json null: $(sqlite3 "$db" 'SELECT count(*) FROM checks WHERE curve_shaper_json IS NULL' 2>&1)"
+    } >"$evidence/update-store-after.txt" 2>&1
+}
 # update.sh refuses, before writing or saving anything: a wrong sha256, a partition instead
 # of the disk, a disk with its data partition mounted, a disk without a zencurve-data
 # partition (the plain image on a loop device). $1: the update disk's loop device.
@@ -1097,6 +1173,7 @@ echo "data fs uuid: $(lsblk -dno UUID "$(readlink -f /dev/zencurve-data)")"
 echo "root: $(grep -oE 'root=PARTUUID=[0-9a-f-]+' /proc/cmdline)"
 echo "ui_build: $(req GET /api/status | body | grep -oE '"ui_build":"[0-9a-f]+"' | cut -d'"' -f4)"
 echo "api-machines: $(req GET /api/machines | body)"
+echo "api-checks: $(req GET /api/checks | body)"
 echo "tools: $(stat -c '%n %i %Y' /var/lib/zencurve/tools/* | tr '\n' ';')"
 echo "tools verified: $(req GET /api/status | body | grep -o '"state":"verified"' | wc -l)"
 echo "first boot lines: $(journalctl -b -o cat | grep -c 'Detected first boot')"
@@ -1134,6 +1211,7 @@ else
     cat "$work/apifn.sh" "$work/api.sh" "$work/update-before.sh" "$work/end.sh" >"$work/probe-upd1.sh"
     boot upd1 "$work/probe-upd1.sh" 5 "${upd_nvme[@]}"
     gpt_audit upd-before "$upd"
+    seed_old_checks "$upd"
     dev=$(losetup --find --show --partscan "$upd")
     update_refusals "$dev" >"$evidence/update-refusals.txt" 2>&1
     {
@@ -1156,6 +1234,7 @@ print("new image root: root=PARTUUID=" + [x["uuid"] for x in p if x.get("name") 
     want_marker=$(sed -n 's/^marker: \([0-9a-f]*\)$/\1/p' "$evidence/probe-upd1.txt")
     { echo "did=$did K=$K want_marker=$want_marker"; cat "$work/apifn.sh" "$work/api.sh" "$work/update-after.sh" "$work/end.sh"; } >"$work/probe-upd2.sh"
     boot upd2 "$work/probe-upd2.sh" 5 "${upd_nvme[@]}"
+    store_after_update "$upd"
 fi
 fi
 
@@ -1491,7 +1570,14 @@ check "update: refuses a partition"                       update-refusals.txt '^
 check "update: refuses a disk with a mounted partition"   update-refusals.txt '^refused a mounted data partition: exit 1: UPDATE: .* has a partition in use'
 check "update: refuses a disk without zencurve-data"      update-refusals.txt '^refused a disk without zencurve-data: exit 1: UPDATE: no zencurve-data partition .*flash the image instead'
 check "update: refusals change and save nothing"          update-refusals.txt '^after the refusals: disk unchanged, 0 tables saved$'
-check "update: old partition table saved first"           update.log '^saved table: 3 partitions, 1 named zencurve-data$'
+check_py "update: old partition table saved first" update.log "
+import json, re, sys
+d = sys.argv[1]
+t = open(d + '/gpt-upd-before.txt').read()
+before = len(json.loads(t[t.index('{', t.index('## sfdisk --json')):])['partitiontable']['partitions'])
+n, data = map(int, re.search(r'^saved table: (\d+) partitions, (\d+) named zencurve-data$', open(d + '/update.log').read(), re.M).groups())
+print(f'{n} partitions saved ({before} on the disk), {data} named zencurve-data')
+sys.exit(not (n == before and data == 1))"
 check "update: update.sh reports OK"                      update.log '^UPDATE: OK'
 check "update: update.sh exit 0"                          update.log '^update.sh exit 0$'
 check "update: GPT valid after update.sh"                 gpt-upd-after.txt '^No problems found'
@@ -1542,6 +1628,27 @@ sys.exit(not (a == b and 'tools verified: 3' in open(d + '/probe-upd2.txt').read
 check "update: no first boot detected after the update"   probe-upd2.txt '^first boot lines: 0$'
 check "update: console lists the device paired before"    probe-upd2.txt '^console: active, tty1: 1 of 16 devices paired$'
 check "update: the new image's exchange partition, READMEs" exchange-upd-after.txt '^::/tools/README\.txt$'
+check "update: the old daemon's test runs put in its store" update-seed.txt '^seeded: [1-9][0-9]* test runs into a store with 0, ids [0-9 ]+$'
+check_py "update: /api/checks serves the old runs, curve_shaper null" update-seed.txt "
+import json, re, sys
+d = sys.argv[1]
+ids = [int(x) for x in re.search(r'^seeded: \d+ test runs into a store with 0, ids ([0-9 ]+)$', open(d + '/update-seed.txt').read(), re.M).group(1).split()]
+line = [l for l in open(d + '/probe-upd2.txt') if l.startswith('api-checks: ')][0]
+rows = {r['id']: r for r in json.loads(line.split(': ', 1)[1])['checks']}
+got = [(i, rows[i]['mode'], rows[i]['state'], rows[i].get('curve_shaper', 'absent')) for i in ids if i in rows]
+print(got)
+sys.exit(not (len(got) == len(ids) and all(s == 'passed' and c is None for _, _, s, c in got)))"
+check_py "update: store migrated, intact, old runs kept" update-seed.txt "
+import re, sys
+d = sys.argv[1]
+seed, after = open(d + '/update-seed.txt').read(), open(d + '/update-store-after.txt').read()
+get = lambda t, k: re.search('^' + k + ': (.*)$', t, re.M).group(1)
+n = int(re.search(r'^seeded: (\d+) ', seed, re.M).group(1))
+b, a = int(get(seed, 'schema before')), int(get(after, 'schema after'))
+total, nulls = map(int, re.search(r'^checks after: (\d+), curve_shaper_json null: (\d+)$', after, re.M).groups())
+new = sorted(set(get(after, 'checks columns after').split()) - set(get(seed, 'checks columns before').split()))
+print(f'schema {b} -> {a}, new checks columns {new}, {total} runs ({nulls} without a Curve Shaper result), integrity {get(after, \"integrity after\")}')
+sys.exit(not (get(seed, 'integrity before') == 'ok' and get(after, 'integrity after') == 'ok' and a >= b and total == n and nulls == n))"
 # The exchange partition: as built, after boot 1 (a Diagnostics request), with the archives
 # and no network, and after a pulled plug.
 check "exchange (image): basic data partition, no attributes" exchange-image.txt '^entry: zencurve-exchange, type EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, attrs none, 51380224 bytes$'

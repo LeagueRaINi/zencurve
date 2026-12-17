@@ -67,11 +67,13 @@ PASS/FAIL per check (about 25 minutes). Scenarios:
   `tools/` beforehand are installed from there with no download attempted, then a pulled
   plug must leave the FAT clean;
 - an in-place update: a 40 GiB NVMe disk running the previous image (with a paired device,
-  installed tools and a marker file) is updated by `update.sh` (below), after it refused a
-  wrong sha256, a partition, a disk with a mounted partition and a disk without a data
-  partition; the new image must boot with the data partition, pairing and machine kept and
-  nothing recreated (`ZC_UPDATE_FROM`: the previous image, default
-  `out/zencurve-eb20b0a.img`; `ZC_UPDATE_SH`).
+  installed tools, a marker file, and test runs that the previous image's daemon made in
+  `--simulate` on the build host, put into its store) is updated by `update.sh` (below),
+  after it refused a wrong sha256, a partition, a disk with a mounted partition and a disk
+  without a data partition; the new image must boot with the data partition, pairing and
+  machine kept and nothing recreated, migrate the store and serve the old test runs
+  (`ZC_UPDATE_FROM`: the previous image, default `out/zencurve-5fc1a9b.img`;
+  `ZC_UPDATE_SH`).
 
 The serial console and the debug shell are enabled only through QEMU's SMBIOS
 (`io.systemd.stub.kernel-cmdline-extra`); the image is not modified. Serial logs, probe
