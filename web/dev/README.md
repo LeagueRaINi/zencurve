@@ -104,7 +104,8 @@ deeper the step fails, two or more counts deeper the machine resets (the API goe
 bursts on each core fail core 3 and crash on core 6; Prime95 passes. A reboot or power off
 stops a running test first. `{"preset": "recheck"}` (optional `co`) rechecks the session's
 sheet values: every core alone under zencurve's load (`presets.recheck` minutes in
-`GET /api/checks`), then all together, or a Prime95 control on each core that failed; every
+`GET /api/checks`), then the best-rated pair and all together when no core failed alone (a
+core without a result does not block them), else a Prime95 control on each core that failed; every
 step carries `role`, `minutes` and `workload`.
 
 Validation stage 6 (memory) fails once with the error named on core 0: that row of
@@ -160,7 +161,7 @@ daemon (averages, the Tctl maximum of maxima, never two boots in one row).
 | `--no-firmware-setup` | off | Report `firmware_setup: false`: "Restart into BIOS" is disabled with its reason and the action answers 409 |
 | `--no-core-rating` | off | Every core's `rating` and `rank` are `null`: no ranks on the lanes or in the core sheet |
 | `--positive-core N` | none | Core N is unstable at 0 and needs +4: the search gives it more voltage than stock, with the core's `note` |
-| `--curve-shaper V` | works | What the CPU does with the Curve Shaper (`works`, `no_effect`, `unclear`, `unmeasurable`), or `unsupported` |
+| `--curve-shaper V` | works | What the CPU does with the Curve Shaper (`works`, `no_effect`, `unclear`, `unmeasurable`; `refused`: the SMU refuses every write, so the check's +10 step is `not_run`, the run passes with the refusal as its reason and the verdict is `refused` without volts), or `unsupported` |
 | `--exchange S` | present | The ZENCURVE drive: `present` (written at start and after each run), `missing`, or `error` (its last use failed) |
 | `--diag-seconds S` | 2.5 | How long `GET /api/diagnostics` takes |
 | `--no-telemetry-file` | off | `GET /api/telemetry` answers `persistent: false` and only the last 60 minutes, as a daemon that cannot write `telemetry.db` |
@@ -211,6 +212,8 @@ Mock only, unsigned. All answer JSON.
 | `recheck_failed` | That recheck to its end: cores 3 and 6 fail under zencurve's load and pass under Prime95 |
 | `recheck_crashed` | The recheck at the sheet values: core 3 fails, core 6 crashes the machine |
 | `recheck_passed` | The recheck a count short of every burst limit: every core passes alone, then all together |
+| `recheck_error` | As `recheck_passed`, but core 0's step alone ends without a result (zc-torture could not prove a clean run): the cores together still run, the run ends `error` |
+| `recheck_error_alone` | The same as recorded before this rule: the run ended after the cores alone, nothing ran together |
 | `recheck_together` | As `recheck_passed`, but stopped while all cores together run |
 | `recheck_pair` | As `recheck_passed`, but stopped while the best-rated pair runs together |
 | `check_bench` | The benchmark of every core at the sheet's values, each alone, with clock and change against stock |

@@ -74,7 +74,7 @@ const C = { list: [], current: {}, presets: {}, loaded: false, loading: false, e
   listKey: '', runKey: '', coresKey: '', recheckCtx: null };
 
 // "Recheck these values" (the tuner's preset `recheck`): every core alone at its sheet value under zencurve's
-// own load, then all together if every core passed, else Prime95 at the same value on each core that failed.
+// own load, then all together if no core failed, else Prime95 at the same value on each core that failed.
 const isRecheck = (k) => str(obj(k).preset) === 'recheck';
 /** The preset's minutes as the tuner reports them (GET /api/checks `presets.recheck`), each null until known. */
 function recheckMinutes() {
@@ -397,7 +397,7 @@ export async function stopCheck() {
 /**
  * Seconds left of the running step and of the whole run, against the tuner's clock. A step has
  * its own minutes in a preset; while a recheck's cores still run alone, its rest counts as the
- * path where every core passes (all together next).
+ * path where no core fails (all together next).
  */
 function timeLeft(k) {
   const t = isObj(S.status?.test) ? S.status.test : null;
@@ -470,7 +470,7 @@ function recheckList(k, left) {
       case 'failed': return `${tool} failed${after}`;
       case 'crashed': return `the machine crashed under ${tool}${r == null ? '' : r < 30 ? ' within 30 s' : ` after about ${dur(r)}`}`;
       case 'stopped': return `${tool} stopped${after}`;
-      case 'error': return `${tool} could not run${after}`;
+      case 'error': return `${tool} gave no result${after}`;
       case 'running': return [`${tool} running, `, liveLeft(left)];
       case 'pending': return `${tool} waiting`;
       case 'not_run': return `${tool} not run`;
@@ -501,16 +501,19 @@ function recheckList(k, left) {
     const blamed = arr(s.failed_cores).map(num).filter((c) => c != null);
     return str(s.state) === 'failed' && blamed.length ? `: core${blamed.length > 1 ? 's' : ''} ${coreRanges(blamed)}` : '';
   };
-  // the best-rated cores together (where Windows puts light work first), once every core passed alone
+  // the best-rated cores together (where Windows puts light work first), once no core failed alone
   const pair = steps.find((s) => s.role === 'pair');
   if (pair) lines.push(group('Best cores together', pair, [how(pair, 'zencurve'), blamedOf(pair)], [`cores ${coreRanges(arr(pair.cores))}`, stepPlan(pair, k), pair.message]));
   const together = steps.find((s) => s.role === 'together');
   const done = steps.filter((s) => s.role === 'alone').every((s) => !['pending', 'running'].includes(str(s.state)));
-  // all together: once every core passed alone; before that it is what comes next if they do
+  // all together: once no core failed alone; before that it is what comes next if none does
   if (together || (!done && str(k.state) === 'running')) {
     const text = together ? [how(together, 'zencurve'), blamedOf(together)]
-      : `next, if every core passes alone${recheckMinutes().pair != null ? ', after the best-rated cores together' : ''}`;
+      : `next, if no core fails alone${recheckMinutes().pair != null ? ', after the best-rated cores together' : ''}`;
     lines.push(group('All together', together, text, [together ? stepPlan(together, k) : '', together?.message]));
+  } else if (str(k.state) !== 'running' && !steps.some((s) => s.role === 'control')) {
+    // ended before the cores ran together (and not for a core that failed alone): said, so 7 passes never read as a pass
+    lines.push(group('All together', null, 'not run', ['The recheck ended before it, so it is not a pass.']));
   }
   return h('ol', { class: 'tsteps' }, lines);
 }
@@ -558,10 +561,59 @@ const HEADS = {
   passed: ['ok', 'Passed', 'Every chosen core ran without an error. A pass covers this load for this long: it is not a validation.'],
   failed: ['bad', 'Failed', ''],
   crashed: ['bad', 'The machine crashed during this test', ''],
-  stopped: ['quiet', 'Stopped', ''],
-  error: ['warn', 'Not everything could be tested', ''],
+  stopped: ['quiet', 'Stopped before the end', 'This is not a pass.'],
+  error: ['warn', 'Not finished', 'This is not a pass.'],
 };
 const BACK = 'Every core has the value it had before the test.';
+
+/** The cores a run's steps in `state` name, each once: a step's `failed_cores`, else its own core. */
+function coresIn(k, state) {
+  const steps = arr(k.steps).filter((s) => str(obj(s).state) === state);
+  return [...new Set(steps.flatMap((s) => (arr(s.failed_cores).length ? arr(s.failed_cores) : [s.core]).map(num)).filter((c) => c != null))].sort((a, b) => a - b);
+}
+const coresWord = (cores) => `core${cores.length > 1 ? 's' : ''} ${coreRanges(cores)}`;
+/** What could not be tested in a run that ended `error`, in a few words ("core 0", "Curve Shaper +10"), or ''. */
+function untested(k) {
+  const steps = arr(k.steps).filter((s) => str(obj(s).state) === 'error');
+  if (isShaper(k)) return steps.map((s) => SHAPER_STEPS[str(s.role)]?.()).filter(Boolean).join(', ');
+  const cores = coresIn(k, 'error');
+  if (cores.length) return coresWord(cores);
+  return steps.length ? 'the cores together' : '';
+}
+/** A run that ended `error` though no step did (the cores could not be set back): its reason says what. */
+const restoreOnly = (k) => str(k.state) === 'error' && !arr(k.steps).some((s) => str(obj(s).state) === 'error');
+/** The reason as a head: "Core 3 could not be set back to −20: …" without its full stop. */
+const reasonHead = (k) => typo(str(k.reason)).replace(/\.$/, '');
+/** A Curve Shaper verdict as a run's head: [tone, head, badge class, badge word]. */
+const SHAPER_HEADS = {
+  works: ['ok', 'Curve Shaper: works on this CPU', 'badge--accent', 'works'],
+  no_effect: ['quiet', 'Curve Shaper: no effect on this CPU', '', 'no effect'],
+  unclear: ['warn', 'Curve Shaper: effect unclear', 'badge--warning', 'unclear'],
+  unmeasurable: ['warn', 'Curve Shaper: could not be measured', 'badge--warning', 'not measured'],
+  refused: ['warn', 'Curve Shaper: refused by the firmware', 'badge--warning', 'refused'],
+};
+/** A Curve Shaper check's verdict, as the tuner recorded it on the run (`curve_shaper`); null without one. */
+const shaperHead = (k) => (isShaper(k) ? SHAPER_HEADS[str(obj(k.curve_shaper).verdict)] ?? null : null);
+
+/**
+ * A run's outcome in plain words, before any step: [tone, head, text]. "Not finished: core 0 could not be
+ * tested", "Failed: cores 3 and 6". A run that is not a pass never reads like one.
+ */
+function outcome(k) {
+  const state = str(k.state), [tone, head, text] = HEADS[state] ?? ['quiet', state.replace(/_/g, ' ') || 'Unknown', ''];
+  const verdict = shaperHead(k);
+  if (verdict) return [verdict[0], verdict[1], ''];
+  if (restoreOnly(k)) return [tone, reasonHead(k) || head, 'Every step ran to its end. Restarting the PC puts every core back at its BIOS value.'];
+  if (state === 'failed') {
+    const bad = coresIn(k, 'failed');
+    return [tone, bad.length ? `${head}: ${coresWord(bad)}` : head, text];
+  }
+  if (state === 'error') {
+    const who = untested(k);
+    return [tone, `${head}: ${who} could not be tested`, text];
+  }
+  return [tone, head, text];
+}
 
 /** What a crash says, in one sentence: it is a result, not an accident. */
 function crashMeans(k) {
@@ -592,11 +644,11 @@ function renderRun() {
     const steps = arr(k.steps).filter(isObj);
     const at = steps.findIndex((s) => str(s.state) === 'running');
     const cur = steps[at];
-    let [tone, head, text] = running ? ['ok', '', ''] : HEADS[state] ?? ['quiet', state.replace(/_/g, ' ') || 'Unknown', ''];
+    let [tone, head, text] = running ? ['ok', '', ''] : outcome(k);
     if (isRecheck(k) && state === 'passed') {
       text = `Every core passed zencurve’s own load alone${arr(k.steps).some((s) => obj(s).role === 'pair') ? ', the best-rated cores together' : ''} and all together. A pass covers this load for this long: it is not a validation.`;
     }
-    if (isShaper(k) && state === 'passed') text = ''; // its reason is the verdict
+    if (isShaper(k)) text = ''; // its reason is the verdict, or why it has none
     if (isBench(k.workload) && state === 'passed') text = 'Every chosen core was measured. A benchmark measures the clock and the work done; it is not a stability test.';
     const gate = generalGate();
     box.replaceChildren(
@@ -613,10 +665,11 @@ function renderRun() {
           h('div', { class: 'progress', id: 'trun-bar', role: 'progressbar', 'aria-label': 'This step', 'aria-valuemin': '0', 'aria-valuemax': '100' }, h('i', {})),
           h('p', { class: 'hint' }, what(k)))
         : h('div', { class: 'notice', 'data-tone': tone }, h('strong', { class: 'notice__head' }, head),
-          h('p', { class: 'notice__text' }, [typo(k.reason), text, ...(state === 'crashed' ? [crashMeans(k), 'The restart put every core back at its BIOS value.'] : [BACK])].filter(Boolean).join(' '))),
+          h('p', { class: 'notice__text' }, (restoreOnly(k) ? [text] // its reason is the head, and the cores were not all set back
+            : [typo(k.reason), text, ...(state === 'crashed' ? [crashMeans(k), 'The restart put every core back at its BIOS value.'] : [BACK])]).filter(Boolean).join(' '))),
       running ? '' : h('p', { class: 'hint' }, what(k)),
       // a run that passed everywhere needs one line; anything else shows every step
-      state === 'passed' && steps.length > 1
+      state === 'passed' && steps.length > 1 && steps.every((s) => str(s.state) === 'passed')
         ? h('details', { class: 'tfold disc' }, h('summary', {}, `${k.preset ? 'Every step' : 'Every core'} (${steps.length})`), stepList(k, null)) : stepList(k, left),
       offsetsLine(k),
       running
@@ -664,7 +717,7 @@ function tickRun(k) {
 }
 
 const BADGE = { passed: ['badge--accent', 'passed'], failed: ['badge--danger', 'failed'], crashed: ['badge--danger', 'crashed'], stopped: ['', 'stopped'],
-  error: ['badge--warning', 'not tested'], running: ['badge--accent', 'running'] };
+  error: ['badge--warning', 'not finished'], running: ['badge--accent', 'running'] };
 
 function renderHist() {
   const newest = num(topRun()?.id);
@@ -677,15 +730,16 @@ function renderHist() {
   $('#thist').replaceChildren(...(C.err ? [h('li', { class: 'empty' }, C.err)]
     : !older.length ? [h('li', { class: 'empty' }, newest != null ? 'No earlier runs on this machine.' : 'No test has run on this machine yet.')]
       : older.map((k) => {
-        const state = str(k.state), [cls, word] = BADGE[state] ?? ['', state.replace(/_/g, ' ')];
+        const state = str(k.state), [cls, word] = shaperHead(k)?.slice(2) ?? BADGE[state] ?? ['', state.replace(/_/g, ' ')];
         const bad = [...new Set(arr(k.steps).flatMap((s) => arr(obj(s).failed_cores)).map(num).filter((c) => c != null))];
+        const who = state === 'error' && !shaperHead(k) ? untested(k) : '';
         return h('li', {}, h('details', { class: 'trow disc' },
           h('summary', {},
             h('span', { class: 'trow__text' }, h('span', { class: 'trow__title' }, runName(k)),
               h('span', { class: 'trow__sub' }, isRecheck(k) ? `${fmtDateTime(num(k.started_at))} · ${arr(k.cores).length} cores at their sheet values · ${planName(k.power_plan)}`
                 : isShaper(k) ? `${fmtDateTime(num(k.started_at))} · core ${arr(k.cores)[0] ?? '?'} · three steps of ${runLength(k)}`
                   : `${fmtDateTime(num(k.started_at))} · ${arr(k.cores).length === 1 ? `core ${k.cores[0]}` : `${arr(k.cores).length} cores`} ${k.mode === 'together' ? 'together' : 'each alone'} · ${runLength(k)} · ${planName(k.power_plan)}`)),
-            h('span', { class: `badge ${cls}` }, bad.length && (state === 'failed' || state === 'crashed') ? `${word}: core${bad.length > 1 ? 's' : ''} ${coreRanges(bad)}` : word)),
+            h('span', { class: `badge ${cls}` }, bad.length && (state === 'failed' || state === 'crashed') ? `${word}: ${coresWord(bad)}` : who ? `${word}: ${who}` : word)),
           h('div', { class: 'trow__body' },
             k.reason ? h('p', { class: 'trow__reason' }, typo(k.reason)) : '',
             stepList(k, null), offsetsLine(k), againControl(k))));
@@ -723,7 +777,7 @@ export function renderRecheck(ctx) {
   if (!C.loaded && !C.loading) { C.loading = true; loadChecks().finally(() => { C.loading = false; }); }
   const n = Object.keys(c.co).length, m = recheckMinutes();
   const total = m.alone != null && m.together != null ? (n * m.alone + (m.pair ?? 0) + m.together) * 60 : null;
-  setText($('#recheck-desc'), `zencurve’s own load on each core alone at its sheet value${m.alone ? `, ${m.alone} min each` : ''}; if every core passes, the two best-rated cores together${m.pair ? ` for ${m.pair} min` : ''} (where Windows puts light work first), then all cores together${m.together ? ` for ${m.together} min` : ''}; a core that fails alone is tried with Prime95${m.control ? ` for ${m.control} min` : ''} at the same value instead. All under the High performance plan.${total ? ` About ${dur(total)} for ${n} cores.` : ''}`);
+  setText($('#recheck-desc'), `zencurve’s own load on each core alone at its sheet value${m.alone ? `, ${m.alone} min each` : ''}; if no core fails, the two best-rated cores together${m.pair ? ` for ${m.pair} min` : ''} (where Windows puts light work first), then all cores together${m.together ? ` for ${m.together} min` : ''}; a core that fails alone is tried with Prime95${m.control ? ` for ${m.control} min` : ''} at the same value instead. All under the High performance plan.${total ? ` About ${dur(total)} for ${n} cores.` : ''}`);
   const gate = runGate() || (!n ? 'This sheet has no values to recheck.' : '');
   $('#recheck-start').disabled = !!gate || F.busy;
   setWhy($('#recheck-why'), gate);
@@ -732,8 +786,10 @@ export function renderRecheck(ctx) {
   show(box, !!last);
   if (last) {
     const s = str(last.state), when = fmtDateTime(num(last.ended_at) ?? num(last.started_at));
-    const word = { running: 'running now', passed: 'passed', failed: 'failed', crashed: 'the machine crashed', stopped: 'stopped', error: 'not everything could be tested' }[s] ?? s;
-    const key = `${num(last.id)}|${s}|${when}`;
+    const who = s === 'error' ? untested(last) : '';
+    const word = { running: 'running now', passed: 'passed', failed: 'failed', crashed: 'the machine crashed', stopped: 'stopped before the end, not a pass',
+      error: who ? `not finished, ${who} could not be tested` : `not finished (${reasonHead(last) || 'no reason given'})` }[s] ?? s;
+    const key = `${num(last.id)}|${s}|${when}|${who}`;
     if (box.dataset.key !== key) {
       box.dataset.key = key;
       box.replaceChildren(`Last recheck: ${word}${s === 'running' ? '' : `, ${when}`}. `, h('a', { href: '#/results/test' }, s === 'running' ? 'Watch it' : 'See every core'));
@@ -818,8 +874,8 @@ export function checkNotice() {
   if (!k || state === 'running' || state === 'stopped' || !Object.hasOwn(HEADS, state)) return null;
   const ended = num(k.ended_at);
   if (store.get(SEEN_KEY) === String(num(k.id) ?? '') || ended == null || Date.now() + S.skew - ended > RECENT_MS) return null;
-  const [tone, head] = HEADS[state], noun = isRecheck(k) ? 'recheck' : isShaper(k) ? 'Curve Shaper check' : 'test';
-  return { tone, head: state === 'passed' ? `Your ${noun} passed` : state === 'failed' ? `Your ${noun} failed` : head,
+  const [tone, head] = outcome(k), noun = isRecheck(k) ? 'recheck' : isShaper(k) ? 'Curve Shaper check' : 'test';
+  return { tone, head: state === 'passed' && !isShaper(k) ? `Your ${noun} passed` : state === 'failed' ? head.replace(/^Failed/, `Your ${noun} failed`) : head,
     text: typo(k.reason) || `${runName(k)}, ${fmtDateTime(num(k.started_at))}.`, link: ['#/results/test', `Open the ${noun}`] };
 }
 

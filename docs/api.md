@@ -567,11 +567,12 @@ there, `stock_check` below.
   analysed on, with the capability; only read-only questions are asked to find out);
   `reason`: why not, in a sentence, else null. `check`: this machine's newest Curve
   Shaper check result (below), null before the first: `{ "verdict": "works" | "no_effect"
-  | "unclear" | "unmeasurable", "baseline_v": 1.212, "reference_v": 1.247, "shaper_v":
+  | "unclear" | "unmeasurable" | "refused", "baseline_v": 1.212, "reference_v": 1.247, "shaper_v":
   1.243, "source": "cpu_driver" | "board_sensor" | "simulated" | null, "at": ms }` (mean
   Vcore in volts of each phase; null without a reading). With `--simulate` the CPU has a
   Curve Shaper only when the file `sim-curve-shaper` was in the directory at start (its
-  text `no_effect`: one the CPU ignores).
+  text `no_effect`: one the CPU ignores; `refused`: one whose SMU refuses every write with
+  status 0xfd, each refusal a line of `sim-curve-shaper-refusals`).
 - `exchange`: the ZENCURVE drive (below). `present`: the stick has it; `written_at`: when
   the readable copies were last written there in this run of the daemon (null before the
   first); `error`: why the last attempt to use the drive failed, in a sentence (cleared
@@ -606,7 +607,13 @@ them from the BIOS settings. Before a session starts or resumes (also when a run
 session goes on after a restart) and before every test run, the daemon sets all 15
 cells to 0 when the CPU has one, and logs `Curve Shaper set to 0 on all 15 cells (the
 BIOS value cannot be read back; keep Curve Shaper on Auto in the BIOS while tuning).`
-Nothing is written on a daemon start by itself.
+Nothing is written on a daemon start by itself. When the CPU's SMU refuses a Curve
+Shaper write (status 0xfd, "rejected: prerequisite not met"; seen on a 7700X), the
+daemon sends no Curve Shaper write again until the next restart, says so once (Info),
+and keeps `refused` as the machine's Curve Shaper check result (all readings null):
+`This CPU's firmware refuses Curve Shaper changes at runtime, so zencurve cannot set or
+zero it here. Keep the Curve Shaper on Auto in the BIOS (or keep the same values) while
+tuning and when entering the results.`
 
 **Curve Shaper check** (`POST /api/curve-shaper/check`, signed, empty body or `{}`; or
 `POST /api/check` with `{ "preset": "curve_shaper" }`): does this CPU act on the Curve
@@ -620,7 +627,9 @@ every other core idle, every core at Curve Optimizer 0, three steps of 16 s (`ro
 Shaper goes back to 0 after its step and when the run ends, however it ends. Verdict:
 Curve Optimizer +10 moved Vcore by less than 10 mV (or no reading) → `unmeasurable`; the
 Curve Shaper's shift is at least half of that → `works`; 15 % or less → `no_effect`;
-else `unclear`. A run that passed keeps the result on the machine profile
+else `unclear`; the SMU refused the Curve Shaper (in this boot, or at its `shaper` step)
+→ `refused`: the run ends without its remaining steps (`not_run`), state `passed` when
+every step it ran passed, the sentence above in `reason`. A run that passed keeps the result on the machine profile
 (`/api/system` `curve_shaper.check`) and says it in `reason` (`The Curve Shaper works on
 this CPU: +10 on all 15 cells raised Vcore by 31 mV, Curve Optimizer +10 by 35 mV. …`).
 It also runs once per machine as part of the machine's first session: on a CPU that has
@@ -867,14 +876,15 @@ is `each` with `keep_others` false and `preset` `"recheck"`, every step under
 `power_plan` `high_performance` (the body may name another `power_plan`); its steps, each
 with its own `workload`, `minutes` and `role`:
 1. `role` `alone`: every core with a value alone at it, zencurve's own load, 5 minutes;
-2. once those ended: if every one passed, one `pair` step: the preferred pair together
+2. once those ended: if none failed and at least one passed (a core that ended `error`
+   blocks nothing), one `pair` step: the preferred pair together
    (the cores that share the best `rating`, else the best two; the step's `cores` names
    them), zencurve, 10 minutes, under `high_performance` whatever the run's plan (where
    Windows puts light work first; left out without ratings or when the pair is every
    core of the run), then one `together` step (all those cores at once, zencurve, 20
    minutes); else one `control` step per core that failed (not one that could not run):
    that core alone at the same value under Prime95 AVX2, small FFT, sustained, 5
-   minutes. A crash ends the run as always.
+   minutes; if every one ended `error`, nothing is added. A crash ends the run as always.
 The `reason` of a recheck names each core that failed with what its control did: `Core
 3 failed under zencurve's load after 2 min 10 s; under Prime95 at the same value (-22)
 it passed 5 min.` (`…; under Prime95 at the same value (-22) it failed too, after 40
@@ -904,7 +914,7 @@ meanwhile get that reading), `checks` this machine's runs, newest first.
   "restore": { "0": 0, "1": 0, "2": 0, "3": 0, "4": 0, "5": 0, "6": 0, "7": 0 },
   "state": "crashed",
   "reason": "The machine crashed 9 minutes into the check, core 6 under test. The crashed boot logged a machine check on core 6.",
-  "started_at": 1765750000000, "ended_at": 1765750800000,
+  "started_at": 1765750000000, "ended_at": 1765750800000, "curve_shaper": null,
   "steps": [
     { "core": 0, "workload": { "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" }, "shape": "sustained" }, "minutes": 5, "role": null, "power_plan": "balanced",
       "state": "passed", "started_at": 1765750000000, "ended_at": 1765750300000, "ran_s": 300.0, "failed_cores": [], "message": null },
@@ -932,6 +942,9 @@ meanwhile get that reading), `checks` this machine's runs, newest first.
   `together`) and what the machine checks of the crashed boot name. "N minutes" counts to
   the run's last sign of life (it says so every 30 s).
 - `ended_at`: null while it runs; for `crashed` when the next start recorded it.
+- `curve_shaper`: a Curve Shaper check run's own result once it came to a verdict, in
+  the shape of `/api/system` `curve_shaper.check` (`refused` included, its volts null);
+  null for any other run and for one that came to none (stopped, an error, a crash).
 - `steps`: one per chosen core in `each`, one with `core` null in `together` (a recheck:
   see above; `cores`: the cores a step loads together when they are not the run's, the
   `pair` step's, else null). Every step has its `workload` and `minutes` (`minutes` null and `seconds`

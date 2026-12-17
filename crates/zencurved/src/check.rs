@@ -22,8 +22,9 @@ use crate::shared::{ApiError, sentence};
 /// The longest a check may load a core (per core in `each`, in all in `together`).
 pub const MAX_MINUTES: u32 = 120;
 
-/// The recheck preset: each core alone under zencurve's own load, all cores together
-/// when every one passed, and a Prime95 control of each core that failed; every step
+/// The recheck preset: each core alone under zencurve's own load, the best-rated pair
+/// and all cores together when none failed and at least one passed (a core that ended
+/// `error` blocks nothing), else a Prime95 control of each core that failed; every step
 /// under the high performance power plan (as Windows runs on the owner's machine) unless
 /// the body names another.
 pub const RECHECK_ALONE_MINUTES: u32 = 5;
@@ -145,11 +146,12 @@ pub fn preferred_pair(cores: &[CoreId], rating: impl Fn(CoreId) -> Option<u32>) 
     pair
 }
 
-/// The steps a recheck adds once each core ran alone: when every one passed, the
-/// preferred pair (`pair`, see [`preferred_pair`]) together under the high performance
-/// power plan, then all cores together; else a Prime95 control of each core that failed
-/// (not one that crashed: that ended the run). Nothing once they were added, or for any
-/// other run. A pair that is every core of the run is no step of its own.
+/// The steps a recheck adds once each core ran alone: when none failed and at least one
+/// passed (a core that ended inconclusive, `error`, blocks nothing), the preferred pair
+/// (`pair`, see [`preferred_pair`]) together under the high performance power plan, then
+/// all cores together; else a Prime95 control of each core that failed (not one that
+/// crashed: that ended the run). Nothing once they were added, or for any other run. A
+/// pair that is every core of the run is no step of its own.
 pub fn follow_up(check: &CheckRecord, pair: &[CoreId]) -> Vec<CheckStep> {
     let added = check.steps.iter().any(|s| {
         matches!(
@@ -165,7 +167,9 @@ pub fn follow_up(check: &CheckRecord, pair: &[CoreId]) -> Vec<CheckStep> {
         .iter()
         .filter(|s| s.role == Some(StepRole::Alone))
         .collect();
-    if alone.iter().all(|s| s.state == StepState::Passed) {
+    let failed = alone.iter().any(|s| s.state == StepState::Failed);
+    let passed = alone.iter().any(|s| s.state == StepState::Passed);
+    if !failed && passed {
         let together = CheckStep::pending(
             None,
             ZENCURVE,
@@ -359,7 +363,7 @@ fn describe_load(req: &CheckRequest) -> String {
     match req.preset {
         Some(Preset::Recheck) => {
             return format!(
-                "a recheck of the session's values on {}: zencurve's own load on each core alone for {RECHECK_ALONE_MINUTES} minutes; if every core passed, the best-rated cores together for {RECHECK_PAIR_MINUTES} minutes under the high performance power plan, then all together for {RECHECK_TOGETHER_MINUTES} minutes; else Prime95 on each core that failed, at the same value",
+                "a recheck of the session's values on {}: zencurve's own load on each core alone for {RECHECK_ALONE_MINUTES} minutes; if none failed and at least one passed, the best-rated cores together for {RECHECK_PAIR_MINUTES} minutes under the high performance power plan, then all together for {RECHECK_TOGETHER_MINUTES} minutes; else Prime95 on each core that failed, at the same value",
                 cores_words(&req.cores)
             );
         }
@@ -685,12 +689,16 @@ fn shaper_verdict(
     }
 }
 
+/// What [`ShaperVerdict::Refused`] means, for the owner.
+pub const SHAPER_REFUSED: &str = "This CPU's firmware refuses Curve Shaper changes at runtime, so zencurve cannot set or zero it here. Keep the Curve Shaper on Auto in the BIOS (or keep the same values) while tuning and when entering the results.";
+
 /// The Curve Shaper check's result in a sentence for the owner.
 pub fn shaper_words(check: &CurveShaperCheck) -> String {
     let mv = |v: f32| (v * 1000.0).round();
     let shift = |v: Option<f32>| Some(mv(v? - check.baseline_v?));
     let (reference, shaper) = (shift(check.reference_v), shift(check.shaper_v));
     match (check.verdict, reference, shaper) {
+        (ShaperVerdict::Refused, _, _) => SHAPER_REFUSED.to_owned(),
         (ShaperVerdict::Works, Some(r), Some(s)) => format!(
             "The Curve Shaper works on this CPU: +{SHAPER_OFFSET} on all 15 cells raised Vcore by {s} mV, Curve Optimizer +{SHAPER_OFFSET} by {r} mV. zencurve sets it to 0 before every session and test run; keep it on Auto in the BIOS while tuning."
         ),
@@ -915,6 +923,7 @@ mod tests {
             reason: None,
             started_at: UnixMillis(0),
             ended_at: None,
+            curve_shaper: None,
             boot: zc_core::BootId("b".into()),
         };
         let ended = |check: &mut CheckRecord, states: [StepState; 3]| {
@@ -974,6 +983,17 @@ mod tests {
         assert_eq!(follow_up(&check, &[]).len(), 1);
         let all = [CoreId(0), CoreId(1), CoreId(2)];
         assert_eq!(follow_up(&check, &all).len(), 1);
+
+        // A core that ended inconclusive blocks nothing: the pair and all together still run.
+        ended(
+            &mut check,
+            [StepState::Passed, StepState::Error, StepState::Passed],
+        );
+        let roles: Vec<_> = follow_up(&check, &pair).iter().map(|s| s.role).collect();
+        assert_eq!(roles, [Some(StepRole::Pair), Some(StepRole::Together)]);
+        // No core passed at all: nothing was shown to hold, nothing to add.
+        ended(&mut check, [StepState::Error; 3]);
+        assert!(follow_up(&check, &pair).is_empty());
 
         ended(
             &mut check,
@@ -1056,6 +1076,7 @@ mod tests {
             reason: None,
             started_at: UnixMillis(0),
             ended_at: None,
+            curve_shaper: None,
             boot: zc_core::BootId("b".into()),
         };
         let tests: Vec<TestRequest> = (0..3)

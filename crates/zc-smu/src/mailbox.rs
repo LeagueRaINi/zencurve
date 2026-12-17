@@ -22,27 +22,13 @@
 use std::sync::Mutex;
 
 use zc_core::HwError;
+use zc_core::smu_status::{STATUS_MAILBOX_WEDGED, STATUS_OK, status_name};
 use zc_hw::SmnAccess;
 
 use crate::commands::MailboxAddrs;
 
 /// Number of 32-bit argument registers. [RS] smu.h `SMU_REQ_MAX_ARGS 6`.
 pub const SMU_ARGS: usize = 6;
-
-/// Response codes the SMU writes. [RS] smu.h `enum smu_return_val`; [ZS] SMU.cs `enum Status`.
-pub const STATUS_OK: u32 = 0x01;
-pub const STATUS_FAILED: u32 = 0xFF;
-pub const STATUS_UNKNOWN_CMD: u32 = 0xFE;
-pub const STATUS_REJECTED_PREREQ: u32 = 0xFD;
-pub const STATUS_REJECTED_BUSY: u32 = 0xFC;
-/// No response: the response register stayed 0 for every poll after our command was sent
-/// ([`HwError::Smu`] carries 0).
-pub const STATUS_NO_RESPONSE: u32 = 0x00;
-/// The mailbox was busy BEFORE our command: the response register stayed 0 for the whole
-/// poll budget, so a previous command never completed (or a process died between clearing
-/// it and firing). Nothing of ours was written. Not an SMU status (those are 8-bit): the
-/// daemon reports "SMU mailbox wedged: reboot required".
-pub const STATUS_MAILBOX_WEDGED: u32 = 0x100;
 
 /// Whether `e` is the wedged-mailbox failure ([`STATUS_MAILBOX_WEDGED`]).
 pub fn is_mailbox_wedged(e: &HwError) -> bool {
@@ -58,20 +44,6 @@ pub fn is_mailbox_wedged(e: &HwError) -> bool {
 /// Response-register polls before a command counts as timed out.
 /// [RS] drv.c `smu_timeout_attempts = 8192`; [ZS] SMU.cs `SMU_TIMEOUT = 8192`.
 pub const DEFAULT_POLL_ATTEMPTS: u32 = 8192;
-
-/// Human name of a response code.
-pub fn status_name(status: u32) -> &'static str {
-    match status {
-        STATUS_OK => "ok",
-        STATUS_FAILED => "failed",
-        STATUS_UNKNOWN_CMD => "unknown command",
-        STATUS_REJECTED_PREREQ => "rejected: prerequisite not met",
-        STATUS_REJECTED_BUSY => "rejected: busy",
-        STATUS_NO_RESPONSE => "no response (timeout)",
-        STATUS_MAILBOX_WEDGED => "mailbox busy before sending (wedged)",
-        _ => "unexpected status",
-    }
-}
 
 /// One command at a time per process (the SMN debugfs lock only covers single register
 /// accesses; a mailbox transaction spans many). [RS] smu.c `amd_smu_mutex`. Other
@@ -153,6 +125,10 @@ mod tests {
     use crate::commands::{MailboxKind, mailbox_addrs};
     use crate::emulator::{Fault, SmuEmulator};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use zc_core::smu_status::{
+        STATUS_FAILED, STATUS_NO_RESPONSE, STATUS_REJECTED_BUSY, STATUS_REJECTED_PREREQ,
+        STATUS_UNKNOWN_CMD,
+    };
     use zc_hw::Codename;
     use zc_hw::smn::SmnOp;
 

@@ -87,11 +87,14 @@ impl CurveShaper for NoShaper {
 }
 
 /// `--simulate` with `sim-curve-shaper`: a Curve Shaper whose value raises the simulated
-/// Vcore like Curve Optimizer does (`no_effect` in the file: a CPU that ignores it).
+/// Vcore like Curve Optimizer does (`no_effect` in the file: a CPU that ignores it;
+/// `refused`: one whose SMU refuses every write with status 0xFD, each refusal a line
+/// of [`SIM_CURVE_SHAPER_REFUSALS`]).
 #[derive(Debug)]
 struct SimShaper {
     value: std::sync::atomic::AtomicI32,
     effect: bool,
+    refusals: Option<std::path::PathBuf>,
 }
 
 impl CurveShaper for SimShaper {
@@ -100,6 +103,18 @@ impl CurveShaper for SimShaper {
     }
 
     fn set_all(&self, value: i8) -> Result<(), HwError> {
+        if let Some(path) = &self.refusals {
+            use std::io::Write;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(path)
+                .and_then(|mut f| writeln!(f, "{value}"))?;
+            return Err(HwError::Smu {
+                cmd: 0xA6,
+                status: zc_core::smu_status::STATUS_REJECTED_PREREQ,
+            });
+        }
         let clamped = i32::from(value).clamp(-50, 30);
         self.value
             .store(clamped, std::sync::atomic::Ordering::SeqCst);
@@ -521,6 +536,8 @@ impl Runner for Paced {}
 
 /// `--simulate`: the trigger file that gives the simulated CPU a Curve Shaper.
 pub const SIM_CURVE_SHAPER: &str = "sim-curve-shaper";
+/// `--simulate`, `sim-curve-shaper` saying `refused`: one line per refused write.
+pub const SIM_CURVE_SHAPER_REFUSALS: &str = "sim-curve-shaper-refusals";
 
 /// `zencurved --simulate <dir>`: zc-sim as CO control, telemetry, kernel and runner.
 /// `pace`: how long each simulated test takes.
@@ -532,9 +549,11 @@ pub fn simulated(dir: &Path, seed: u64, pace: std::time::Duration) -> Platform {
             let topo = sim.topology().clone();
             let range = sim.range();
             let trigger = std::fs::read_to_string(dir.join(SIM_CURVE_SHAPER)).ok();
+            let kind = trigger.as_deref().map(str::trim);
             let sim_shaper = Arc::new(SimShaper {
                 value: std::sync::atomic::AtomicI32::new(0),
-                effect: trigger.as_deref().map(str::trim) != Some("no_effect"),
+                effect: kind != Some("no_effect"),
+                refusals: (kind == Some("refused")).then(|| dir.join(SIM_CURVE_SHAPER_REFUSALS)),
             });
             let shaper: Arc<dyn CurveShaper> = if trigger.is_some() {
                 sim_shaper.clone()

@@ -40,7 +40,8 @@ use zc_core::HwError;
 use zc_hw::{Codename, SmnAccess};
 
 use crate::commands::{MailboxKind, mailbox_addrs};
-use crate::mailbox::{SMU_ARGS, is_mailbox_wedged, send, status_name};
+use crate::mailbox::{SMU_ARGS, is_mailbox_wedged, send};
+use zc_core::smu_status::status_name;
 
 /// One read-only query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -451,7 +452,7 @@ fn read_pbo_with(
 mod tests {
     use super::*;
     use crate::emulator::{Fault, SmuEmulator};
-    use crate::mailbox::{STATUS_REJECTED_PREREQ, STATUS_UNKNOWN_CMD};
+    use zc_core::smu_status::{STATUS_REJECTED_PREREQ, STATUS_UNKNOWN_CMD};
 
     /// A Raphael SMU that answers every [ZS] query id.
     fn raphael() -> Result<SmuEmulator, HwError> {

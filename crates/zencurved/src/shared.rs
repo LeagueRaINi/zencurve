@@ -334,6 +334,9 @@ pub struct SmuAtBoot {
     /// Only an answer is kept: a failed question is asked again.
     #[serde(default)]
     pub curve_shaper: Option<ShaperSupport>,
+    /// The SMU refused a Curve Shaper write in this boot: none is sent again.
+    #[serde(default)]
+    pub curve_shaper_refused: bool,
 }
 
 impl SmuAtBoot {
@@ -764,6 +767,7 @@ mod tests {
             }),
             fused_fmax_mhz: fused,
             curve_shaper: None,
+            curve_shaper_refused: false,
         };
         assert_eq!(at(Some(5750), Some(5550)).boost_override_mhz(), Some(200));
         assert_eq!(at(Some(5450), Some(5450)).boost_override_mhz(), Some(0));

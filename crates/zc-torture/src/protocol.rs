@@ -178,9 +178,10 @@ pub enum Record {
         expected_us: u64,
         spin_us: u64,
         sleep_us: u64,
-        /// Bursts whose clock was measured, how many of them reached 97 % of the highest
-        /// clock any burst of the run reached (all patterns, all CPUs), and how many of
-        /// those came right after a sleep in the deepest idle state.
+        /// Bursts whose clock was measured, how many of them reached 97 % of the run's
+        /// top clock (the highest clock any burst of the run, all patterns and CPUs, held
+        /// over 1 ms with APERF; over a whole measuring window when none ran that long),
+        /// and how many of those came right after a sleep in the deepest idle state.
         clocked: u64,
         top: u64,
         deep_top: u64,

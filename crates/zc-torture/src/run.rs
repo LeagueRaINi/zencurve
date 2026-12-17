@@ -74,8 +74,23 @@ const CLOCK_WINDOW: Duration = Duration::from_micros(100);
 /// The last stretch of a burst counts from this length on (a burst shorter than one
 /// window is measured whole).
 const CLOCK_WINDOW_MIN: Duration = Duration::from_micros(20);
-/// A burst reached the top clock at this many per cent of the highest clock any burst of
-/// the run reached.
+/// The top clock of the run, the reference every burst is measured against, is the
+/// highest clock held over a window at least this long. A window's error is the skew of
+/// its two samples (up to [`SAMPLE_SLACK`]) over its length: a few microseconds are
+/// several per cent of a [`CLOCK_WINDOW`] (on real hardware 100 us windows read up to
+/// 5937 MHz on a core boosting to 5750, above the 97 % line of every true reading), and
+/// under 0.5 % of this. Bursts still count their own clock over short windows: those only
+/// make reaching the line easier, never harder.
+const REFERENCE_WINDOW: Duration = Duration::from_millis(1);
+/// An APERF read (a `pread` of the msr device, the counter read on the CPU itself) takes
+/// 1 to 2 us. One that took longer than this was interrupted or preempted, and the time
+/// taken halfway through it may be off by half its length: it is read again. With this
+/// bound a sample's time is off by at most 2.5 us, a window's length by at most 5 us.
+const SAMPLE_SLACK: Duration = Duration::from_micros(5);
+/// Reads of APERF before a sample is given up when every one took too long.
+const SAMPLE_ATTEMPTS: usize = 3;
+/// A burst reached the top clock at this many per cent of the run's top clock (see
+/// [`REFERENCE_WINDOW`] and [`top_line`]).
 const TOP_PERCENT: u64 = 97;
 /// Buckets of the per-pattern histograms of burst clocks, each [`Clock::width`] wide.
 const CLOCK_BUCKETS: usize = 2048;
@@ -121,11 +136,41 @@ impl Clock {
 }
 
 /// The time and the APERF count at one moment. The read is a system call; the time is
-/// taken halfway through it.
+/// taken halfway through it, and is off by at most half of [`SAMPLE_SLACK`]: a read that
+/// took longer is repeated, and after [`SAMPLE_ATTEMPTS`] such reads there is no sample.
 fn sample(aperf: &Aperf) -> Option<(Instant, u64)> {
-    let before = Instant::now();
-    let cycles = aperf.read()?;
-    Some((before + before.elapsed() / 2, cycles))
+    (0..SAMPLE_ATTEMPTS).find_map(|_| {
+        let before = Instant::now();
+        let cycles = aperf.read()?;
+        let took = before.elapsed();
+        (took <= SAMPLE_SLACK).then(|| (before + took / 2, cycles))
+    })
+}
+
+/// The lowest clock that counts as the run's top clock: [`TOP_PERCENT`] of the highest
+/// clock held over a [`REFERENCE_WINDOW`] (`sustained`). A run that never measured such a
+/// window (no burst that long, or a clock by rate, which has no windows) falls back on the
+/// highest clock held over a whole [`CLOCK_WINDOW`] (`steady`), noisier but the best it
+/// has; 0 (every clocked burst counts) when it measured nothing at all.
+fn top_line(sustained: u64, steady: u64) -> u64 {
+    let reference = if sustained > 0 { sustained } else { steady };
+    (reference * TOP_PERCENT).div_ceil(100)
+}
+
+/// The histogram bucket of a burst's clock.
+fn bucket(clock: u64, width: u64) -> usize {
+    usize::try_from(clock / width).map_or(CLOCK_BUCKETS - 1, |b| b.min(CLOCK_BUCKETS - 1))
+}
+
+/// The first bucket wholly at or above `line`: no burst below it counts.
+fn first_top(line: u64, width: u64) -> usize {
+    usize::try_from(line.div_ceil(width)).unwrap_or(CLOCK_BUCKETS)
+}
+
+/// The bursts of a histogram at the top clock: from bucket `first_top` on.
+fn reached(histogram: &[AtomicU32], first_top: usize) -> u64 {
+    let buckets = histogram.iter().skip(first_top);
+    buckets.map(|count| u64::from(count.load(Relaxed))).sum()
 }
 
 /// The clock between two samples, in MHz.
@@ -314,9 +359,11 @@ struct PatternTime {
     expected_ns: AtomicU64,
     spin_ns: AtomicU64,
     sleep_ns: AtomicU64,
-    /// Bursts whose clock was measured, and the highest clock of them.
+    /// Bursts whose clock was measured, the highest clock of them held over a whole
+    /// [`CLOCK_WINDOW`], and over a whole [`REFERENCE_WINDOW`] (0: none that long).
     clocked: AtomicU64,
     peak: AtomicU64,
+    sustained: AtomicU64,
     /// Sleeps watched for the deepest idle state, their length, how many entered it and
     /// the time spent in it.
     probed: AtomicU64,
@@ -747,11 +794,16 @@ impl Worker {
         let until = started + step.burst;
         let (mut blocks, mut expected_ns) = (0u64, 0u64);
         let rate = self.shared.clock == Clock::Rate;
-        // The start of the current APERF window, and the burst's highest clock so far:
-        // over any window, and over whole windows only. A short window has the time of
-        // its reads in its error, so the top clock of the run is taken from whole ones.
+        // The start of the current APERF window and of the current reference window, and
+        // the burst's highest clock so far: over any window, over whole windows, and over
+        // reference windows. A window's error is the time of its reads over its length,
+        // so the top clock of the run is taken from the long ones.
         let mut window = self.aperf.as_ref().and_then(sample);
-        let (mut clock, mut steady) = (0, 0);
+        let mut long = window;
+        // A window opened after a block never covers the whole burst, so it gets no
+        // exemption from the shortest tail.
+        let mut late_window = false;
+        let (mut clock, mut steady, mut sustained) = (0, 0, 0);
         let flow = loop {
             let path = mix.path(&self.by_kernel, blocks);
             let seed = ((first_seed + blocks) % u64::from(SEEDS)) as u32;
@@ -770,23 +822,44 @@ impl Worker {
             }
             blocks += 1;
             expected_ns += self.block_ns[path];
-            if let (Some(aperf), Some(from)) = (&self.aperf, window)
-                && from.0.elapsed() >= CLOCK_WINDOW
-                && let Some(to) = sample(aperf)
-            {
-                steady = steady.max(mhz(from, to));
-                clock = clock.max(steady);
-                window = Some(to);
+            if let Some(aperf) = &self.aperf {
+                match window {
+                    Some(from) if from.0.elapsed() >= CLOCK_WINDOW => {
+                        if let Some(to) = sample(aperf) {
+                            steady = steady.max(mhz(from, to));
+                            clock = clock.max(steady);
+                            window = Some(to);
+                            if let Some(start) = long
+                                && to.0.saturating_duration_since(start.0) >= REFERENCE_WINDOW
+                            {
+                                sustained = sustained.max(mhz(start, to));
+                                long = Some(to);
+                            }
+                        }
+                    }
+                    // the burst's first sample was not taken: its windows start here
+                    None => {
+                        window = sample(aperf);
+                        long = window;
+                        late_window = true;
+                    }
+                    Some(_) => {}
+                }
             }
             if self.stopped().is_break() || Instant::now() >= until {
                 break self.stopped();
             }
         };
         if let (Some(aperf), Some(from)) = (&self.aperf, window)
-            && (clock == 0 || from.0.elapsed() >= CLOCK_WINDOW_MIN)
+            && (from.0.elapsed() >= CLOCK_WINDOW_MIN || (clock == 0 && !late_window))
             && let Some(to) = sample(aperf)
         {
             clock = clock.max(mhz(from, to));
+            if let Some(start) = long
+                && to.0.saturating_duration_since(start.0) >= REFERENCE_WINDOW
+            {
+                sustained = sustained.max(mhz(start, to));
+            }
         }
         let actual = started.elapsed();
         // Calibration at startup has every worker loaded at once. A burst on one path
@@ -807,8 +880,10 @@ impl Worker {
             if steady > time.peak.load(Relaxed) {
                 time.peak.store(steady, Relaxed);
             }
-            let bucket = usize::try_from(clock / self.shared.clock.width())
-                .map_or(CLOCK_BUCKETS - 1, |bucket| bucket.min(CLOCK_BUCKETS - 1));
+            if sustained > time.sustained.load(Relaxed) {
+                time.sustained.store(sustained, Relaxed);
+            }
+            let bucket = bucket(clock, self.shared.clock.width());
             for histogram in [false, true]
                 .into_iter()
                 .filter(|deep| !deep || after_deep)
@@ -1068,23 +1143,24 @@ impl Reporter {
             self.say(&record);
         }
         let shared = Arc::clone(&self.shared);
-        let peak_of = |pattern: Pattern| {
-            let peaks = shared.workers.iter();
-            let peaks = peaks.map(|w| w.patterns[pattern.index()].peak.load(Relaxed));
-            peaks.max().unwrap_or(0)
+        let highest = |field: fn(&PatternTime) -> &AtomicU64, pattern: Pattern| {
+            let workers = shared.workers.iter();
+            let values = workers.map(|w| field(&w.patterns[pattern.index()]).load(Relaxed));
+            values.max().unwrap_or(0)
         };
-        let top_clock = self.patterns.iter().map(|p| peak_of(*p)).max().unwrap_or(0);
-        // the first bucket wholly at or above the top-clock line: no burst below it counts
-        let line = (top_clock * TOP_PERCENT).div_ceil(100);
-        let first_top =
-            usize::try_from(line.div_ceil(shared.clock.width())).unwrap_or(CLOCK_BUCKETS);
+        let peak_of = |pattern: Pattern| highest(|t| &t.peak, pattern);
+        let of_run = |field: fn(&PatternTime) -> &AtomicU64| {
+            let patterns = self.patterns.iter();
+            patterns.map(|p| highest(field, *p)).max().unwrap_or(0)
+        };
+        let line = top_line(of_run(|t| &t.sustained), of_run(|t| &t.peak));
+        let first_top = first_top(line, shared.clock.width());
         let reached = |pattern: Pattern, after_deep: bool| -> u64 {
             let histograms = shared
                 .workers
                 .iter()
                 .map(|w| w.histogram(pattern, after_deep));
-            let buckets = histograms.flat_map(|buckets| buckets.iter().skip(first_top));
-            buckets.map(|count| u64::from(count.load(Relaxed))).sum()
+            histograms.map(|buckets| reached(buckets, first_top)).sum()
         };
         for pattern in self.patterns.clone() {
             let of_workers = |field: fn(&PatternTime) -> &AtomicU64| {
@@ -1329,4 +1405,33 @@ pub fn run(options: &Options) -> i32 {
         return self_test();
     }
     execute(options).unwrap_or_else(|why| fail(&why))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// How many of `clocks` count as the top clock against a run's `sustained` and
+    /// `steady` peaks, through the histogram as a run's summary counts them.
+    fn at_top(sustained: u64, steady: u64, clocks: &[u64]) -> u64 {
+        let width = Clock::Aperf.width();
+        let histogram: Vec<AtomicU32> = (0..CLOCK_BUCKETS).map(|_| AtomicU32::new(0)).collect();
+        for clock in clocks {
+            histogram[bucket(*clock, width)].fetch_add(1, Relaxed);
+        }
+        reached(&histogram, first_top(top_line(sustained, steady), width))
+    }
+
+    #[test]
+    fn top_clock_ignores_short_window_noise() {
+        // a 7700X boosting to 5750 MHz: its 100 us windows read up to 5937 MHz, its
+        // 1 ms windows 5752; the wakes reach 5751
+        let wakes = [5751, 5750, 5748, 5751];
+        assert_eq!(at_top(5752, 5937, &wakes), 4);
+        // wakes held far below the boost limit still fail
+        assert_eq!(at_top(5752, 5937, &[4000, 4100, 3900]), 0);
+        // without a 1 ms window the 100 us peak is the reference
+        assert_eq!(at_top(0, 5750, &wakes), 4);
+        assert_eq!(at_top(0, 5750, &[4000]), 0);
+    }
 }

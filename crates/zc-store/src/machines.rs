@@ -154,6 +154,15 @@ impl Store {
         Ok(())
     }
 
+    /// Forgets `machine`'s Curve Shaper check result: the next session checks it again.
+    pub fn clear_curve_shaper_check(&mut self, machine: MachineId) -> Result<()> {
+        self.conn.execute(
+            "UPDATE machines SET curve_shaper_json = NULL WHERE id = ?1",
+            [machine.0],
+        )?;
+        Ok(())
+    }
+
     /// Forgets the proof: the next session of `machine` checks it at stock again.
     pub fn clear_stock_check(&mut self, machine: MachineId) -> Result<()> {
         self.conn.execute(

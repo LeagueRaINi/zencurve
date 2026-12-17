@@ -158,7 +158,7 @@ BURST_LIMITS = {0: -24, 1: -32, 2: -31, 3: -22, 4: -29, 5: -28, 6: 0, 7: -31}
 CHECK_SHAPES = {b: ("sustained", "spectrum", "transitions") for b in ("mprime", "y_cruncher", "zencurve")}
 RUN_BUSY = "A test run is under way: stop it first."  # every session command while a test run is under way
 # "Recheck these values" (POST /api/check {"preset": "recheck", "co": ...}): every core alone under zencurve's own
-# load, then all together if every core passed, else a Prime95 control on each core that failed, at the same value.
+# load, then all together if no core failed, else a Prime95 control on each core that failed, at the same value.
 RECHECK = {"alone_minutes": 5, "pair_minutes": 10, "together_minutes": 20, "control_minutes": 5}
 # The Curve Shaper check (docs/api.md): three steps of 16 s on the best-rated core, +10 in the reference and shaper steps.
 SHAPER = {"phase_seconds": 16, "offset": 10}
@@ -166,6 +166,9 @@ SHAPER_LOAD = {"kind": "stress", "spec": {"backend": "mprime", "mode": "sse", "f
 # mean Vcore of each phase by what the simulated CPU does with the Curve Shaper (`--curve-shaper`)
 SHAPER_VCORE = {"works": (1.212, 1.247, 1.243), "no_effect": (1.212, 1.247, 1.214),
                 "unclear": (1.212, 1.247, 1.226), "unmeasurable": (1.212, 1.216, 1.213)}
+# zencurved's SHAPER_REFUSED: the refused check's reason and the meaning of the verdict `refused`
+SHAPER_REFUSED = ("This CPU's firmware refuses Curve Shaper changes at runtime, so zencurve cannot set or zero it here. Keep the Curve Shaper "
+                  "on Auto in the BIOS (or keep the same values) while tuning and when entering the results.")
 ZEN_LOAD = {"kind": "stress", "spec": {"backend": "zencurve", "mode": "avx2", "fft": "small"}, "shape": "sustained"}
 P95_CONTROL = {"kind": "stress", "spec": {"backend": "mprime", "mode": "avx2", "fft": "small"}, "shape": "sustained"}
 CHECK_FAIL = {"zencurve": "zc-torture: wrong result on CPU {c} (pattern chatter)",
@@ -609,6 +612,7 @@ class Sim:
         self.telemetry_busy = 0  # POST /dev/telemetry-busy: GET /api/telemetry answers 503 this many times
         # "Run a test": every check this machine ran, newest first; the running one; its step's clock; a crash to recover from
         self.checks, self.next_check, self.chk, self.chk_act, self.chk_down = [], 1, None, None, None
+        self.inconclusive = None  # POST /dev/jump?to=recheck_error: this core's step alone ends without a result (`error`)
         self.fans = Fans(self, a)
         self.new_console_code(a.pair_code)
         self._seed_history()
@@ -989,7 +993,7 @@ class Sim:
                             "keep_others": False, "minutes": 5,
                             "workload": {"kind": "stress", "spec": {"backend": "mprime", "mode": "avx2", "fft": "small"}, "shape": "sustained"},
                             "restore": {str(c): 0 for c in range(n)}, "state": "passed", "reason": None,
-                            "started_at": t, "ended_at": t + n * 300000, "steps": steps})
+                            "started_at": t, "ended_at": t + n * 300000, "steps": steps, "curve_shaper": None})
         self.next_check += 1
 
     def check_current(self):
@@ -1133,7 +1137,8 @@ class Sim:
                "co": {str(k): v for k, v in sorted((int(k), v) for k, v in co.items())},
                "mode": mode, "keep_others": keep if mode == "each" else False, "workload": w, "minutes": minutes, "power_plan": plan,
                "restore": {str(c): 0 for c in range(n)}, "state": "running", "reason": None,
-               "started_at": now_ms(), "ended_at": None, "steps": steps}
+               "started_at": now_ms(), "ended_at": None, "steps": steps,
+               "curve_shaper": None}  # a Curve Shaper check's verdict once it reached one (as on the machine profile)
         self.next_check += 1
         self.checks.insert(0, rec)
         self.chk = rec
@@ -1162,13 +1167,15 @@ class Sim:
                 "score": None, "effective_mhz": None, "package_w": None, "delta_mhz": None, "delta_pct": None, "vcore_v": None}
 
     def _recheck_next(self, rec):
-        """The recheck's second part, once every core has run alone: together if all passed, else a Prime95 control each."""
-        failed = [st["core"] for st in rec["steps"] if st.get("role") == "alone" and st["state"] == "failed"]
+        """The recheck's second part, once every core has run alone: together if none failed and one passed (a core
+        without a result does not block it), else a Prime95 control of each core that failed."""
+        alone = [st for st in rec["steps"] if st.get("role") == "alone"]
+        failed = [st["core"] for st in alone if st["state"] == "failed"]
         if failed:
             rec["steps"] += [self._step(c, "control", P95_CONTROL, RECHECK["control_minutes"], rec["power_plan"]) for c in failed]
             self.log("info", None, f"Recheck: core{'s' if len(failed) > 1 else ''} {and_list(failed)} failed alone; "
                                    "a Prime95 control at the same value follows.")
-        else:
+        elif any(st["state"] == "passed" for st in alone):
             # the preferred pair: the cores that share the best rating, else the best two (where Windows puts light work first)
             pair = []
             if not self.a.no_core_rating:
@@ -1178,7 +1185,7 @@ class Sim:
             if len(pair) == 2 and len(pair) < len(rec["cores"]):
                 rec["steps"].append(self._step(None, "pair", ZEN_LOAD, RECHECK["pair_minutes"], "high_performance", cores=pair))
             rec["steps"].append(self._step(None, "together", ZEN_LOAD, RECHECK["together_minutes"], rec["power_plan"]))
-            self.log("info", None, f"Recheck: every core passed alone; {f'cores {and_list(pair)} together, then ' if len(pair) == 2 and len(pair) < len(rec['cores']) else ''}"
+            self.log("info", None, f"Recheck: no core failed alone; {f'cores {and_list(pair)} together, then ' if len(pair) == 2 and len(pair) < len(rec['cores']) else ''}"
                                    "all cores together follow.")
 
     def _recheck_reason(self, rec):
@@ -1243,6 +1250,9 @@ class Sim:
         crash = [c for c in loaded if depth[c] >= 2]
         failed = [c for c in loaded if 0 <= depth[c] < 2]
         outcome, frac = ("crash", 0.63) if crash else ("fail", 0.44) if failed else ("pass", 1.0)
+        # no result: zc-torture cannot prove a clean run
+        if step.get("role") == "alone" and step["core"] == self.inconclusive:
+            outcome, frac = "error", 1.0
         if w["kind"] == "memory":
             workload = {"kind": "memory", "mb_per_core": 1024}
         elif w["kind"] == "bench":
@@ -1310,7 +1320,11 @@ class Sim:
             self.down_until = t + self.a.downtime
             self.bump()  # wakes SSE handlers so they drop their connections
             return
-        if a["outcome"] == "fail":
+        if a["outcome"] == "error":
+            msg = "zc-torture ended (code 10) without proof of a clean run (none of its 2614 wake bursts ran at the core's top clock)"
+            step.update(state="error", ended_at=now_ms(), message=msg)
+            self.log("warn", step["core"], f"{a['label']}: no result. {msg}")
+        elif a["outcome"] == "fail":
             backend = "memory" if a["w"]["kind"] == "memory" else a["w"]["spec"]["backend"]
             step.update(state="failed", ended_at=now_ms(), failed_cores=list(a["failed"]),
                         message=CHECK_FAIL[backend].format(c=a["failed"][0]))
@@ -1320,15 +1334,21 @@ class Sim:
             self._measure(rec, step, a)
         if rec.get("preset") == "recheck" and a["i"] + 1 == len(rec["steps"]) and all(st.get("role") == "alone" for st in rec["steps"]):
             self._recheck_next(rec)
+        if a["i"] + 1 < len(rec["steps"]) and rec["steps"][a["i"] + 1].get("role") == "shaper" and self.a.curve_shaper == "refused":
+            self._shaper_refused()  # the SMU answers the +10 write 0xFD: the step does not run
+            return
         if a["i"] + 1 < len(rec["steps"]):
             self._check_begin(a["i"] + 1)
             return
         bad = sorted({c for s in rec["steps"] for c in s["failed_cores"]})
+        # as zencurved's outcome_words: each step without a result adds its sentence; such a run ends `error`
+        untested = " ".join(f"Core {s['core']} could not be tested: {s['message']}." if s["core"] is not None else f"The test could not run: {s['message']}."
+                            for s in rec["steps"] if s["state"] == "error")
         if rec.get("preset") == "curve_shaper":
             self._check_end("passed", self._shaper_verdict(rec))
         elif rec.get("preset"):
             reason = self._recheck_reason(rec)
-            self._check_end("failed" if reason else "passed", reason)
+            self._check_end("failed" if reason else "error" if untested else "passed", " ".join(filter(None, [reason, untested])) or None)
         elif any(s["state"] == "failed" for s in rec["steps"]):
             self._check_end("failed", f"Core{'s' if len(bad) > 1 else ''} {and_list(bad)} failed.")
         else:
@@ -1348,12 +1368,21 @@ class Sim:
             v = SHAPER_VCORE[self.a.curve_shaper if self.a.curve_shaper in SHAPER_VCORE else "works"]
             step["vcore_v"] = v[("baseline", "reference", "shaper").index(step["role"])]
 
+    def _shaper_refused(self):
+        """As zencurved: the firmware refuses the Curve Shaper write (status 0xFD). The +10 step does not run, the run
+        passes with the refusal as its reason, and the machine's verdict is `refused` without volts."""
+        self.shaper_check = {"verdict": "refused", "baseline_v": None, "reference_v": None, "shaper_v": None, "source": None, "at": now_ms()}
+        self.chk["curve_shaper"] = copy.deepcopy(self.shaper_check)
+        self.log("info", None, SHAPER_REFUSED)
+        self._check_end("passed", SHAPER_REFUSED)
+
     def _shaper_verdict(self, rec):
         """The check's verdict, kept on the machine profile (`/api/system` `curve_shaper.check`); the run's `reason`."""
         base, ref, shp = (next(s["vcore_v"] for s in rec["steps"] if s["role"] == r) for r in ("baseline", "reference", "shaper"))
         co_mv, sh_mv = round((ref - base) * 1000), round((shp - base) * 1000)
         verdict = "unmeasurable" if co_mv < 10 else "works" if sh_mv * 2 >= co_mv else "no_effect" if sh_mv <= 0.15 * co_mv else "unclear"
         self.shaper_check = {"verdict": verdict, "baseline_v": base, "reference_v": ref, "shaper_v": shp, "source": "cpu_driver", "at": now_ms()}
+        rec["curve_shaper"] = copy.deepcopy(self.shaper_check)
         o = signed(SHAPER["offset"])
         return {"works": f"The Curve Shaper works on this CPU: {o} on all 15 cells raised Vcore by {sh_mv} mV, Curve Optimizer {o} by {co_mv} mV.",
                 "no_effect": f"This CPU ignores the Curve Shaper: {o} on all 15 cells moved Vcore by {sh_mv} mV, Curve Optimizer {o} by {co_mv} mV.",
@@ -2460,6 +2489,14 @@ class Sim:
                 run({"preset": "recheck", "co": {str(weak): 0}})
             elif to == "recheck_crashed":  # the sheet as it is: core 3 fails, core 6 crashes the machine
                 run({"preset": "recheck"})
+            elif to in ("recheck_error", "recheck_error_alone"):  # as recheck_passed, but core 0's step alone has no result
+                self.inconclusive = 0
+                try:
+                    run({"preset": "recheck", "co": {str(c): (BURST_LIMITS[c] if self.n == 8 else -10) + 1 for c in range(self.n)}})
+                finally:
+                    self.inconclusive = None
+                if to == "recheck_error_alone":  # as recorded before round K: a core without a result kept the cores apart
+                    self.checks[0]["steps"] = [s for s in self.checks[0]["steps"] if s.get("role") == "alone"]
             elif to == "recheck_passed":  # values a count short of every burst limit: alone and together pass
                 run({"preset": "recheck", "co": {str(c): (BURST_LIMITS[c] if self.n == 8 else -10) + 1 for c in range(self.n)}})
             elif to == "recheck_together":  # as recheck_passed, stopped once all cores together run
@@ -2475,7 +2512,8 @@ class Sim:
             else:
                 raise ApiError(400, f"unknown jump target {to!r}; the check targets are checks_none, check_running, check_crashed, "
                                     "check_failed, check_passed, check_together, check_error, recheck_running, recheck_control, "
-                                    "recheck_failed, recheck_crashed, recheck_passed, recheck_together, recheck_pair, check_bench, check_curve_shaper")
+                                    "recheck_failed, recheck_crashed, recheck_passed, recheck_error, recheck_error_alone, recheck_together, "
+                                    "recheck_pair, check_bench, check_curve_shaper")
             self.state_now = None
             self.bump()
             return {"jumped": to}
@@ -3115,8 +3153,9 @@ def main():
     p.add_argument("--supervisor-lost", action="store_true", help="report supervisor.lost = true")
     p.add_argument("--no-firmware-setup", action="store_true", help="report firmware_setup = false (no restart into BIOS)")
     p.add_argument("--no-core-rating", action="store_true", help="report every core's rating and rank as null")
-    p.add_argument("--curve-shaper", choices=["works", "no_effect", "unclear", "unmeasurable", "unsupported"], default="works",
-                   help="what the simulated CPU does with the Curve Shaper (its check's verdict), or that it has none")
+    p.add_argument("--curve-shaper", choices=["works", "no_effect", "unclear", "unmeasurable", "refused", "unsupported"], default="works",
+                   help="what the simulated CPU does with the Curve Shaper (its check's verdict; refused: the SMU refuses every write), "
+                        "or that it has none")
     p.add_argument("--exchange", choices=["present", "missing", "error"], default="present",
                    help="the ZENCURVE drive: present (written at start), missing, or its last use failed")
     p.add_argument("--positive-core", type=int, default=None, metavar="N",

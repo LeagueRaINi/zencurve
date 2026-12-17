@@ -229,8 +229,8 @@ impl<S: SmnAccess> CoControl for SmuCo<S> {
 mod tests {
     use super::*;
     use crate::emulator::{Fault, SmuEmulator};
-    use crate::mailbox::{STATUS_FAILED, STATUS_NO_RESPONSE, STATUS_REJECTED_PREREQ};
     use crate::testutil::hw_topology;
+    use zc_core::smu_status::{STATUS_FAILED, STATUS_NO_RESPONSE, STATUS_REJECTED_PREREQ};
     use zc_hw::Codename;
     use zc_hw::smn::SmnOp;
 

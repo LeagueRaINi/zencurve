@@ -254,7 +254,7 @@ pub struct CurveShaper {
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct ShaperCheck {
-    /// `works` | `no_effect` | `unclear` | `unmeasurable`
+    /// `works` | `no_effect` | `unclear` | `unmeasurable` | `refused`
     pub verdict: String,
     pub at: u64,
 }
@@ -341,6 +341,8 @@ pub struct Check {
     pub preset: Option<String>,
     /// `high_performance` | `balanced` (absent in runs stored before round K: balanced).
     pub power_plan: Option<String>,
+    /// A Curve Shaper check that reached a verdict: the verdict, as the daemon derived it.
+    pub curve_shaper: Option<ShaperCheck>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -366,6 +368,8 @@ pub struct Step {
     pub effective_mhz: Option<f64>,
     pub delta_mhz: Option<f64>,
     pub delta_pct: Option<f64>,
+    /// A Curve Shaper check's step that passed: its mean Vcore.
+    pub vcore_v: Option<f64>,
 }
 
 impl Step {
@@ -460,6 +464,26 @@ impl Check {
         self.preset.as_deref() == Some("recheck")
     }
 
+    /// The Curve Shaper check (preset `curve_shaper`).
+    pub fn shaper(&self) -> bool {
+        self.preset.as_deref() == Some("curve_shaper")
+    }
+
+    /// A Curve Shaper check's verdict as the daemon recorded it on the run, if it reached
+    /// one.
+    pub fn shaper_verdict(&self) -> Option<&str> {
+        self.curve_shaper
+            .as_ref()
+            .filter(|_| self.shaper())
+            .map(|c| c.verdict.as_str())
+    }
+
+    /// A run that ended `error` though no step did (the cores could not be set back): its
+    /// reason says what.
+    pub fn restore_only(&self) -> bool {
+        self.state == "error" && !self.steps.iter().any(|s| s.state == "error")
+    }
+
     pub fn bench(&self) -> bool {
         self.workload.get("kind").and_then(Value::as_str) == Some("bench")
     }
@@ -469,6 +493,13 @@ impl Check {
         self.steps
             .iter()
             .find(|s| s.role.as_deref() == Some("pair"))
+    }
+
+    /// The step that loaded `core` alone (not its Prime95 control).
+    pub fn alone(&self, core: u32) -> Option<&Step> {
+        self.steps.iter().find(|s| {
+            s.core == Some(core) && !matches!(s.role.as_deref(), Some("control" | "pair"))
+        })
     }
 
     /// Per core, how it did, in plain words (a recheck: alone, together, its Prime95
@@ -491,9 +522,9 @@ impl Check {
         self.cores
             .iter()
             .map(|&core| {
-                let alone = self.steps.iter().find(|s| {
-                    s.core == Some(core) && !matches!(s.role.as_deref(), Some("control" | "pair"))
-                });
+                let alone = self.alone(core);
+                // After an alone step without a pass, a pass together is no "and".
+                let passed_alone = alone.is_some_and(|s| s.state == "passed");
                 let control = self
                     .steps
                     .iter()
@@ -515,7 +546,8 @@ impl Check {
                     Some("stopped") => "stopped".to_owned(),
                     Some("not_run") => "not run".to_owned(),
                     Some("error") => format!(
-                        "could not be tested: {}",
+                        "no result{}: {}",
+                        if self.recheck() { " alone" } else { "" },
                         alone.and_then(|s| s.message.as_deref()).unwrap_or("")
                     ),
                     Some(other) => other.replace('_', " "),
@@ -546,7 +578,8 @@ impl Check {
                     && p.cores.as_ref().is_some_and(|c| c.contains(&core))
                 {
                     words.push_str(&match p.state.as_str() {
-                        "passed" => ", with the best cores together".to_owned(),
+                        "passed" if passed_alone => ", with the best cores together".to_owned(),
+                        "passed" => "; passed with the best cores together".to_owned(),
                         "failed" if p.failed_cores.contains(&core) => {
                             ", failed with the best cores together".to_owned()
                         }
@@ -559,7 +592,8 @@ impl Check {
                     && let Some(t) = together.filter(|t| t.core.is_none())
                 {
                     match t.state.as_str() {
-                        "passed" => words.push_str(", and together"),
+                        "passed" if passed_alone => words.push_str(", and together"),
+                        "passed" => words.push_str("; passed with all cores together"),
                         "failed" if t.failed_cores.contains(&core) => {
                             words.push_str(", failed together");
                         }

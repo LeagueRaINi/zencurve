@@ -5,3 +5,4 @@
 /image/mkosi.cache
 /image/mkosi.workspace
 /firmware/*/target
+__pycache__/

@@ -218,6 +218,12 @@ const MIGRATIONS: &[(i64, &str)] = &[
         // The machine's Curve Shaper check result (`CurveShaperCheck`); NULL: never checked.
         "ALTER TABLE machines ADD COLUMN curve_shaper_json TEXT;",
     ),
+    (
+        11,
+        // A Curve Shaper check run's own result (`CurveShaperCheck`); NULL: none (another
+        // run, or one that came to no verdict).
+        "ALTER TABLE checks ADD COLUMN curve_shaper_json TEXT;",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]

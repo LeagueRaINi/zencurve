@@ -18,7 +18,7 @@ use zc_core::{
 use zc_smu::mailbox::is_mailbox_wedged;
 use zc_store::{
     CheckRecord, CheckRequest, CheckState, CpuAnswer, MachineId, MachineInfo, PendingTest, Preset,
-    SessionId, SessionStatus, SessionSummary, StepRole, StepState, Store,
+    SessionId, SessionStatus, SessionSummary, ShaperVerdict, StepRole, StepState, Store,
 };
 use zc_tuner::{
     ActionError, Command, ConfigError, CoreAction, Level, Narrative, SNAPSHOT_VERSION,
@@ -279,6 +279,34 @@ pub struct Orchestrator {
     /// (or runs on from before this daemon start, maybe after a reboot that gave the
     /// Curve Shaper its BIOS value back).
     shaper_zero_due: bool,
+    /// This CPU's SMU refused a Curve Shaper write in this boot (status 0xFD): none is sent
+    /// again until the next restart (kept under the run directory for later starts).
+    shaper_refused: bool,
+    /// A Curve Shaper +10 write was accepted and no 0 write since.
+    shaper_raised: bool,
+}
+
+/// Whether `e` is the SMU refusing a command ("rejected: prerequisite not met").
+fn is_refused(e: &HwError) -> bool {
+    matches!(
+        e,
+        HwError::Smu {
+            status: zc_core::smu_status::STATUS_REJECTED_PREREQ,
+            ..
+        }
+    )
+}
+
+/// The machine's Curve Shaper result once its SMU refused a write: nothing measured.
+fn refused_result() -> zc_store::CurveShaperCheck {
+    zc_store::CurveShaperCheck {
+        verdict: ShaperVerdict::Refused,
+        baseline_v: None,
+        reference_v: None,
+        shaper_v: None,
+        source: None,
+        at: UnixMillis::now(),
+    }
 }
 
 /// The log line of `Orchestrator::zero_shaper`.
@@ -535,6 +563,9 @@ impl Orchestrator {
             co.clone(),
             shared.topo.cores.iter().map(|c| c.id).collect(),
         );
+        let shaper_refused = !shared.simulate
+            && crate::shared::SmuAtBoot::read(&shared.run_dir)
+                .is_some_and(|r| r.curve_shaper_refused);
         Self {
             topo: shared.topo.clone(),
             supervisor: SupervisorCtl::absent(shared.clone()),
@@ -555,6 +586,8 @@ impl Orchestrator {
             check: None,
             check_cool_until: None,
             shaper_zero_due: true,
+            shaper_refused,
+            shaper_raised: false,
         }
     }
 
@@ -681,6 +714,7 @@ impl Orchestrator {
             pbo,
             fused_fmax_mhz,
             curve_shaper: support.clone().filter(|s| s.decided),
+            curve_shaper_refused: false,
         };
         record.write(&self.shared.run_dir);
         *lock(&self.shared.pbo_at_startup) = record.pbo.as_ref().map(|p| p.lines.clone());
@@ -1867,16 +1901,23 @@ impl Orchestrator {
     /// nothing can read back) plays no part in what is measured. `in_session`: the line
     /// goes to the session's log.
     fn zero_shaper(&mut self, in_session: bool) {
-        if !self.shaper_supported() {
+        if self.shaper_refused || !self.shaper_supported() {
             return;
         }
         let Some(machine) = &self.machine else {
             return;
         };
         let (level, line) = match machine.shaper.zero() {
-            Ok(()) => (Level::Info, SHAPER_ZEROED.to_owned()),
+            Ok(()) => {
+                self.shaper_accepted();
+                (Level::Info, SHAPER_ZEROED.to_owned())
+            }
             Err(e) if is_mailbox_wedged(&e) => {
                 self.shared.set_fatal(WEDGED.to_owned());
+                return;
+            }
+            Err(e) if is_refused(&e) => {
+                self.shaper_refusal(in_session);
                 return;
             }
             Err(e) => (
@@ -1892,28 +1933,96 @@ impl Orchestrator {
     }
 
     /// The Curve Shaper back to 0 after its check's third phase (and once more when the
-    /// check ends): said only when it fails.
+    /// check ends): said only when it fails. Nothing is sent once the SMU refused it.
     fn shaper_back_to_zero(&mut self) {
+        if self.shaper_refused {
+            return;
+        }
         let Some(machine) = &self.machine else {
             return;
         };
-        if let Err(e) = machine.shaper.zero() {
-            self.shaper_not_zeroed(&e);
+        match machine.shaper.zero() {
+            Ok(()) => self.shaper_accepted(),
+            Err(e) => self.shaper_not_zeroed(&e),
         }
     }
 
+    /// A 0 write after the Curve Shaper check failed: it may stay at +10 only when a +10
+    /// write was accepted.
     fn shaper_not_zeroed(&mut self, e: &HwError) {
         if is_mailbox_wedged(e) {
             self.shared.set_fatal(WEDGED.to_owned());
             return;
         }
-        self.log_outside(
-            Level::Warn,
-            &format!(
+        let line = if self.shaper_raised {
+            format!(
                 "The Curve Shaper could not be set back to 0 after its check ({e}): it may stay at +{} until the next restart.",
                 crate::check::SHAPER_OFFSET
-            ),
+            )
+        } else {
+            format!("The Curve Shaper could not be set to 0 after its check ({e}).")
+        };
+        if is_refused(e) {
+            if self.shaper_raised {
+                self.log_outside(Level::Warn, &line);
+            }
+            self.shaper_refusal(false);
+        } else {
+            self.log_outside(Level::Warn, &line);
+        }
+    }
+
+    /// The per-boot refusal flag, kept under the run directory for later starts.
+    fn set_shaper_refused(&mut self, refused: bool) {
+        self.shaper_refused = refused;
+        if !self.shared.simulate {
+            let mut record =
+                crate::shared::SmuAtBoot::read(&self.shared.run_dir).unwrap_or_default();
+            if record.curve_shaper_refused != refused {
+                record.curve_shaper_refused = refused;
+                record.write(&self.shared.run_dir);
+            }
+        }
+    }
+
+    /// A Curve Shaper 0 write was accepted: a `refused` result kept from before (another
+    /// boot, other firmware settings) is no answer any more, and the check runs with the
+    /// next session.
+    fn shaper_accepted(&mut self) {
+        self.shaper_raised = false;
+        let mut view = lock(&self.shared.curve_shaper);
+        if view
+            .check
+            .as_ref()
+            .is_some_and(|c| c.verdict == ShaperVerdict::Refused)
+        {
+            view.check = None;
+            drop(view);
+            must(self.store.clear_curve_shaper_check(self.machine_id));
+            self.set_shaper_refused(false);
+        }
+    }
+
+    /// The SMU refused a Curve Shaper write (status 0xFD): no other is sent in this boot,
+    /// said once, and the machine's Curve Shaper result is `refused` (so the check before
+    /// a session does not run again; one asked for still runs and ends with this answer).
+    fn shaper_refusal(&mut self, in_session: bool) {
+        if self.shaper_refused {
+            return;
+        }
+        self.set_shaper_refused(true);
+        let result = refused_result();
+        must(self.store.set_curve_shaper_check(self.machine_id, &result));
+        lock(&self.shared.curve_shaper).check = Some(result);
+        let line = format!(
+            "The CPU refused a Curve Shaper change (SMU status 0xfd): zencurve sends none again until the next restart. {}",
+            crate::check::SHAPER_REFUSED
         );
+        if in_session {
+            self.log(Level::Info, &line);
+        } else {
+            self.log_outside(Level::Info, &line);
+        }
     }
 
     /// The best-rated core (rank 1; the lowest-numbered of equals), else the first.
@@ -1935,9 +2044,15 @@ impl Orchestrator {
         if !self.shaper_supported() || lock(&self.shared.curve_shaper).check.is_some() {
             return;
         }
+        // (A run the SMU refused is none: its answer was cleared once a write went through.)
         let ran_before = must_read(self.store.checks(self.machine_id, usize::MAX))
             .iter()
-            .any(|c| c.request.preset == Some(Preset::CurveShaper));
+            .any(|c| {
+                c.request.preset == Some(Preset::CurveShaper)
+                    && c.curve_shaper
+                        .as_ref()
+                        .is_none_or(|r| r.verdict != ShaperVerdict::Refused)
+            });
         if ran_before {
             return;
         }
@@ -2602,6 +2717,12 @@ impl Orchestrator {
             self.end_check(check, None);
             return;
         };
+        // The Curve Shaper check once the SMU refused the Curve Shaper in this boot: its
+        // answer is that refusal (see `end_check`), no step of it runs.
+        if self.shaper_refused && check.request.preset == Some(Preset::CurveShaper) {
+            self.end_check(check, None);
+            return;
+        }
         let cfg = lock(&self.shared.next_config).clone();
         let req = crate::check::step_request(&check, index, &cfg, &self.topo);
         let role = check.steps[index].role;
@@ -2646,6 +2767,10 @@ impl Orchestrator {
         if shaper_set.as_ref().is_some_and(is_mailbox_wedged) {
             self.shared.set_fatal(WEDGED.to_owned());
         }
+        let refused = shaper_set.as_ref().is_some_and(is_refused);
+        if role == Some(StepRole::Shaper) && shaper_set.is_none() {
+            self.shaper_raised = true;
+        }
         // (How long the load ran, as the owner lived it: a stopped or refused test's
         // report may say 0, a simulated one its nominal length.)
         let ran = Instant::now();
@@ -2686,16 +2811,19 @@ impl Orchestrator {
                 (report, vcore_v)
             }),
         };
-        let unzeroed = if role == Some(StepRole::Shaper) {
-            machine.shaper.zero().err()
-        } else {
-            None
-        };
+        // (Not after a +10 that was not accepted.)
+        let zeroed =
+            (self.shaper_raised && role == Some(StepRole::Shaper)).then(|| machine.shaper.zero());
         lock(&self.shared.cancel).flag = None;
         // Every core back BEFORE the controller may use the loaded cores again (I4).
         let reverted = apply(machine.co.as_ref(), &check.restore);
-        if let Some(e) = unzeroed {
-            self.shaper_not_zeroed(&e);
+        match zeroed {
+            Some(Ok(())) => self.shaper_accepted(),
+            Some(Err(e)) => self.shaper_not_zeroed(&e),
+            None => {}
+        }
+        if refused {
+            self.shaper_refusal(false);
         }
         if let Some(iso) = &self.isolation
             && let Err(e) = iso.restore()
@@ -2703,7 +2831,12 @@ impl Orchestrator {
             tracing::error!("restoring the controller cpuset: {e}");
         }
         drop(exchange_hold);
-        let (state, failed_cores, message) = crate::check::step_outcome(&report);
+        let (state, failed_cores, message) = if refused {
+            // Not run: the SMU refused its Curve Shaper +10 (the check's answer).
+            (StepState::NotRun, Vec::new(), None)
+        } else {
+            crate::check::step_outcome(&report)
+        };
         // The next core is loaded once the CPU has cooled down, as after a tuner test.
         self.check_cool_until = matches!(report.verdict, Verdict::Thermal { .. }).then(|| {
             Instant::now()
@@ -2796,16 +2929,28 @@ impl Orchestrator {
         let mut reason: Vec<String> = stopped.into_iter().chain(outcome).collect();
         if check.request.preset == Some(Preset::CurveShaper) {
             self.shaper_back_to_zero();
+            // Refused: the check's answer, with every step that ran before it passed
+            // (`passed`, as a check that came to its verdict; the steps it did not come to
+            // are `not_run`).
+            // (Also when its +10 was accepted and only the 0 after it refused: what it
+            // measured then is no answer to keep.)
             let source = self
                 .machine
                 .as_ref()
                 .and_then(|m| m.telemetry.vcore_source());
-            if check.state == CheckState::Passed
+            if self.shaper_refused {
+                reason.push(crate::check::SHAPER_REFUSED.to_owned());
+                let stored = lock(&self.shared.curve_shaper).check.clone();
+                check.curve_shaper = stored
+                    .filter(|c| c.verdict == ShaperVerdict::Refused)
+                    .or_else(|| Some(refused_result()));
+            } else if check.state == CheckState::Passed
                 && let Some(result) =
                     crate::check::shaper_result(&check.steps, source, UnixMillis::now())
             {
                 must(self.store.set_curve_shaper_check(self.machine_id, &result));
                 reason.push(crate::check::shaper_words(&result));
+                check.curve_shaper = Some(result.clone());
                 lock(&self.shared.curve_shaper).check = Some(result);
             }
         }
@@ -2926,6 +3071,10 @@ impl Orchestrator {
         // Optimizer control even when the machine is not usable otherwise), or says that
         // it could not.
         if let Some(i) = running {
+            // (Its +10 may have been accepted before the daemon went down.)
+            if check.steps[i].role == Some(StepRole::Shaper) {
+                self.shaper_raised = true;
+            }
             let step = &mut check.steps[i];
             step.state = StepState::Stopped;
             step.ran_s = match (step.started_at, alive) {

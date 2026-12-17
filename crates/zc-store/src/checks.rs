@@ -47,9 +47,10 @@ pub enum CheckWorkload {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Preset {
-    /// The session's sheet values: each core alone under zencurve's own load; then all
-    /// cores together if every one passed, else a Prime95 control of each core that
-    /// failed, at the same value.
+    /// The session's sheet values: each core alone under zencurve's own load; then, if
+    /// none failed and at least one passed (a core that ended `error` blocks nothing),
+    /// the best-rated pair and all cores together; else a Prime95 control of each core
+    /// that failed, at the same value; if every one ended `error`, nothing is added.
     Recheck,
     /// Whether the CPU acts on the Curve Shaper: the best-rated core under a steady load
     /// at a capped clock, Vcore measured at stock, with Curve Optimizer +10 and with the
@@ -234,6 +235,9 @@ pub enum ShaperVerdict {
     /// Curve Optimizer +10 itself moved Vcore by less than 10 mV, or no Vcore reading:
     /// the measurement cannot tell.
     Unmeasurable,
+    /// The CPU's SMU refuses Curve Shaper writes (status 0xFD): nothing measured, every
+    /// reading null.
+    Refused,
 }
 
 /// A machine's Curve Shaper check result (kept on its profile).
@@ -264,6 +268,8 @@ pub struct CheckRecord {
     pub started_at: UnixMillis,
     pub ended_at: Option<UnixMillis>,
     pub steps: Vec<CheckStep>,
+    /// A Curve Shaper check run's result, once it came to a verdict (`refused` too).
+    pub curve_shaper: Option<CurveShaperCheck>,
     /// The boot it runs (ran) in: a `running` check of another boot crashed with it.
     #[serde(skip)]
     pub boot: BootId,
@@ -303,14 +309,20 @@ impl Store {
             started_at: at,
             ended_at: None,
             steps,
+            curve_shaper: None,
             boot: boot.clone(),
         })
     }
 
-    /// Its state, reason, steps and end as they are now.
+    /// Its state, reason, steps, end and Curve Shaper result as they are now.
     pub fn save_check(&mut self, check: &CheckRecord) -> Result<()> {
+        let curve_shaper = check
+            .curve_shaper
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let n = self.conn.execute(
-            "UPDATE checks SET state = ?2, reason = ?3, steps_json = ?4, ended_at = ?5 WHERE id = ?1",
+            "UPDATE checks SET state = ?2, reason = ?3, steps_json = ?4, ended_at = ?5, curve_shaper_json = ?6 WHERE id = ?1",
             params![
                 check.id,
                 serde_json::to_value(check.state)?
@@ -319,6 +331,7 @@ impl Store {
                 check.reason,
                 serde_json::to_string(&check.steps)?,
                 check.ended_at.map(millis),
+                curve_shaper,
             ],
         )?;
         if n == 0 {
@@ -330,7 +343,7 @@ impl Store {
     /// `machine`'s checks, newest first.
     pub fn checks(&self, machine: MachineId, limit: usize) -> Result<Vec<CheckRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at
+            "SELECT id, machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at, curve_shaper_json
              FROM checks WHERE machine = ?1 ORDER BY id DESC LIMIT ?2",
         )?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
@@ -344,7 +357,7 @@ impl Store {
     pub fn running_check(&self, machine: MachineId) -> Result<Option<CheckRecord>> {
         self.conn
             .query_row(
-                "SELECT id, machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at
+                "SELECT id, machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at, curve_shaper_json
                  FROM checks WHERE machine = ?1 AND state = 'running' ORDER BY id DESC LIMIT 1",
                 [machine.0],
                 check_row,
@@ -366,6 +379,7 @@ struct RawCheck {
     boot: String,
     started_at: i64,
     ended_at: Option<i64>,
+    curve_shaper: Option<String>,
 }
 
 fn check_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawCheck> {
@@ -380,6 +394,7 @@ fn check_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawCheck> {
         boot: r.get(7)?,
         started_at: r.get(8)?,
         ended_at: r.get(9)?,
+        curve_shaper: r.get(10)?,
     })
 }
 
@@ -395,6 +410,11 @@ impl RawCheck {
             started_at: from_millis(self.started_at),
             ended_at: self.ended_at.map(from_millis),
             steps: serde_json::from_str(&self.steps)?,
+            curve_shaper: self
+                .curve_shaper
+                .as_deref()
+                .map(serde_json::from_str)
+                .transpose()?,
             boot: BootId(self.boot),
         })
     }

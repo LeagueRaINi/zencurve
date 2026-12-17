@@ -502,7 +502,9 @@ fn status_lines(app: &App, s: &Status, th: &Theme, width: usize) -> Vec<Line<'st
     }
     if let Some(sys) = &app.system {
         if let Some(cs) = &sys.curve_shaper {
-            out.extend(row(th, "Shaper", &shaper_text(cs), th.fg(th.dim), width));
+            let refused = cs.check.as_ref().is_some_and(|c| c.verdict == "refused");
+            let style = th.fg(if refused { th.warn } else { th.dim });
+            out.extend(row(th, "Shaper", &shaper_text(cs), style, width));
         }
         if let Some(x) = &sys.exchange {
             let (text, style) = match (&x.error, x.present, x.written_at) {
@@ -547,6 +549,10 @@ fn shaper_text(cs: &crate::model::CurveShaper) -> String {
     let Some(c) = &cs.check else {
         return "Curve Shaper not checked yet (it runs at the first session start).".to_owned();
     };
+    if c.verdict == "refused" {
+        // The SMU answers every write "prerequisite not met": nothing was measured.
+        return "This CPU's firmware refuses Curve Shaper changes at runtime, so zencurve cannot set or zero it here. Keep the Curve Shaper on Auto in the BIOS (or keep the same values) while tuning and when entering the results.".to_owned();
+    }
     let verdict = match c.verdict.as_str() {
         "works" => "Curve Shaper works on this CPU",
         "no_effect" => "Curve Shaper has no effect on this CPU",
@@ -1490,14 +1496,107 @@ fn form_lines(app: &App, th: &Theme, width: usize) -> Vec<Line<'static>> {
     out
 }
 
+/// How an ended run went, in plain words before any step: `not finished: core 0 could
+/// not be tested`, `failed: cores 3,6`. A run that is not a pass never reads like one.
+fn outcome_text(c: &Check) -> String {
+    let cores_in = |state: &str| {
+        let mut cores: Vec<u32> = c
+            .steps
+            .iter()
+            .filter(|s| s.state == state)
+            .flat_map(|s| {
+                if s.failed_cores.is_empty() {
+                    s.core.into_iter().collect()
+                } else {
+                    s.failed_cores.clone()
+                }
+            })
+            .collect();
+        cores.sort_unstable();
+        cores.dedup();
+        cores
+    };
+    let named = |cores: &[u32]| {
+        format!(
+            "core{} {}",
+            if cores.len() > 1 { "s" } else { "" },
+            cores_text(cores)
+        )
+    };
+    if let Some(v) = c.shaper_verdict() {
+        return match v {
+            "works" => "works on this CPU".to_owned(),
+            "no_effect" => "no effect on this CPU".to_owned(),
+            "unclear" => "effect unclear".to_owned(),
+            "unmeasurable" => "Vcore could not be measured".to_owned(),
+            "refused" => "refused by the firmware (keep it on Auto in the BIOS)".to_owned(),
+            other => other.replace('_', " "),
+        };
+    }
+    if c.restore_only() {
+        // Every step ran; the cores could not all be set back: the reason says which.
+        return c.reason.as_deref().map_or_else(
+            || "not finished".to_owned(),
+            |r| clean(r).trim_end_matches('.').to_owned(),
+        );
+    }
+    match c.state.as_str() {
+        "passed" => "passed".to_owned(),
+        "failed" => match cores_in("failed") {
+            k if k.is_empty() => "failed".to_owned(),
+            k => format!("failed: {}", named(&k)),
+        },
+        "crashed" => "ended: the machine crashed".to_owned(),
+        "stopped" => "stopped before the end, not a pass".to_owned(),
+        "error" => match cores_in("error") {
+            k if !k.is_empty() => format!("not finished: {} could not be tested", named(&k)),
+            _ => "not finished: the cores together could not be tested".to_owned(),
+        },
+        other => other.replace('_', " "),
+    }
+}
+
+/// An ended run's state in a word or two, for the history table (a Curve Shaper check
+/// that passed: its verdict).
+fn outcome_word(c: &Check) -> String {
+    match (c.shaper_verdict(), c.state.as_str()) {
+        (Some("unmeasurable"), _) => "not measured".to_owned(),
+        (Some(v), _) => v.replace('_', " "),
+        (None, "error") => "not finished".to_owned(),
+        (None, other) => other.replace('_', " "),
+    }
+}
+
+/// How an ended run reads in colour: a Curve Shaper check by its verdict.
+fn outcome_style(c: &Check, th: &Theme) -> Style {
+    match c.shaper_verdict() {
+        Some("works") => th.fg(th.accent),
+        Some("no_effect") => th.fg(th.text),
+        Some(_) => th.fg(th.warn),
+        None => run_style(&c.state, th),
+    }
+}
+
+/// A run's or a step's state in colour: a pass in the accent, no result in the warning
+/// colour, a failure in red.
+fn run_style(state: &str, th: &Theme) -> Style {
+    match state {
+        "running" | "passed" => th.fg(th.accent),
+        "failed" | "crashed" => th.fg(th.bad),
+        _ => th.fg(th.warn),
+    }
+}
+
 fn run_lines(c: &Check, s: Option<&Status>, th: &Theme, width: usize) -> Vec<Line<'static>> {
     let mut out = Vec::new();
-    let state_style = match c.state.as_str() {
-        "running" | "passed" => th.fg(th.accent),
-        "failed" | "crashed" | "error" => th.fg(th.bad),
-        _ => th.fg(th.warn),
+    let head_style = outcome_style(c, th);
+    let name = if c.recheck() {
+        "Recheck"
+    } else if c.shaper() {
+        "Curve Shaper check"
+    } else {
+        "Test run"
     };
-    let name = if c.recheck() { "Recheck" } else { "Test run" };
     let head = if c.running() {
         let at_least = if c.recheck() && c.steps.iter().all(|s| s.role.as_deref() == Some("alone"))
         {
@@ -1511,14 +1610,24 @@ fn run_lines(c: &Check, s: Option<&Status>, th: &Theme, width: usize) -> Vec<Lin
             duration(c.left_s(s.and_then(|s| s.test.as_ref())))
         )
     } else {
-        format!("{name} #{} {}", c.id, c.state)
+        let sep = if c.shaper() || c.restore_only() {
+            ":"
+        } else {
+            ""
+        };
+        format!("{name} #{}{sep} {}", c.id, outcome_text(c))
     };
-    out.push(Line::from(span(head, state_style)));
+    out.push(Line::from(span(head, head_style)));
     let what = if c.recheck() {
         format!(
             "The session's values on cores {}: each alone under zencurve's load for {} min, then the best cores together and all together, or Prime95 on a core that fails",
             cores_text(&c.cores),
             c.minutes
+        )
+    } else if c.shaper() {
+        format!(
+            "Core {} alone under Prime95 SSE at a capped clock, three steps: the Curve Shaper at 0, Curve Optimizer +10, the Curve Shaper +10",
+            cores_text(&c.cores)
         )
     } else if c.bench() {
         format!(
@@ -1541,19 +1650,61 @@ fn run_lines(c: &Check, s: Option<&Status>, th: &Theme, width: usize) -> Vec<Lin
     };
     let what = format!("{what}; power plan {}", c.plan_text());
     out.extend(row(th, "", &what, th.fg(th.dim), width));
-    if let Some(r) = &c.reason {
-        out.extend(row(th, "", r, state_style, width));
+    // A run that ended only because the cores could not be set back has its reason as head.
+    if let Some(r) = c.reason.as_ref().filter(|_| !c.restore_only()) {
+        out.extend(row(th, "", r, head_style, width));
     }
-    // How each core did, in words.
-    for (core, words) in c.per_core() {
+    // The Curve Shaper check: its three steps on one core, each with its Vcore.
+    if c.shaper() {
+        for st in &c.steps {
+            let what = match st.role.as_deref() {
+                Some("baseline") => "Curve Shaper at 0",
+                Some("reference") => "Curve Optimizer +10",
+                Some("shaper") => "Curve Shaper +10",
+                _ => "Step",
+            };
+            let mut words = st.state.replace('_', " ");
+            if let Some(v) = st.vcore_v {
+                words.push_str(&format!(", Vcore {v:.3} V"));
+            }
+            let style = match st.state.as_str() {
+                "failed" | "crashed" | "error" => run_style(&st.state, th),
+                _ => th.fg(th.dim),
+            };
+            out.extend(row(th, "", &format!("{what}: {words}"), style, width));
+        }
+    }
+    // How each core did, in words; one without a result or with a failure in colour.
+    let per_core = if c.shaper() { Vec::new() } else { c.per_core() };
+    for (core, words) in per_core {
         let value =
             c.co.get(&core.to_string())
                 .map_or_else(String::new, |v| format!(" at {}", co_text(*v)));
+        let style = match c.alone(core).map(|st| st.state.as_str()) {
+            Some(st @ ("failed" | "crashed" | "error")) => run_style(st, th),
+            _ => th.fg(th.dim),
+        };
         out.extend(row(
             th,
             "",
             &format!("Core {core}{value}: {words}"),
-            th.fg(th.dim),
+            style,
+            width,
+        ));
+    }
+    // A recheck that ended before the cores ran together (not for a core that failed
+    // alone: its Prime95 control replaces them) says so: passes alone are no pass.
+    if c.recheck()
+        && !c.running()
+        && !c.steps.iter().any(|st| {
+            matches!(st.role.as_deref(), Some("together" | "control")) || st.core.is_none()
+        })
+    {
+        out.extend(row(
+            th,
+            "",
+            "All cores together: not run. The recheck ended before it, so it is not a pass.",
+            th.fg(th.warn),
             width,
         ));
     }
@@ -1591,10 +1742,8 @@ fn run_lines(c: &Check, s: Option<&Status>, th: &Theme, width: usize) -> Vec<Lin
 fn history_table<'a>(checks: &'a [Check], th: &Theme) -> Table<'a> {
     let rows = checks.iter().map(|c| {
         let style = match c.state.as_str() {
-            "passed" => th.fg(th.text),
-            "running" => th.fg(th.accent),
-            "failed" | "crashed" | "error" => th.fg(th.bad),
-            _ => th.fg(th.warn),
+            "passed" if c.shaper_verdict().is_none() => th.fg(th.text),
+            _ => outcome_style(c, th),
         };
         Row::new(vec![
             Cell::from(format!("#{}", c.id)),
@@ -1606,6 +1755,8 @@ fn history_table<'a>(checks: &'a [Check], th: &Theme) -> Table<'a> {
             )),
             Cell::from(if c.recheck() {
                 "recheck of the session's values".to_owned()
+            } else if c.shaper() {
+                "Curve Shaper check".to_owned()
             } else {
                 workload_text(&c.workload)
             }),
@@ -1619,7 +1770,7 @@ fn history_table<'a>(checks: &'a [Check], th: &Theme) -> Table<'a> {
             } else {
                 "high perf"
             }),
-            Cell::from(span(c.state.clone(), style)),
+            Cell::from(span(outcome_word(c), style)),
             Cell::from(span(
                 clean(c.reason.as_deref().unwrap_or("")),
                 th.fg(th.faint),
@@ -1636,7 +1787,7 @@ fn history_table<'a>(checks: &'a [Check], th: &Theme) -> Table<'a> {
             Constraint::Length(24),
             Constraint::Length(3),
             Constraint::Length(9),
-            Constraint::Length(7),
+            Constraint::Length(12),
             Constraint::Fill(1),
         ],
     )
@@ -2265,6 +2416,79 @@ mod tests {
         assert!(!rows.contains("S starts one"), "{rows}");
         assert!(rows.contains("The SMU does not answer."), "{rows}");
         assert!(rows.contains("once the reason above is fixed"), "{rows}");
+    }
+
+    /// A recheck that ended `error` with every other core passed alone (the owner read
+    /// one as passed): its head names what was not tested, and that the cores never ran
+    /// together.
+    #[test]
+    fn an_unfinished_recheck_never_reads_as_passed() {
+        let check: Check = serde_json::from_value(json!({
+            "id": 8, "preset": "recheck", "cores": [0, 1, 2], "mode": "each", "minutes": 5, "state": "error",
+            "reason": "Core 0 could not be tested: zc-torture ended (code 10) without proof of a clean run.",
+            "steps": [
+                { "core": 0, "role": "alone", "state": "error", "ran_s": 300.0, "message": "zc-torture ended (code 10)" },
+                { "core": 1, "role": "alone", "state": "passed", "ran_s": 300.0 },
+                { "core": 2, "role": "alone", "state": "passed", "ran_s": 300.0 }
+            ]
+        }))
+        .unwrap();
+        let text: String = run_lines(&check, None, &Theme::linux(), 200)
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect();
+        assert!(
+            text.starts_with("Recheck #8 not finished: core 0 could not be tested"),
+            "{text}"
+        );
+        assert!(text.contains("All cores together: not run"), "{text}");
+    }
+
+    /// A Curve Shaper check the firmware refused passes without its +10 step: it leads
+    /// with the refusal, never with a plain "passed", and the step reads as not run.
+    #[test]
+    fn a_refused_curve_shaper_check_is_no_plain_pass() {
+        let mut check: Check = serde_json::from_value(json!({
+            "id": 9, "preset": "curve_shaper", "cores": [0], "mode": "each", "minutes": 0, "state": "passed",
+            "reason": "This CPU's firmware refuses Curve Shaper changes at runtime.",
+            "curve_shaper": { "verdict": "refused", "at": 1765741300000_u64 },
+            "steps": [
+                { "core": 0, "role": "baseline", "state": "passed", "vcore_v": 1.212 },
+                { "core": 0, "role": "reference", "state": "passed", "vcore_v": 1.247 },
+                { "core": 0, "role": "shaper", "state": "not_run" }
+            ]
+        }))
+        .unwrap();
+        let text = |check: &Check| -> String {
+            run_lines(check, None, &Theme::linux(), 200)
+                .iter()
+                .map(|l| {
+                    l.spans
+                        .iter()
+                        .map(|s| s.content.as_ref())
+                        .collect::<String>()
+                        + "\n"
+                })
+                .collect()
+        };
+        let refused = text(&check);
+        assert!(
+            refused.starts_with("Curve Shaper check #9: refused by the firmware"),
+            "{refused}"
+        );
+        assert!(refused.contains("Curve Shaper +10: not run"), "{refused}");
+        // The same steps without a verdict on the run (its +10 step skipped for another
+        // reason): no refusal is made up from them.
+        check.curve_shaper = None;
+        check.reason = None;
+        let plain = text(&check);
+        assert!(!plain.contains("refused"), "{plain}");
     }
 
     /// Positive offsets carry their `+`; the daemon's per-core note shows on Status and

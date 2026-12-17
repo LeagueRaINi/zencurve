@@ -21,7 +21,8 @@ use crate::commands::{
     CCD_FUSE_SHIFT, CMD_GET_SMU_VERSION, CommandSet, MailboxAddrs, MailboxKind, command_set,
     decode_co_arg, mailbox_addrs,
 };
-use crate::mailbox::{SMU_ARGS, STATUS_FAILED, STATUS_OK, STATUS_UNKNOWN_CMD};
+use crate::mailbox::SMU_ARGS;
+use zc_core::smu_status::{STATUS_FAILED, STATUS_OK, STATUS_UNKNOWN_CMD};
 
 /// Version the emulator reports by default: 4.84.4.0, what ryzen_smu printed on the target
 /// 7700X ("SMU v4.84.4.0").

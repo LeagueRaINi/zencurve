@@ -4,6 +4,7 @@
 //! changes only, and only through the integration owner.
 
 pub mod identity;
+pub mod smu_status;
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -412,7 +413,10 @@ pub struct Telemetry {
 pub enum HwError {
     #[error("not supported on this system: {0}")]
     Unsupported(String),
-    #[error("SMU did not answer command {cmd:#x} (status {status:#x})")]
+    #[error(
+        "SMU command {cmd:#x}: {} (status {status:#x})",
+        smu_status::status_name(*status)
+    )]
     Smu { cmd: u32, status: u32 },
     #[error("read-back mismatch on {core}: wrote {wrote}, read {read}")]
     Readback {

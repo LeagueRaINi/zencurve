@@ -35,7 +35,10 @@ export function renderDiagnostics() {
 
 // ---- the Curve Shaper (`/api/system` `curve_shaper`): can the tuner write it, and does this CPU act on it
 
-const VERDICT = { works: ['badge--accent', 'works'], no_effect: ['', 'no effect'], unclear: ['badge--warning', 'unclear'], unmeasurable: ['badge--warning', 'not measured'] };
+const VERDICT = { works: ['badge--accent', 'works'], no_effect: ['', 'no effect'], unclear: ['badge--warning', 'unclear'], unmeasurable: ['badge--warning', 'not measured'],
+  refused: ['badge--warning', 'refused'] };
+/** The firmware answers every Curve Shaper write with "prerequisite not met" (`refused`): nothing was measured. */
+const REFUSED = 'This CPU’s firmware refuses Curve Shaper changes at runtime, so zencurve cannot set or zero it here. Keep the Curve Shaper on Auto in the BIOS (or keep the same values) while tuning and when entering the results.';
 const SOURCE = { cpu_driver: 'the CPU, through its driver', board_sensor: 'the board’s sensor', simulated: 'simulated' };
 const mv = (a, b) => (a == null || b == null ? null : Math.round((b - a) * 1000));
 
@@ -49,6 +52,7 @@ function verdictText(c) {
     case 'no_effect': return `No effect on this CPU: it ignores the Curve Shaper. ${shifts}`.trim();
     case 'unclear': return `Unclear: the Curve Shaper moved Vcore, but by less than half of what Curve Optimizer did. ${shifts}`.trim();
     case 'unmeasurable': return `Could not measure: Curve Optimizer ${o} moved Vcore by less than 10 mV${co == null ? ', or there was no reading' : ''}, so there was nothing to compare with.`;
+    case 'refused': return REFUSED;
     default: return 'The tuner gave a result this page does not know.';
   }
 }
@@ -65,13 +69,15 @@ function renderShaper() {
   setText($('#shaper-desc'), !supported ? typo(str(cs.reason)) || 'The tuner cannot write the Curve Shaper on this CPU.'
     : c ? verdictText(c)
       : 'The tuner can write the Curve Shaper on this CPU. Not checked yet: the check runs once with this machine’s first session, or now with the button.');
-  const kv = $('#shaper-kv'), key = JSON.stringify(c);
+  const kv = $('#shaper-kv'), key = JSON.stringify(c), refused = str(c?.verdict) === 'refused';
   show(kv, supported && !!c);
   if (kv.dataset.key !== key) {
     kv.dataset.key = key;
     const o = fmtOff(shaperOffset()), volts = (v) => (num(v) == null ? 'no reading' : `${num(v).toFixed(3)} V`);
-    const rows = c ? [['Curve Shaper at 0', volts(c.baseline_v)], [`Curve Optimizer ${o}`, volts(c.reference_v)], [`Curve Shaper ${o}`, volts(c.shaper_v)],
-      ['Read from', SOURCE[str(c.source)] ?? 'unknown'], ['Checked', num(c.at) == null ? '—' : fmtDateTime(num(c.at))]] : [];
+    const at = ['Checked', num(c?.at) == null ? '—' : fmtDateTime(num(c.at))];
+    // a refused write measured nothing: only when the firmware said so
+    const rows = !c ? [] : refused ? [at] : [['Curve Shaper at 0', volts(c.baseline_v)], [`Curve Optimizer ${o}`, volts(c.reference_v)], [`Curve Shaper ${o}`, volts(c.shaper_v)],
+      ['Read from', SOURCE[str(c.source)] ?? 'unknown'], at];
     kv.replaceChildren(...rows.flatMap(([k, v]) => [h('dt', {}, k), h('dd', { class: /V$/.test(v) ? 'num' : null }, v)]));
   }
   // the check: on a CPU whose Curve Shaper can be written, whenever a test run could start

@@ -2503,6 +2503,10 @@ fn the_curve_shaper_check_runs_with_the_first_session_and_again_on_demand() {
         (&json!("curve_shaper"), &json!([0]), &json!("passed")),
         "the best-rated core (196, the lower number of the two): {run}"
     );
+    assert_eq!(
+        run["curve_shaper"], shaper["check"],
+        "the run keeps its own result"
+    );
     let (_, events) = d.call("GET", "/api/events?tail=1000", None, "");
     assert!(
         events["events"].as_array().unwrap().iter().any(|e| {
@@ -2543,6 +2547,81 @@ fn the_curve_shaper_check_runs_with_the_first_session_and_again_on_demand() {
     let (code, body) = phone.call(&d, "POST", "/api/curve-shaper/check", "{}");
     assert_eq!(code, 200, "{body}");
     verdict("no_effect");
+    let (code, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
+    assert_eq!(code, 200, "{body}");
+    eventually("the second session did not complete", 60, || {
+        let s = d.call("GET", "/api/status", None, "").1;
+        (s["daemon"]["state"] == json!("complete"), s)
+    });
+    assert_eq!(checks().as_array().unwrap().len(), 2, "{}", checks());
+}
+
+/// A CPU whose SMU refuses Curve Shaper writes (status 0xfd, seen on a 7700X): the first
+/// refusal is the machine's answer (`refused`), said once; nothing more is sent in that
+/// boot; a check on demand ends with that answer; the next session does not run it again.
+#[test]
+fn a_refused_curve_shaper_is_the_answer_and_is_not_asked_again() {
+    let (_t, dir) = tmp();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("sim-curve-shaper"), "refused").unwrap();
+    let d = Daemon::start(&dir);
+    let phone = d.pair("Pixel 8");
+    let checks = || d.call("GET", "/api/checks", None, "").1["checks"].clone();
+    let refusals = || {
+        std::fs::read_to_string(dir.join("sim-curve-shaper-refusals"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let ended = |n: usize| {
+        eventually("the check did not end", 30, || {
+            let c = checks();
+            let runs = c.as_array().unwrap();
+            let ended = runs.len() == n && runs.iter().all(|r| r["state"] != json!("running"));
+            (ended, c)
+        })
+    };
+    // The first write (the 0 before the run) is refused: that is the run's answer.
+    let (code, body) = phone.call(&d, "POST", "/api/curve-shaper/check", "{}");
+    assert_eq!(code, 200, "{body}");
+    let runs = ended(1);
+    let shaper = d.call("GET", "/api/system", None, "").1["curve_shaper"].clone();
+    assert_eq!(shaper["check"]["verdict"], json!("refused"), "{shaper}");
+    assert_eq!(shaper["check"]["shaper_v"], Value::Null, "{shaper}");
+    assert_eq!(refusals(), 1);
+    assert_eq!(runs[0]["state"], json!("passed"), "{runs}");
+    assert_eq!(
+        runs[0]["curve_shaper"]["verdict"],
+        json!("refused"),
+        "{runs}"
+    );
+    assert!(
+        runs[0]["reason"]
+            .as_str()
+            .is_some_and(|r| r.contains("refuses Curve Shaper changes")),
+        "{runs}"
+    );
+
+    // On demand again in the same boot: it ends with the same answer, without writing.
+    let (code, body) = phone.call(&d, "POST", "/api/curve-shaper/check", "{}");
+    assert_eq!(code, 200, "{body}");
+    ended(2);
+    assert_eq!(refusals(), 1, "no Curve Shaper write once refused");
+    let (_, events) = d.call("GET", "/api/events?tail=1000", None, "");
+    let said = |what: &str| {
+        events["events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["message"].as_str().is_some_and(|m| m.contains(what)))
+            .count()
+    };
+    assert_eq!(said("refused a Curve Shaper change"), 1, "{events}");
+    assert_eq!(said("may stay at +"), 0, "{events}");
+    assert_eq!(said("could not be set"), 0, "{events}");
+
+    // The machine's first session does not run the check: its answer is on record.
+    let cfg = json!({ "config": { "cores_to_test": [0, 1] } });
     let (code, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
     assert_eq!(code, 200, "{body}");
     eventually("the second session did not complete", 60, || {

@@ -114,7 +114,9 @@ usage: zencurved [--listen ADDR]              serve (default 0.0.0.0:80)
                            edit it to change a header behind the daemon's back
   sim-kernel-option        present: the fan kernel option is on the stick
   sim-curve-shaper         read at start: the simulated CPU has a Curve Shaper (its Vcore
-                           follows it); the text no_effect: one that ignores it
+                           follows it); the text no_effect: one that ignores it;
+                           refused: one whose SMU refuses every write (status 0xfd),
+                           each refusal a line of sim-curve-shaper-refusals
   sim-no-firmware-setup    read at start: the firmware cannot be asked to open its setup
                            (firmware_setup false; the firmware power action answers 409)
   sim-state.json           the simulated machine (boot number, offsets, crash evidence)
