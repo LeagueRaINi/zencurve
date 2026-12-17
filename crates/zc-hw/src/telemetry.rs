@@ -327,6 +327,18 @@ impl TelemetrySource for SysTelemetry {
     fn sample(&self) -> Telemetry {
         self.sample_at(Instant::now())
     }
+
+    /// The CPU driver's reading (SVI2) when there is one, as `vcore_v` prefers it, else
+    /// the board's Super I/O sensor once found.
+    fn vcore_source(&self) -> Option<&'static str> {
+        if self.cpu_vcore.is_some() {
+            return Some("cpu_driver");
+        }
+        match &*lock(&self.superio_vcore) {
+            SuperioVcore::Found(_) => Some("board_sensor"),
+            SuperioVcore::Missing { .. } => None,
+        }
+    }
 }
 
 #[cfg(test)]

@@ -16,18 +16,23 @@
 pub mod answers;
 pub mod cpus;
 pub mod kernels;
+pub mod probe;
 pub mod protocol;
 pub mod reference;
 pub mod run;
 pub mod schedule;
 pub mod spec;
 
-use spec::Kernel;
+use spec::{Kernel, SWEEP_BITS};
 
-/// The embedded answer of block `seed` of `kernel`.
-pub fn expected(kernel: Kernel, seed: u32) -> Option<u64> {
-    answers::ANSWERS
-        .get(kernel.row())?
-        .get(usize::try_from(seed).ok()?)
-        .copied()
+/// The embedded answer of block `seed` of `kernel`; the sweep's is the one for a table of
+/// `2^sweep_bits` entries.
+pub fn expected(kernel: Kernel, seed: u32, sweep_bits: u32) -> Option<u64> {
+    let row = if kernel == Kernel::Sweep {
+        let size = SWEEP_BITS.iter().position(|bits| *bits == sweep_bits)?;
+        answers::SWEEP_ANSWERS.get(size)?
+    } else {
+        answers::ANSWERS.get(kernel.row())?
+    };
+    row.get(usize::try_from(seed).ok()?).copied()
 }

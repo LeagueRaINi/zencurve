@@ -12,7 +12,7 @@ pub mod pbo;
 #[cfg(test)]
 mod testutil;
 
-pub use co::{SmuCo, SmuVersion};
+pub use co::{CURVE_SHAPER_RANGE, CurveShaperTier, SmuCo, SmuVersion};
 pub use commands::{
     CommandSet, MailboxAddrs, MailboxKind, NOT_ANALYSED, co_vetted, command_set, mailbox_addrs,
 };

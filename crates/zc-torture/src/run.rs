@@ -6,7 +6,7 @@
 
 use std::io::{self, Write as _};
 use std::ops::ControlFlow;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, Thread};
@@ -18,10 +18,11 @@ use signal_hook::consts::{SIGINT, SIGTERM};
 use signal_hook::iterator::Signals;
 
 use crate::cpus::{self, Slot};
-use crate::kernels::{self, Arena, Path};
+use crate::kernels::{self, Arena, Path, SweepTable};
+use crate::probe::{Aperf, DeepIdle};
 use crate::protocol::{EXIT_CLEAN, EXIT_FAULT, EXIT_INTERNAL, Fault, Reason, Record};
 use crate::schedule::{Pattern, SPIN_BELOW, Schedule, Step};
-use crate::spec::{Kernel, SEEDS};
+use crate::spec::{Kernel, SEEDS, SweepSize, sweep_bytes};
 
 pub const USAGE: &str = "\
 usage: zc-torture [options]
@@ -29,7 +30,7 @@ usage: zc-torture [options]
   --seed <n>                   schedule seed (default: from the clock; the start line names it)
   --cpus <list>                use only these CPUs of the affinity mask, e.g. 0,2-3
   --expect-cpus <n>            refuse to run on any other number of CPUs
-  --patterns <list>            boot,chatter,ramp (default: all three)
+  --patterns <list>            boot,chatter,ramp,wake (default: all four)
   --origin <ns>                the schedule began at this CLOCK_MONOTONIC time: join it where
                                it is now. Processes started with the same seed and origin
                                follow one schedule together.
@@ -64,6 +65,107 @@ const SLOW_REPORT_EVERY: Duration = Duration::from_secs(1);
 /// How long the end of a run waits for every worker to answer the stop. A worker answers
 /// after the block it is in or as soon as it is woken; one that does not is not running.
 const STOP_PATIENCE: Duration = Duration::from_millis(200);
+/// A sleep this long or longer is watched for the deepest idle state (its counters read
+/// before and after); a shorter one seldom reaches it.
+const IDLE_PROBE_FROM: Duration = Duration::from_micros(500);
+/// With APERF, a burst's clock is the fastest it ran over stretches of this length: the
+/// clock it reached, not an average that includes a slow start.
+const CLOCK_WINDOW: Duration = Duration::from_micros(100);
+/// The last stretch of a burst counts from this length on (a burst shorter than one
+/// window is measured whole).
+const CLOCK_WINDOW_MIN: Duration = Duration::from_micros(20);
+/// A burst reached the top clock at this many per cent of the highest clock any burst of
+/// the run reached.
+const TOP_PERCENT: u64 = 97;
+/// Buckets of the per-pattern histograms of burst clocks, each [`Clock::width`] wide.
+const CLOCK_BUCKETS: usize = 2048;
+/// All the sweep tables of a test together take at most this share (one in four) of the
+/// memory available when a process starts.
+const SWEEP_MEMORY_SHARE: u64 = 4;
+
+/// The sweep table for a run on `cpus`. Every lane of a test is a process of its own on
+/// CPUs of its own, and none knows the others: each takes the part of the budget that
+/// its CPUs are of the online CPUs, so that all lanes together stay within it.
+fn sweep_size(cpus: &[u32]) -> SweepSize {
+    let online = cpus::online().map_or(0, |all| all.len()).max(cpus.len()) as u64;
+    let budget = cpus::mem_available()
+        .map(|bytes| bytes / SWEEP_MEMORY_SHARE / online.max(1) * cpus.len() as u64);
+    SweepSize::new(cpus::largest_l3(cpus), budget)
+}
+
+/// How a burst's clock is measured.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Clock {
+    /// The cycles the core ran (APERF) over time: MHz.
+    Aperf,
+    /// Where APERF cannot be read: the time of a block against the fastest time of its
+    /// path, in per mille. Memory-bound blocks do not count, their time is the memory's.
+    Rate,
+}
+
+impl Clock {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Aperf => "aperf",
+            Self::Rate => "rate",
+        }
+    }
+
+    /// Of one histogram bucket: 4 MHz, or one per mille.
+    fn width(self) -> u64 {
+        match self {
+            Self::Aperf => 4,
+            Self::Rate => 1,
+        }
+    }
+}
+
+/// The time and the APERF count at one moment. The read is a system call; the time is
+/// taken halfway through it.
+fn sample(aperf: &Aperf) -> Option<(Instant, u64)> {
+    let before = Instant::now();
+    let cycles = aperf.read()?;
+    Some((before + before.elapsed() / 2, cycles))
+}
+
+/// The clock between two samples, in MHz.
+fn mhz(from: (Instant, u64), to: (Instant, u64)) -> u64 {
+    let ns = nanos(to.0.saturating_duration_since(from.0));
+    to.1.saturating_sub(from.1).saturating_mul(1000) / ns.max(1)
+}
+
+/// The paths a burst runs, block by block.
+#[derive(Debug, Clone, Copy)]
+enum Mix {
+    One(usize),
+    /// Every path of a kernel (an index into `by_kernel`) in turn, from its `first`: the
+    /// vector widths, and with them the current the core draws, alternate back to back.
+    Widths {
+        kernel: usize,
+        first: usize,
+    },
+    /// Two paths in turn: the memory sweep and arithmetic.
+    Pair(usize, usize),
+}
+
+impl Mix {
+    fn path(self, by_kernel: &[Vec<usize>], block: u64) -> usize {
+        match self {
+            Self::One(path) => path,
+            Self::Widths { kernel, first } => {
+                let paths = &by_kernel[kernel];
+                paths[(first + block as usize) % paths.len()]
+            }
+            Self::Pair(even, odd) => {
+                if block.is_multiple_of(2) {
+                    even
+                } else {
+                    odd
+                }
+            }
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Options {
@@ -212,6 +314,15 @@ struct PatternTime {
     expected_ns: AtomicU64,
     spin_ns: AtomicU64,
     sleep_ns: AtomicU64,
+    /// Bursts whose clock was measured, and the highest clock of them.
+    clocked: AtomicU64,
+    peak: AtomicU64,
+    /// Sleeps watched for the deepest idle state, their length, how many entered it and
+    /// the time spent in it.
+    probed: AtomicU64,
+    probed_ns: AtomicU64,
+    deep: AtomicU64,
+    deep_us: AtomicU64,
 }
 
 /// What a worker tells the reporter without a message; a cache line pair of its own.
@@ -231,6 +342,25 @@ struct Counters {
     window_ns: AtomicU64,
     window_blocks: AtomicU64,
     patterns: [PatternTime; Pattern::ALL.len()],
+    /// Per pattern two histograms of burst clocks, [`CLOCK_BUCKETS`] each: every
+    /// measured burst, and those right after a sleep in the deepest idle state. The top
+    /// clock is known only at the end.
+    clocks: Box<[AtomicU32]>,
+}
+
+impl Counters {
+    fn new() -> Self {
+        let buckets = Pattern::ALL.len() * 2 * CLOCK_BUCKETS;
+        Self {
+            clocks: (0..buckets).map(|_| AtomicU32::new(0)).collect(),
+            ..Self::default()
+        }
+    }
+
+    fn histogram(&self, pattern: Pattern, after_deep: bool) -> &[AtomicU32] {
+        let first = (pattern.index() * 2 + usize::from(after_deep)) * CLOCK_BUCKETS;
+        &self.clocks[first..first + CLOCK_BUCKETS]
+    }
 }
 
 enum Event {
@@ -250,6 +380,11 @@ struct Shared {
     /// Benchmark mode (its warm-up) instead of the schedule.
     bench: Option<Duration>,
     paths: Vec<Path>,
+    /// The `sweep` kernel's table, when the paths include it.
+    sweep: Option<Arc<SweepTable>>,
+    clock: Clock,
+    /// Every CPU has a deepest idle state to watch.
+    deep_idle: bool,
     stop: AtomicBool,
     /// When the workers start together: set once every one of them is calibrated.
     start: Mutex<Option<Instant>>,
@@ -304,9 +439,18 @@ struct Worker {
     block_ns: Vec<u64>,
     /// The paths (indices into `shared.paths`) of each kernel that has any.
     by_kernel: Vec<Vec<usize>>,
+    /// What a lone wake runs: the scalar integer and the SSE/AVX2 floating-point paths,
+    /// and the memory sweep.
+    wake_paths: Vec<usize>,
+    sweep_path: Option<usize>,
     /// Bursts started; 0 during calibration.
     bursts: u64,
     last_slow_record: Option<Instant>,
+    /// `Clock::Aperf`: this CPU's counter.
+    aperf: Option<Aperf>,
+    deep_idle: Option<DeepIdle>,
+    /// `Clock::Rate`: the fastest a single block of each path ran.
+    fastest_ns: Vec<u64>,
 }
 
 fn work(shared: Arc<Shared>, index: usize, slot: Slot, events: Sender<Event>) {
@@ -333,17 +477,48 @@ fn run_worker(shared: Arc<Shared>, index: usize, slot: Slot, events: Sender<Even
         })
         .filter(|paths: &Vec<usize>| !paths.is_empty())
         .collect();
+    let at_wake = |path: &Path| match path.kernel {
+        Kernel::MulDiv | Kernel::Sha => path.name == "scalar",
+        Kernel::Fma | Kernel::FDiv => ["scalar", "xmm", "sse2", "avx2"].contains(&path.name),
+        Kernel::VInt | Kernel::Aes | Kernel::Clmul | Kernel::Mem | Kernel::Sweep => false,
+    };
+    let of_paths = |keep: &dyn Fn(&Path) -> bool| -> Vec<usize> {
+        let kept = shared.paths.iter().enumerate();
+        kept.filter(|(_, path)| keep(path))
+            .map(|(i, _)| i)
+            .collect()
+    };
+    let wake_paths = of_paths(&at_wake);
+    let sweep_path = of_paths(&|path| path.kernel == Kernel::Sweep)
+        .first()
+        .copied();
+    let aperf = match shared.clock {
+        Clock::Aperf => match Aperf::open(slot.cpu) {
+            Some(aperf) => Some(aperf),
+            None => {
+                let why = format!("cannot read the clock counter of CPU {}", slot.cpu);
+                let _ = events.send(Event::Failed(why));
+                return;
+            }
+        },
+        Clock::Rate => None,
+    };
     let mut worker = Worker {
         block_ns: vec![1; shared.paths.len()],
+        fastest_ns: vec![u64::MAX; shared.paths.len()],
+        deep_idle: shared.deep_idle.then(|| DeepIdle::open(slot.cpu)).flatten(),
+        // after the pin: the pages are first touched on this CPU
+        arena: Arena::new(shared.sweep.clone()),
         shared,
         index,
         slot,
         events,
-        // after the pin: the pages are first touched on this CPU
-        arena: Arena::new(),
         by_kernel,
+        wake_paths,
+        sweep_path,
         bursts: 0,
         last_slow_record: None,
+        aperf,
     };
     if worker.calibrate().is_break() {
         return;
@@ -388,6 +563,7 @@ impl Worker {
                 self.stopped()?;
             }
             self.block_ns[path] = fastest.max(1);
+            self.fastest_ns[path] = fastest.max(1);
         }
         ControlFlow::Continue(())
     }
@@ -470,6 +646,12 @@ impl Worker {
                 if at < joined {
                     continue;
                 }
+                // the deepest idle state's counters before a long sleep
+                let watched = self
+                    .deep_idle
+                    .as_ref()
+                    .filter(|_| idle >= IDLE_PROBE_FROM)
+                    .and_then(|probe| Some((Instant::now(), probe.read()?)));
                 self.idle_until(at, phase.pattern)?;
                 let late = Instant::now().saturating_duration_since(at);
                 let time = &self.counters().patterns[phase.pattern.index()];
@@ -482,8 +664,10 @@ impl Worker {
                 if nanos(late) > time.late_max_ns.load(Relaxed) {
                     time.late_max_ns.store(nanos(late), Relaxed);
                 }
+                let after_deep =
+                    watched.is_some_and(|(since, before)| self.slept(phase.pattern, since, before));
                 self.in_place()?;
-                self.burst(&step, phase.pattern)?;
+                self.burst(&step, phase.pattern, after_deep)?;
             }
             self.idle_until(begin + phase.len, phase.pattern)?;
         }
@@ -516,39 +700,100 @@ impl Worker {
         self.stopped()
     }
 
-    /// One burst: blocks of one kernel until the step's time is up. Half of the bursts
-    /// stay on one path; the other half change path with every block, so that vector
-    /// widths (and with them the current the core draws) alternate back to back.
-    fn burst(&mut self, step: &Step, pattern: Pattern) -> ControlFlow<()> {
-        let pick = step.pick;
+    /// The sleep watched since `since` is over: count it, and whether it reached the
+    /// deepest idle state.
+    fn slept(&self, pattern: Pattern, since: Instant, before: (u64, u64)) -> bool {
+        let Some(after) = self.deep_idle.as_ref().and_then(DeepIdle::read) else {
+            return false;
+        };
+        let time = &self.counters().patterns[pattern.index()];
+        let entered = after.0 > before.0;
+        bump(&time.probed, 1);
+        bump(&time.probed_ns, nanos(since.elapsed()));
+        bump(&time.deep, u64::from(entered));
+        bump(&time.deep_us, after.1.saturating_sub(before.1));
+        entered
+    }
+
+    /// What a burst runs. Mostly blocks of one kernel: half of those bursts stay on one
+    /// path, the other half change path with every block. A lone wake runs one of its
+    /// paths, the memory sweep, or both in turn.
+    fn mix(&self, pick: u64, pattern: Pattern) -> Mix {
+        if pattern == Pattern::Wake && !self.wake_paths.is_empty() {
+            let compute = self.wake_paths[(pick % self.wake_paths.len() as u64) as usize];
+            return match (self.sweep_path, (pick >> 8) % 4) {
+                (Some(sweep), 0) => Mix::One(sweep),
+                (Some(sweep), 1 | 2) => Mix::Pair(sweep, compute),
+                _ => Mix::One(compute),
+            };
+        }
         let kernel = (pick % self.by_kernel.len() as u64) as usize;
-        let choices = self.by_kernel[kernel].len() as u64;
-        let first_path = (pick >> 16) % choices;
-        let alternate = (pick >> 8) & 1 == 1;
-        let first_seed = (pick >> 32) % u64::from(SEEDS);
+        let first = ((pick >> 16) % self.by_kernel[kernel].len() as u64) as usize;
+        if (pick >> 8) & 1 == 1 {
+            Mix::Widths { kernel, first }
+        } else {
+            Mix::One(self.by_kernel[kernel][first])
+        }
+    }
+
+    /// One burst: blocks until the step's time is up, and the highest clock the core ran
+    /// them at.
+    fn burst(&mut self, step: &Step, pattern: Pattern, after_deep: bool) -> ControlFlow<()> {
+        let mix = self.mix(step.pick, pattern);
+        let first_seed = (step.pick >> 32) % u64::from(SEEDS);
 
         self.bursts += 1;
         let started = Instant::now();
         let until = started + step.burst;
         let (mut blocks, mut expected_ns) = (0u64, 0u64);
+        let rate = self.shared.clock == Clock::Rate;
+        // The start of the current APERF window, and the burst's highest clock so far:
+        // over any window, and over whole windows only. A short window has the time of
+        // its reads in its error, so the top clock of the run is taken from whole ones.
+        let mut window = self.aperf.as_ref().and_then(sample);
+        let (mut clock, mut steady) = (0, 0);
         let flow = loop {
-            let turn = if alternate { blocks } else { 0 };
-            let path = self.by_kernel[kernel][((first_path + turn) % choices) as usize];
+            let path = mix.path(&self.by_kernel, blocks);
             let seed = ((first_seed + blocks) % u64::from(SEEDS)) as u32;
+            let block_started = rate.then(Instant::now);
             if self.block(path, seed, blocks).is_break() {
                 break ControlFlow::Break(());
             }
+            if let Some(from) = block_started
+                && self.shared.paths[path].kernel != Kernel::Sweep
+            {
+                let ns = nanos(from.elapsed()).max(1);
+                let fastest = &mut self.fastest_ns[path];
+                *fastest = (*fastest).min(ns);
+                clock = clock.max(*fastest * 1000 / ns);
+                steady = clock;
+            }
             blocks += 1;
             expected_ns += self.block_ns[path];
+            if let (Some(aperf), Some(from)) = (&self.aperf, window)
+                && from.0.elapsed() >= CLOCK_WINDOW
+                && let Some(to) = sample(aperf)
+            {
+                steady = steady.max(mhz(from, to));
+                clock = clock.max(steady);
+                window = Some(to);
+            }
             if self.stopped().is_break() || Instant::now() >= until {
                 break self.stopped();
             }
         };
+        if let (Some(aperf), Some(from)) = (&self.aperf, window)
+            && (clock == 0 || from.0.elapsed() >= CLOCK_WINDOW_MIN)
+            && let Some(to) = sample(aperf)
+        {
+            clock = clock.max(mhz(from, to));
+        }
         let actual = started.elapsed();
         // Calibration at startup has every worker loaded at once. A burst on one path
         // that ran faster than that is the better measure of the path at full speed.
-        if !alternate && blocks >= CALIBRATION_BLOCKS.into() {
-            let path = self.by_kernel[kernel][first_path as usize];
+        if let Mix::One(path) = mix
+            && blocks >= CALIBRATION_BLOCKS.into()
+        {
             self.block_ns[path] = self.block_ns[path].min(nanos(actual) / blocks).max(1);
         }
         let counters = self.counters();
@@ -557,6 +802,22 @@ impl Worker {
         bump(&time.burst_ns, nanos(actual));
         bump(&time.expected_ns, expected_ns);
         bump(&counters.bursts, 1);
+        if clock > 0 {
+            bump(&time.clocked, 1);
+            if steady > time.peak.load(Relaxed) {
+                time.peak.store(steady, Relaxed);
+            }
+            let bucket = usize::try_from(clock / self.shared.clock.width())
+                .map_or(CLOCK_BUCKETS - 1, |bucket| bucket.min(CLOCK_BUCKETS - 1));
+            for histogram in [false, true]
+                .into_iter()
+                .filter(|deep| !deep || after_deep)
+                .map(|deep| counters.histogram(pattern, deep))
+            {
+                let count = &histogram[bucket];
+                count.store(count.load(Relaxed).saturating_add(1), Relaxed);
+            }
+        }
         let expected = Duration::from_nanos(expected_ns);
         if actual > expected.saturating_mul(SLOW_RATIO) && actual - expected > SLOW_EXCESS {
             bump(&counters.slow, 1);
@@ -564,7 +825,7 @@ impl Worker {
             let quiet = |last: Instant| now.duration_since(last) < SLOW_REPORT_EVERY;
             if !self.last_slow_record.is_some_and(quiet) {
                 self.last_slow_record = Some(now);
-                let path = &self.shared.paths[self.by_kernel[kernel][first_path as usize]];
+                let path = &self.shared.paths[mix.path(&self.by_kernel, 0)];
                 self.send(Event::Slow(Record::Slow {
                     cpu: self.slot.cpu,
                     kernel: path.kernel.name().into(),
@@ -590,7 +851,7 @@ impl Worker {
             actual ^= 1;
         }
         bump(&self.counters().progress, 1);
-        match crate::expected(path.kernel, seed) {
+        match crate::expected(path.kernel, seed, self.arena.sweep_bits()) {
             Some(expected) if expected == actual => {
                 bump(&self.counters().blocks, 1);
                 ControlFlow::Continue(())
@@ -806,9 +1067,28 @@ impl Reporter {
         {
             self.say(&record);
         }
+        let shared = Arc::clone(&self.shared);
+        let peak_of = |pattern: Pattern| {
+            let peaks = shared.workers.iter();
+            let peaks = peaks.map(|w| w.patterns[pattern.index()].peak.load(Relaxed));
+            peaks.max().unwrap_or(0)
+        };
+        let top_clock = self.patterns.iter().map(|p| peak_of(*p)).max().unwrap_or(0);
+        // the first bucket wholly at or above the top-clock line: no burst below it counts
+        let line = (top_clock * TOP_PERCENT).div_ceil(100);
+        let first_top =
+            usize::try_from(line.div_ceil(shared.clock.width())).unwrap_or(CLOCK_BUCKETS);
+        let reached = |pattern: Pattern, after_deep: bool| -> u64 {
+            let histograms = shared
+                .workers
+                .iter()
+                .map(|w| w.histogram(pattern, after_deep));
+            let buckets = histograms.flat_map(|buckets| buckets.iter().skip(first_top));
+            buckets.map(|count| u64::from(count.load(Relaxed))).sum()
+        };
         for pattern in self.patterns.clone() {
             let of_workers = |field: fn(&PatternTime) -> &AtomicU64| {
-                let times = self.shared.workers.iter();
+                let times = shared.workers.iter();
                 times.map(move |w| field(&w.patterns[pattern.index()]).load(Relaxed))
             };
             let sum = |field| of_workers(field).sum::<u64>();
@@ -822,6 +1102,14 @@ impl Reporter {
                 expected_us: sum(|t| &t.expected_ns) / 1000,
                 spin_us: sum(|t| &t.spin_ns) / 1000,
                 sleep_us: sum(|t| &t.sleep_ns) / 1000,
+                clocked: sum(|t| &t.clocked),
+                top: reached(pattern, false),
+                deep_top: reached(pattern, true),
+                peak: peak_of(pattern),
+                probed: sum(|t| &t.probed),
+                deep: sum(|t| &t.deep),
+                probed_us: sum(|t| &t.probed_ns) / 1000,
+                deep_us: sum(|t| &t.deep_us),
             };
             self.say(&record);
         }
@@ -906,7 +1194,32 @@ fn execute(options: &Options) -> Result<i32, String> {
     } else {
         &options.patterns
     };
-    let paths = kernels::paths();
+    let mut paths = kernels::paths();
+    // The benchmark keeps the mix it always had: its rates compare with earlier ones.
+    // The sweep's table is built here, once for all workers, and only for a schedule.
+    let size = (!options.bench).then(|| sweep_size(&chosen));
+    let sweep = match size.and_then(|size| size.chosen) {
+        Some(bits) => {
+            let mib = sweep_bytes(bits) >> 20;
+            let table = SweepTable::new(bits)
+                .map_err(|e| format!("cannot allocate the {mib} MiB sweep table: {e}"))?;
+            Some(Arc::new(table))
+        }
+        None => None,
+    };
+    if sweep.is_none() {
+        paths.retain(|path| path.kernel != Kernel::Sweep);
+    }
+    let clock = if chosen.iter().all(|cpu| Aperf::open(*cpu).is_some()) {
+        Clock::Aperf
+    } else {
+        Clock::Rate
+    };
+    let deepest: Option<Vec<String>> = chosen
+        .iter()
+        .map(|cpu| DeepIdle::open(*cpu).map(|probe| probe.name))
+        .collect();
+    let deepest = deepest.and_then(|names| names.into_iter().next());
     let mut isa: Vec<String> = Vec::new();
     for name in paths.iter().flat_map(|path| path.isa) {
         if !isa.iter().any(|known| known == name) {
@@ -923,6 +1236,12 @@ fn execute(options: &Options) -> Result<i32, String> {
         duration_ms: options.duration.map_or(0, millis),
         heartbeat_ms: millis(options.heartbeat),
         offset_ms: offset.filter(|_| !options.bench).map_or(0, millis),
+        clock: clock.name().into(),
+        deepest: deepest.clone().unwrap_or_else(|| "none".into()),
+        sweep_mib: sweep
+            .as_ref()
+            .map_or(0, |table| sweep_bytes(table.bits()) >> 20),
+        sweep_wanted_mib: size.map_or(0, |size| sweep_bytes(size.wanted) >> 20),
     };
     // The workers sleep, the process exits under them: they are never joined.
     let shared = Arc::new(Shared {
@@ -930,6 +1249,9 @@ fn execute(options: &Options) -> Result<i32, String> {
         origin: offset.and_then(|offset| launched.checked_sub(offset)),
         bench: options.bench.then_some(options.warmup),
         paths,
+        sweep,
+        clock,
+        deep_idle: deepest.is_some(),
         stop: AtomicBool::new(false),
         start: Mutex::new(None),
         started: Condvar::new(),
@@ -937,7 +1259,7 @@ fn execute(options: &Options) -> Result<i32, String> {
         injectable_blocks: AtomicU64::new(0),
         inject_stall: options.inject_stall,
         stallable_bursts: AtomicU64::new(0),
-        workers: chosen.iter().map(|_| Counters::default()).collect(),
+        workers: chosen.iter().map(|_| Counters::new()).collect(),
     });
     let deaf = !emit(&start);
     let mut threads = Vec::with_capacity(chosen.len());
@@ -966,14 +1288,26 @@ fn execute(options: &Options) -> Result<i32, String> {
     Ok(reporter.watch())
 }
 
-/// Every block of every path this CPU has, once, against the embedded answers.
+/// Every block of every path this CPU has, once, against the embedded answers; the sweep
+/// with the table a run on these CPUs would use.
 fn self_test() -> i32 {
-    let mut arena = Arena::new();
+    let chosen = sweep_size(&cpus::allowed().unwrap_or_default()).chosen;
+    let table = chosen.and_then(|bits| SweepTable::new(bits).ok());
+    match &table {
+        Some(table) => println!("sweep table: {} MiB", sweep_bytes(table.bits()) >> 20),
+        None => println!("sweep: no memory to spare for its table, not tested"),
+    }
+    let bits = table.as_ref().map_or(0, |table| table.bits());
+    let with_sweep = table.is_some();
+    let mut arena = Arena::new(table.map(Arc::new));
     let mut code = EXIT_CLEAN;
-    for path in kernels::paths() {
+    let paths = kernels::paths().into_iter();
+    for path in paths.filter(|path| with_sweep || path.kernel != Kernel::Sweep) {
         let started = Instant::now();
         let wrong = (0..SEEDS)
-            .filter(|seed| crate::expected(path.kernel, *seed) != Some(path.run(&mut arena, *seed)))
+            .filter(|seed| {
+                crate::expected(path.kernel, *seed, bits) != Some(path.run(&mut arena, *seed))
+            })
             .count();
         let per_block = started.elapsed() / SEEDS;
         if wrong == 0 {

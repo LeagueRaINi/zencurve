@@ -109,8 +109,20 @@ pub fn ready(shared: &Shared) -> Result<(), String> {
         .filter(|r| r.state != "verified")
         .map(|r| {
             let why = match r.state {
-                WAITING => "waiting for the network",
-                state => r.error.as_deref().unwrap_or(state),
+                // Where the archive goes for a machine without internet.
+                WAITING => pinned()
+                    .iter()
+                    .find(|s| s.name == r.name)
+                    .map_or_else(
+                        || "waiting for the network".to_owned(),
+                        |s| {
+                            format!(
+                                "no network to download it: on another PC, copy {} unchanged into the tools folder of the ZENCURVE drive, then start zencurve again",
+                                s.file_name()
+                            )
+                        },
+                    ),
+                state => r.error.clone().unwrap_or_else(|| state.to_owned()),
             };
             format!("{} ({why})", r.name)
         })
@@ -236,10 +248,20 @@ impl FetchEnv for Fetcher {
     fn fetch(&mut self) -> bool {
         let mut all = true;
         for spec in pinned() {
+            let had = matches!(self.tools.status(&spec), ToolStatus::Verified { .. });
             let mut progress = |_: &ToolStatus| self.shared.bump();
-            if let Err(e) = self.tools.ensure(&spec, &mut progress) {
-                tracing::warn!("fetching {} {}: {e}", spec.name, spec.version);
-                all = false;
+            match self.tools.ensure(&spec, &mut progress) {
+                Ok(_) if had => {}
+                Ok(_) => tracing::info!(
+                    "{} {} was downloaded from {} and verified.",
+                    spec.name,
+                    spec.version,
+                    spec.url
+                ),
+                Err(e) => {
+                    tracing::warn!("fetching {} {}: {e}", spec.name, spec.version);
+                    all = false;
+                }
             }
         }
         self.shared.bump();
@@ -261,11 +283,28 @@ impl FetchEnv for Fetcher {
     }
 }
 
+/// The tools an earlier start installed (downloaded or from the ZENCURVE drive).
+fn log_installed(tools: &Tools) {
+    for spec in pinned() {
+        if let ToolStatus::Verified { path } = tools.status(&spec) {
+            tracing::info!(
+                "{} {} is installed in {} from an earlier start.",
+                spec.name,
+                spec.version,
+                path.display()
+            );
+        }
+    }
+}
+
 /// Fetches and verifies the pinned tools in the background (`fetch_all`).
 pub fn spawn_fetcher(shared: Arc<Shared>, tools: Arc<Tools>) {
     let spawned = std::thread::Builder::new()
         .name("tools".into())
         .spawn(move || {
+            // Before any download: the official archives on the ZENCURVE drive.
+            log_installed(&tools);
+            crate::exchange::install_tools(&shared, &tools);
             let mut fetcher = Fetcher { shared, tools };
             fetch_all(&mut fetcher, &OFFLINE);
             fetcher.shared.bump();

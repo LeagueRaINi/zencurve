@@ -237,6 +237,20 @@ pub struct ThermalLimits {
     pub require_sensor: bool,
 }
 
+/// The power plan a test runs under, after Windows' plans of the same names.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PowerPlan {
+    /// Windows' High performance: every CPU's cpufreq governor `performance` for the
+    /// test (system-wide, as Windows does), so light work wakes straight into the highest
+    /// clock instead of ramping up. The runner reads it back, fails closed
+    /// (`Verdict::Startup`) and restores the previous governors on every exit path.
+    HighPerformance,
+    /// The boot's own policy, untouched.
+    #[default]
+    Balanced,
+}
+
 /// One test the tuner wants run. The executor applies `co` to EVERY core (cores absent from
 /// the map stay at their baseline), reads it back, then runs `workload` on `stressed`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -256,6 +270,9 @@ pub struct TestRequest {
     /// and fails closed (`Verdict::Startup`) if a cap cannot be written and read back.
     /// None = uncapped.
     pub freq_cap_mhz: Option<u32>,
+    /// Missing in rows stored before it existed: `balanced`, which is how they ran.
+    #[serde(default)]
+    pub power_plan: PowerPlan,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -422,6 +439,11 @@ pub trait CoControl: Send + Sync {
 
 pub trait TelemetrySource: Send + Sync {
     fn sample(&self) -> Telemetry;
+    /// Where `vcore_v` comes from, for the record of a measurement that relies on it
+    /// (`cpu_driver`, `board_sensor`, `simulated`); None without a Vcore reading.
+    fn vcore_source(&self) -> Option<&'static str> {
+        None
+    }
 }
 
 /// Kernel error stream: machine checks and other hardware/kernel errors. An unreadable

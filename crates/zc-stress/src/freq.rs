@@ -47,7 +47,8 @@ fn holds(requested: u64, read_back: u64, previous: u64) -> bool {
         && read_back <= previous
 }
 
-/// The caps of one test; dropping it restores the previous values.
+/// The caps of one test; dropping it restores the previous values (in reverse order of
+/// writing: the maximum goes up before the minimum does).
 #[derive(Debug)]
 pub(crate) struct FreqCap {
     saved: Vec<(PathBuf, u64)>,
@@ -55,13 +56,21 @@ pub(crate) struct FreqCap {
 
 impl FreqCap {
     /// Cap every CPU in `cpus` to `mhz`, or fail closed (restoring what was already
-    /// written).
+    /// written). A minimum clock above the cap (the high performance power plan holds it
+    /// at the top) comes down to the cap first.
     pub(crate) fn apply(cpu_root: &Path, cpus: &[CpuId], mhz: u32) -> Result<Self, String> {
         let requested = u64::from(mhz) * 1000;
         let mut cap = Self {
             saved: Vec::with_capacity(cpus.len()),
         };
         for cpu in cpus {
+            let min_path = policy_file(cpu_root, cpu.0, "scaling_min_freq");
+            if let Ok(min) = read_khz(&min_path)
+                && min > requested
+            {
+                cap.saved.push((min_path.clone(), min));
+                write_khz(&min_path, requested)?;
+            }
             let path = policy_file(cpu_root, cpu.0, "scaling_max_freq");
             let previous = read_khz(&path)?;
             cap.saved.push((path.clone(), previous));

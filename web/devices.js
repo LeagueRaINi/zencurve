@@ -8,6 +8,21 @@ import { normalizeCode, formatCode, randomCode, wrapCode, pairingId, CODE_ALPHAB
 import { drawQr } from './qr.js';
 import { scanPhoto } from './scan.js';
 
+// ------------------------------------------------------------------ the tuner's address
+
+// A name (zencurve.local, answered over mDNS) can be answered by any host on the LAN, as the
+// console says: a pairing code only ever goes into a link to an address, and this browser
+// stores a key under a name only when the owner says so.
+const IPV4 = /^\d{1,3}(\.\d{1,3}){3}$/;
+/** This page was opened by an IP address (v4, or a bracketed v6), not by a name. */
+const byAddress = () => IPV4.test(location.hostname) || /^\[[0-9a-f:.]+\]$/i.test(location.hostname);
+/** The tuner by address: this page's origin, else the first usable IPv4 of /api/system with this page's port; null when none is known. */
+function addressOrigin() {
+  if (byAddress()) return location.origin;
+  const v4 = arr(obj(obj(S.system).network).addresses).map(str).find((a) => IPV4.test(a) && !/^(127|169\.254|0)\./.test(a));
+  return v4 ? `${location.protocol}//${v4}${location.port ? `:${location.port}` : ''}` : null;
+}
+
 // ------------------------------------------------------------------ pairing view
 
 let pairBusy = false, viaLink = false;
@@ -68,6 +83,18 @@ export function renderPairView() {
   // A home-screen app on iOS has its own storage: a pairing made in Safari is not in here,
   // and the camera opens QR links in Safari, not in this app.
   show($('#pair-standalone'), !dev && navigator.standalone === true);
+  // opened by a name: the way to the address first, and no key under the name unless the owner says so
+  const named = !byAddress();
+  show($('#pair-byname'), named);
+  if (named) {
+    const origin = addressOrigin(), key = `${origin}|${location.hostname}`, text = $('#pair-byname-text');
+    if (text.dataset.key !== key) {
+      text.dataset.key = key;
+      text.replaceChildren(...(origin ? ['Open zencurve by its address to pair: ', h('a', { href: `${origin}${location.pathname}#/pair` }, `${origin}/`), '.']
+        : ['Open zencurve by the address on its own screen to pair.']),
+      ` This page was opened as ${location.hostname}, a name any device on the network can answer.`);
+    }
+  }
   const name = $('#pair-name');
   if (!name.value) name.value = dev?.name || suggestName();
   setText($('#pair-skip'), dev ? 'Cancel' : 'Not now');
@@ -115,6 +142,11 @@ const isInstalled = () => navigator.standalone === true || ['standalone', 'fulls
 async function submitPair(e) {
   e.preventDefault();
   if (pairBusy) return;
+  if (!byAddress() && !$('#pair-byname-ok').checked) {
+    sayPair('bad', 'Open zencurve by its address to pair, or switch on “Pair under this name anyway”.');
+    $('#pair-byname').scrollIntoView({ block: 'nearest' });
+    return;
+  }
   const box = $('#pair-code');
   const code = normalizeCode(typedCode());
   if (!code) {
@@ -337,12 +369,16 @@ async function startAdd() {
     toast('bad', 'The tuner registered a different code than this device sent. Nothing is shown; try again.');
     return;
   }
-  const url = `${location.origin}${location.pathname}#pair=${code}`;
+  // the link opens the tuner by its address, never by a name; without a known address the code is text only
+  const origin = addressOrigin(), url = origin ? `${origin}${location.pathname}#pair=${code}` : null;
   D.add = { code, url, expires: num(obj(r.data).expires_at) ?? serverNow() + 300000, known: new Set((D.list ?? []).map((d) => str(d.id))), done: '' };
   show($('#add-device'), true);
+  setText($('#add-how'), !url ? 'Open the tuner on the new device by the address on its own screen, and type this code there. There is no QR code: this page was opened by a name, any device on the network can answer a name, and no address of the tuner is known here.'
+    : byAddress() ? 'Scan this with the new device’s camera, or open this page there and type the code.'
+      : `Scan this with the new device’s camera: it opens the tuner by its address, ${origin.replace(/^[a-z]+:\/\//, '')}. Or open that address there and type the code.`);
   // the QR library loads on the first code: the code as text is there at once, its picture follows
   show($('#add-qr-box'), false);
-  drawQr($('#add-qr'), url).then((fits) => { if (D.add?.code === code) show($('#add-qr-box'), fits); });
+  if (url) drawQr($('#add-qr'), url).then((fits) => { if (D.add?.code === code) show($('#add-qr-box'), fits); });
   setText($('#add-code'), formatCode(code));
   renderDevices();
   tickAdd();

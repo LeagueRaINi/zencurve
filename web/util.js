@@ -59,7 +59,8 @@ export function h(tag, props, ...kids) {
     else if (k.includes('-') || k === 'role' || k === 'for' || k === 'scope') el.setAttribute(k, v === true ? '' : v);
     else el[k] = v;
   }
-  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(typeof kid === 'string' ? nb(kid) : kid);
+  // children nest freely (a part of a line may itself be a list of parts): flatten all the way, so a node never becomes text
+  for (const kid of kids.flat(Infinity)) if (kid != null && kid !== false) el.append(typeof kid === 'string' ? nb(kid) : kid);
   return el;
 }
 
@@ -124,6 +125,13 @@ export function fmtOff(v) {
   const n = num(v);
   if (n == null) return '—';
   return n > 0 ? `+${n}` : n < 0 ? `−${-n}` : '0';
+}
+
+/** "+4", "4", "-23", "−23" (as fmtOff writes it) → the offset; '' → null; anything else → NaN. */
+export function parseOff(text) {
+  const t = String(text).trim().replace(/[\u2212\u2013]/g, '-');
+  if (!t) return null;
+  return /^[+-]?\d+$/.test(t) ? Number(t) : NaN;
 }
 
 export function fmtNum(v, digits = 0, unit = '') {

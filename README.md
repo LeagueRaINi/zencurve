@@ -4,13 +4,16 @@
 
 zencurve is a bootable USB image that finds stable per-core Curve Optimizer offsets for an
 AMD Ryzen CPU, unattended. It tests each core, survives the crashes that testing causes,
-validates the result as a set, and tells you what to enter in the BIOS. You watch and
-control it from a phone or another PC on your LAN.
+validates the result as a set, measures what you gained, and tells you what to enter in the
+BIOS. You watch and control it from the PC's own screen and keyboard, or from a phone or
+another PC on your LAN.
 
 > [!WARNING]
-> **Pre-release.** Developed on a Ryzen 7 7700X. Every component is tested in simulation
-> and in a virtual machine, but no build has completed a tuning session on real hardware
-> yet. Undervolting crashes a PC by design: do not run this on a machine with unsaved work.
+> **Pre-release.** Developed on a Ryzen 7 7700X, where full tuning sessions have completed.
+> Values that passed every test there still crashed Windows shortly after it started, so
+> how well results carry over to other operating systems is not settled yet. Treat the
+> results as a starting point and test them in the system you use. Undervolting crashes a PC
+> by design: do not run this on a machine with unsaved work.
 
 <p align="center">
   <img src="docs/img/status-desktop.png" alt="Status screen on a desktop browser: the current test, live telemetry and one offset track per core" width="100%">
@@ -24,7 +27,12 @@ control it from a phone or another PC on your LAN.
 ## What it does
 
 - **Searches per core**, coarse then fine, then confirms and hardens each offset with
-  different workloads: SSE, AVX2, light bursts, and frequency-capped points along the curve.
+  different workloads: Prime95 SSE and AVX2, y-cruncher, frequency-capped points along the
+  curve, and zencurve's own workload of short verified bursts that wake cores from deep
+  idle the way a desktop does. Tests with idle in them run with the cores asked for their
+  top clock at once, like Windows' High performance power plan.
+- **Handles weak cores.** A core that is unstable even at 0 (for example with a boost
+  override) gets the smallest positive offset that makes it stable instead of none.
 - **Recovers from crashes on its own.** The test that was running is recorded before any
   offset is applied, so after a reboot the tool knows what failed, backs that core off and
   continues.
@@ -32,10 +40,21 @@ control it from a phone or another PC on your LAN.
   PC is unstable without any offset, it stops and says to fix RAM or EXPO first.
 - **Validates everything together.** Results stay marked provisional until all cores pass
   the all-core, load-transition, memory and soak stages with every offset applied.
+- **Measures the gain.** A benchmark runs at stock before the search and with the final
+  offsets after it, per core and all cores together. For a core that gained far less than
+  the others, it checks whether a shallower offset is actually faster and recommends that.
+- **Runs any test you choose.** Pick cores, offsets (positive ones too), a workload or the
+  benchmark, the power plan and the duration; a one-tap recheck runs the result sheet's
+  values again.
 - **Writes nothing permanent.** Offsets are applied through the CPU's SMU and are gone
-  after a reboot. You enter the final values in the BIOS yourself.
-- **Web UI on your LAN.** Live status, per-core history, results sheet, and controls.
-  Phones pair by scanning a QR code on the tuner's screen.
+  after a reboot. You enter the final values in the BIOS yourself. Other disks in the PC
+  are never written.
+- **Two ways to control it.** A keyboard UI on the PC's own screen, and a web UI on your
+  LAN (installable as an app) with live status, telemetry history, per-core results and
+  the BIOS entry sheet. Phones pair by scanning the QR code on the tuner's screen. Both can
+  restart the PC straight into its BIOS setup.
+- **Shows the CPU's own ranking.** Each core's factory rating (the preferred-core order
+  Windows and Linux use for light work) is shown next to its result.
 - **Optional cooling control.** Fan and pump headers can follow a fixed duty or a
   temperature curve while it runs.
 - **Remembers machines.** Sessions, settings and results are kept per board and CPU, so
@@ -45,9 +64,12 @@ control it from a phone or another PC on your LAN.
 
 - An AMD Ryzen CPU with per-core Curve Optimizer (see the table below) on a UEFI board
 - Secure Boot disabled (the image is not signed)
-- A USB stick of 1 GB or more (an internal or USB-attached SSD works too) and a wired
-  network connection with DHCP
-- Internet access on the first boot: the stress tools are downloaded and verified then
+- A USB stick of 1 GB or more (an internal or USB-attached SSD works too)
+- The stress tools (Prime95, y-cruncher): downloaded and verified on the first boot over a
+  wired network with DHCP and internet access or, for a PC without internet, copied
+  beforehand from any PC onto the stick's ZENCURVE drive (image/README.md, "Using zencurve
+  without internet"). Afterwards the PC's own screen and keyboard are enough; a network
+  adds the web UI.
 
 | Family | Parts | Why zencurve trusts its SMU |
 |---|---|---|
@@ -74,7 +96,8 @@ and older have no Curve Optimizer.
 3. In the BIOS, set Curve Optimizer to 0 on all cores and turn Secure Boot off.
 4. Boot the stick from its UEFI entry. The screen shows the tuner's address and a pairing
    QR code.
-5. Scan the code, or open the address and type the code, then press **Start**.
+5. Press **S** on the PC's keyboard to start, or scan the code (or open the address and type
+   the code) and press **Start** in the web UI.
 6. When the session is complete and validated, enter the values from the Results sheet in
    the BIOS. A safety margin of 2 toward zero is already applied; you can change it.
 
@@ -88,7 +111,8 @@ LAN address. Status is readable by anyone on that network. Control needs a paire
 the pairing code travels by QR code or keyboard, never over the network, and every command
 is signed. This protects against other devices on the LAN and against sniffing. It does
 not protect against someone who can alter traffic in transit. Details and limits are in
-[DESIGN.md §5](DESIGN.md#5-http-api-zencurved-port-80).
+[DESIGN.md §5](DESIGN.md#5-http-api-zencurved-port-80). The keyboard UI on the PC's own
+screen needs no pairing: whoever sits at that keyboard can already open a root shell.
 
 ## Optional hardware
 
@@ -105,7 +129,8 @@ cargo run -p zencurved -- --simulate /tmp/zc-sim --listen 127.0.0.1:8080
 ```
 
 The last line runs the daemon against a simulated CPU and prints a pairing link, so the
-UI can be tried without any hardware.
+web UI can be tried without any hardware; `cargo run -p zencurved -- --help` lists the
+files that make the simulation crash, stall fans or overheat.
 
 ## Documentation
 

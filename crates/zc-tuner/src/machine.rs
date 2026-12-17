@@ -17,19 +17,71 @@ pub enum TierStep {
     AtBaseline,
 }
 
+/// Positive offsets for a core that fails at 0 go up in steps of this many counts.
+pub const POSITIVE_STEP: CoOffset = 2;
+
 /// Direction-aware offset arithmetic for one configuration.
 #[derive(Debug, Clone, Copy)]
 pub struct Rules<'a> {
     pub cfg: &'a TunerConfig,
+    /// The most voltage a core that fails at its floor may get (`max_positive_offset`);
+    /// None: no positive offsets.
+    positive_max: Option<CoOffset>,
 }
 
 impl<'a> Rules<'a> {
     pub fn new(cfg: &'a TunerConfig) -> Self {
-        Self { cfg }
+        Self {
+            cfg,
+            positive_max: Self::positive_max(cfg, false),
+        }
+    }
+
+    /// With the CPU's boost override raising its clock (`boost`), positive offsets are
+    /// allowed whatever `allow_positive` says.
+    pub fn with_boost_override(self, boost: bool) -> Self {
+        Self {
+            positive_max: Self::positive_max(self.cfg, boost),
+            ..self
+        }
+    }
+
+    /// Positive offsets mean more voltage only when the search goes negative.
+    fn positive_max(cfg: &TunerConfig, boost: bool) -> Option<CoOffset> {
+        (cfg.direction < 0 && (cfg.allow_positive || boost) && cfg.max_positive_offset > 0)
+            .then_some(cfg.max_positive_offset)
     }
 
     fn dir(&self) -> i32 {
         self.cfg.direction
+    }
+
+    /// The core failed at its floor (its baseline): when that is 0 or a positive offset
+    /// and positive offsets are allowed, the floor rises to the next step (+2, +4, ... up
+    /// to the maximum) and the core is tested there; the search below the floor is over,
+    /// so its bounds go. False when the floor cannot rise; at the maximum that marks the
+    /// core `positive_exhausted`.
+    pub fn raise_floor(&self, cs: &mut CoreState) -> bool {
+        let floor = cs.baseline_offset;
+        let Some(max) = self.positive_max else {
+            return false;
+        };
+        if floor < 0 {
+            return false;
+        }
+        if floor >= max {
+            cs.positive_exhausted = true;
+            return false;
+        }
+        let next = ((floor / POSITIVE_STEP + 1) * POSITIVE_STEP).min(max);
+        cs.baseline_offset = next;
+        cs.current_offset = next;
+        cs.best_offset = Some(next);
+        cs.backoff_fail_bound = None;
+        cs.backoff_pass_bound = None;
+        cs.consecutive_backoff_fails = 0;
+        Self::clear_tier_bounds(cs);
+        true
     }
 
     /// `offset` lies beyond `max_offset` in the configured direction.
@@ -170,6 +222,9 @@ impl<'a> Rules<'a> {
         if let Some(pass) = cs.tier_pass_bound {
             return self.probe_or_done(cs, pass, fail);
         }
+        if fail == cs.baseline_offset && self.raise_floor(cs) {
+            return TierStep::Probe;
+        }
         let next = fail - self.dir() * self.cfg.coarse_step;
         if self.at_or_past_baseline(next, cs) {
             let b = cs.baseline_offset;
@@ -265,6 +320,16 @@ impl<'a> Rules<'a> {
             cs.backoff_pass_bound = None;
         }
 
+        if cs.phase == Phase::FailedConfirm
+            && cs.best_offset == Some(cs.baseline_offset)
+            && self.raise_floor(cs)
+        {
+            // Its confirmation failed at its floor: more voltage, tested next.
+            cs.phase = Phase::BackoffPreconfirm;
+            cs.backoff_mode = true;
+            cs.confirm_attempts = 0;
+            return false;
+        }
         let mut start_failure = false;
         match cs.phase {
             Phase::NotStarted => {
@@ -335,6 +400,11 @@ impl<'a> Rules<'a> {
                     cs.phase = Phase::Confirming;
                     cs.current_offset = best;
                 }
+                // Never below a positive floor (a core that failed at 0 searched again).
+                None if !self.at_or_past_baseline(cfg.start_offset, cs) => {
+                    let b = cs.baseline_offset;
+                    Self::settle_confirmed(cs, b);
+                }
                 None => Self::settle_confirmed(cs, cfg.start_offset),
             },
             Phase::Confirming => {
@@ -394,6 +464,8 @@ impl<'a> Rules<'a> {
                             cs.confirm_attempts = 0;
                         }
                     }
+                } else if cs.current_offset == cs.baseline_offset && self.raise_floor(cs) {
+                    // Unstable at its floor: more voltage, tested next.
                 } else {
                     cs.consecutive_backoff_fails += 1;
                     if cs.consecutive_backoff_fails >= cfg.midpoint_jump_threshold {
@@ -435,8 +507,10 @@ impl<'a> Rules<'a> {
                     }
                 } else {
                     cs.phase = Phase::BackoffPreconfirm;
-                    let best = cs.best_offset.unwrap_or(cs.baseline_offset);
-                    self.backoff_step(cs, best);
+                    if !(cs.current_offset == cs.baseline_offset && self.raise_floor(cs)) {
+                        let best = cs.best_offset.unwrap_or(cs.baseline_offset);
+                        self.backoff_step(cs, best);
+                    }
                 }
             }
             Phase::Confirmed
@@ -503,10 +577,15 @@ impl<'a> Rules<'a> {
         if self.is_more_aggressive(0, new_offset) {
             new_offset = 0;
         }
-        if self.at_or_past_baseline(crashed, cs) {
-            // The baseline itself crashed: descend it toward 0.
-            cs.baseline_offset = new_offset;
-            cs.current_offset = new_offset;
+        if crashed == cs.baseline_offset && self.raise_floor(cs) {
+            // It crashed at its floor (0 or a positive offset): more voltage, tested next.
+        } else if self.at_or_past_baseline(crashed, cs) {
+            // The baseline itself crashed: descend it toward 0. A positive floor stays: it
+            // is the most voltage positive offsets may give.
+            if !self.is_more_aggressive(0, cs.baseline_offset) {
+                cs.baseline_offset = new_offset;
+            }
+            cs.current_offset = cs.baseline_offset;
         } else if self.at_or_past_baseline(new_offset, cs) {
             cs.current_offset = cs.baseline_offset;
         } else {
@@ -544,14 +623,14 @@ impl<'a> Rules<'a> {
         }
     }
 
-    /// `_backoff_core` (validation): best one fine step toward baseline. False when there is
-    /// nothing to give.
+    /// `_backoff_core` (validation): best one fine step toward baseline; at the baseline,
+    /// more voltage when positive offsets allow it. False when there is nothing to give.
     pub fn backoff_core(&self, cs: &mut CoreState) -> bool {
         let Some(best) = cs.best_offset else {
             return false;
         };
         if best == cs.baseline_offset {
-            return false;
+            return self.raise_floor(cs);
         }
         let new_offset = best - self.dir() * self.cfg.fine_step;
         let value = if self.at_or_past_baseline(new_offset, cs) {

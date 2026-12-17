@@ -438,6 +438,7 @@ impl Scenario {
                 require_sensor: self.require_sensor,
             },
             freq_cap_mhz: self.freq_cap_mhz,
+            power_plan: zc_core::PowerPlan::Balanced,
         };
         let cancel = CancelFlag::new();
         let kernel = FakeKernel {

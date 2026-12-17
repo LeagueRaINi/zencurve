@@ -8,9 +8,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
 use std::ops::RangeInclusive;
+use std::sync::OnceLock;
 
 use zc_core::{CoControl, CoOffset, CoreId, HwError};
-use zc_hw::{HwTopology, SmnAccess};
+use zc_hw::{Codename, HwTopology, SmnAccess};
 
 use crate::commands::{
     CMD_GET_SMU_VERSION, CommandSet, MailboxAddrs, MailboxKind, NOT_ANALYSED, co_vetted,
@@ -18,6 +19,9 @@ use crate::commands::{
 };
 use crate::coremap::{SlotAddr, build_core_map};
 use crate::mailbox::{DEFAULT_POLL_ATTEMPTS, SMU_ARGS, send};
+
+mod shaper;
+pub use shaper::{CURVE_SHAPER_RANGE, CurveShaperTier};
 
 /// SMU firmware version word.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -46,6 +50,8 @@ pub struct SmuCo<S> {
     version_mb: MailboxAddrs,
     map: BTreeMap<CoreId, SlotAddr>,
     attempts: u32,
+    /// Curve Shaper support once decided: the RSMU mailbox, or why not (`shaper`).
+    shaper: OnceLock<Result<MailboxAddrs, String>>,
 }
 
 fn args1(arg0: u32) -> [u32; SMU_ARGS] {
@@ -92,6 +98,7 @@ impl<S: SmnAccess> SmuCo<S> {
             version_mb,
             map,
             attempts: DEFAULT_POLL_ATTEMPTS,
+            shaper: OnceLock::new(),
         })
     }
 
@@ -127,6 +134,30 @@ impl<S: SmnAccess> SmuCo<S> {
             )));
         }
         Ok(SmuVersion(out[0]))
+    }
+
+    /// The fused maximum boost frequency (Fmax) in MHz, without the owner's boost override:
+    /// 25 MHz × bits 26:19 of SMN 0x0005D584. BIOS 3854 (DXE AC991242 `sub_21A8`) programs
+    /// its boost limit as exactly that plus the override offset (target/re/curve-shaper.md
+    /// §3d). One SMN read, no SMU message. Raphael only, like the PBO getters; elsewhere
+    /// `Unsupported`.
+    pub fn fused_fmax_mhz(&self) -> Result<u32, HwError> {
+        const FMAX_FUSE: u32 = 0x0005_D584;
+        if self.cmds.codename != Codename::Zen4Raphael {
+            return Err(HwError::Unsupported(
+                "zencurve reads the fused boost frequency only on Ryzen 7000 (Raphael) CPUs."
+                    .into(),
+            ));
+        }
+        let raw = self.smn.read(FMAX_FUSE)?;
+        let steps = (raw >> 19) & 0xFF;
+        // All ones is what the kernel's SMN read gives for a register it cannot read.
+        if raw == u32::MAX || steps == 0 {
+            return Err(HwError::Other(format!(
+                "the Fmax fuse (SMN {FMAX_FUSE:#x}) reads {raw:#010x}, which holds no frequency"
+            )));
+        }
+        Ok(25 * steps)
     }
 
     fn addr(&self, core: CoreId) -> Result<SlotAddr, HwError> {
@@ -501,6 +532,31 @@ mod tests {
         assert_eq!(SmuVersion(0x0025_3B00).to_string(), "37.59.0");
         co.smn.set_version(0xFE);
         assert!(co.smu_version().is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn fused_fmax_is_one_fuse_read_on_raphael_only() -> Result<(), HwError> {
+        let co = one_ccd(Codename::Zen4Raphael)?;
+        // 222 steps of 25 MHz in bits 26:19, set bits on both sides.
+        co.smn
+            .preset_reg(0x0005_D584, (222 << 19) | 0x8000_0000 | 0x7_FFFF);
+        let before = co.smn.ops().len();
+        assert_eq!(co.fused_fmax_mhz()?, 5550);
+        assert!(matches!(
+            co.smn.ops().get(before..),
+            Some([SmnOp::Read(0x0005_D584)])
+        ));
+        co.smn.preset_reg(0x0005_D584, u32::MAX);
+        assert!(matches!(co.fused_fmax_mhz(), Err(HwError::Other(_))));
+
+        let other = one_ccd(Codename::Zen5GraniteRidge)?;
+        let before = other.smn.ops().len();
+        assert!(matches!(
+            other.fused_fmax_mhz(),
+            Err(HwError::Unsupported(_))
+        ));
+        assert_eq!(other.smn.ops().len(), before);
         Ok(())
     }
 

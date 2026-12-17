@@ -40,6 +40,11 @@ pub struct Held<'a> {
     /// Why the daemon cannot operate, if it cannot.
     pub fatal: Option<String>,
     pub tools: Option<&'a Tools>,
+    /// `Some((why, reading))`: the SMU is not asked for the PBO state now (a test or test
+    /// run is executing, or nobody asked for the text: a query it never answers would leave
+    /// it unusable, and a test's offsets could not be reverted); instead what the first
+    /// start of this boot read, if this daemon start has it.
+    pub pbo_busy: Option<(&'a str, Option<&'a [String]>)>,
 }
 
 fn yes_no(b: bool) -> &'static str {
@@ -105,21 +110,60 @@ pub fn run() -> ExitCode {
 /// are process-wide statics plus file locks (zc-hw `smn`, zc-smu `mailbox`), so a second
 /// handle cannot interleave with the daemon's.
 fn pbo_state(codename: Codename, queries: &[PboQuery]) -> Result<Vec<String>, String> {
-    let smn = DebugfsSmn::open(Path::new("/")).map_err(|e| e.to_string())?;
-    Ok(read_pbo(&smn, codename, queries, DEFAULT_POLL_ATTEMPTS)
+    Ok(pbo_readings(codename, queries)?
         .iter()
         .map(ToString::to_string)
         .collect())
 }
 
+fn pbo_readings(
+    codename: Codename,
+    queries: &[PboQuery],
+) -> Result<Vec<zc_smu::pbo::PboReading>, String> {
+    let smn = DebugfsSmn::open(Path::new("/")).map_err(|e| e.to_string())?;
+    Ok(read_pbo(&smn, codename, queries, DEFAULT_POLL_ATTEMPTS))
+}
+
+/// What the first start of a boot read of the PBO state.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PboAtStartup {
+    /// The lines of the journal line (and of Diagnostics while a test runs).
+    pub lines: Vec<String>,
+    /// `GetBoostLimitFrequency` decoded, MHz.
+    pub boost_limit_mhz: Option<u32>,
+}
+
 /// The "PBO state (read-only)" section: every query zc-smu knows, with the raw response words
 /// in hex and what is known of their meaning; only messages whose firmware handler is
 /// confirmed to be a pure getter are sent, the others say why not.
-fn pbo_section(out: &mut String, codename: Option<Codename>) {
+fn pbo_section(
+    out: &mut String,
+    codename: Option<Codename>,
+    busy: Option<(&str, Option<&[String]>)>,
+) {
     say!(
         out,
         "PBO state (read-only; only messages confirmed read-only on this firmware are sent; Curve Shaper margins have no read-back):"
     );
+    if let Some((why, at_startup)) = busy {
+        say!(
+            out,
+            "  not asked now: {why} (an unanswered query would leave the SMU unusable)"
+        );
+        match at_startup {
+            Some(lines) => {
+                say!(out, "  as read at the first start of this boot:");
+                for line in lines {
+                    say!(out, "  {line}");
+                }
+            }
+            None => say!(
+                out,
+                "  no reading from the first start of this boot in this daemon start"
+            ),
+        }
+        return;
+    }
     let Some(codename) = codename else {
         say!(out, "  not asked: unknown CPU");
         return;
@@ -137,17 +181,37 @@ fn pbo_section(out: &mut String, codename: Option<Codename>) {
 /// One journal line at the first daemon start of a boot (real hardware only): the OC
 /// capability mask (bit 2: the Curve Shaper capability on Raphael) and the boost limit as
 /// the BIOS left them, raw words and decode, so every boot's journal records them without
-/// the owner opening Diagnostics. (Curve Shaper margins cannot be read back.)
-pub fn log_pbo_at_startup(topo: &Topology) {
-    let Some(codename) = Codename::detect(topo.family, topo.model, &topo.cpu_model) else {
-        return;
-    };
-    match pbo_state(codename, &[PboQuery::OcCapabilities, PboQuery::BoostLimit]) {
-        Ok(lines) => tracing::info!(
-            "PBO state at startup (as the BIOS left it, read-only): {}.",
-            lines.join("; ")
-        ),
-        Err(e) => tracing::warn!("PBO state at startup: not read ({e})."),
+/// the owner opening Diagnostics. (Curve Shaper margins cannot be read back.) The lines, for
+/// Diagnostics while a test runs, and the boost limit, for the boost override.
+pub fn log_pbo_at_startup(topo: &Topology) -> Option<PboAtStartup> {
+    use zc_smu::pbo::{PboOutcome, PboValue};
+    let codename = Codename::detect(topo.family, topo.model, &topo.cpu_model)?;
+    match pbo_readings(codename, &[PboQuery::OcCapabilities, PboQuery::BoostLimit]) {
+        Ok(readings) => {
+            let lines: Vec<String> = readings.iter().map(ToString::to_string).collect();
+            tracing::info!(
+                "PBO state at startup (as the BIOS left it, read-only): {}.",
+                lines.join("; ")
+            );
+            let boost_limit_mhz = readings.iter().find_map(|r| match (&r.query, &r.outcome) {
+                (
+                    PboQuery::BoostLimit,
+                    PboOutcome::Answered {
+                        value: PboValue::Mhz(mhz),
+                        ..
+                    },
+                ) => Some(*mhz),
+                _ => None,
+            });
+            Some(PboAtStartup {
+                lines,
+                boost_limit_mhz,
+            })
+        }
+        Err(e) => {
+            tracing::warn!("PBO state at startup: not read ({e}).");
+            None
+        }
     }
 }
 
@@ -266,7 +330,11 @@ pub fn report(held: Option<&Held<'_>>) -> String {
             own.as_ref().map(|co| co as &dyn CoControl)
         }
     };
-    pbo_section(&mut out, hw.as_ref().and_then(|h| h.codename));
+    pbo_section(
+        &mut out,
+        hw.as_ref().and_then(|h| h.codename),
+        held.and_then(|h| h.pbo_busy),
+    );
 
     if let Some(hw) = &hw {
         let t = &hw.topology;

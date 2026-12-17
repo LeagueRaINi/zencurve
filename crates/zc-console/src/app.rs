@@ -108,6 +108,8 @@ pub enum Action {
     /// `POST /api/check` `{"preset":"recheck"}`: the sheet values of the newest completed
     /// session, each core alone and then together (or Prime95 on a core that fails).
     Recheck,
+    /// `POST /api/power` `{"action":"firmware"}`: restart into the BIOS setup.
+    FirmwareSetup,
 }
 
 impl Action {
@@ -120,7 +122,8 @@ impl Action {
             | Action::CheckPerformance
             | Action::RunCheck(_)
             | Action::StopCheck
-            | Action::Recheck => true,
+            | Action::Recheck
+            | Action::FirmwareSetup => true,
             Action::Pause | Action::PowerOffWhenDone(_) => false,
         }
     }
@@ -137,6 +140,7 @@ impl Action {
             Action::RunCheck(_) => "run the test",
             Action::StopCheck => "stop the test run",
             Action::Recheck => "recheck these values (a test run)",
+            Action::FirmwareSetup => "restart into the BIOS",
         }
     }
 
@@ -151,6 +155,7 @@ impl Action {
             Action::RunCheck(_) => "Starting the test run...",
             Action::StopCheck => "Stopping the test run...",
             Action::Recheck => "Starting the recheck...",
+            Action::FirmwareSetup => "Asking for a restart into the BIOS...",
         }
     }
 
@@ -166,6 +171,7 @@ impl Action {
             Action::RunCheck(_) => "Test run started.",
             Action::StopCheck => "Test run stopped.",
             Action::Recheck => "Recheck started: its progress is here, on Run a test.",
+            Action::FirmwareSetup => "The machine restarts into the BIOS setup.",
         }
     }
 
@@ -184,7 +190,12 @@ impl Action {
             Action::CheckPerformance => ("POST", "/api/session/check-performance", "{}".into()),
             Action::RunCheck(body) => ("POST", "/api/check", body.to_string()),
             Action::StopCheck => ("DELETE", "/api/check", String::new()),
-            Action::Recheck => ("POST", "/api/check", r#"{"preset":"recheck"}"#.into()),
+            Action::Recheck => (
+                "POST",
+                "/api/check",
+                r#"{"preset":"recheck","power_plan":"high_performance"}"#.into(),
+            ),
+            Action::FirmwareSetup => ("POST", "/api/power", r#"{"action":"firmware"}"#.into()),
         }
     }
 }
@@ -234,11 +245,12 @@ impl Preset {
     }
 }
 
-pub const BACKENDS: [(&str, &str); 4] = [
+pub const BACKENDS: [(&str, &str); 5] = [
     ("mprime", "mprime"),
     ("y_cruncher", "y-cruncher"),
     ("zencurve", "zencurve"),
     ("memory", "memory"),
+    ("bench", "benchmark"),
 ];
 pub const MODES: [&str; 4] = ["sse", "avx", "avx2", "avx512"];
 pub const FFTS: [&str; 8] = [
@@ -266,11 +278,12 @@ pub enum Field {
     Mode,
     Others,
     Minutes,
+    Plan,
     Run,
 }
 
 impl Field {
-    pub const ALL: [Field; 11] = [
+    pub const ALL: [Field; 12] = [
         Field::Cores,
         Field::Offsets,
         Field::Values,
@@ -281,6 +294,7 @@ impl Field {
         Field::Mode,
         Field::Others,
         Field::Minutes,
+        Field::Plan,
         Field::Run,
     ];
 
@@ -296,6 +310,7 @@ impl Field {
             Field::Mode => "Cores run",
             Field::Others => "Other cores",
             Field::Minutes => "Minutes",
+            Field::Plan => "Power plan",
             Field::Run => "",
         }
     }
@@ -319,6 +334,9 @@ pub struct CheckForm {
     pub together: bool,
     pub keep_others: bool,
     pub minutes: u32,
+    /// Windows' High performance plan (every core asked for its highest clock), else
+    /// Balanced.
+    pub high_performance: bool,
     /// Every core of this CPU is selected until the owner picks.
     touched: bool,
 }
@@ -340,6 +358,7 @@ impl Default for CheckForm {
             together: false,
             keep_others: false,
             minutes: 5,
+            high_performance: true,
             touched: false,
         }
     }
@@ -354,6 +373,11 @@ impl CheckForm {
         self.backend == 0
     }
 
+    /// The tuner's single-core benchmark: each core alone, its own length, balanced.
+    pub fn bench(&self) -> bool {
+        BACKENDS.get(self.backend).is_some_and(|b| b.0 == "bench")
+    }
+
     /// The shapes the chosen test offers: spectrum only one core at a time (docs/api.md,
     /// Test runs).
     pub fn shapes(&self) -> Vec<usize> {
@@ -365,15 +389,10 @@ impl CheckForm {
     pub fn applies(&self, f: Field) -> bool {
         match f {
             Field::Instructions | Field::Fft => self.mprime(),
-            Field::Shape => !self.memory(),
+            Field::Shape => !self.memory() && !self.bench(),
             Field::Others => !self.together,
-            Field::Cores
-            | Field::Offsets
-            | Field::Values
-            | Field::Test
-            | Field::Mode
-            | Field::Minutes
-            | Field::Run => true,
+            Field::Mode | Field::Minutes | Field::Plan => !self.bench(),
+            Field::Cores | Field::Offsets | Field::Values | Field::Test | Field::Run => true,
         }
     }
 
@@ -440,6 +459,16 @@ impl CheckForm {
             .iter()
             .filter_map(|(c, v)| Some((c.to_string(), json!((*v)?))))
             .collect();
+        if self.bench() {
+            return json!({
+                "cores": self.selected.iter().collect::<Vec<_>>(),
+                "co": co,
+                "mode": "each",
+                "keep_others": self.keep_others,
+                "workload": { "kind": "bench" },
+                "power_plan": "balanced",
+            });
+        }
         let workload = if self.memory() {
             json!({ "kind": "memory" })
         } else {
@@ -461,6 +490,7 @@ impl CheckForm {
             "keep_others": self.keep_others && !self.together,
             "workload": workload,
             "minutes": self.minutes,
+            "power_plan": if self.high_performance { "high_performance" } else { "balanced" },
         })
     }
 }
@@ -524,6 +554,25 @@ impl App {
             .unwrap_or_else(|| self.pairing.as_ref().is_none_or(|p| p.devices.is_empty()))
     }
 
+    /// "Restart into the BIOS" is offered (`/api/system` `firmware_setup`).
+    pub fn firmware_setup(&self) -> bool {
+        self.system.as_ref().is_some_and(|s| s.firmware_setup)
+    }
+
+    /// Each core's rank by its factory rating (`/api/system`); empty when unknown.
+    pub fn ranks(&self) -> BTreeMap<u32, u32> {
+        self.system
+            .as_ref()
+            .and_then(|s| s.cpu.as_ref())
+            .map(|c| {
+                c.cores
+                    .iter()
+                    .filter_map(|c| Some((c.core, c.rank?)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     /// Every core of this CPU: from `/api/system`, else the session's rows.
     pub fn cores(&self) -> Vec<u32> {
         let from_system: Vec<u32> = self
@@ -550,6 +599,15 @@ impl App {
             .as_ref()
             .and_then(|s| s.session.as_ref())
             .is_some_and(|s| matches!(s.status.as_str(), "running" | "paused" | "quarantined"))
+    }
+
+    /// The daemon would accept a session start (the web UI's Start condition): idle or
+    /// complete, and the "same CPU?" question answered.
+    pub fn can_start(&self) -> bool {
+        self.status.as_ref().is_some_and(|s| {
+            matches!(s.daemon.state.as_str(), "idle" | "complete")
+                && !s.machine.as_ref().is_some_and(|m| m.undecided)
+        })
     }
 
     /// The confirm prompt while one is open.
@@ -730,6 +788,17 @@ impl App {
             'r' => Action::Resume,
             'x' => Action::Stop,
             'c' => Action::CheckPerformance,
+            'b' => {
+                if !self.firmware_setup() {
+                    self.notice(
+                        Tone::Warn,
+                        "This machine's firmware cannot be asked to open its setup.",
+                        now,
+                    );
+                    return None;
+                }
+                Action::FirmwareSetup
+            }
             'o' => {
                 let on = self
                     .status
@@ -783,9 +852,10 @@ impl App {
         // Typing a number: the value under the cursor, or the minutes.
         if matches!(f.field, Field::Values | Field::Minutes) {
             match key {
-                Key::Char(ch @ ('0'..='9' | '-')) => {
+                // A sign only first; `+` for the positive offsets some cores need.
+                Key::Char(ch @ ('0'..='9' | '-' | '+')) => {
                     let e = f.edit.get_or_insert_with(String::new);
-                    if (ch != '-' || e.is_empty()) && e.len() < 4 {
+                    if (ch.is_ascii_digit() || e.is_empty()) && e.len() < 4 {
                         e.push(ch);
                     }
                     return None;
@@ -837,6 +907,9 @@ impl App {
                     }
                     Field::Test => {
                         f.backend = step(f.backend, BACKENDS.len());
+                        if f.bench() {
+                            f.together = false;
+                        }
                         f.fix_shape();
                     }
                     Field::Instructions => f.mode = step(f.mode, MODES.len()),
@@ -851,6 +924,7 @@ impl App {
                         f.fix_shape();
                     }
                     Field::Others => f.keep_others = !f.keep_others,
+                    Field::Plan => f.high_performance = !f.high_performance,
                     Field::Minutes => {
                         f.minutes = if right {
                             (f.minutes + 1).min(120)
@@ -912,7 +986,11 @@ impl App {
             Some((lo, hi)) if !(lo..=hi).contains(&n) => {
                 self.notice(
                     Tone::Warn,
-                    format!("Offsets go from {lo} to {hi} on this CPU."),
+                    format!(
+                        "Offsets go from {} to {} on this CPU.",
+                        crate::ui::co_text(lo),
+                        crate::ui::co_text(hi)
+                    ),
                     now,
                 );
                 n.clamp(lo, hi)
@@ -1028,6 +1106,23 @@ mod tests {
     }
 
     #[test]
+    fn restart_into_bios_only_when_the_firmware_supports_it_and_asks_twice() {
+        let t0 = Instant::now();
+        let mut app = App::new("test".into(), true);
+        app.tab = Tab::Session;
+        assert_eq!(app.key(Key::Char('b'), t0), None);
+        assert!(app.notice.as_ref().is_some_and(|n| n.tone == Tone::Warn));
+        app.system = Some(serde_json::from_value(json!({ "firmware_setup": true })).unwrap());
+        assert_eq!(
+            app.key(Key::Char('b'), t0),
+            None,
+            "the first press only asks"
+        );
+        assert_eq!(app.key(Key::Char('B'), t0), Some(Action::FirmwareSetup));
+        assert_eq!(Action::FirmwareSetup.request().1, "/api/power");
+    }
+
+    #[test]
     fn voltage_changes_confirm_but_pause_does_not() {
         let t0 = Instant::now();
         let mut app = app_with_session("paused");
@@ -1099,6 +1194,36 @@ mod tests {
     }
 
     #[test]
+    fn a_positive_offset_is_typed_with_its_plus_and_kept_in_the_co_range() {
+        let t0 = Instant::now();
+        let mut app = App::new("test".into(), false);
+        app.tab = Tab::Test;
+        app.system = Some(
+            serde_json::from_value(json!({
+                "cpu": { "cores": [{ "core": 0 }, { "core": 1 }] },
+                "smu": { "co_range": [-50, 30] }
+            }))
+            .unwrap(),
+        );
+        app.form.set_cores(&[0, 1]);
+        app.form.preset = Preset::Zero;
+        app.form.field = Field::Values;
+        for k in ['+', '1', '+', '2'] {
+            app.key(Key::Char(k), t0);
+        }
+        app.key(Key::Right, t0);
+        for k in ['4', '0'] {
+            app.key(Key::Char(k), t0);
+        }
+        app.key(Key::Enter, t0);
+        assert_eq!(app.form.typed, [(0, 12), (1, 30)].into());
+        assert_eq!(
+            app.current_notice(t0).unwrap().text,
+            "Offsets go from -50 to +30 on this CPU."
+        );
+    }
+
+    #[test]
     fn v_twice_on_results_starts_the_recheck_and_opens_run_a_test() {
         let t0 = Instant::now();
         let mut app = app_with_session("completed");
@@ -1110,7 +1235,10 @@ mod tests {
                 .contains("Press V again to recheck")
         );
         assert_eq!(app.key(Key::Char('V'), t0), Some(Action::Recheck));
-        assert_eq!(Action::Recheck.request().2, r#"{"preset":"recheck"}"#);
+        assert_eq!(
+            Action::Recheck.request().2,
+            r#"{"preset":"recheck","power_plan":"high_performance"}"#
+        );
         app.answered(&Action::Recheck, Ok(()), t0);
         assert_eq!(app.tab, Tab::Test);
         // A refusal stays where it was asked, with the daemon's sentence.
@@ -1158,6 +1286,68 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(together.per_core()[1].1, "passed alone, and together");
+        // The best cores together are their own step, not the all-cores one.
+        let pair: crate::model::Check = serde_json::from_value(json!({
+            "id": 9, "preset": "recheck", "cores": [0, 1, 2], "mode": "each", "minutes": 5, "state": "running",
+            "steps": [
+                { "core": 0, "role": "alone", "state": "passed" },
+                { "core": 1, "role": "alone", "state": "passed" },
+                { "core": 2, "role": "alone", "state": "passed" },
+                { "core": null, "role": "pair", "cores": [0, 1], "state": "passed", "minutes": 10 },
+                { "core": null, "role": "together", "state": "running", "minutes": 20 }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            pair.per_core(),
+            [
+                (
+                    0,
+                    "passed alone, with the best cores together; all cores together now".to_owned()
+                ),
+                (
+                    1,
+                    "passed alone, with the best cores together; all cores together now".to_owned()
+                ),
+                (2, "passed alone; all cores together now".to_owned()),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_benchmark_runs_each_core_alone_balanced_and_says_its_clock() {
+        let mut f = CheckForm {
+            together: true,
+            ..CheckForm::default()
+        };
+        f.selected = [0, 1].into();
+        f.field = Field::Test;
+        while !f.bench() {
+            f.backend += 1;
+        }
+        assert!(!f.applies(Field::Minutes) && !f.applies(Field::Mode) && !f.applies(Field::Plan));
+        let body = f.body(&[(0, Some(-20)), (1, Some(5))].into());
+        assert_eq!(body["workload"], json!({ "kind": "bench" }));
+        assert_eq!(body["mode"], "each");
+        assert_eq!(body["power_plan"], "balanced");
+        assert_eq!(body["co"], json!({ "0": -20, "1": 5 }));
+        assert!(body.get("minutes").is_none());
+        let run: crate::model::Check = serde_json::from_value(json!({
+            "id": 3, "cores": [0, 1], "mode": "each", "minutes": 0, "state": "passed",
+            "workload": { "kind": "bench" },
+            "steps": [
+                { "core": 0, "state": "passed", "seconds": 60.0, "effective_mhz": 5540.4, "delta_mhz": 120.2, "delta_pct": 2.2 },
+                { "core": 1, "state": "passed", "seconds": 60.0, "effective_mhz": 5390.0 }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            run.per_core(),
+            [
+                (0, "passed: 5540 MHz, +120 MHz (+2.2 %) vs stock".to_owned()),
+                (1, "passed: 5390 MHz".to_owned()),
+            ]
+        );
     }
 
     #[test]

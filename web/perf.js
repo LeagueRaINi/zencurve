@@ -8,16 +8,27 @@
 import { h, isObj, obj, arr, num, fmtOff } from './util.js';
 import { setWhy } from './state.js';
 
-const THIN = '\u202f'; // groups thousands without breaking the number
+const THIN = '\u202f'; // between a number and its suffix, never a break
+const UNITS = [['', 1], ['k', 1e3], ['M', 1e6], ['G', 1e9]];
 
-/** 35 290, 4549, 512.4, 12.75, 0.482: as many digits as the size of the score leaves meaningful; grouped from five digits up. */
+/**
+ * 3.35 M, 441 k, 35.3 k, 512, 12.8, 0.482: three significant digits and a suffix, never a group
+ * separator (a space or a comma in a long number reads as a decimal point to many owners).
+ */
 export function fmtScore(v) {
   const n = num(v);
   if (n == null) return '—';
   const a = Math.abs(n);
-  const [int, frac] = n.toFixed(a >= 1000 ? 0 : a >= 100 ? 1 : a >= 10 ? 2 : 3).split('.');
-  return (a >= 10000 ? int.replace(/\B(?=(\d{3})+$)/g, THIN) : int).replace('-', '−') + (frac ? `.${frac}` : '');
+  let i = UNITS.length - 1;
+  while (i > 0 && a < UNITS[i][1]) i--;
+  // 999 600 is 1.00 M, not 1000 k
+  if (i < UNITS.length - 1 && Number((a / UNITS[i][1]).toPrecision(3)) >= 1000) i++;
+  const text = Number((a / UNITS[i][1]).toPrecision(3)).toPrecision(3);
+  return `${n < 0 ? '−' : ''}${text}${UNITS[i][0] ? `${THIN}${UNITS[i][0]}` : ''}`;
 }
+/** The score as measured, for a tooltip: every digit, no separator. */
+const exactNum = (n) => (Math.abs(n) >= 1000 ? Math.round(n) : n).toString().replace('-', '−');
+const exactScore = (v) => (num(v) == null ? null : `Score ${exactNum(num(v))}`);
 
 const signedText = (text, n) => (/[1-9]/.test(text) ? `${n > 0 ? '+' : '−'}${text}` : text);
 /** +5.2 %, −0.8 %, 0.0 %; null when either side is missing. */
@@ -78,6 +89,8 @@ export function perfRows(cores) {
 }
 
 const mhzGain = (v) => (v == null ? '—' : signedText(Math.abs(v).toFixed(0), v));
+/** A table cell with a score, compact, the exact value in its tooltip. */
+const scoreTd = (v, attrs) => h('td', { ...attrs, title: exactScore(v) }, fmtScore(v));
 const WHAT_IT_MEANS = 'Slowing its own clock: with too little voltage a core keeps itself stable by running slower, so a deeper offset makes it slower instead of faster.';
 
 /** The clock check of one suspect core: what was found in plain words, and the measurements. */
@@ -111,7 +124,7 @@ function clockCheck(p, stock, tuned, running) {
       return h('tr', { 'data-on': on ? 'true' : null },
         h('th', { scope: 'row' }, fmtOff(m.offset), m.first ? h('small', {}, 'first run') : on ? h('small', {}, 'on the sheet') : ''),
         td(mhz == null ? '—' : mhz.toFixed(0)), td(mhz == null || stockMhz == null ? '—' : mhzGain(mhz - stockMhz)),
-        td(fmtScore(m.score), { class: 'perf__delta', 'data-tone': m === best ? 'up' : null }));
+        scoreTd(m.score, { class: 'perf__delta', 'data-tone': m === best ? 'up' : null }));
     }))) : '';
   return h('div', { class: 'perf__check', 'data-quiet': quiet ? 'true' : null },
     h('strong', { class: 'perf__check-head' }, head), h('p', {}, text),
@@ -131,20 +144,28 @@ const td = (text, attrs) => h('td', attrs, text);
 /** Stock | Tuned | Change for one load (all cores, or the best core alone). */
 function block(title, from, to, both) {
   const rows = METRICS.filter(([, key]) => num(from?.[key]) != null || num(to?.[key]) != null).map(([label, key, fmt, change]) => {
-    const a = num(from?.[key]), b = num(to?.[key]);
-    return h('tr', {}, h('th', { scope: 'row' }, label), td(fmt(a)),
-      both ? [td(fmt(b)), td(change(a, b), { class: 'perf__delta', 'data-tone': key === 'score' ? tone(a, b) : null })] : '');
+    const a = num(from?.[key]), b = num(to?.[key]), cell = key === 'score' ? scoreTd : (v) => td(fmt(v));
+    return h('tr', {}, h('th', { scope: 'row' }, label), cell(a),
+      both ? [cell(b), td(change(a, b), { class: 'perf__delta', 'data-tone': key === 'score' ? tone(a, b) : null })] : '');
   });
   return rows.length ? h('tbody', {}, h('tr', { class: 'perf__group' }, h('th', { scope: 'rowgroup', colSpan: both ? 4 : 2 }, title)), rows) : '';
 }
 
+/**
+ * One load's headline. With both runs the change leads, in score and in clock (+4.0 %, +212 MHz),
+ * and the scores follow small; with one run its score, compact, and its clock.
+ */
 function stat(label, from, to, both, sub) {
   const a = num(from?.score), b = num(to?.score);
   if (a == null && b == null) return '';
   const change = both ? pctText(a, b) : null;
+  const ma = num(from?.effective_mhz), mb = num(to?.effective_mhz);
+  const clock = change ? (ma != null && mb != null ? `${mhzGain(mb - ma)} MHz` : '') : (ma ?? mb) != null ? `${(ma ?? mb).toFixed(0)} MHz` : '';
+  const exact = change ? `Score ${exactNum(a)} → ${exactNum(b)}` : exactScore(a ?? b);
   return h('div', { class: 'stat' }, h('span', { class: 'stat__label' }, label),
-    h('span', { class: 'stat__num num', 'data-tone': change ? tone(a, b) : null }, change ?? fmtScore(a ?? b)),
-    h('span', { class: 'stat__sub' }, change ? `${fmtScore(a)} → ${fmtScore(b)}` : sub));
+    h('span', { class: 'stat__num num', 'data-tone': change ? tone(a, b) : null, title: change ? null : exact }, change ?? fmtScore(a ?? b)),
+    clock ? h('span', { class: 'stat__aside num', 'data-tone': change ? tone(ma, mb) : null }, clock) : '',
+    h('span', { class: 'stat__sub', title: change ? exact : null }, change ? `score ${fmtScore(a)} → ${fmtScore(b)}` : sub));
 }
 
 /**
@@ -198,8 +219,8 @@ export function renderPerformance(box, bench, ctx, onRecheck) {
         const a = one.single.get(c), z = other?.single.get(c), p = perf.get(c);
         const sa = num(a?.score), sz = num(z?.score), mhz = num((z ?? a)?.effective_mhz);
         return h('tr', { 'data-suspect': p?.suspect ? 'true' : null }, h('th', { scope: 'row' }, String(c)),
-          gains ? td(p?.offset == null ? '—' : fmtOff(p.offset)) : '', td(fmtScore(sa)),
-          both ? [td(fmtScore(sz)), td(pctText(sa, sz) ?? '', { class: 'perf__delta', 'data-tone': tone(sa, sz) })] : '',
+          gains ? td(p?.offset == null ? '—' : fmtOff(p.offset)) : '', scoreTd(sa),
+          both ? [scoreTd(sz), td(pctText(sa, sz) ?? '', { class: 'perf__delta', 'data-tone': tone(sa, sz) })] : '',
           gains ? td([p?.suspect ? h('i', { class: 'perf__mark', role: 'img', 'aria-label': 'much less than expected' }) : '', mhzGain(p?.gain ?? null)])
             : td(mhz == null ? '—' : mhz.toFixed(0)));
       }))),

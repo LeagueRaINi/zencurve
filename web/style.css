@@ -755,7 +755,8 @@ textarea.input { height: auto; padding: var(--s-12); resize: vertical; }
 .sheet-head { padding-bottom: var(--s-8); border-bottom: 1px solid var(--line); }
 .sheet-head span:nth-child(2), .sheet-head span:last-child { text-align: right; }
 .sheet-rows { display: flex; flex-direction: column; margin-top: calc(var(--s-16) * -1); }
-.sheet-rows > li { border-bottom: 1px solid var(--line-faint); }
+/* a line between two rows only: the head draws the one above the first, the next section the one below the last */
+.sheet-rows > li + li { border-top: 1px solid var(--line-faint); }
 .sr { width: auto; min-height: 60px; margin: 0 calc(var(--s-8) * -1); padding: var(--s-8); border: 0; border-radius: var(--r-row); background: none; color: inherit; text-align: left; cursor: default; }
 button.sr { width: calc(100% + var(--s-16)); }
 .sr__core { color: var(--text-2); white-space: nowrap; }
@@ -771,16 +772,20 @@ button.sr { width: calc(100% + var(--s-16)); }
 .sr[data-kind='past'] .sr__num { color: var(--text-2); }
 .sr[data-kind='foreign'] .sr__num { color: var(--text-3); font-weight: 400; }
 .sr__note { color: var(--text-3); font-size: var(--t-small); }
+/* the tuner's sentence on a value, under the whole row */
+.sr__say { grid-column: 1 / -1; padding-top: var(--s-4); color: var(--text-2); font-size: var(--t-small); }
 .sr[data-kind='final'] { cursor: pointer; }
 .sr[data-kind='final']:hover { background: var(--hover); }
 .sr[data-kind='final'][aria-pressed='true'] :is(.sr__num, .sr__core, .sr__side) { opacity: 0.35; }
 
 /* Performance: the benchmark at stock and at the tuned values. The change leads; the table has the numbers. */
 .perf { display: flex; flex-direction: column; gap: var(--s-12); padding-top: var(--s-20); border-top: 1px solid var(--line); }
-.perf__stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+/* side by side while both headlines fit, one under the other on a narrow phone: never over each other */
+.perf__stats { grid-template-columns: repeat(auto-fit, minmax(min(100%, 144px), 1fr)); }
 .perf__stats .stat__num { height: 40px; font-size: var(--m-34); line-height: 40px; letter-spacing: -0.03em; }
-.perf__stats .stat__num[data-tone='up'], .perf__delta[data-tone='up'] { color: var(--accent); }
-.perf__stats .stat__num[data-tone='down'], .perf__delta[data-tone='down'] { color: var(--warning); }
+.perf__stats .stat__aside { font-size: var(--m-14); color: var(--text-2); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.perf__stats :is(.stat__num, .stat__aside)[data-tone='up'], .perf__delta[data-tone='up'] { color: var(--accent); }
+.perf__stats :is(.stat__num, .stat__aside)[data-tone='down'], .perf__delta[data-tone='down'] { color: var(--warning); }
 .perf__table { width: 100%; border-collapse: collapse; table-layout: fixed; font-family: var(--mono); font-size: var(--m-12); font-variant-numeric: tabular-nums; }
 .perf__table th, .perf__table td { padding: var(--s-8) 0 var(--s-8) var(--s-8); border-top: 1px solid var(--line-faint); text-align: right; font-weight: 400; white-space: nowrap; }
 .perf__table th:first-child, .perf__table td:first-child { width: 34%; padding-left: 0; text-align: left; }
@@ -791,9 +796,9 @@ button.sr { width: calc(100% + var(--s-16)); }
 .perf__table--cores tbody th { font-family: var(--mono); font-size: var(--m-12); color: var(--text); }
 .perf__cores > summary { color: var(--text-2); font-weight: 500; }
 .perf__cores > .hint { padding-top: var(--s-8); }
-/* With the offset column the table has six: the core and its offset are narrow. */
-.perf__table--gains th:first-child { width: 10%; }
-.perf__table--gains th:nth-child(2) { width: 14%; }
+/* With the offset column the table has six: each column as wide as its content, so no header runs into the next on a narrow phone. */
+.perf__table.perf__table--gains { table-layout: auto; }
+.perf__table.perf__table--gains th:is(:first-child, :nth-child(2)) { width: auto; }
 /* The quiet mark of a core that gained much less than the others: a small amber ring before its number. */
 .perf__mark { display: inline-block; width: 6px; height: 6px; margin-right: var(--s-8); border: 1px solid var(--warning); border-radius: 50%; vertical-align: 1px; }
 .perf__table tr[data-suspect='true'] td:last-child { color: var(--warning); }
@@ -1079,6 +1084,8 @@ body:not([data-sub='']) .back { display: inline-flex; }
 .pair__mark { width: 40px; height: 40px; }
 .pair__title { font-size: var(--t-display); letter-spacing: -0.02em; }
 .pair__lede { color: var(--text-2); }
+.pair__byname { display: flex; flex-direction: column; gap: var(--s-12); }
+.pair__byname .pair__lede { color: var(--warning); }
 .pair__form { display: flex; flex-direction: column; gap: var(--s-16); }
 .pair__scan { display: flex; flex-direction: column; gap: var(--s-8); }
 .pair__scan .btn { gap: var(--s-8); }
@@ -1268,3 +1275,22 @@ body[data-stale='true'] .track__pulse { display: none !important; }
   .fan__ident.is-running .hold-fill { transition: transform 8s steps(8, end) !important; }
   .progress[data-indeterminate='true'] > i { width: 100%; opacity: 0.4; }
 }
+
+/* core ranking (CPPC rating): a quiet rank in the lane's meta line, a mint star on the best cores */
+.lane__rank { font-family: var(--mono); color: var(--text-3); }
+.lane__rank.is-top { color: var(--accent); }
+.ranks > li + li { border-top: 1px solid var(--line-faint); }
+.crank { display: grid; grid-template-columns: 24px minmax(0, 1fr) auto; column-gap: var(--s-12); align-items: baseline; margin: 0 calc(var(--s-8) * -1); padding: var(--s-12) var(--s-8); border-radius: var(--r-row); color: inherit; text-decoration: none; }
+.crank:hover { background: var(--hover); text-decoration: none; }
+.crank__rating { color: var(--text-3); font-size: var(--t-small); }
+.crank__rating b { font-family: var(--mono); font-size: var(--m-14); font-weight: 500; color: var(--text); }
+.crank .lane__rank { font-size: var(--m-12); }
+.cs-note { margin: var(--s-12) 0 0; color: var(--text-2); font-size: var(--t-small); }
+.hint[data-tone='warn'] { color: var(--warning); }
+/* what a benchmark or Curve Shaper step measured, on its own line under how it ended */
+.tstep__meas { display: block; font-size: var(--m-12); }
+.switch__label .badge { margin-left: var(--s-8); vertical-align: 1px; }
+.cs-rank { display: flex; flex-direction: column; gap: var(--s-4); margin: var(--s-16) 0 0; }
+.cs-rank__num { font-family: var(--mono); font-size: var(--m-12); color: var(--text-2); }
+.cs-rank.is-top .cs-rank__num::before { content: '★ '; color: var(--accent); }
+.cs-rank__desc { color: var(--text-3); font-size: var(--t-small); }

@@ -153,6 +153,37 @@ print("initrd has " + " ".join(need))
 EOF
 
 raw=$work/output/zencurve_$version.raw
+# The visible exchange partition (mkosi.repart/20-exchange.conf, left empty by mkosi): FAT32
+# with 512-byte sectors and clusters, label ZENCURVE, holding README.txt and tools/README.txt.
+# The tool list is filled in from crates/zc-stress/src/tools.rs, so it names exactly the
+# archives zencurved accepts (file name = the last segment of the pinned URL).
+log "formatting and filling the exchange partition"
+read -r ex_start ex_sectors ex_uuid < <(sfdisk --json "$raw" | python3 -c '
+import json, sys
+p = [x for x in json.load(sys.stdin)["partitiontable"]["partitions"] if x.get("name") == "zencurve-exchange"]
+print(p[0]["start"], p[0]["size"], p[0]["uuid"]) if len(p) == 1 else sys.exit("no single zencurve-exchange partition")')
+rm -rf "$work/exchange"
+mkdir -p "$work/exchange/tools"
+python3 - "$repo/crates/zc-stress/src/tools.rs" "$image_dir/exchange" "$work/exchange" <<'EOF'
+import re, sys
+src = open(sys.argv[1]).read()
+names = ("MPRIME_VERSION", "MPRIME_URL", "MPRIME_SHA256", "Y_CRUNCHER_VERSION", "Y_CRUNCHER_URL", "Y_CRUNCHER_SHA256")
+values = {n.lower(): re.search(n + r': &str =\s*"([^"]+)"', src).group(1) for n in names}
+values["mprime_file"] = values["mprime_url"].rsplit("/", 1)[1]
+values["y_cruncher_file"] = values["y_cruncher_url"].rsplit("/", 1)[1]
+# Plain text for any PC: CRLF line ends (old Notepad shows LF files as one line).
+for rel in ("README.txt", "tools/README.txt"):
+    text = open(f"{sys.argv[2]}/{rel}").read().format(**values)
+    open(f"{sys.argv[3]}/{rel}", "w", newline="\r\n").write(text)
+EOF
+# The volume ID from the partition's UUID, so every build has its own (--invariant would
+# make it 1234-ABCD on every stick).
+mkfs.fat -F 32 -S 512 -s 1 -n ZENCURVE -i "${ex_uuid:0:8}" -h "$ex_start" \
+    --offset "$ex_start" "$raw" $((ex_sectors / 2)) >/dev/null
+ex="$raw@@$((ex_start * 512))"
+MTOOLS_SKIP_CHECK=1 mmd -i "$ex" ::tools
+MTOOLS_SKIP_CHECK=1 mcopy -i "$ex" "$work/exchange/README.txt" ::README.txt
+MTOOLS_SKIP_CHECK=1 mcopy -i "$ex" "$work/exchange/tools/README.txt" ::tools/README.txt
 # For imaging tools and firmware: the length a whole number of MiB (Win32 Disk Imager needs
 # whole 512-byte sectors), the backup GPT at the very end of the file, a valid GPT, and a
 # FAT32 ESP with the disk's 512-byte sectors.
@@ -183,7 +214,23 @@ f.seek(start * 512)
 bpb = f.read(512)
 if bpb[510:512] != b"\x55\xaa" or struct.unpack("<H", bpb[11:13])[0] != 512 or bpb[82:90] != b"FAT32   ":
     sys.exit("ESP is not FAT32 with 512-byte sectors")
+# Entry 3: the exchange partition, a basic data partition without attribute bits (Windows
+# gives it a drive letter), FAT32 labelled ZENCURVE.
+f.seek(entries_lba * 512 + 2 * 128)
+entry = f.read(128)
+if str(uuid.UUID(bytes_le=entry[:16])) != "ebd0a0a2-b9e5-4433-87c0-68b6b72699c7" \
+        or entry[56:].decode("utf-16-le").rstrip("\0") != "zencurve-exchange" \
+        or struct.unpack("<Q", entry[48:56])[0] != 0:
+    sys.exit("GPT entry 3 is not the zencurve-exchange basic data partition without attributes")
+start, = struct.unpack("<Q", entry[32:40])
+f.seek(start * 512)
+bpb = f.read(512)
+if bpb[510:512] != b"\x55\xaa" or struct.unpack("<H", bpb[11:13])[0] != 512 or bpb[82:90] != b"FAT32   " \
+        or bpb[71:82] != b"ZENCURVE   ":
+    sys.exit("the exchange partition is not FAT32 with 512-byte sectors labelled ZENCURVE")
 EOF
+files=$(MTOOLS_SKIP_CHECK=1 mdir -i "$ex" -b -/ ::)
+[[ $files == *::/README.txt* && $files == *::/tools/README.txt* ]] || die "exchange partition lacks its README files: $files"
 
 out=$image_dir/out/zencurve-$version.img
 mkdir -p "$image_dir/out"

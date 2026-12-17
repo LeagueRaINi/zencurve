@@ -61,35 +61,70 @@ PASS/FAIL per check (about 25 minutes). Scenarios:
   the first again: machine profiles;
 - sticks of 1 GB (10⁹ bytes), 1, 1.5 and 2 GiB: the stress tool download and install from
   scratch, with the free space on the data partition sampled throughout;
+- the exchange partition: as built (type, label, the README files naming the pinned
+  archives), after a Diagnostics request in the first boot (a readable copy written, the
+  partition not left mounted), and with no network at all: the two archives put into
+  `tools/` beforehand are installed from there with no download attempted, then a pulled
+  plug must leave the FAT clean;
 - an in-place update: a 40 GiB NVMe disk running the previous image (with a paired device,
-  installed tools and a marker file) is updated by `target/flash-crucial/update.sh`, and
-  the new image must boot with the data partition, pairing and machine kept and nothing
-  recreated (`ZC_UPDATE_FROM`, `ZC_UPDATE_SH`).
+  installed tools and a marker file) is updated by `update.sh` (below), after it refused a
+  wrong sha256, a partition, a disk with a mounted partition and a disk without a data
+  partition; the new image must boot with the data partition, pairing and machine kept and
+  nothing recreated (`ZC_UPDATE_FROM`: the previous image, default
+  `out/zencurve-eb20b0a.img`; `ZC_UPDATE_SH`).
 
 The serial console and the debug shell are enabled only through QEMU's SMBIOS
 (`io.systemd.stub.kernel-cmdline-extra`); the image is not modified. Serial logs, probe
 output, partition table dumps (`gpt-*.txt`) and the mprime check land in `out/boot-test/`.
 
+### In-place update (development)
+
+**Not officially supported yet; flashing is the supported way** (see Flashing). `update.sh`
+writes a new image over a zencurve disk and keeps its data partition (sessions and results,
+paired devices, the stock-check proof, downloaded tools, the journal); the ESP and the root
+are replaced. It is how we update test machines without losing their state:
+
+```sh
+sudo bash image/update.sh --device /dev/sdX zencurve-<version>.img <sha256 of the .img>
+```
+
+Run it from a system that does not run from that disk. Before writing anything it checks
+the image's sha256 and refuses a partition instead of the whole disk, the running system's
+root disk, a disk with a mounted partition, a disk that is not GPT with 512-byte sectors, a
+disk without exactly one `zencurve-data` partition (ext4, checking clean), an image that
+would reach the data partition, and a disk with partitions that are not zencurve's. It then
+saves the old partition table to the current directory (`zencurve-<disk>-table-<time>.sfdisk`;
+`sfdisk /dev/sdX < file` restores it), writes the image from its second MiB on (the first
+holds only the partition table) and reads it back, and rebuilds the partition table from the
+image's partitions plus the data partition's entry exactly as it was, so the next boot
+neither creates nor formats a data partition. The image's own partitions are replaced
+entirely, the visible exchange partition included: it comes back holding only its README
+files, so tool archives put there are gone (the tools themselves stay installed on the data
+partition) and zencurved writes its readable copies again. The fan kernel option, if this
+machine allowed it, was on the replaced ESP: zencurved puts it back at its first start,
+effective after one more reboot.
+
 ## Flashing
 
 Any stick (or SSD) of **1 GB or more**. Everything on the target disk is erased, whatever
-partition table it had before. What the space goes to: the image is 466 MiB; the rest
-becomes the data partition, which holds the downloaded stress tools (203 MB installed,
-240 MB at the peak of the install while an archive is unpacked), the database and the
-journal (systemd-journald keeps it to at most 10 % of the partition and leaves 15 % free).
-Measured in the boot test, free space on the data partition before / at the peak of /
-after the tool install:
+partition table it had before. What the space goes to: the image is 518 MiB (49 MiB of it
+the ZENCURVE drive); the rest becomes the data partition, which holds the installed stress
+tools (203 MB installed, 240 MB at the peak of the install while an archive is unpacked),
+the database and the journal (systemd-journald keeps it to at most 10 % of the partition
+and leaves 15 % free). Measured in the boot test, free space on the data partition before /
+at the peak of / after the tool install:
 
 | Stick | Data partition | Before | At peak | After |
 |---|---|---|---|---|
-| 1 GB (10⁹ bytes) | 486 MB | 470 MB | 230 MB | 266 MB |
-| 1 GiB | 559 MB | 540 MB | 300 MB | 336 MB |
-| 1.5 GiB | 1068 MB | 1043 MB | 803 MB | 839 MB |
-| 2 GiB | 1595 MB | 1569 MB | 1330 MB | 1366 MB |
+| 1 GB (10⁹ bytes) | 458 MB | 418 MB | 179 MB | 215 MB |
+| 1 GiB | 532 MB | 488 MB | 249 MB | 285 MB |
+| 1.5 GiB | 1068 MB | 1006 MB | 767 MB | 803 MB |
+| 2 GiB | 1605 MB | 1516 MB | 1276 MB | 1312 MB |
 
-At least 200 MB stay free for the database and journal from about 935 MB of stick size on,
-so 1 GB is the smallest stick that works. The image itself would boot from 722 MiB (image +
-the data partition's 256 MiB minimum), but then the tools do not fit.
+At least 200 MB stay free for the database and journal from about 985 MB of stick size on,
+so 1 GB is still the smallest stick that works, with 15 MB to spare. The image itself would
+boot from 774 MiB (image + the data partition's 256 MiB minimum), but then the tools do not
+fit.
 
 Two files are published with a `.sha256` each: `zencurve-<version>.img` (raw) and
 `zencurve-<version>.img.xz` (same image, xz-compressed, about half the download).
@@ -114,10 +149,10 @@ Does not work:
   make it bootable either.
 - **Legacy/CSM boot**: the image has no BIOS boot code; it boots only through UEFI.
 
-After writing, Windows should show no new drive letter and no format prompt: it exposes
-only basic data partitions, and the image has none (ESP, Linux root, Linux data). If a
-"You need to format the disk" prompt appears anyway, click **Cancel**: formatting destroys
-the stick.
+After writing, Windows shows one new drive, **ZENCURVE** (the exchange partition, see
+Partitions); the ESP, the Linux root and the Linux data partition are not shown. If a "You
+need to format the disk" prompt appears anyway, click **Cancel**: formatting destroys the
+stick.
 
 The first boot adds the data partition in the free space behind the image (up to 16 GiB;
 on a larger disk the rest stays unused: systemd-repart leaves it between the root and the
@@ -128,6 +163,22 @@ filesystem, up to 16 GiB. `systemd-repart` runs with `--discard=no` (drop-in
 `systemd-repart.service.d/50-zencurve.conf`): by default it discards the new partition and
 all free space behind it and formats with `mkfs.ext4 -E discard`, which kept the first
 boot from a 500 GB SSD busy for minutes.
+
+### Using zencurve without internet
+
+zencurve tests with Prime95 and y-cruncher, which it may not ship; with internet it
+downloads them on the first boot. For a PC without internet:
+
+1. On any computer, open `tools/README.txt` on the stick's ZENCURVE drive: it lists the two
+   files with their exact names, download addresses and SHA-256 sums. Download both.
+2. Copy both files into the `tools` folder of the ZENCURVE drive as they are (not unpacked,
+   not renamed), then eject the stick.
+3. Boot the PC from the stick. zencurve checks each file's SHA-256 and installs it from
+   there, before it would try a download.
+
+A file with another name or another SHA-256 is ignored. The ZENCURVE drive also receives
+readable copies of zencurve's results, test runs and diagnostics (`results/`, `runs/`,
+`diagnostics/`, plain text), so any PC can open them.
 
 ### Internal or USB-attached SSD
 
@@ -163,14 +214,15 @@ named `zencurve-data`) before and after two boots.
 |---|---|---|---|---|
 | 1 | `esp` | FAT32 | 260 MiB | `EFI/BOOT/BOOTX64.EFI`: unified kernel image (kernel, initrd, command line). No boot loader. |
 | 2 | `zencurve-root` | erofs (lz4hc), read-only | ~200 MiB | Debian trixie minimal + `zencurved`. Never written to. |
-| 3 | `zencurve-data` | ext4 | rest of the stick, at most 16 GiB | Created by systemd-repart on first boot. Mounted at `/var/lib/zencurve` (database with sessions, results and paired devices; downloaded stress tools); its `journal/` directory is bind-mounted at `/var/log/journal` (persistent journal). |
+| 3 | `zencurve-exchange` (Microsoft basic data, no attribute bits) | FAT32 (512-byte clusters), label `ZENCURVE` | 49 MiB | Part of the image. The drive any PC shows: `README.txt`, `tools/` (with `tools/README.txt`: the stress tool archives for a PC without internet go here), and the readable copies zencurved writes (`results/`, `runs/`, `diagnostics/`). Only zencurved mounts it, only while it reads or writes there, and only on the disk it booted from. 49 MiB: the two archives (39.9 MiB), 8 MiB for the copies and the FAT. |
+| 4 | `zencurve-data` | ext4 | rest of the stick, at most 16 GiB | Created by systemd-repart on first boot. Mounted at `/var/lib/zencurve` (database with sessions, results and paired devices; installed stress tools); its `journal/` directory is bind-mounted at `/var/log/journal` (persistent journal). |
 
-If partition 3 cannot be mounted (damaged stick, wiped filesystem), zencurved cannot start;
+If partition 4 cannot be mounted (damaged stick, wiped filesystem), zencurved cannot start;
 `zencurve-data-check.service` then prints the reason on tty1 and in the journal.
 
-`/var` itself is a tmpfs. All state lives on partition 3: deleting it resets the stick to
+`/var` itself is a tmpfs. All state lives on partition 4: deleting it resets the stick to
 factory state (it is recreated empty on the next boot). Windows cannot read ext4; use the web
-UI or a Linux system to look at it.
+UI, the copies on the ZENCURVE drive or a Linux system to look at it.
 
 ## Running system
 
@@ -209,7 +261,8 @@ UI or a Linux system to look at it.
   The unit has no sandboxing, so the daemon can write the SMN debugfs and cpufreq
   `scaling_max_freq` (amd-pstate, `CONFIG_X86_AMD_PSTATE=y`, active mode by default).
 - **Stress tools**: stressapptest and libstdc++ (for mprime) come with the image; mprime and
-  y-cruncher are downloaded by zencurved on first boot.
+  y-cruncher are downloaded by zencurved on first boot, or installed from the ZENCURVE
+  drive's `tools/` folder (Using zencurve without internet).
 
 ## Layout of this directory
 
@@ -221,4 +274,6 @@ UI or a Linux system to look at it.
 | `mkosi.extra/` | files copied into the root: units, fstab, repart definition for the data partition, networkd/resolved/journald/logind/system drop-ins, sysctl, presets |
 | `mkosi.postinst.chroot` | presets and masks, sysusers, hwdb, empty machine-id, kernel config check |
 | `mkosi.finalize` | builds the `acpi_enforce_resources=lax` add-on with ukify (build host) |
+| `exchange/` | the exchange partition's `README.txt` and `tools/README.txt` (build.sh fills in the pinned archives from `crates/zc-stress/src/tools.rs`) |
 | `build.sh`, `boot-test.sh` | build and QEMU boot test (WSL builder, root) |
+| `update.sh` | in-place update keeping the data partition (development, not officially supported) |

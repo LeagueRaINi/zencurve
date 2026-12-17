@@ -2159,6 +2159,18 @@ fn fans_follow_their_settings_and_a_stall_pauses_only_a_running_session() {
     )
     .unwrap();
     on_the_curve("the curve did not resume when one sensor read again");
+    // A pump is never driven below 20 %: not by a curve that asks for 0 % either (I10).
+    let low = r#"{"headers":{"sim-pwm2":{"mode":"curve","curve":{"sources":["sim-temp1"],"points":[[60,0],[80,100]]}}}}"#;
+    let (status, f) = phone.call(&d, "PUT", "/api/fans", low);
+    assert_eq!(status, 200, "{f}");
+    eventually("a curve drove the pump below 20 %", 15, || {
+        let (_, f) = d.call("GET", "/api/fans", None, "");
+        let p = pump(&f);
+        (
+            p["target_pct"] == json!(20) && p["duty_pct"] == json!(20),
+            f,
+        )
+    });
     std::fs::remove_file(dir.join("sim-temps.json")).unwrap();
 
     let bad = r#"{"headers":{"sim-pwm2":{"mode":"curve","fixed_pct":300,"curve":{"sources":["gpu"],"points":[[60,50]]}}}}"#;
@@ -2433,4 +2445,134 @@ fn an_unopenable_store_is_an_error_state_not_a_crash_loop() {
         .pair("Pixel 8")
         .call(&d, "POST", "/api/session/start", "{}");
     assert_eq!(code, 412, "{body}");
+}
+
+/// Round K2: on a CPU whose Curve Shaper can be written, the check runs once per machine
+/// as part of its first session (a test run on the best-rated core, before the session's
+/// first test, its lines in the session's log), never by itself on an idle machine; its
+/// result stays on the machine profile, and the owner can run it again.
+#[test]
+fn the_curve_shaper_check_runs_with_the_first_session_and_again_on_demand() {
+    let (_t, dir) = tmp();
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("sim-curve-shaper"), "").unwrap();
+    let d = Daemon::start(&dir);
+    let phone = d.pair("Pixel 8");
+    let checks = || d.call("GET", "/api/checks", None, "").1["checks"].clone();
+    let shaper = d.call("GET", "/api/system", None, "").1["curve_shaper"].clone();
+    assert_eq!(
+        (&shaper["supported"], &shaper["check"]),
+        (&json!(true), &Value::Null),
+        "{shaper}"
+    );
+    // (An idle machine is never loaded by itself.)
+    std::thread::sleep(Duration::from_secs(2));
+    assert_eq!(checks(), json!([]));
+
+    let cfg = json!({ "config": { "cores_to_test": [0, 1] } });
+    let (code, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
+    assert_eq!(code, 200, "{body}");
+    let session = body["session_id"].clone();
+    eventually("the session did not complete", 60, || {
+        let s = d.call("GET", "/api/status", None, "").1;
+        (s["daemon"]["state"] == json!("complete"), s)
+    });
+    let verdict = |want: &'static str| {
+        eventually("no Curve Shaper check result", 30, || {
+            let s = d.call("GET", "/api/system", None, "").1;
+            (s["curve_shaper"]["check"]["verdict"] == json!(want), s)
+        })["curve_shaper"]
+            .clone()
+    };
+    let shaper = verdict("works");
+    assert_eq!(shaper["supported"], json!(true), "{shaper}");
+    assert_eq!(shaper["check"]["source"], json!("simulated"), "{shaper}");
+    let (baseline, reference, with_shaper) = (
+        shaper["check"]["baseline_v"].as_f64().unwrap(),
+        shaper["check"]["reference_v"].as_f64().unwrap(),
+        shaper["check"]["shaper_v"].as_f64().unwrap(),
+    );
+    assert!(
+        reference - baseline > 0.03 && with_shaper - baseline > 0.03,
+        "{shaper}"
+    );
+    let runs = checks();
+    let run = &runs[0];
+    assert_eq!(
+        (&run["preset"], &run["cores"], &run["state"]),
+        (&json!("curve_shaper"), &json!([0]), &json!("passed")),
+        "the best-rated core (196, the lower number of the two): {run}"
+    );
+    let (_, events) = d.call("GET", "/api/events?tail=1000", None, "");
+    assert!(
+        events["events"].as_array().unwrap().iter().any(|e| {
+            e["session"] == session
+                && e["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("The Curve Shaper works on this CPU"))
+        }),
+        "the result is not in the session's log: {events}"
+    );
+    let (_, detail) = d.call("GET", &format!("/api/sessions/{session}"), None, "");
+    let first_test = detail["tests"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["started_at"].as_u64())
+        .min()
+        .unwrap();
+    assert!(
+        run["ended_at"].as_u64().unwrap() <= first_test,
+        "the check ended after the session's first test: {run} {detail}"
+    );
+    let roles: Vec<&Value> = run["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| &s["role"])
+        .collect();
+    assert_eq!(
+        roles,
+        [&json!("baseline"), &json!("reference"), &json!("shaper")]
+    );
+
+    // A CPU that ignores it, after a restart: on demand it says so; the next session does
+    // not run it again.
+    std::fs::write(dir.join("sim-curve-shaper"), "no_effect").unwrap();
+    d.restart();
+    let (code, body) = phone.call(&d, "POST", "/api/curve-shaper/check", "{}");
+    assert_eq!(code, 200, "{body}");
+    verdict("no_effect");
+    let (code, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
+    assert_eq!(code, 200, "{body}");
+    eventually("the second session did not complete", 60, || {
+        let s = d.call("GET", "/api/status", None, "").1;
+        (s["daemon"]["state"] == json!("complete"), s)
+    });
+    assert_eq!(checks().as_array().unwrap().len(), 2, "{}", checks());
+}
+
+/// Round K2: the benchmark as a test run: each chosen core alone at its offset, a
+/// positive one included, its measurement on the step.
+#[test]
+fn a_benchmark_test_run_measures_each_core_alone() {
+    let (_t, dir) = tmp();
+    let d = Daemon::start(&dir);
+    let phone = d.pair("Pixel 8");
+    let body = json!({ "cores": [2, 5], "co": { "5": 4 }, "workload": { "kind": "bench" } });
+    let (code, body) = phone.call(&d, "POST", "/api/check", &body.to_string());
+    assert_eq!(code, 200, "{body}");
+    let run = eventually("the benchmark run did not end", 30, || {
+        let s = d.call("GET", "/api/status", None, "").1;
+        (s["check"]["state"] == json!("passed"), s)
+    })["check"]
+        .clone();
+    assert_eq!(run["power_plan"], json!("balanced"), "{run}");
+    for step in run["steps"].as_array().unwrap() {
+        assert!(step["score"].as_f64().is_some_and(|s| s > 0.0), "{run}");
+        assert!(step["effective_mhz"].as_f64().is_some(), "{run}");
+        assert_eq!(step["seconds"], json!(20), "{run}");
+        // (No stock benchmark on this machine yet: nothing to compare with.)
+        assert_eq!(step["delta_mhz"], Value::Null, "{run}");
+    }
 }

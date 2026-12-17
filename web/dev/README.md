@@ -94,7 +94,7 @@ y-cruncher fails its checksum once and retries), then `idle`. **Start** runs a s
    session finishes after the search without validation: `complete` state, every core
    still `provisional`, `/api/results` `complete: false`, the reason in `session.reason`.
 
-**Run a test** (`target/round-h-api-draft.md`): `POST /api/check`, `DELETE /api/check` and
+**Run a test** ([docs/api.md](../../docs/api.md#test-runs-post-apicheck-delete-apicheck-get-apichecks)): `POST /api/check`, `DELETE /api/check` and
 `GET /api/checks` run a load the owner chose at offsets he chose, with a completed session or
 none (`daemon.state` `checking`, the newest run in `status.check`, each step a `test`). One
 passed run is on record at start. Each core has a hidden limit under bursty load
@@ -157,6 +157,11 @@ daemon (averages, the Tctl maximum of maxima, never two boots in one row).
 | `--efi-readonly` | off | `POST /api/fans/access` answers 412 |
 | `--undecided` | off | Start with `machine.undecided` (same board and CPU model, other per-core ratings) |
 | `--no-stock-check` | off | This machine has no stock check on record: the first session runs it |
+| `--no-firmware-setup` | off | Report `firmware_setup: false`: "Restart into BIOS" is disabled with its reason and the action answers 409 |
+| `--no-core-rating` | off | Every core's `rating` and `rank` are `null`: no ranks on the lanes or in the core sheet |
+| `--positive-core N` | none | Core N is unstable at 0 and needs +4: the search gives it more voltage than stock, with the core's `note` |
+| `--curve-shaper V` | works | What the CPU does with the Curve Shaper (`works`, `no_effect`, `unclear`, `unmeasurable`), or `unsupported` |
+| `--exchange S` | present | The ZENCURVE drive: `present` (written at start and after each run), `missing`, or `error` (its last use failed) |
 | `--diag-seconds S` | 2.5 | How long `GET /api/diagnostics` takes |
 | `--no-telemetry-file` | off | `GET /api/telemetry` answers `persistent: false` and only the last 60 minutes, as a daemon that cannot write `telemetry.db` |
 | `--chaos P` | 0 | Replace each field of status, log, results, system and session JSON with `null` or a wrong type with probability P; the UI must keep rendering without errors |
@@ -206,6 +211,10 @@ Mock only, unsigned. All answer JSON.
 | `recheck_failed` | That recheck to its end: cores 3 and 6 fail under zencurve's load and pass under Prime95 |
 | `recheck_crashed` | The recheck at the sheet values: core 3 fails, core 6 crashes the machine |
 | `recheck_passed` | The recheck a count short of every burst limit: every core passes alone, then all together |
+| `recheck_together` | As `recheck_passed`, but stopped while all cores together run |
+| `recheck_pair` | As `recheck_passed`, but stopped while the best-rated pair runs together |
+| `check_bench` | The benchmark of every core at the sheet's values, each alone, with clock and change against stock |
+| `check_curve_shaper` | The Curve Shaper check run to its verdict (`--curve-shaper` decides which) |
 | `complete_unvalidated` | Session finished without validation (switched off in the settings): values stay provisional |
 | `complete_nobench` | Session complete with `benchmark` off: no `session.bench` runs |
 | `grace` | Complete with power off when finished: the grace countdown |

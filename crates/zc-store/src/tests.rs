@@ -408,7 +408,7 @@ fn migrations_are_idempotent() {
         let mut store = open(&dir);
         assert_eq!(
             store.schema_versions().unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
         );
         assert_eq!(store.latest_session().unwrap().unwrap().id, sid);
         store

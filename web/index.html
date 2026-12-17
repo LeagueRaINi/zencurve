@@ -199,6 +199,7 @@
             <span class="axis__pad axis__pad--val">best</span>
           </div>
           <p class="empty" id="cores-empty" hidden></p>
+          <ol class="ranks" id="core-ranks" aria-label="Cores by rating" hidden></ol>
           <ol class="lanes" id="lanes"></ol>
           <p class="legend" id="lanes-legend"><span><i class="lg lg--fill"></i>proven best</span><span><i class="lg lg--mark"></i>under test</span><span><i class="lg lg--fail"></i>failed</span><span><i class="lg lg--crash"></i>crash</span><span><i class="lg lg--therm"></i>thermal stop</span></p>
         </article>
@@ -324,7 +325,23 @@
                   <span class="switch__track"><span class="switch__thumb"></span></span>
                 </label>
               </div>
-              <div class="rowline">
+              <div class="rowline rowline--stack">
+                <div class="tmode">
+                  <span class="switch__label">Power plan</span>
+                  <div class="segmented" role="radiogroup" aria-label="Power plan" id="t-plan">
+                    <button type="button" class="segmented__item" role="radio" data-plan="high_performance" aria-checked="true">High performance</button>
+                    <button type="button" class="segmented__item" role="radio" data-plan="balanced" aria-checked="false">Balanced</button>
+                  </div>
+                </div>
+                <span class="switch__desc" id="t-plan-desc"></span>
+              </div>
+              <div class="rowline" id="t-bench-row" hidden>
+                <div class="switch__text">
+                  <span class="switch__label">Length</span>
+                  <span class="switch__desc" id="t-bench-total"></span>
+                </div>
+              </div>
+              <div class="rowline" id="t-minutes-row">
                 <div class="switch__text">
                   <span class="switch__label" id="t-minutes-label">Minutes per core</span>
                   <span class="switch__desc" id="t-total"></span>
@@ -402,7 +419,7 @@
           </header>
           <nav class="set-index" id="set-index" aria-label="Settings sections">
             <a class="set-link" data-sub="devices" href="#/settings/devices"><span class="set-link__text"><span class="set-link__title">Devices</span><span class="set-link__desc" id="idx-devices">Pairing, paired phones and browsers</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
-            <a class="set-link" data-sub="power" href="#/settings/power"><span class="set-link__text"><span class="set-link__title">Session &amp; power</span><span class="set-link__desc">Power off when finished, reboot, power off</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
+            <a class="set-link" data-sub="power" href="#/settings/power"><span class="set-link__text"><span class="set-link__title">Session &amp; power</span><span class="set-link__desc">Power off when finished, reboot, power off, restart into BIOS</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
             <a class="set-link" data-sub="cooling" href="#/settings/cooling"><span class="set-link__text"><span class="set-link__title">Cooling</span><span class="set-link__desc" id="idx-cooling">Fan and pump headers: names, fixed duty, curves</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
             <a class="set-link" data-sub="machines" href="#/settings/machines"><span class="set-link__text"><span class="set-link__title">Machines</span><span class="set-link__desc" id="idx-machines">Every PC this stick ran on, with its history</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
             <a class="set-link" data-sub="config" href="#/settings/config"><span class="set-link__text"><span class="set-link__title">Tuner config</span><span class="set-link__desc">Search, durations, validation; applies to the next session</span></span><svg class="ico" viewBox="0 0 24 24" aria-hidden="true"><path d="m9.5 6 6 6-6 6"/></svg></a>
@@ -499,6 +516,14 @@
                 </div>
                 <button type="button" class="btn btn--danger" id="pw-off" data-hold data-power="poweroff" disabled><span class="hold-fill"></span><span class="btn__label">Hold to power off</span></button>
               </div>
+              <div class="rowline">
+                <div class="switch__text">
+                  <span class="switch__label">Restart into BIOS</span>
+                  <span class="switch__desc">Reboots straight into the BIOS setup, to enter values there. Someone at the machine finishes in the BIOS.</span>
+                </div>
+                <button type="button" class="btn btn--danger" id="pw-bios" data-hold data-power="firmware" disabled><span class="hold-fill"></span><span class="btn__label">Hold to restart into BIOS</span></button>
+              </div>
+              <p class="why" id="bios-why"></p>
               <p class="why" id="power-why"></p>
             </article>
           </div>
@@ -545,6 +570,7 @@
 
           <div class="set-pane" data-pane="diagnostics">
             <p class="card__lede">One text report for troubleshooting: what the tuner found in this PC (CPU, board, memory, sensors), the state of the stress tools, the tuner’s log of this boot and of the one before, and the kernel’s warnings. It contains serial numbers, so only a paired device can fetch it.</p>
+            <p class="hint" id="exchange-line" hidden></p>
             <div class="actions">
               <button type="button" class="btn btn--primary" id="diag-run" disabled>Run diagnostics</button>
               <button type="button" class="btn" id="diag-copy" hidden>Copy</button>
@@ -554,6 +580,15 @@
             <p class="why" id="diag-why"></p>
             <p class="form-msg" id="diag-state" role="status"></p>
             <pre class="diag num" id="diag-text" tabindex="0" aria-label="Diagnostics report" hidden></pre>
+            <div class="rowline rowline--stack" id="shaper-row" hidden>
+              <div class="switch__text">
+                <span class="switch__label">Curve Shaper <span class="badge" id="shaper-badge" hidden></span></span>
+                <span class="switch__desc" id="shaper-desc"></span>
+              </div>
+              <dl class="kv shaper-kv" id="shaper-kv" hidden></dl>
+              <div class="rowline__ctl" id="shaper-ctl"><button type="button" class="btn" id="shaper-check" data-hold disabled><span class="hold-fill"></span><span class="btn__label">Hold to check the Curve Shaper</span></button></div>
+              <p class="why" id="shaper-why"></p>
+            </div>
           </div>
 
           <div class="set-pane" data-pane="system">
@@ -588,6 +623,17 @@
           <div class="notice" id="pair-notice" data-tone="warn" hidden><strong class="notice__head" id="pair-notice-text"></strong></div>
           <p class="pair__lede" id="pair-lede"></p>
           <p class="pair__lede" id="pair-storage" hidden>This browser does not let the page store anything (a private window, or site data is blocked), so a pairing made here lasts only until this page is closed or reloaded.</p>
+          <div class="pair__byname" id="pair-byname" hidden>
+            <p class="pair__lede" id="pair-byname-text"></p>
+            <label class="switch">
+              <span class="switch__text">
+                <span class="switch__label">Pair under this name anyway</span>
+                <span class="switch__desc">This browser then keeps its key under the name. Whoever answers that name later could read it.</span>
+              </span>
+              <input class="switch__input" type="checkbox" id="pair-byname-ok">
+              <span class="switch__track"><span class="switch__thumb"></span></span>
+            </label>
+          </div>
           <p class="pair__lede" id="pair-standalone" hidden>Opened from the home screen: this app keeps its own pairing, separate from Safari, and the phone’s own camera opens a QR code in Safari, not here. So scan the code from here with the button below, or type it.</p>
           <form class="pair__form" id="pair-form" novalidate>
             <div class="pair__scan">
@@ -662,8 +708,10 @@
     <div class="stats stats--3">
       <div class="stat"><span class="stat__label">Proven best</span><span class="stat__num num" id="cs-best">—</span><span class="stat__sub" id="cs-best-sub"></span></div>
       <div class="stat"><span class="stat__label" id="cs-cur-label">Applied now</span><span class="stat__num num" id="cs-cur">—</span><span class="stat__sub" id="cs-cur-sub"></span></div>
-      <div class="stat"><span class="stat__label">Baseline</span><span class="stat__num num" id="cs-base">—</span><span class="stat__sub">stock</span></div>
+      <div class="stat"><span class="stat__label">Baseline</span><span class="stat__num num" id="cs-base">—</span><span class="stat__sub" id="cs-base-sub">stock</span></div>
     </div>
+    <p class="cs-note" id="cs-note" hidden></p>
+    <p class="cs-rank" id="cs-rank" hidden><span class="cs-rank__num num" id="cs-rank-num"></span><span class="cs-rank__desc">Windows and Linux give light work to the highest-rated cores first.</span></p>
     <div class="bigtrack" id="cs-track" role="slider" tabindex="0" aria-label="Offset to retest from">
       <div class="track track--big" id="cs-track-inner"></div>
       <div class="bigtrack__scale num" id="cs-scale" aria-hidden="true"></div>

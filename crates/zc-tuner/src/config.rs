@@ -109,6 +109,12 @@ pub struct TunerConfig {
     // Limits
     pub max_offset: CoOffset,
     pub max_confirm_retries: u32,
+    /// A core that fails at offset 0 gets more voltage than stock: +2, +4, ... up to
+    /// `max_positive_offset`, tested like any value. Also without this, when the CPU runs a
+    /// boost override ([`crate::Tuner::set_boost_override`]).
+    pub allow_positive: bool,
+    /// The most voltage a core may get that way (0 to 30).
+    pub max_positive_offset: CoOffset,
 
     // Behavior
     /// None = every core of the topology.
@@ -189,6 +195,8 @@ impl Default for TunerConfig {
             validate_duration_seconds: 300,
             max_offset: -50,
             max_confirm_retries: 2,
+            allow_positive: true,
+            max_positive_offset: 10,
             cores_to_test: None,
             test_order: TestOrder::Sequential,
             // AVX2 small FFTs: the harshest load seen on real hardware (a 7700X passed SSE
@@ -393,6 +401,9 @@ impl TunerConfig {
         if !(1..=10).contains(&self.crash_penalty_steps) {
             err("crash_penalty_steps", between(1, 10));
         }
+        if !(0..=30).contains(&self.max_positive_offset) {
+            err("max_positive_offset", between(0, 30));
+        }
         if !(1..=20).contains(&self.resume_crash_quarantine_threshold) {
             err("resume_crash_quarantine_threshold", between(1, 20));
         }
@@ -485,13 +496,15 @@ impl TunerConfig {
         errors
     }
 
-    /// Clamp `max_offset` to the CPU generation's supported CO range.
+    /// Clamp `max_offset` and `max_positive_offset` to the CPU generation's supported CO
+    /// range.
     pub fn clamp_max_offset(&mut self, co_range: &RangeInclusive<CoOffset>) {
         if self.direction < 0 {
             self.max_offset = self.max_offset.max(*co_range.start());
         } else {
             self.max_offset = self.max_offset.min(*co_range.end());
         }
+        self.max_positive_offset = self.max_positive_offset.min(*co_range.end()).max(0);
     }
 
     /// Total enabled validation stages (3 base + transitions/spectrum/memory/soak).

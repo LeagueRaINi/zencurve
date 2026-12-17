@@ -25,7 +25,7 @@ pub const DEFAULT_POWERCAP_ROOT: &str = "/sys/class/powercap";
 const MSR_APERF: u64 = 0xE8;
 
 /// One register of a CPU's `msr` device (the file offset is the register number).
-fn read_msr(file: &File, register: u64) -> io::Result<u64> {
+pub(crate) fn read_msr(file: &File, register: u64) -> io::Result<u64> {
     let mut buf = [0u8; 8];
     file.read_exact_at(&mut buf, register)?;
     Ok(u64::from_le_bytes(buf))

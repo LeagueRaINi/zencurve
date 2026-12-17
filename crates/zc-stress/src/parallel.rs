@@ -36,11 +36,13 @@ pub(crate) fn run(
             work_dir: lane_dir(work_root, c.id),
         })
         .collect();
+    let power_plan = ctx.power_plan;
     let config = |lane: &Lane| StressConfig {
         mode,
         fft,
         threads: lane.cpus.len(),
         memory_mb,
+        power_plan,
     };
     let batch = Batch {
         backend,

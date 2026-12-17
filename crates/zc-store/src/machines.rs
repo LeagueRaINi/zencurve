@@ -2,7 +2,7 @@
 //! board and CPU identifiers are stored (`identity_json`) and never leave this module: the
 //! listing types carry only vendor, names and how strong each id is.
 
-use super::{Result, SessionId, Store, StoreError, from_millis, millis};
+use super::{CurveShaperCheck, Result, SessionId, Store, StoreError, from_millis, millis};
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Deserialize, Serialize};
 use zc_core::UnixMillis;
@@ -117,6 +117,36 @@ impl Store {
             "UPDATE machines SET stock_check_json = ?2, stock_passed_at = ?3, stock_fingerprint = ?4
              WHERE id = ?1",
             params![machine.0, serde_json::to_string(check)?, millis(at), fingerprint],
+        )?;
+        if n == 0 {
+            return Err(StoreError::UnknownMachine(machine.0));
+        }
+        Ok(())
+    }
+
+    /// `machine`'s Curve Shaper check result, if it has one (`None` too when a newer
+    /// build wrote one this one cannot read).
+    pub fn curve_shaper_check(&self, machine: MachineId) -> Result<Option<CurveShaperCheck>> {
+        let json: Option<Option<String>> = self
+            .conn
+            .query_row(
+                "SELECT curve_shaper_json FROM machines WHERE id = ?1",
+                [machine.0],
+                |r| r.get(0),
+            )
+            .optional()?;
+        Ok(json.flatten().and_then(|j| serde_json::from_str(&j).ok()))
+    }
+
+    /// `machine`'s Curve Shaper check result is `check` (replacing an earlier one).
+    pub fn set_curve_shaper_check(
+        &mut self,
+        machine: MachineId,
+        check: &CurveShaperCheck,
+    ) -> Result<()> {
+        let n = self.conn.execute(
+            "UPDATE machines SET curve_shaper_json = ?2 WHERE id = ?1",
+            params![machine.0, serde_json::to_string(check)?],
         )?;
         if n == 0 {
             return Err(StoreError::UnknownMachine(machine.0));

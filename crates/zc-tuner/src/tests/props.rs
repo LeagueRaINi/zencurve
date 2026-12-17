@@ -128,8 +128,9 @@ proptest! {
                     t.resume();
                 }
                 Command::Complete { profile } => {
+                    // Up to the most voltage positive offsets may give a core that fails at 0.
                     for v in profile.values() {
-                        prop_assert!((-20..=0).contains(v));
+                        prop_assert!((-20..=10).contains(v));
                     }
                     prop_assert!(!t.st.val.dirty, "DONE only after a clean pass");
                     break;

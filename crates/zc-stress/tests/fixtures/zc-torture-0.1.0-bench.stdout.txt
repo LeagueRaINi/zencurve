@@ -1,7 +1,7 @@
-zct start proto=3 version=0.1.0 seed=1797457286721299681 cpus=6,7 isa=sse2,ssse3,sse4.1,sha,fma,avx2,avx512f,aes,vaes,pclmulqdq,vpclmulqdq paths=muldiv/scalar,sha/scalar,sha/shani,fma/scalar,fma/xmm,fma/avx2,fma/avx512,fdiv/scalar,fdiv/sse2,fdiv/avx2,fdiv/avx512,vint/scalar,vint/sse2,vint/avx2,vint/avx512,aes/aesni,aes/vaes256,aes/vaes512,clmul/pclmul,clmul/vpclmul256,clmul/vpclmul512,mem/scalar patterns= duration_ms=0 heartbeat_ms=1000 offset_ms=0
-zct hb seq=1 t_ms=1000 bursts=6:11560,7:11151 blocks=499837 slow=0 skipped=0
-zct hb seq=2 t_ms=2000 bursts=6:23079,7:22824 blocks=1010050 slow=0 skipped=0
-zct hb seq=3 t_ms=3000 bursts=6:34515,7:33652 blocks=1499874 slow=0 skipped=0
-zct hb seq=4 t_ms=4000 bursts=6:46192,7:44957 blocks=2005474 slow=0 skipped=0
-zct bench warmup_ms=1000 window_us=6:2997568,7:2997610 rate=6:253968,7:247895
-zct end reason=signal t_ms=4001 bursts=6:46198,7:44964 blocks=6:1016444,7:989296 faults=0 slow=0 skipped=6:0,7:0 cpu_ms=7994
+zct start proto=3 version=0.1.0 seed=1797477644009345864 cpus=6,7 isa=sse2,ssse3,sse4.1,sha,fma,avx2,avx512f,aes,vaes,pclmulqdq,vpclmulqdq paths=muldiv/scalar,sha/scalar,sha/shani,fma/scalar,fma/xmm,fma/avx2,fma/avx512,fdiv/scalar,fdiv/sse2,fdiv/avx2,fdiv/avx512,vint/scalar,vint/sse2,vint/avx2,vint/avx512,aes/aesni,aes/vaes256,aes/vaes512,clmul/pclmul,clmul/vpclmul256,clmul/vpclmul512,mem/scalar patterns= duration_ms=0 heartbeat_ms=1000 offset_ms=0 clock=rate deepest=none sweep_mib=0 sweep_wanted_mib=0
+zct hb seq=1 t_ms=1000 bursts=6:11632,7:10989 blocks=497859 slow=0 skipped=0
+zct hb seq=2 t_ms=2000 bursts=6:22577,7:21782 blocks=976105 slow=0 skipped=0
+zct hb seq=3 t_ms=3000 bursts=6:34012,7:33042 blocks=1475377 slow=0 skipped=0
+zct hb seq=4 t_ms=4000 bursts=6:45054,7:44244 blocks=1964744 slow=0 skipped=0
+zct bench warmup_ms=1000 window_us=6:2998839,7:2998830 rate=6:245050,7:243862
+zct end reason=signal t_ms=4002 bursts=6:45071,7:44265 blocks=6:991650,7:973918 faults=0 slow=0 skipped=6:0,7:0 cpu_ms=7991

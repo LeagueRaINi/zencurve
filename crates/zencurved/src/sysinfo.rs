@@ -122,6 +122,24 @@ pub fn secure_boot() -> Option<bool> {
     None
 }
 
+/// `OsIndicationsSupported` from efivarfs (4 bytes of attributes, then a u64 little-endian)
+/// has bit 0, EFI_OS_INDICATIONS_BOOT_TO_FW_UI: the firmware can be asked to open its setup
+/// at the next boot.
+fn boots_to_firmware_ui(var: &[u8]) -> bool {
+    var.get(4..12)
+        .and_then(|b| <[u8; 8]>::try_from(b).ok())
+        .is_some_and(|b| u64::from_le_bytes(b) & 1 == 1)
+}
+
+/// Whether `systemctl reboot --firmware-setup` can work here: false without EFI, or
+/// without the firmware's support.
+pub fn firmware_setup() -> bool {
+    fs::read(
+        "/sys/firmware/efi/efivars/OsIndicationsSupported-8be4df61-93ca-11d2-aa0d-00e098032b8c",
+    )
+    .is_ok_and(|var| boots_to_firmware_ui(&var))
+}
+
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct WatchdogDevice {
     pub device: Option<String>,
@@ -152,5 +170,23 @@ mod tests {
     fn fib_trie_yields_local_ipv4_addresses_without_loopback() {
         let trie = "Main:\n  +-- 0.0.0.0/0 3 0 5\n     |-- 0.0.0.0\n        /0 universe UNICAST\n     +-- 127.0.0.0/8 2 0 2\n        +-- 127.0.0.0/31 1 0 0\n           |-- 127.0.0.1\n              /32 host LOCAL\n     +-- 192.168.1.0/24 2 0 2\n        |-- 192.168.1.0\n           /24 link UNICAST\n        |-- 192.168.1.50\n           /32 host LOCAL\n        |-- 192.168.1.255\n           /32 link BROADCAST\nLocal:\n        |-- 192.168.1.50\n           /32 host LOCAL\n";
         assert_eq!(ipv4_addresses_from_fib_trie(trie), vec!["192.168.1.50"]);
+    }
+
+    #[test]
+    fn boot_to_firmware_setup_is_bit_0_of_the_u64_after_the_attributes() {
+        let var = |value: u64| {
+            let mut v = 0x6u32.to_le_bytes().to_vec(); // BS+RT
+            v.extend(value.to_le_bytes());
+            v
+        };
+        assert!(boots_to_firmware_ui(&var(0x1)));
+        assert!(boots_to_firmware_ui(&var(0x4b)));
+        // Bit 0 of the attributes, or of a higher byte of the value, is not it.
+        assert!(!boots_to_firmware_ui(&var(0x100)));
+        let mut attributes_only = var(0);
+        attributes_only[0] = 0x7;
+        assert!(!boots_to_firmware_ui(&attributes_only));
+        assert!(!boots_to_firmware_ui(&var(0x1)[..11]), "cut short");
+        assert!(!boots_to_firmware_ui(&[]));
     }
 }

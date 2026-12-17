@@ -27,8 +27,8 @@ use std::ops::RangeInclusive;
 use std::time::Duration;
 use zc_core::{
     Backend, BenchResult, BenchSummary, CoOffset, CoreId, CrashEvidence, FailClass, FftPreset,
-    MceEvent, StressMode, StressSpec, TestReport, TestRequest, ThermalLimits, Topology, Verdict,
-    Workload,
+    MceEvent, PowerPlan, StressMode, StressSpec, TestReport, TestRequest, ThermalLimits, Topology,
+    Verdict, Workload,
 };
 
 /// Bump on any incompatible change of [`TunerSnapshot`]'s shape.
@@ -297,6 +297,17 @@ pub(crate) struct State {
     /// proved them: any stored stock check of this machine is wrong.
     #[serde(default)]
     pub(crate) stock_refuted: bool,
+    /// The CPU's boost override (MHz) as the daemon read it ([`Tuner::set_boost_override`]).
+    #[serde(default)]
+    pub(crate) boost_override_mhz: Option<i32>,
+}
+
+impl State {
+    /// A boost override raises the CPU's clock: a core that fails at 0 gets positive
+    /// offsets even with `allow_positive` off.
+    fn boost_raises_clock(&self) -> bool {
+        self.boost_override_mhz.is_some_and(|mhz| mhz > 0)
+    }
 }
 
 fn session_bench(st: &State) -> SessionBench {
@@ -352,8 +363,51 @@ fn perf_view(st: &State) -> Cow<'_, BTreeMap<CoreId, CorePerf>> {
     Cow::Borrowed(&st.bench.perf)
 }
 
+/// Why a core's result needs a word: a positive value is more voltage than stock (`boost`:
+/// the CPU's boost override is why), or the core is unstable even at the most voltage
+/// positive offsets may give. Positive values mean more voltage only when the search goes
+/// negative (`direction`).
+fn core_note(
+    phase: Phase,
+    best: Option<CoOffset>,
+    floor: CoOffset,
+    exhausted: bool,
+    boost: bool,
+    direction: i32,
+) -> Option<String> {
+    if phase == Phase::Excluded || direction > 0 {
+        return None;
+    }
+    if exhausted {
+        return Some(format!(
+            "Unstable even with {}, the most voltage positive offsets may give.",
+            Co(floor)
+        ));
+    }
+    best.filter(|&b| b > 0)?;
+    Some(if boost {
+        "Needs more voltage than stock with your boost override.".into()
+    } else {
+        "Needs more voltage than stock: unstable at 0.".into()
+    })
+}
+
+fn state_note(st: &State, cs: &CoreState) -> Option<String> {
+    core_note(
+        cs.phase,
+        cs.best_offset,
+        cs.baseline_offset,
+        cs.positive_exhausted,
+        st.boost_raises_clock(),
+        st.cfg.direction,
+    )
+}
+
+/// One core's result: (core, phase, best, note).
+type CoreRow = (CoreId, Phase, Option<CoOffset>, Option<String>);
+
 fn result_summary(
-    cores: impl Iterator<Item = (CoreId, Phase, Option<CoOffset>)>,
+    cores: impl Iterator<Item = CoreRow>,
     completed: bool,
     validated: bool,
     reason: Option<String>,
@@ -364,12 +418,13 @@ fn result_summary(
         completed,
         reason,
         cores: cores
-            .map(|(core, phase, best)| CoreResult {
+            .map(|(core, phase, best, note)| CoreResult {
                 core,
                 phase,
                 best,
                 provisional: !validated && phase != Phase::Excluded,
                 perf: perf.get(&core).cloned(),
+                note,
             })
             .collect(),
         bench,
@@ -396,26 +451,39 @@ struct LooseState {
     cfg: LooseConfig,
     #[serde(default)]
     bench: LooseBench,
+    #[serde(default)]
+    boost_override_mhz: Option<i32>,
 }
 
 #[derive(Deserialize)]
 struct LooseCore {
     phase: Phase,
     best_offset: Option<CoOffset>,
+    #[serde(default)]
+    baseline_offset: CoOffset,
+    #[serde(default)]
+    positive_exhausted: bool,
 }
 
 #[derive(Deserialize)]
 struct LooseConfig {
     #[serde(default = "default_margin_steps")]
     bench_margin_steps: u32,
+    #[serde(default = "default_direction")]
+    direction: i32,
 }
 
 impl Default for LooseConfig {
     fn default() -> Self {
         Self {
             bench_margin_steps: DEFAULT_BENCH_MARGIN_STEPS,
+            direction: default_direction(),
         }
     }
+}
+
+fn default_direction() -> i32 {
+    TunerConfig::default().direction
 }
 
 fn default_margin_steps() -> u32 {
@@ -438,10 +506,20 @@ impl ResultSummary {
     pub fn from_snapshot_json(json: &str) -> Option<ResultSummary> {
         let loose: LooseSnapshot = serde_json::from_str(json).ok()?;
         let st = loose.state;
+        let boost = st.boost_override_mhz.is_some_and(|mhz| mhz > 0);
+        let direction = st.cfg.direction;
         Some(result_summary(
-            st.cores
-                .into_iter()
-                .map(|(core, c)| (core, c.phase, c.best_offset)),
+            st.cores.into_iter().map(|(core, c)| {
+                let note = core_note(
+                    c.phase,
+                    c.best_offset,
+                    c.baseline_offset,
+                    c.positive_exhausted,
+                    boost,
+                    direction,
+                );
+                (core, c.phase, c.best_offset, note)
+            }),
             st.completed.is_some(),
             st.validated,
             st.provisional_reason,
@@ -469,7 +547,7 @@ impl TunerSnapshot {
         result_summary(
             st.cores
                 .values()
-                .map(|cs| (cs.core, cs.phase, cs.best_offset)),
+                .map(|cs| (cs.core, cs.phase, cs.best_offset, state_note(st, cs))),
             st.completed.is_some(),
             st.validated,
             st.provisional_reason.clone(),
@@ -723,6 +801,31 @@ struct Planned {
     freq_cap_mhz: Option<u32>,
 }
 
+/// The power plan of a test: a validation test whose load has idle in it (load/idle
+/// transitions, bursts, zencurve's own load) runs under `high_performance`, as Windows'
+/// High performance plan wakes light work straight into the highest clock. Everything
+/// else, the search and the benchmark included (stock and tuned scores must stay
+/// comparable), runs `balanced`.
+fn power_plan(ctx: &TestCtx, workload: &Workload) -> PowerPlan {
+    let idles = match workload {
+        Workload::Transitions { .. } | Workload::Single { spectrum: true, .. } => true,
+        Workload::Single { spec, .. } | Workload::Parallel { spec } => {
+            spec.backend == Backend::Zencurve
+        }
+        Workload::Memory { .. } | Workload::Soak | Workload::Bench => false,
+    };
+    match ctx {
+        TestCtx::Validation { .. } if idles => PowerPlan::HighPerformance,
+        TestCtx::Validation { .. }
+        | TestCtx::Preflight { .. }
+        | TestCtx::Search { .. }
+        | TestCtx::Soak
+        | TestCtx::Hunt { .. }
+        | TestCtx::Bench { .. }
+        | TestCtx::ClockCheck { .. } => PowerPlan::Balanced,
+    }
+}
+
 /// One planning hop.
 enum Step {
     Issue(TestRequest, TestCtx),
@@ -774,6 +877,9 @@ pub struct Tuner {
     topo: Topology,
     /// Not persisted: what the call under way charged.
     charges: Charges,
+    /// Not persisted: every core's floor and `positive_exhausted` when the `record` /
+    /// `recover` call under way began ([`Self::narrate_floors`]).
+    floors_before: Vec<(CoreId, CoOffset, bool)>,
 }
 
 /// The workload in words for test labels, which the UI shows verbatim and the test log
@@ -1033,7 +1139,7 @@ impl Tuner {
         let inherited = cfg.inherit_current.then(|| {
             let list: Vec<String> = cores
                 .values()
-                .map(|c| format!("{} at {}", c.core, c.baseline_offset))
+                .map(|c| format!("{} at {}", c.core, Co(c.baseline_offset)))
                 .collect();
             format!(
                 "Starting from the offsets that are already set: {}.",
@@ -1088,12 +1194,14 @@ impl Tuner {
             bench: BenchState::default(),
             tier_failed_near_stock: BTreeMap::new(),
             stock_refuted: false,
+            boost_override_mhz: None,
         };
         let mut t = Tuner {
             st,
             ccd_of: ccd_map(topo),
             topo: topo.clone(),
             charges: Charges::default(),
+            floors_before: Vec::new(),
         };
         if let Some(m) = inherited {
             t.info(None, m);
@@ -1153,14 +1261,16 @@ impl Tuner {
         self.st.stock_refuted
     }
 
-    /// A machine check named `core` while it ran at offset 0 or at its baseline: the stock
-    /// check's proof no longer stands.
+    /// A machine check named `core` while it ran at offset 0 or at its baseline (a positive
+    /// one is more voltage than stock, never stock itself): the stock check's proof no
+    /// longer stands.
     fn refute_stock_at(&mut self, core: CoreId, resident: CoOffset) {
+        let positive = self.rules().is_more_aggressive(0, resident);
         let at_stock = self
             .st
             .cores
             .get(&core)
-            .is_some_and(|cs| resident == 0 || resident == cs.baseline_offset);
+            .is_some_and(|cs| resident == 0 || (resident == cs.baseline_offset && !positive));
         if !at_stock {
             return;
         }
@@ -1223,6 +1333,7 @@ impl Tuner {
             ccd_of: ccd_map(topo),
             topo: topo.clone(),
             charges: Charges::default(),
+            floors_before: Vec::new(),
         })
     }
 
@@ -1235,6 +1346,15 @@ impl Tuner {
 
     pub fn config(&self) -> &TunerConfig {
         &self.st.cfg
+    }
+
+    /// The CPU's boost override as the daemon read it: the BIOS's Precision Boost Overdrive
+    /// boost clock override in MHz, None when there is none or it is unknown. With a positive
+    /// one, a core that fails at offset 0 gets positive offsets (more voltage than stock)
+    /// even with `allow_positive` off, and its result says the override is why. Persisted
+    /// with the session; set it whenever the session starts or resumes.
+    pub fn set_boost_override(&mut self, mhz: Option<i32>) {
+        self.st.boost_override_mhz = mhz;
     }
 
     /// The CO every tuned core should hold while no test runs: the baselines, or stock (0)
@@ -1279,7 +1399,61 @@ impl Tuner {
     }
 
     fn rules(&self) -> Rules<'_> {
-        Rules::new(&self.st.cfg)
+        Rules::new(&self.st.cfg).with_boost_override(self.st.boost_raises_clock())
+    }
+
+    /// A `record`/`recover` call begins: nothing charged yet, the floors as they are.
+    fn begin_call(&mut self) {
+        self.charges = Charges::default();
+        self.floors_before = self
+            .st
+            .cores
+            .values()
+            .map(|cs| (cs.core, cs.baseline_offset, cs.positive_exhausted))
+            .collect();
+    }
+
+    /// A `record`/`recover` call ends: a core whose floor rose into positive offsets, or
+    /// that is unstable even with the most they may give, is told about once.
+    fn narrate_floors(&mut self) {
+        let max = Co(self.st.cfg.max_positive_offset);
+        let boost = self.st.boost_raises_clock();
+        for (core, floor, exhausted) in std::mem::take(&mut self.floors_before) {
+            let Some(cs) = self.st.cores.get(&core) else {
+                continue;
+            };
+            let (now, now_exhausted) = (cs.baseline_offset, cs.positive_exhausted);
+            if now > floor && now > 0 {
+                let line = if floor <= 0 {
+                    let why = if boost {
+                        "it needs more voltage than stock with your boost override"
+                    } else {
+                        "it needs more voltage than stock"
+                    };
+                    format!(
+                        "{core} is unstable at {} (stock): {why}, so it is tested at {} next (up to {max}).",
+                        Co(floor),
+                        Co(now)
+                    )
+                } else {
+                    format!(
+                        "{core} is unstable at {} too: it is tested at {} next (up to {max}).",
+                        Co(floor),
+                        Co(now)
+                    )
+                };
+                self.warn(Some(core), line);
+            }
+            if now_exhausted && !exhausted {
+                self.warn(
+                    Some(core),
+                    format!(
+                        "{core} is unstable even with {}, the most voltage positive offsets may give.",
+                        Co(now)
+                    ),
+                );
+            }
+        }
     }
 
     /// `core` is charged with the test's own failure or crash.
@@ -1301,7 +1475,7 @@ impl Tuner {
         f: impl FnOnce(Rules<'_>, &mut CoreState) -> R,
     ) -> Option<R> {
         let st = &mut self.st;
-        let rules = Rules::new(&st.cfg);
+        let rules = Rules::new(&st.cfg).with_boost_override(st.boost_raises_clock());
         st.cores.get_mut(&core).map(|cs| f(rules, cs))
     }
 
@@ -1439,7 +1613,8 @@ impl Tuner {
                 }
                 self.restart_core(core, Phase::Excluded, baseline);
                 format!(
-                    "{core} excluded by {device}: held at its baseline {baseline}, never the core under test"
+                    "{core} excluded by {device}: held at its baseline {baseline}, never the core under test",
+                    baseline = Co(baseline)
                 )
             }
             CoreAction::Include => {
@@ -1460,12 +1635,18 @@ impl Tuner {
                 if !(lo..=hi).contains(&from) {
                     return Err(ActionError::OutOfRange(format!(
                         "from {from} is outside {lo}..={hi} (between the offset limit {max} and {core}'s baseline \
-                         {baseline})"
+                         {baseline})",
+                        from = Co(from),
+                        hi = Co(hi),
+                        baseline = Co(baseline)
                     )));
                 }
                 // The first test runs at `from` itself.
                 self.restart_core(core, Phase::CoarseSearch, from);
-                format!("{core} re-test requested by {device}: its search starts again at {from}")
+                format!(
+                    "{core} re-test requested by {device}: its search starts again at {from}",
+                    from = Co(from)
+                )
             }
         };
 
@@ -1672,6 +1853,7 @@ impl Tuner {
             label,
             co,
             stressed,
+            power_plan: power_plan(&ctx, &workload),
             workload,
             duration: Duration::from_secs(secs),
             thermal,
@@ -1847,15 +2029,21 @@ impl Tuner {
             | Phase::Excluded => u64::from(cfg.search_duration_seconds),
         };
         let offset = cs.current_offset;
+        let shown = Co(offset);
+        let backing_off = if self.rules().is_more_aggressive(0, offset) {
+            "more voltage than stock"
+        } else {
+            "backing off"
+        };
         let (spec, spectrum, secs, cap, what) = match self.tier_of(&cs) {
             None => {
                 let what = match cs.phase {
                     Phase::NotStarted | Phase::CoarseSearch => {
-                        format!("coarse search at {offset}")
+                        format!("coarse search at {shown}")
                     }
-                    Phase::FineSearch => format!("fine search at {offset}"),
-                    Phase::BackoffPreconfirm => format!("backing off, checking {offset}"),
-                    Phase::BackoffConfirming => format!("backing off, confirming {offset}"),
+                    Phase::FineSearch => format!("fine search at {shown}"),
+                    Phase::BackoffPreconfirm => format!("{backing_off}, checking {shown}"),
+                    Phase::BackoffConfirming => format!("{backing_off}, confirming {shown}"),
                     Phase::Settled
                     | Phase::Confirming
                     | Phase::Confirmed
@@ -1863,20 +2051,20 @@ impl Tuner {
                     | Phase::HardeningT1
                     | Phase::HardeningT2
                     | Phase::Hardened
-                    | Phase::Excluded => format!("confirming {offset}"),
+                    | Phase::Excluded => format!("confirming {shown}"),
                 };
                 (cfg.base_spec(), false, secs, None, what)
             }
             Some(tier) => match tier.profile {
                 TierProfile::Sustained => {
                     let spec = tier.spec();
-                    let what = format!("hardening, {}, at {offset}", spec_label(&spec));
+                    let what = format!("hardening, {}, at {shown}", spec_label(&spec));
                     (spec, false, secs, None, what)
                 }
                 TierProfile::Spectrum => {
                     let spec = tier.spec();
                     let what = format!(
-                        "hardening, {} with varying load, at {offset}",
+                        "hardening, {} with varying load, at {shown}",
                         spec_label(&spec)
                     );
                     (spec, true, spectrum_total_secs(secs), None, what)
@@ -1885,8 +2073,8 @@ impl Tuner {
                     let pct = tier.points_pct.get(cs.curve_point).copied().unwrap_or(100);
                     let cap = self.curve_cap(core, pct);
                     let what = match cap {
-                        Some(mhz) => format!("curve point {mhz} MHz at {offset}"),
-                        None => format!("curve point {pct} % of maximum frequency at {offset}"),
+                        Some(mhz) => format!("curve point {mhz} MHz at {shown}"),
+                        None => format!("curve point {pct} % of maximum frequency at {shown}"),
                     };
                     (
                         tier.spec(),
@@ -2076,7 +2264,7 @@ impl Tuner {
             ),
             Some(core) => {
                 let at = if tuned {
-                    format!(" at {}", co.get(&core).copied().unwrap_or(0))
+                    format!(" at {}", Co(co.get(&core).copied().unwrap_or(0)))
                 } else {
                     String::new()
                 };
@@ -2667,7 +2855,8 @@ impl Tuner {
                 "{what}: {core} failed at {failed}{detail}. Backed off to {} (was {}); one final clean \
                  validation pass runs, then the benchmark again.",
                 fmt_opt(new),
-                fmt_opt(old)
+                fmt_opt(old),
+                failed = Co(failed)
             ),
         );
         self.st.val.dirty = true;
@@ -3008,7 +3197,8 @@ impl Tuner {
         let label = format!(
             "Validation stage {stage}: {}{core} at {offset}{}",
             if requeue { "re-testing " } else { "" },
-            if spectrum { ", varying load" } else { "" }
+            if spectrum { ", varying load" } else { "" },
+            offset = Co(offset)
         );
         let plan = Planned {
             label,
@@ -3083,7 +3273,8 @@ impl Tuner {
             Some(core),
             format!(
                 "Validation re-test: {core} alone at {offset} ({} still to re-test), then stage {stage} runs again.",
-                core_count(owed)
+                core_count(owed),
+                offset = Co(offset)
             ),
         );
         let secs = self.st.cfg.validate_duration_seconds;
@@ -3125,7 +3316,7 @@ impl Tuner {
                     Some(core),
                     format!(
                         "Validation stage 1 ({n} cores): {core} at offset {} with all offsets applied.",
-                        self.best_or_baseline(core)
+                        Co(self.best_or_baseline(core))
                     ),
                 );
                 self.val_single(1, core, false, validate_secs, false)
@@ -3205,7 +3396,7 @@ impl Tuner {
                     Some(core),
                     format!(
                         "Validation stage 5 ({n} cores): {core} under varying load at {} (bursts, transitions and idle, all offsets applied).",
-                        self.best_or_baseline(core)
+                        Co(self.best_or_baseline(core))
                     ),
                 );
                 self.val_single(5, core, true, spectrum_secs, false)
@@ -3502,7 +3693,10 @@ impl Tuner {
         self.st.cursors.last_tested = Some(core);
         self.info(
             Some(core),
-            format!("Crash hunt: {core} at {target}, all other cores at stock."),
+            format!(
+                "Crash hunt: {core} at {target}, all other cores at stock.",
+                target = Co(target)
+            ),
         );
         let co: BTreeMap<CoreId, CoOffset> = self
             .st
@@ -3512,7 +3706,10 @@ impl Tuner {
             .collect();
         let spec = self.st.cfg.base_spec();
         let secs = spectrum_total_secs(u64::from(self.st.cfg.hunt_slot_seconds));
-        let label = format!("Crash hunt: {core} at {target}, the other cores at stock");
+        let label = format!(
+            "Crash hunt: {core} at {target}, the other cores at stock",
+            target = Co(target)
+        );
         let plan = Planned {
             label,
             co,
@@ -3579,7 +3776,10 @@ impl Tuner {
         self.charge_own(core);
         self.warn(
             Some(core),
-            format!("Crash hunt: {core} failed alone at {resident}. Culprit found."),
+            format!(
+                "Crash hunt: {core} failed alone at {resident}. Culprit found.",
+                resident = Co(resident)
+            ),
         );
         self.with_core(core, |rules, cs| {
             cs.current_offset = resident;
@@ -3640,13 +3840,19 @@ impl Tuner {
                 Some(core),
                 format!(
                     "{core}: corrected hardware error at offset {resident}. Backed off one step to {now}; the \
-                     core must earn its confirmation again. ({detail})"
+                     core must earn its confirmation again. ({detail})",
+                    resident = Co(resident),
+                    now = Co(now)
                 ),
             );
         } else {
             self.error(
                 Some(core),
-                format!("{core}: uncorrected hardware error at offset {resident}. It is treated like a crash: the offset is now {now}. ({detail})"),
+                format!(
+                    "{core}: uncorrected hardware error at offset {resident}. It is treated like a crash: the offset is now {now}. ({detail})",
+                    resident = Co(resident),
+                    now = Co(now)
+                ),
             );
         }
     }
@@ -3744,7 +3950,8 @@ impl Tuner {
                 "{core} failed {streak} tests in a row although every step added voltage, which a healthy \
                  test setup does not do. It was rolled back to its most aggressive proven offset \
                  ({rollback}) and must be confirmed again. Check the stress program and the event log, fix \
-                 the cause, then resume."
+                 the cause, then resume.",
+                rollback = Co(rollback)
             ),
         );
         true
@@ -3778,7 +3985,9 @@ impl Tuner {
                 format!(
                     "{core} was recorded as {} at {best} without a logged passing test to back it. It is \
                      confirmed again at {rollback}.",
-                    phase_words(claimed)
+                    phase_words(claimed),
+                    best = Co(best),
+                    rollback = Co(rollback)
                 ),
             );
         }
@@ -3790,7 +3999,7 @@ impl Tuner {
 
     /// Feed the report of the outstanding Run request (`report.test_id` must match).
     pub fn record(&mut self, report: &TestReport) -> RecordOutcome {
-        self.charges = Charges::default();
+        self.begin_call();
         match self.st.outstanding.take() {
             None => {
                 self.warn(
@@ -3817,6 +4026,7 @@ impl Tuner {
                 self.on_test_finished(out, report);
             }
         }
+        self.narrate_floors();
         RecordOutcome {
             narrative: self.take_narrative(),
             charged: self.charges.core(),
@@ -4195,7 +4405,10 @@ impl Tuner {
             self.say(
                 if passed { Level::Info } else { Level::Warn },
                 Some(core),
-                format!("{core} at offset {resident}: {status}{detail}."),
+                format!(
+                    "{core} at offset {resident}: {status}{detail}.",
+                    resident = Co(resident)
+                ),
             );
         }
         if passed {
@@ -4304,20 +4517,32 @@ impl Tuner {
                 Some(core),
                 format!(
                     "{core}: its time budget of {} s is used up; settled at {settled}.",
-                    self.st.cfg.max_core_time_seconds
+                    self.st.cfg.max_core_time_seconds,
+                    settled = Co(settled)
                 ),
             ),
             Ok((true, _)) => self.st.consecutive_start_failures += 1,
             Ok((false, Some(TierStep::AtBaseline))) => {
                 if let Some((step, words, _)) = tier {
-                    let baseline = self.st.cores.get(&core).map_or(0, |cs| cs.baseline_offset);
-                    self.warn(
-                        Some(core),
+                    let (floor, exhausted) = self
+                        .st
+                        .cores
+                        .get(&core)
+                        .map_or((0, false), |cs| (cs.baseline_offset, cs.positive_exhausted));
+                    let line = if exhausted {
+                        format!(
+                            "{core} fails hardening step {step} of {steps} ({words}) at {floor} too: it settles \
+                             there and its hardening ends.",
+                            floor = Co(floor)
+                        )
+                    } else {
                         format!(
                             "{core} fails hardening step {step} of {steps} ({words}) even near stock: it \
-                             settles at its baseline offset {baseline}, and its hardening ends there."
-                        ),
-                    );
+                             settles at its baseline offset {floor}, and its hardening ends there.",
+                            floor = Co(floor)
+                        )
+                    };
+                    self.warn(Some(core), line);
                     self.tier_failed_near_stock(core, step, &words);
                 }
             }
@@ -4327,7 +4552,8 @@ impl Tuner {
                     self.info(
                         Some(core),
                         format!(
-                            "{core} passes hardening step {step} of {steps} ({words}) at {at}."
+                            "{core} passes hardening step {step} of {steps} ({words}) at {at}.",
+                            at = Co(at)
                         ),
                     );
                 }
@@ -4605,7 +4831,8 @@ impl Tuner {
             if aborts > max_retries {
                 self.abort(format!(
                     "{core}: the temperature limit was hit {aborts} times at offset {offset}, so the cooling \
-                     cannot sustain testing. Lower the room temperature or improve the cooling, then resume."
+                     cannot sustain testing. Lower the room temperature or improve the cooling, then resume.",
+                    offset = Co(offset)
                 ));
                 return;
             }
@@ -4614,7 +4841,8 @@ impl Tuner {
                 Some(core),
                 format!(
                     "{core} at offset {offset}: stopped at the temperature limit ({aborts} of {max_retries}, \
-                     {max_c:.1} °C). Cooling down, then the same offset is tested again."
+                     {max_c:.1} °C). Cooling down, then the same offset is tested again.",
+                    offset = Co(offset)
                 ),
             );
             self.set_wait(format!(
@@ -4703,7 +4931,7 @@ impl Tuner {
     /// After a crash mid-test (the store had a pending row). `RecoverOutcome::crash` tells
     /// whether the interruption counted as a hardware crash (a reboot, or a crash penalty).
     pub fn recover(&mut self, evidence: &CrashEvidence) -> RecoverOutcome {
-        self.charges = Charges::default();
+        self.begin_call();
         // The snapshot predates the crashed test's `next()`; replaying the plan (deterministic)
         // restores the flow context that issued it.
         if self.st.outstanding.is_none()
@@ -4939,7 +5167,7 @@ impl Tuner {
     /// The store's pending row exists but cannot be read: a test was interrupted, nothing
     /// about it is known. Penalize nobody, owe a clean validation pass, pause with the reason.
     pub fn recover_unreadable(&mut self, detail: &str) -> RecoverOutcome {
-        self.charges = Charges::default();
+        self.begin_call();
         self.st.outstanding = None;
         self.st.wait = None;
         self.clear_all_in_test();
@@ -4963,6 +5191,7 @@ impl Tuner {
     }
 
     fn recover_outcome(&mut self, crash: bool) -> RecoverOutcome {
+        self.narrate_floors();
         RecoverOutcome {
             narrative: self.take_narrative(),
             crash,
@@ -4998,7 +5227,8 @@ impl Tuner {
         if self.is_excluded(core) {
             Some(format!(
                 "{core}: hardware error while excluded by the owner (held at baseline {resident}). Not \
-                 penalized. ({detail})"
+                 penalized. ({detail})",
+                resident = Co(resident)
             ))
         } else if resident == 0 {
             Some(format!(
@@ -5054,7 +5284,9 @@ impl Tuner {
                         events.len(),
                         "machine-check line",
                         "machine-check lines"
-                    )
+                    ),
+                    resident = Co(resident),
+                    now = Co(now)
                 ),
             );
             crashed.push(core);
@@ -5134,7 +5366,11 @@ impl Tuner {
             self.charge_own(core);
             self.error(
                 Some(core),
-                format!("The system rebooted. Offset {was} caused a hard crash on {core} ({reason}). Penalty applied: the offset is now {now}."),
+                format!(
+                    "The system rebooted. Offset {was} caused a hard crash on {core} ({reason}). Penalty applied: the offset is now {now}.",
+                    was = Co(was),
+                    now = Co(now)
+                ),
             );
             out.push(core);
         }
@@ -5174,7 +5410,9 @@ impl Tuner {
                 Some(core),
                 format!(
                     "The system rebooted. Offset {value} was applied on {core} and never proven to survive, so \
-                     it is treated as a hard crash; the offset is now {now}."
+                     it is treated as a hard crash; the offset is now {now}.",
+                    value = Co(value),
+                    now = Co(now)
                 ),
             );
             out.push(core);
@@ -5286,6 +5524,7 @@ impl Tuner {
                 cumulative_test_time: secs_f64(cs.cumulative_test_secs),
                 hardening_tier: cs.phase.is_hardening().then_some(cs.hardening_tier_index),
                 perf: perf.get(&cs.core).cloned(),
+                note: state_note(st, cs),
             })
             .collect();
         TunerStatus {
@@ -5313,7 +5552,22 @@ fn bench_cont(ctx: &TestCtx) -> Option<Cont> {
 }
 
 fn fmt_opt(v: Option<CoOffset>) -> String {
-    v.map_or_else(|| "none".into(), |v| v.to_string())
+    v.map_or_else(|| "none".into(), |v| Co(v).to_string())
+}
+
+/// A Curve Optimizer value as the owner reads it: `+4` (more voltage than stock), `0`,
+/// `-25`.
+#[derive(Debug, Clone, Copy)]
+struct Co(CoOffset);
+
+impl std::fmt::Display for Co {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.0 > 0 {
+            write!(f, "+{}", self.0)
+        } else {
+            write!(f, "{}", self.0)
+        }
+    }
 }
 
 fn ccd_map(topo: &Topology) -> BTreeMap<CoreId, u8> {

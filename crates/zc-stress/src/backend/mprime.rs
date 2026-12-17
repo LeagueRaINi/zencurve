@@ -363,6 +363,7 @@ mod tests {
             fft: FftPreset::Small,
             threads: 2,
             memory_mb: None,
+            power_plan: zc_core::PowerPlan::Balanced,
         };
         m.prepare(work, &cfg).expect("prepare");
         assert_eq!(m.poll_errors(work), None);

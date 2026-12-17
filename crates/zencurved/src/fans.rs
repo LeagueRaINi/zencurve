@@ -233,6 +233,20 @@ impl Header {
 
     /// How a reason or a log line names the header: by the name its owner gave it (first
     /// letter capitalised: it starts the sentence), else as "Fan header <id>".
+    /// It carries a pump, or may: named so by the board or the owner (pump, AIO,
+    /// W_PUMP), or it ever spun (nothing says what it carries). A pump header is never
+    /// driven below `MIN_FIXED_PCT`, by a curve either (I10).
+    fn may_be_pump(&self) -> bool {
+        let pump = |name: &str| {
+            let name = name.to_ascii_lowercase();
+            name.contains("pump") || name.contains("aio")
+        };
+        self.setting.spun
+            || self.spun
+            || self.info.label.as_deref().is_some_and(pump)
+            || self.setting.name.as_deref().is_some_and(pump)
+    }
+
     fn subject(&self) -> String {
         match &self.setting.name {
             Some(name) => capitalized(name),
@@ -700,7 +714,14 @@ impl Fans {
                             });
                         }
                         h.failsafe = step.failsafe;
-                        (step.target_pct, step.duty_pct)
+                        if h.may_be_pump() {
+                            (
+                                step.target_pct.max(MIN_FIXED_PCT),
+                                step.duty_pct.max(MIN_FIXED_PCT),
+                            )
+                        } else {
+                            (step.target_pct, step.duty_pct)
+                        }
                     }),
                 };
                 let Some((target, duty)) = desired else {

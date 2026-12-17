@@ -65,10 +65,42 @@ persisted and cleared whenever the core moves to the next tier or leaves hardeni
 
 Every search, confirm and terminal phase is forced into backoff_preconfirm (a crash
 invalidates any confirmation); not_started, settled, failed_confirm and backoff_confirming
-keep their phase while the offsets back off. After every crash penalty: `best_offset` is
-set (never None), never more aggressive than the penalized current, the crashed value is a
-hard fail bound, the penalty never overshoots stock (CO=0), and the tier search's bounds are
-cleared. An excluded core is never penalized: evidence naming it is logged, not applied.
+keep their phase while the offsets back off.
+
+After every crash penalty:
+- `best_offset` is set (never None), and never more aggressive than the penalized current;
+- the tier search's bounds are cleared;
+- the crashed value is a hard fail bound, and the penalty never overshoots stock (CO=0).
+  The exception is a crash at a stock floor, which raises the floor instead (see Positive
+  offsets below; the search below the floor is then over, its bounds included).
+
+An excluded core is never penalized: evidence naming it is logged, not applied.
+
+## Positive offsets (not upstream)
+
+A core that fails at its floor (its baseline) when that floor is 0 is not given up. This
+applies when `allow_positive` is on (the default), or when the CPU runs a boost override
+(`Tuner::set_boost_override`), and only when the search goes negative.
+
+- **Raising the floor.** The floor rises one step: +2, +4, ... up to `max_positive_offset`
+  (default +10). The core is tested there by the same tests that failed:
+  - the hardening tier goes on at the new floor;
+  - the backoff phases (and a failed confirmation) check and confirm it;
+  - validation's back-off re-tests it alone;
+  - a crash there is charged with it.
+
+  The search below the floor is over, so its fail and pass bounds are cleared.
+- **Result.** The core's result is the smallest positive value that passes, validation
+  included.
+- **Positive floors behave as baselines.** A positive floor is the core's baseline from then
+  on: other cores' tests and idle time hold it there. A machine check at a positive floor is
+  not "at stock", so it does not refute the stock check.
+- **Upper limit.** A failure at `max_positive_offset` marks the core `positive_exhausted`.
+  Today's failure follows: the core settles at that floor; its hardening ends; validation
+  pauses when nothing is left to give. Results and the narrative say it is unstable even
+  with that offset.
+- **Display.** Results carry a plain `note` per core ("Needs more voltage than stock with
+  your boost override."). Narrative and test labels show positive values with a "+".
 
 ## Guards that make the function total
 

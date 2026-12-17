@@ -13,7 +13,7 @@ use std::time::Duration;
 
 use zc_core::UnixMillis;
 
-use crate::shared::{Shared, VERSION};
+use crate::shared::{Activity, Shared, VERSION, lock};
 use crate::{api, probe, sysinfo};
 
 /// The whole text is at most this long.
@@ -45,7 +45,7 @@ impl Drop for Turn {
 }
 
 /// `ms` as `2026-12-15 08:04:11 UTC` (days to a civil date after Howard Hinnant).
-fn utc(ms: UnixMillis) -> String {
+pub(crate) fn utc(ms: UnixMillis) -> String {
     let secs = i64::try_from(ms.0 / 1000).unwrap_or(0);
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let z = days + 719_468;
@@ -195,7 +195,18 @@ fn simulated_probe(shared: &Shared) -> String {
 }
 
 /// The text. Blocking (seconds; every part has its own deadline).
-pub fn build(shared: &Shared, _turn: &Turn) -> String {
+pub fn build(shared: &Shared, turn: &Turn) -> String {
+    compose(shared, turn, false)
+}
+
+/// The text the daemon makes by itself (the ZENCURVE drive's copy at start): the SMU is
+/// not asked for the PBO state, which only the first start of a boot does unasked; what
+/// that start read is shown instead.
+pub fn build_unasked(shared: &Shared, turn: &Turn) -> String {
+    compose(shared, turn, true)
+}
+
+fn compose(shared: &Shared, _turn: &Turn, unasked: bool) -> String {
     let status = api::status(shared);
     let mut out = String::new();
     let _ = writeln!(out, "zencurve diagnostics");
@@ -258,12 +269,26 @@ pub fn build(shared: &Shared, _turn: &Turn) -> String {
     if shared.simulate {
         out.push_str(&simulated_probe(shared));
     } else {
+        // (No PBO query while a test or test run executes: see `probe::Held::pbo_busy`.)
+        let testing = matches!(
+            lock(&shared.view).activity,
+            Activity::Running | Activity::Checking
+        );
+        let at_startup = lock(&shared.pbo_at_startup).clone();
+        let why = if testing {
+            Some("a test is running")
+        } else if unasked {
+            Some("this copy was made by the daemon itself, not asked for")
+        } else {
+            None
+        };
         out.push_str(&probe::report(Some(&probe::Held {
             smu_version: shared.smu_version.as_deref(),
             co_range: shared.co_range,
             co: shared.co.as_ref().map(|co| co.0.as_ref()),
             fatal: shared.fatal(),
             tools: shared.tools.as_deref(),
+            pbo_busy: why.map(|why| (why, at_startup.as_deref())),
         })));
     }
 
@@ -297,6 +322,8 @@ pub fn build(shared: &Shared, _turn: &Turn) -> String {
         out.truncate(end);
         out.push_str("\n(cut: the text was longer than 2 MiB)\n");
     }
+    // A copy on the ZENCURVE drive, readable on any PC.
+    crate::exchange::keep_diagnostics(&out);
     out
 }
 

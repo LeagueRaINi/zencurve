@@ -8,7 +8,7 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch};
 use zc_core::{BootId, CancelFlag, ColdCycle, CoreId, Telemetry, Topology, UnixMillis};
 use zc_store::{SessionId, SessionStatus, Store};
@@ -205,14 +205,17 @@ pub type Reply = Result<serde_json::Value, ApiError>;
 pub enum PowerAction {
     Reboot,
     Poweroff,
+    /// A reboot into the firmware's setup (the BIOS).
+    Firmware,
 }
 
 impl PowerAction {
-    /// As in `systemctl <verb>`.
-    pub fn verb(self) -> &'static str {
+    /// As in `systemctl --no-block <command>`.
+    pub fn command(self) -> &'static [&'static str] {
         match self {
-            PowerAction::Reboot => "reboot",
-            PowerAction::Poweroff => "poweroff",
+            PowerAction::Reboot => &["reboot"],
+            PowerAction::Poweroff => &["poweroff"],
+            PowerAction::Firmware => &["reboot", "--firmware-setup"],
         }
     }
 
@@ -221,6 +224,7 @@ impl PowerAction {
         match self {
             PowerAction::Reboot => "reboot",
             PowerAction::Poweroff => "power-off",
+            PowerAction::Firmware => "restart into BIOS",
         }
     }
 }
@@ -230,6 +234,138 @@ impl PowerAction {
 pub struct StockView {
     pub passed_at: UnixMillis,
     pub bench: Option<zc_core::BenchSummary>,
+}
+
+/// `curve_shaper` of `/api/system`.
+#[derive(Debug, Clone, Default, PartialEq, Serialize)]
+pub struct CurveShaperView {
+    /// The Curve Shaper can be written on this CPU (its SMU firmware is the one analysed).
+    pub supported: bool,
+    /// Why not, when not supported.
+    pub reason: Option<String>,
+    /// This machine's Curve Shaper check result.
+    pub check: Option<zc_store::CurveShaperCheck>,
+    /// The CPU answered (or cannot have one); false after an SMU error: asked again
+    /// before the Curve Shaper is next needed.
+    #[serde(skip)]
+    pub decided: bool,
+}
+
+impl CurveShaperView {
+    /// From the platform's answer to "can it be written here".
+    pub fn new(
+        support: Result<(), zc_core::HwError>,
+        check: Option<zc_store::CurveShaperCheck>,
+    ) -> Self {
+        let decision = ShaperSupport::of(support);
+        Self {
+            supported: decision.supported,
+            reason: decision.reason,
+            check,
+            decided: decision.decided,
+        }
+    }
+
+    /// From what the first start of this boot decided.
+    pub fn decided(support: ShaperSupport, check: Option<zc_store::CurveShaperCheck>) -> Self {
+        Self {
+            supported: support.supported,
+            reason: support.reason,
+            check,
+            decided: support.decided,
+        }
+    }
+}
+
+/// Whether the Curve Shaper can be written here, as the CPU answered.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShaperSupport {
+    pub supported: bool,
+    pub reason: Option<String>,
+    /// False: the question failed (an SMU error), not an answer.
+    #[serde(default = "yes")]
+    pub decided: bool,
+}
+
+fn yes() -> bool {
+    true
+}
+
+impl ShaperSupport {
+    pub fn of(support: Result<(), zc_core::HwError>) -> Self {
+        match support {
+            Ok(()) => Self {
+                supported: true,
+                reason: None,
+                decided: true,
+            },
+            Err(e) => {
+                let (reason, decided) = if let zc_core::HwError::Unsupported(why) = e {
+                    (why, true)
+                } else {
+                    (
+                        sentence(format!(
+                            "The CPU did not say whether it has a Curve Shaper ({e}); it is asked again before the Curve Shaper is needed"
+                        )),
+                        false,
+                    )
+                };
+                Self {
+                    supported: false,
+                    reason: Some(reason),
+                    decided,
+                }
+            }
+        }
+    }
+}
+
+/// Under the run directory: what the first start of this boot read from the SMU (read-only
+/// getters, sent only then), for every later start of the same boot.
+pub const SMU_AT_BOOT: &str = "smu-at-boot.json";
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct SmuAtBoot {
+    #[serde(default)]
+    pub pbo: Option<crate::probe::PboAtStartup>,
+    /// The CPU's fused highest boost clock, without any override (MHz).
+    #[serde(default)]
+    pub fused_fmax_mhz: Option<u32>,
+    /// Only an answer is kept: a failed question is asked again.
+    #[serde(default)]
+    pub curve_shaper: Option<ShaperSupport>,
+}
+
+impl SmuAtBoot {
+    pub fn read(run_dir: &std::path::Path) -> Option<Self> {
+        let bytes = std::fs::read(run_dir.join(SMU_AT_BOOT)).ok()?;
+        serde_json::from_slice(&bytes).ok()
+    }
+
+    pub fn write(&self, run_dir: &std::path::Path) {
+        let path = run_dir.join(SMU_AT_BOOT);
+        let written = serde_json::to_vec(self)
+            .map_err(std::io::Error::other)
+            .and_then(|text| {
+                std::fs::create_dir_all(run_dir)?;
+                let tmp = path.with_extension("tmp");
+                std::fs::write(&tmp, text)?;
+                std::fs::rename(&tmp, &path)
+            });
+        if let Err(e) = written {
+            tracing::error!("writing {}: {e}", path.display());
+        }
+    }
+
+    /// The BIOS's boost clock override (MHz): the boost limit the SMU reports minus the
+    /// fused one. None when either is unknown, or the difference is outside what the BIOS
+    /// can set (-1000 to +200 MHz): then the reading is not trusted.
+    pub fn boost_override_mhz(&self) -> Option<i32> {
+        let limit = i64::from(self.pbo.as_ref()?.boost_limit_mhz?);
+        let fused = i64::from(self.fused_fmax_mhz?);
+        let delta = i32::try_from(limit - fused).ok()?;
+        (-1000..=200).contains(&delta).then_some(delta)
+    }
 }
 
 impl From<zc_store::StockProof> for StockView {
@@ -336,6 +472,14 @@ impl std::fmt::Debug for CoReader {
     }
 }
 
+/// When every core's offset was read (and `platform::co_writes` then), and what it was
+/// (`None`: unreadable).
+pub type CurrentOffsets = (
+    Instant,
+    u64,
+    Option<std::collections::BTreeMap<CoreId, i32>>,
+);
+
 /// Static facts plus live state.
 #[derive(Debug)]
 pub struct Shared {
@@ -356,6 +500,11 @@ pub struct Shared {
     pub tools: Option<Arc<Tools>>,
     pub has_temperature: bool,
     pub bios: Bios,
+    /// The firmware can be asked to open its setup at the next boot (`firmware` power
+    /// action).
+    pub firmware_setup: bool,
+    /// Every core's factory rating (ACPI CPPC `highest_perf`), in `topo`'s core order.
+    pub core_ratings: Vec<Option<u32>>,
     pub kernel: Option<String>,
     /// What this boot's board and CPU are (I11); its identifiers go to the store only.
     pub identity: zc_core::identity::MachineIdentity,
@@ -366,6 +515,17 @@ pub struct Shared {
     /// The stock check this machine passed as it is now, if any (the store's, mirrored
     /// for the status).
     pub stock_check: Mutex<Option<StockView>>,
+    /// Whether the Curve Shaper can be written here, and this machine's check of it (the
+    /// store's, mirrored).
+    pub curve_shaper: Mutex<CurveShaperView>,
+    /// The PBO state the first start of this boot read (Diagnostics shows it while a test
+    /// runs instead of asking the SMU; later starts of the boot from `SMU_AT_BOOT`).
+    pub pbo_at_startup: Mutex<Option<Vec<String>>>,
+    /// The BIOS's boost clock override (MHz), when known (`SmuAtBoot::boost_override_mhz`).
+    pub boost_override_mhz: Mutex<Option<i32>>,
+    /// What every core held at the last read for `GET /api/checks`, and when (held
+    /// across the read: one at a time).
+    pub co_current: tokio::sync::Mutex<Option<CurrentOffsets>>,
     pub watchdog: WatchdogDevice,
     /// Port the HTTP server listens on (console URLs).
     pub port: u16,
@@ -586,5 +746,39 @@ impl Shared {
 
     pub fn send(&self, msg: OwnerMsg) -> bool {
         self.commands.send(msg).is_ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The override is the reported boost limit minus the fused clock, trusted only within
+    /// what a BIOS can set (-1000 to +200 MHz), and unknown without both readings.
+    #[test]
+    fn the_boost_override_is_the_limit_over_the_fused_clock_within_what_a_bios_sets() {
+        let at = |limit: Option<u32>, fused: Option<u32>| SmuAtBoot {
+            pbo: Some(crate::probe::PboAtStartup {
+                lines: Vec::new(),
+                boost_limit_mhz: limit,
+            }),
+            fused_fmax_mhz: fused,
+            curve_shaper: None,
+        };
+        assert_eq!(at(Some(5750), Some(5550)).boost_override_mhz(), Some(200));
+        assert_eq!(at(Some(5450), Some(5450)).boost_override_mhz(), Some(0));
+        assert_eq!(at(Some(4550), Some(5550)).boost_override_mhz(), Some(-1000));
+        assert_eq!(
+            at(Some(5775), Some(5550)).boost_override_mhz(),
+            None,
+            "+225"
+        );
+        assert_eq!(
+            at(Some(5_750_000), Some(5550)).boost_override_mhz(),
+            None,
+            "not MHz"
+        );
+        assert_eq!(at(None, Some(5550)).boost_override_mhz(), None);
+        assert_eq!(at(Some(5750), None).boost_override_mhz(), None);
     }
 }

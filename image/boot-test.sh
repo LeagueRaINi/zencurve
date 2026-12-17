@@ -15,8 +15,10 @@
 #   second  the stick plus a second SATA disk that must stay byte-identical
 #   machines  the stick booted as PC A, PC B (other SMBIOS UUID and board), PC A again
 #   sizes   sticks of 1 GB to 2 GiB: the stress tool install and the space it leaves
+#   offline no network: the stress tool archives put into the exchange partition's tools/
+#           beforehand are installed from there; then a power cut while it is not mounted
 #   update  a 40 GiB NVMe disk on the previous image (ZC_UPDATE_FROM), updated in place by
-#           target/flash-crucial/update.sh (ZC_UPDATE_SH): data, pairing, machine kept
+#           image/update.sh (ZC_UPDATE_SH) after its refusals: data, pairing, machine kept
 # Test-only additions come in through SMBIOS (io.systemd.stub.kernel-cmdline-extra,
 # honoured by systemd-stub with Secure Boot off): the serial console on ttyS0 and a debug
 # shell on ttyS1, which the probes drive. The image itself is unchanged.
@@ -423,6 +425,12 @@ echo "api-console over TCP: $(http /api/console | head -n 1)"
 capture qr
 pair zcprobe1
 echo "api-devices: $(signed_get /api/devices)"
+# A Diagnostics request makes zencurved write its readable copy to the exchange partition,
+# mounted only for that moment.
+echo "api-diagnostics signed: $(signed GET /api/diagnostics | head -n 1)"
+sleep 5
+for i in $(seq 20); do findmnt -n /run/zencurve/exchange >/dev/null || break; sleep 1; done
+echo "exchange mounted after the diagnostics request: $(findmnt -n /run/zencurve/exchange >/dev/null && echo yes || echo no)"
 spec='{"cores":[0,1],"co":{"0":-5},"mode":"each","keep_others":false,"workload":{"kind":"stress","spec":{"backend":"zencurve","mode":"avx2","fft":"small"},"shape":"sustained"},"minutes":1}'
 dpid=$(main_pid)
 t0=$(date +%s%N)
@@ -513,7 +521,7 @@ time.sleep(2)
 s.sendall(b"cat >/run/zc-probe.sh <<'ZCPROBE'\n" + open(probe, "rb").read() + b"ZCPROBE\n")
 s.sendall(b"bash /run/zc-probe.sh\n")
 buf = b""
-asked = re.compile(rb"ZC-HOST-42 (screendump|key) ([a-z0-9_-]+)\r?\n")
+asked = re.compile(rb"ZC-HOST-42 (screendump|key|quit) ([a-z0-9_-]+)\r?\n")
 done = 0
 while b"ZC-PROBE-42-END" not in buf:
     chunk = s.recv(65536)
@@ -524,8 +532,14 @@ while b"ZC-PROBE-42-END" not in buf:
     for action, arg in acts[done:]:
         if action == b"screendump":
             monitor("screendump", filename=f"{png[:-4]}-{arg.decode()}.png", format="png")
-        else:
+        elif action == b"key":
             monitor("send-key", keys=[{"type": "qcode", "data": arg.decode()}])
+        else:
+            # A pulled plug: QEMU exits at once, nothing in the VM gets to react.
+            open(out, "wb").write(ansi.sub(b"", buf).replace(b"\r", b""))
+            mon.write(json.dumps({"execute": "quit"}).encode() + b"\n")
+            mon.flush()
+            sys.exit(0)
         s.sendall(b"ok\n")
     done = len(acts)
 open(out, "wb").write(ansi.sub(b"", buf).replace(b"\r", b""))
@@ -568,7 +582,7 @@ boot() { # name [probe script [settle seconds [qemu disk arguments...]]]
         -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
         -drive if=pflash,format=raw,file="$work/vars.fd" \
         "${disks[@]}" \
-        -netdev user,id=net0 -device virtio-net-pci,netdev=net0 \
+        "${vm_net[@]}" \
         -device i6300esb \
         -smbios "type=11,value=io.systemd.stub.kernel-cmdline-extra=console=ttyS0 systemd.debug_shell=ttyS1" \
         -display none -no-reboot \
@@ -589,6 +603,63 @@ boot() { # name [probe script [settle seconds [qemu disk arguments...]]]
 # The VM's SMBIOS identity (system UUID, board): the machine-profile scenario changes it.
 vm_uuid=7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00
 vm_smbios=()
+# Its network: user-mode NAT with DHCP (the offline scenario has none).
+vm_net=(-netdev user,id=net0 -device virtio-net-pci,netdev=net0)
+
+part_named() { # disk device, GPT partition name -> its partition device
+    sfdisk -d "$1" | awk -v n="name=\"$2\"" 'index($0, n) { print $1; exit }'
+}
+
+# A pinned stress tool archive (crates/zc-stress/src/tools.rs: MPRIME or Y_CRUNCHER), fetched
+# into the tool cache once and checked against its sha256 -> its path.
+tool_archive() {
+    local url sha tarball
+    read -r url sha < <(python3 - "$repo/crates/zc-stress/src/tools.rs" "$1" <<'EOF'
+import re, sys
+src = open(sys.argv[1]).read()
+url = re.search(sys.argv[2] + r'_URL: &str =\s*"([^"]+)"', src).group(1)
+sha = re.search(sys.argv[2] + r'_SHA256: &str =\s*"([0-9a-f]{64})"', src).group(1)
+print(url, sha)
+EOF
+)
+    tarball=$tool_cache/${url##*/}
+    mkdir -p "$tool_cache"
+    [[ -f $tarball ]] || { curl -fsSL -o "$tarball.part" "$url" && mv "$tarball.part" "$tarball"; }
+    echo "$sha  $tarball" | sha256sum -c --quiet >&2 || die "$tarball does not match the pinned sha256"
+    echo "$tarball"
+}
+
+# The exchange partition as any PC sees it: the GPT entry, the FAT (fsck.fat -n: errors or a
+# dirty bit), the label and every file, with the two README files.
+exchange_audit() { # name, disk file
+    local start size loop out rc
+    read -r start size < <(sfdisk --json "$2" | python3 -c '
+import json, sys
+p = [x for x in json.load(sys.stdin)["partitiontable"]["partitions"] if x.get("name") == "zencurve-exchange"]
+print(p[0]["start"], p[0]["size"]) if p else print(0, 0)')
+    {
+        sfdisk --json "$2" | python3 -c '
+import json, sys
+for x in json.load(sys.stdin)["partitiontable"]["partitions"]:
+    if x.get("name") == "zencurve-exchange":
+        print("entry: %s, type %s, attrs %s, %d bytes" % (x["name"], x["type"], x.get("attrs", "none"), x["size"] * 512))'
+        if ((start > 0)); then
+            loop=$(losetup --find --show --read-only --offset $((start * 512)) --sizelimit $((size * 512)) "$2")
+            rc=0; out=$(fsck.fat -n "$loop" 2>&1) || rc=$?
+            echo "fsck.fat -n exit $rc"
+            printf '%s\n' "$out"
+            echo "label: $(fatlabel "$loop" 2>&1)"
+            echo "type: $(blkid -p -o value -s VERSION "$loop")"
+            losetup -d "$loop"
+            echo "## files"
+            MTOOLS_SKIP_CHECK=1 mdir -i "$2@@$((start * 512))" -b -/ ::
+            echo "## README.txt"
+            MTOOLS_SKIP_CHECK=1 mtype -i "$2@@$((start * 512))" ::README.txt | tr -d '\r'
+            echo "## tools/README.txt"
+            MTOOLS_SKIP_CHECK=1 mtype -i "$2@@$((start * 512))" ::tools/README.txt | tr -d '\r'
+        fi
+    } >"$evidence/exchange-$1.txt" 2>&1
+}
 
 # mprime is fetched by zencurved at first boot (URL and sha256 pinned in
 # crates/zc-stress/src/tools.rs). Run that build in a chroot of the image's root: its shared
@@ -628,7 +699,7 @@ store_check() {
     local dev mnt=$work/datamnt
     dev=$(losetup --find --show --partscan --read-only "$work/disk.img")
     mkdir -p "$mnt"
-    mount -o ro,noload "${dev}p3" "$mnt"
+    mount -o ro,noload "$(part_named "$dev" zencurve-data)" "$mnt"
     rm -rf "$work/store-snap"
     cp -r "$mnt/store-snap" "$work/store-snap"
     umount "$mnt"
@@ -641,7 +712,7 @@ store_check() {
 }
 
 # ZC_SCENARIOS selects scenarios (default: all); checks of skipped ones print SKIP.
-scenarios=" ${ZC_SCENARIOS:-main stale min nvme big second machines sizes update} "
+scenarios=" ${ZC_SCENARIOS:-main stale min nvme big second machines sizes offline update} "
 want() { [[ $scenarios == *" $1 "* ]]; }
 
 if want main; then
@@ -651,6 +722,7 @@ boot 1 "$work/probe-1.sh"
 zbarimg --raw -q "$evidence/tty1-1-qr.png" >"$evidence/qr-1.txt" 2>&1 || true
 zbarimg --raw -q "$evidence/tty1-1-q.png" >"$evidence/qr-1-q.txt" 2>&1 || true
 store_check
+exchange_audit main1 "$work/disk.img"
 # The same stick contents on a bigger stick: repart must grow the data partition and
 # x-systemd.growfs the ext4 inside it.
 truncate -s 5G "$work/disk.img"
@@ -659,7 +731,7 @@ log "mprime in the image's root"
 mprime_check
 # Wipe the data partition (GPT entry kept) for boot 3.
 dev=$(losetup --find --show --partscan "$work/disk.img")
-blkdiscard -f "${dev}p3"
+blkdiscard -f "$(part_named "$dev" zencurve-data)"
 losetup -d "$dev"
 boot 3 "$work/probe-missing.sh"
 for n in 1 2; do
@@ -702,13 +774,14 @@ if not b or b[1] != 1 or b[2] != p[2] or b[3] != p[3]:
 print(f"primary GPT valid, backup at LBA {p[1]} valid")
 print(f"disk ends at LBA {os.path.getsize(sys.argv[1]) // 512 - 1}")
 parts = {e[56:128].decode("utf-16-le").rstrip("\0"): struct.unpack("<QQ", e[32:48]) for e in p[5]}
+parts.pop("", None)
 if "zencurve-data" in parts and "zencurve-root" in parts:
-    # The data partition is made from the free space behind the root partition. With the
-    # cap reached, repart leaves the rest between the two: the data partition ends up at
-    # the end of the disk.
-    start, end = parts["zencurve-data"]
-    size, free = (end - start + 1) * 512, (p[4] - parts["zencurve-root"][1]) * 512
-    print(f"zencurve-data: {size} bytes at LBA {start}, free behind the root {free} bytes, "
+    # The data partition is made from the free space behind the image's partitions (ESP,
+    # root, exchange). With the cap reached, repart leaves the rest in between: the data
+    # partition ends up at the end of the disk.
+    start, end = parts.pop("zencurve-data")
+    size, free = (end - start + 1) * 512, (p[4] - max(e for _, e in parts.values())) * 512
+    print(f"zencurve-data: {size} bytes at LBA {start}, free behind the image {free} bytes, "
           f"expected min(free, {cap}) = {min(free, cap)} bytes")
 EOF
 }
@@ -721,6 +794,7 @@ gpt_audit() { # name, disk file: the tools' view, for the evidence
 }
 img_bytes=$(stat -c %s "$img")
 gpt_audit image "$img"
+exchange_audit image "$img"
 # The main stick after its boots (5 GiB; the data partition grown in boot 2).
 if want main; then gpt_audit main "$work/disk.img"; fi
 
@@ -925,13 +999,86 @@ vm_uuid=7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00
 vm_smbios=()
 fi
 
-# In-place update (target/flash-crucial/update.sh): a 40 GiB NVMe disk runs the previous
-# image, gets a paired device, tools and a marker; the disk file then goes through
-# update.sh on a loop device (the image region rewritten, the GPT rebuilt with the old data
-# partition entry); the new image must boot with everything kept and nothing recreated.
-# ZC_UPDATE_SH: the update script; ZC_UPDATE_FROM: the previous image.
-update_sh=${ZC_UPDATE_SH:-$repo/target/flash-crucial/update.sh}
+# No network at all: the two pinned archives are put into the exchange partition's tools/
+# beforehand, as a user copies them there on another PC. zencurved must install them from
+# there without trying a download and must not leave the partition mounted; a pulled plug
+# then must leave its FAT clean.
+cat >"$work/offline.sh" <<'EOF'
+export SYSTEMD_PAGER= SYSTEMD_COLORS=0
+for i in $(seq 150); do [ "$(systemctl is-active zencurved)" = active ] && break; sleep 1; done
+# (A line a minute: the host gives up on a probe that stays silent for 5 minutes.)
+t=0
+while [ $t -lt 900 ]; do
+    n=$(req GET /api/status | body | grep -o '"state":"verified"' | wc -l)
+    [ "$n" -ge 3 ] && break
+    [ $((t % 60)) -eq 0 ] && echo "waiting for the tools: $n verified after ${t}s"
+    sleep 2; t=$((t + 2))
+done
+echo "network interfaces: $(ls /sys/class/net | tr '\n' ' ')"
+echo "tools verified: $(req GET /api/status | body | grep -o '"state":"verified"' | wc -l) after ${t}s"
+echo "tools: $(req GET /api/status | body | grep -o '"tools":\[[^]]*\]')"
+echo "download attempts: $(journalctl -b -u zencurved -o cat | grep -cE 'fetching (mprime|y-cruncher)')"
+journalctl -b -u zencurved -o cat --no-pager | grep -iE 'stress tools|exchange|mprime|y-cruncher' | cut -c1-220
+for i in $(seq 30); do findmnt -n /run/zencurve/exchange >/dev/null || break; sleep 1; done
+echo "exchange mounted at the end: $(findmnt -n /run/zencurve/exchange >/dev/null && echo yes || echo no)"
+host quit now
+EOF
+if want offline; then
+log "scenario: no network, the stress tool archives on the exchange partition"
+cp "$img" "$work/offline.img"
+truncate -s 4G "$work/offline.img"
+ex_start=$(sfdisk --json "$work/offline.img" | python3 -c '
+import json, sys
+print([x["start"] for x in json.load(sys.stdin)["partitiontable"]["partitions"] if x.get("name") == "zencurve-exchange"][0])')
+for t in MPRIME Y_CRUNCHER; do
+    MTOOLS_SKIP_CHECK=1 mcopy -i "$work/offline.img@@$((ex_start * 512))" "$(tool_archive "$t")" ::tools/
+done
+exchange_audit offline-before "$work/offline.img"
+cat "$work/apifn.sh" "$work/offline.sh" >"$work/probe-offline.sh"
+vm_net=(-nic none)
+boot offline "$work/probe-offline.sh" 5 $(usb_stick "$work/offline.img")
+vm_net=(-netdev user,id=net0 -device virtio-net-pci,netdev=net0)
+exchange_audit offline "$work/offline.img"
+fi
+
+# In-place update (image/update.sh, a development tool, not officially supported yet): a
+# 40 GiB NVMe disk runs the previous image, gets a paired device, tools and a marker; the
+# disk file then goes through update.sh on a loop device (the image region rewritten, the
+# GPT rebuilt with the old data partition entry); the new image must boot with everything
+# kept and nothing recreated. ZC_UPDATE_SH: the update script; ZC_UPDATE_FROM: the
+# previous image.
+update_sh=${ZC_UPDATE_SH:-$image_dir/update.sh}
 update_from=${ZC_UPDATE_FROM:-$image_dir/out/zencurve-eb20b0a.img}
+# update.sh refuses, before writing or saving anything: a wrong sha256, a partition instead
+# of the disk, a disk with its data partition mounted, a disk without a zencurve-data
+# partition (the plain image on a loop device). $1: the update disk's loop device.
+update_refusals() {
+    local dev=$1 sum plain before after data
+    sum=$(sha256sum "$img" | cut -d' ' -f1)
+    data=$(part_named "$dev" zencurve-data)
+    fingerprint() { { sfdisk -d "$dev"; head -c 512M "$dev"; } | sha256sum | cut -c1-16; }
+    refused() { # label, update.sh arguments
+        local label=$1 rc=0 out
+        shift
+        out=$(cd "$work" && bash "$update_sh" "$@" 2>&1) || rc=$?
+        echo "refused $label: exit $rc: $(printf '%s\n' "$out" | grep '^UPDATE: ' | tail -n 1)"
+    }
+    before=$(fingerprint)
+    refused "a wrong sha256" --device "$dev" "$img" "$(printf '0%.0s' {1..64})"
+    refused "a partition" --device "$data" "$img" "$sum"
+    mkdir -p "$work/upd-mnt"
+    if mount -o ro,noload "$data" "$work/upd-mnt"; then
+        refused "a mounted data partition" --device "$dev" "$img" "$sum"
+        umount "$work/upd-mnt"
+    fi
+    cp "$img" "$work/plain.img"
+    plain=$(losetup --find --show --partscan "$work/plain.img")
+    refused "a disk without zencurve-data" --device "$plain" "$img" "$sum"
+    losetup -d "$plain"
+    rm -f "$work/plain.img"
+    after=$(fingerprint)
+    echo "after the refusals: disk $([ "$before" = "$after" ] && echo unchanged || echo CHANGED), $(find "$work" -maxdepth 1 -name 'zencurve-*-table-*.sfdisk' | wc -l) tables saved"
+}
 # What both boots of the update record (after apifn.sh).
 cat >"$work/api.sh" <<'EOF'
 export SYSTEMD_PAGER= SYSTEMD_COLORS=0
@@ -977,7 +1124,7 @@ EOF
 if want update; then
 log "scenario: in-place update ($(basename "$update_from") -> $(basename "$img"))"
 if [[ ! -f $update_sh || ! -f $update_from ]]; then
-    log "update scenario skipped: $update_sh or $update_from missing"
+    log "update scenario skipped: $update_sh or $update_from missing (ZC_UPDATE_FROM: an older zencurve-*.img)"
 else
     upd=$work/upd.img
     rm -f "$upd"
@@ -987,18 +1134,19 @@ else
     cat "$work/apifn.sh" "$work/api.sh" "$work/update-before.sh" "$work/end.sh" >"$work/probe-upd1.sh"
     boot upd1 "$work/probe-upd1.sh" 5 "${upd_nvme[@]}"
     gpt_audit upd-before "$upd"
-    # update.sh finds its target by size and type: exactly one loop device of this size.
-    upd_bytes=$(stat -c %s "$upd")
     dev=$(losetup --find --show --partscan "$upd")
-    same=$(lsblk -bdnpo NAME,SIZE,TYPE | awk -v s="$upd_bytes" '$2 == s && $3 == "loop"' | wc -l)
+    update_refusals "$dev" >"$evidence/update-refusals.txt" 2>&1
     {
-        echo "loop device $dev; loop devices of $upd_bytes bytes: $same"
+        echo "loop device $dev"
         rc=0
-        TARGET_BYTES=$upd_bytes TARGET_TYPE=loop bash "$update_sh" "$img" "$(sha256sum "$img" | cut -d' ' -f1)" || rc=$?
+        (cd "$work" && bash "$update_sh" --device "$dev" "$img" "$(sha256sum "$img" | cut -d' ' -f1)") || rc=$?
         echo "update.sh exit $rc"
+        saved=$(find "$work" -maxdepth 1 -name 'zencurve-*-table-*.sfdisk' | head -n 1)
+        echo "saved table: $(grep -c ' : start=' "$saved" 2>/dev/null) partitions, $(grep -c 'name="zencurve-data"' "$saved" 2>/dev/null) named zencurve-data"
     } >"$evidence/update.log" 2>&1
     losetup -d "$dev"
     gpt_audit upd-after "$upd"
+    exchange_audit upd-after "$upd"
     sfdisk --json "$img" | python3 -c '
 import json, sys
 p = json.load(sys.stdin)["partitiontable"]["partitions"]
@@ -1053,8 +1201,8 @@ check "systemd-repart created the data partition"         probe-1.txt 'Adding ne
 check "data partition fills the 4 GiB disk"               probe-1.txt '3\.[0-9]G +zencurve-data +ext4'
 check "data partition grown on a 5 GiB disk (boot 2)"     probe-2.txt '4\.[0-9]G +zencurve-data +ext4'
 check "data filesystem grown with it (boot 2)"            probe-2.txt '^/var/lib/zencurve +4[0-9]{3}$'
-check "/var/lib/zencurve mounted (ext4)"                  probe-1.txt '^/var/lib/zencurve +/dev/sd[a-z]3 +ext4 +rw'
-check "/var/log/journal on the data partition"            probe-1.txt '^/var/log/journal +/dev/sd[a-z]3\[/journal\]'
+check "/var/lib/zencurve mounted (ext4, partition 4)"     probe-1.txt '^/var/lib/zencurve +/dev/sd[a-z]4 +ext4 +rw'
+check "/var/log/journal on the data partition"            probe-1.txt '^/var/log/journal +/dev/sd[a-z]4\[/journal\]'
 check "journal persistent: two boots listed (boot 2)"     probe-2.txt '^ *-1 [0-9a-f]{32}'
 check "sysctl kernel.panic_on_oops = 1"                   probe-1.txt '^kernel.panic_on_oops = 1'
 check "hardware watchdog armed at 20s"                    probe-1.txt '[Ww]atchdog running with a (hardware )?timeout of 20s'
@@ -1208,7 +1356,7 @@ data_size_check() { # label, gpt evidence name
     check_py "$1: data partition = min(free, 16 GiB), backup GPT at the end" "gpt-$2.txt" "
 import re, sys
 t = open(sys.argv[1] + '/gpt-$2.txt').read()
-z, f, e = map(int, re.search(r'^zencurve-data: (\d+) bytes at LBA \d+, free behind the root (\d+) bytes, expected min\(free, \d+\) = (\d+) bytes$', t, re.M).groups())
+z, f, e = map(int, re.search(r'^zencurve-data: (\d+) bytes at LBA \d+, free behind the image (\d+) bytes, expected min\(free, \d+\) = (\d+) bytes$', t, re.M).groups())
 b = int(re.search(r'^primary GPT valid, backup at LBA (\d+) valid$', t, re.M).group(1))
 d = int(re.search(r'^disk ends at LBA (\d+)$', t, re.M).group(1))
 print(f'{z / 2**30:.3f} GiB of {f / 2**30:.3f} GiB free; backup GPT LBA {b}, last LBA {d}')
@@ -1230,7 +1378,7 @@ check "big NVMe: repart's output is in the journal"       probe-big.txt '^repart
 check "big NVMe: no discard although the disk supports it" probe-big.txt '^repart lines mentioning discard: 0$'
 check "big NVMe: data partition exactly 16 GiB"           gpt-big.txt '^zencurve-data: 17179869184 bytes '
 check "big NVMe: sgdisk finds no problems"                gpt-big.txt '^No problems found'
-check "big NVMe: data mounted from the NVMe disk"         probe-big.txt '^data: /dev/nvme0n1p3 ext4$'
+check "big NVMe: data mounted from the NVMe disk"         probe-big.txt '^data: /dev/nvme0n1p4 ext4$'
 check "big NVMe: zencurved active"                        probe-big.txt '^zencurved: active$'
 check "big NVMe: no failed units"                         probe-big.txt '^failed units: \[\]$'
 check_py "big NVMe: first boot, repart start to data mount" probe-big.txt "
@@ -1304,10 +1452,10 @@ check "stale stick: firmware-visible GPT valid before boot" gpt-stale-before.txt
 check "stale stick: boots, zencurved active"              probe-stale.txt '^zencurved: active$'
 check "stale stick: data partition fills the 8 GiB"       probe-stale.txt '7\.[0-9]G +zencurve-data +ext4'
 check "stale stick: stale signatures wiped by repart"     probe-stale.txt 'wiped file system signatures from future partition'
-check "stale stick: data mounted from the new partition"  probe-stale.txt '^data: /dev/sd[a-z]3 ext4$'
+check "stale stick: data mounted from the new partition"  probe-stale.txt '^data: /dev/sd[a-z]4 ext4$'
 check "stale stick: GPT repaired, backup at the end"      gpt-stale-after.txt '^No problems found'
 check "stale stick: no failed units"                      probe-stale.txt '^failed units: \[\]$'
-check "minimum stick: data partition created"             probe-min.txt '^data: /dev/sd[a-z]3 ext4$'
+check "minimum stick: data partition created"             probe-min.txt '^data: /dev/sd[a-z]4 ext4$'
 check "minimum stick: zencurved active"                   probe-min.txt '^zencurved: active$'
 check "minimum stick: GPT valid after first boot"         gpt-min-after.txt '^No problems found'
 check "too small stick: data-partition message on tty1"   probe-small.txt '^tty1: .*zencurve: the data partition could not be mounted'
@@ -1338,7 +1486,12 @@ check "root autologin shell on tty2"                      probe-1.txt '^getty@tt
 check "update: previous image runs on the 40 GiB disk"    probe-upd1.txt '^zencurved: active$'
 check "update: tools installed before the update"         probe-upd1.txt '^tools verified: 3$'
 check "update: device paired before the update"           probe-upd1.txt '^pair confirm: ok$'
-check "update: one loop device of the disk's size"        update.log 'loop devices of [0-9]+ bytes: 1$'
+check "update: refuses a wrong sha256"                    update-refusals.txt '^refused a wrong sha256: exit 1: UPDATE: image sha256 is '
+check "update: refuses a partition"                       update-refusals.txt '^refused a partition: exit 1: UPDATE: .* not a whole disk'
+check "update: refuses a disk with a mounted partition"   update-refusals.txt '^refused a mounted data partition: exit 1: UPDATE: .* has a partition in use'
+check "update: refuses a disk without zencurve-data"      update-refusals.txt '^refused a disk without zencurve-data: exit 1: UPDATE: no zencurve-data partition .*flash the image instead'
+check "update: refusals change and save nothing"          update-refusals.txt '^after the refusals: disk unchanged, 0 tables saved$'
+check "update: old partition table saved first"           update.log '^saved table: 3 partitions, 1 named zencurve-data$'
 check "update: update.sh reports OK"                      update.log '^UPDATE: OK'
 check "update: update.sh exit 0"                          update.log '^update.sh exit 0$'
 check "update: GPT valid after update.sh"                 gpt-upd-after.txt '^No problems found'
@@ -1388,5 +1541,35 @@ print(b[:100])
 sys.exit(not (a == b and 'tools verified: 3' in open(d + '/probe-upd2.txt').read()))"
 check "update: no first boot detected after the update"   probe-upd2.txt '^first boot lines: 0$'
 check "update: console lists the device paired before"    probe-upd2.txt '^console: active, tty1: 1 of 16 devices paired$'
+check "update: the new image's exchange partition, READMEs" exchange-upd-after.txt '^::/tools/README\.txt$'
+# The exchange partition: as built, after boot 1 (a Diagnostics request), with the archives
+# and no network, and after a pulled plug.
+check "exchange (image): basic data partition, no attributes" exchange-image.txt '^entry: zencurve-exchange, type EBD0A0A2-B9E5-4433-87C0-68B6B72699C7, attrs none, 51380224 bytes$'
+check "exchange (image): FAT32 labelled ZENCURVE"         exchange-image.txt '^label: ZENCURVE$'
+check "exchange (image): FAT32"                           exchange-image.txt '^type: FAT32$'
+check "exchange (image): file system clean"               exchange-image.txt '^fsck.fat -n exit 0$'
+check "exchange (image): README.txt"                      exchange-image.txt '^::/README\.txt$'
+check_py "exchange (image): tools/README.txt names the pinned archives" exchange-image.txt "
+import re, sys
+src = open('$repo/crates/zc-stress/src/tools.rs').read()
+text = open(sys.argv[1] + '/exchange-image.txt').read().split('## tools/README.txt', 1)[1]
+want = []
+for t in ('MPRIME', 'Y_CRUNCHER'):
+    url = re.search(t + r'_URL: &str =\s*\"([^\"]+)\"', src).group(1)
+    sha = re.search(t + r'_SHA256: &str =\s*\"([0-9a-f]{64})\"', src).group(1)
+    want += [url.rsplit('/', 1)[1], url, sha]
+missing = [w for w in want if w not in text]
+print('missing: ' + ', '.join(missing) if missing else 'both file names, URLs and SHA-256 sums')
+sys.exit(bool(missing))"
+check "exchange after boot 1: clean"                      exchange-main1.txt '^fsck.fat -n exit 0$'
+check "exchange after boot 1: README files kept"          exchange-main1.txt '^::/tools/README\.txt$'
+check "exchange after boot 1: diagnostics copy written"   exchange-main1.txt '^::/diagnostics/latest\.txt$'
+check "exchange not left mounted after a diagnostics copy" probe-1.txt '^exchange mounted after the diagnostics request: no$'
+check "offline: no network interface but lo"              probe-offline.txt '^network interfaces: lo $'
+check "offline: archives on the exchange before the boot" exchange-offline-before.txt '^::/tools/y-cruncher\.v[^ ]*-static\.tar\.xz$'
+check "offline: all three tools verified"                 probe-offline.txt '^tools verified: 3 after [0-9]+s$'
+check "offline: no download attempted"                    probe-offline.txt '^download attempts: 0$'
+check "offline: exchange not left mounted"                probe-offline.txt '^exchange mounted at the end: no$'
+check "offline: FAT clean after a pulled plug"            exchange-offline.txt '^fsck.fat -n exit 0$'
 log "image $img, evidence in $evidence"
 ((fails == 0)) || die "$fails check(s) failed"

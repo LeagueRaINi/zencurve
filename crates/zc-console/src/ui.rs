@@ -2,6 +2,7 @@
 //! least). Only code page 437 glyphs are drawn (the Linux console's font), and no bold or
 //! blink (on the Linux console they change the colour).
 
+use std::collections::BTreeMap;
 use std::time::Instant;
 
 use ratatui::Frame;
@@ -108,6 +109,20 @@ fn row(th: &Theme, label: &str, text: &str, style: Style, width: usize) -> Vec<L
     }
     out.extend(lines.map(|l| Line::from(span(l, style))));
     out
+}
+
+/// A Curve Optimizer offset as the BIOS shows it: positive values with their `+`.
+pub fn co_text(v: i32) -> String {
+    if v > 0 {
+        format!("+{v}")
+    } else {
+        v.to_string()
+    }
+}
+
+/// An optional offset: `-` when there is none.
+fn co_or_dash(v: Option<i32>) -> String {
+    v.map_or_else(|| "-".to_owned(), co_text)
 }
 
 pub fn utc(ms: u64) -> time::OffsetDateTime {
@@ -331,13 +346,14 @@ fn draw_help(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
             ("X", "stop"),
             ("O", "power off when done"),
             ("C", "check again"),
+            ("B", "BIOS"),
         ],
         Tab::Test => &[
             ("\u{2191}\u{2193}", "field"),
             ("\u{2190}\u{2192}", "change"),
             ("Space", "core"),
             ("A", "all"),
-            ("0-9 -", "type"),
+            ("0-9 + -", "type"),
             ("Enter", "run"),
             ("X", "stop run"),
             ("Tab", "screens"),
@@ -410,10 +426,22 @@ fn status_lines(app: &App, s: &Status, th: &Theme, width: usize) -> Vec<Line<'st
         None => out.extend(row(
             th,
             "Session",
-            "none yet (2 Session: S starts one)",
+            if app.can_start() {
+                "none yet (2 Session: S starts one)"
+            } else if s.daemon.state == "error" {
+                "none yet: a session can start once the reason above is fixed"
+            } else {
+                "none yet"
+            },
             th.fg(th.dim),
             width,
         )),
+    }
+    // Without a session there is no cores table: the ranks on one line.
+    if s.cores.is_empty()
+        && let Some(best) = best_cores_text(&app.ranks())
+    {
+        out.extend(row(th, "Cores", &best, th.fg(th.text), width));
     }
     if let Some(t) = &s.test {
         out.extend(row(th, "Test", &t.label, th.fg(th.text), width));
@@ -472,6 +500,29 @@ fn status_lines(app: &App, s: &Status, th: &Theme, width: usize) -> Vec<Line<'st
     if !pending.is_empty() {
         out.extend(row(th, "Tools", &pending.join("; "), th.fg(th.warn), width));
     }
+    if let Some(sys) = &app.system {
+        if let Some(cs) = &sys.curve_shaper {
+            out.extend(row(th, "Shaper", &shaper_text(cs), th.fg(th.dim), width));
+        }
+        if let Some(x) = &sys.exchange {
+            let (text, style) = match (&x.error, x.present, x.written_at) {
+                (Some(e), _, _) => (format!("ZENCURVE drive: {e}"), th.fg(th.warn)),
+                (None, false, _) => ("No ZENCURVE drive on this stick.".to_owned(), th.fg(th.dim)),
+                (None, true, Some(at)) => (
+                    format!(
+                        "ZENCURVE drive: readable copies written {} UTC",
+                        date_time(at)
+                    ),
+                    th.fg(th.dim),
+                ),
+                (None, true, None) => (
+                    "ZENCURVE drive present: nothing written yet".to_owned(),
+                    th.fg(th.dim),
+                ),
+            };
+            out.extend(row(th, "Drive", &text, style, width));
+        }
+    }
     if !app.show_qr() {
         let paired = app.pairing.as_ref().map_or_else(
             || "q shows the pairing code".to_owned(),
@@ -486,6 +537,41 @@ fn status_lines(app: &App, s: &Status, th: &Theme, width: usize) -> Vec<Line<'st
         out.extend(row(th, "Pairing", &paired, th.fg(th.faint), width));
     }
     out
+}
+
+/// The Curve Shaper check's verdict in a sentence.
+fn shaper_text(cs: &crate::model::CurveShaper) -> String {
+    if !cs.supported {
+        return "The Curve Shaper cannot be written on this CPU.".to_owned();
+    }
+    let Some(c) = &cs.check else {
+        return "Curve Shaper not checked yet (it runs at the first session start).".to_owned();
+    };
+    let verdict = match c.verdict.as_str() {
+        "works" => "Curve Shaper works on this CPU",
+        "no_effect" => "Curve Shaper has no effect on this CPU",
+        "unclear" => "Curve Shaper: the check was unclear",
+        "unmeasurable" => "Curve Shaper: Vcore could not be measured",
+        _ => "Curve Shaper checked",
+    };
+    format!("{verdict} (checked {} UTC).", date_time(c.at))
+}
+
+/// The cores best first, those of equal rank together: `best first: 0, 1 (#1) · 2 (#3)`.
+/// `None` when no core has a rank.
+fn best_cores_text(ranks: &BTreeMap<u32, u32>) -> Option<String> {
+    let mut by_rank: BTreeMap<u32, Vec<String>> = BTreeMap::new();
+    for (core, rank) in ranks {
+        by_rank.entry(*rank).or_default().push(core.to_string());
+    }
+    if by_rank.is_empty() {
+        return None;
+    }
+    let groups: Vec<String> = by_rank
+        .iter()
+        .map(|(rank, cores)| format!("{} (#{rank})", cores.join(", ")))
+        .collect();
+    Some(format!("best first: {}", groups.join(" \u{00B7} ")))
 }
 
 /// Rows of the telemetry block for graphs `graph_h` rows tall (a blank row between
@@ -699,7 +785,7 @@ fn cores_grid(s: &Status, th: &Theme, width: usize, rows: usize) -> Vec<Line<'st
         let spans: Vec<Span<'static>> = chunk
             .iter()
             .map(|c| {
-                let best = c.best.map_or_else(|| "-".to_owned(), |b| b.to_string());
+                let best = co_or_dash(c.best);
                 let style = if c.in_test {
                     th.fg(th.accent)
                 } else {
@@ -708,7 +794,12 @@ fn cores_grid(s: &Status, th: &Theme, width: usize, rows: usize) -> Vec<Line<'st
                 span(
                     format!(
                         "{:<cell$}",
-                        format!("{:>2}{} {:>3}/{best}", c.core, core_mark(c), c.current)
+                        format!(
+                            "{:>2}{} {:>3}/{best}",
+                            c.core,
+                            core_mark(c),
+                            co_text(c.current)
+                        )
                     ),
                     style,
                 )
@@ -719,8 +810,11 @@ fn cores_grid(s: &Status, th: &Theme, width: usize, rows: usize) -> Vec<Line<'st
     out
 }
 
-fn cores_table<'a>(s: &'a Status, th: &Theme) -> Table<'a> {
-    let rows = s.cores.iter().map(|c| {
+/// The cores with their rank by factory rating (`#1` = the CPU's best core, in the accent
+/// colour); the rank column only when `/api/system` knows the ranks.
+fn cores_table<'a>(s: &'a Status, ranks: &BTreeMap<u32, u32>, th: &Theme) -> Table<'a> {
+    let ranked = !ranks.is_empty();
+    let rows = s.cores.iter().map(move |c| {
         let style = if c.in_test {
             th.fg(th.accent)
         } else {
@@ -740,30 +834,47 @@ fn cores_table<'a>(s: &'a Status, th: &Theme) -> Table<'a> {
                 if c.crash_count == 1 { "" } else { "es" }
             ));
         }
-        Row::new(vec![
-            Cell::from(format!("{:>4}", c.core)),
-            Cell::from(format!("{:>4}", c.current)),
-            Cell::from(format!(
-                "{:>4}",
-                c.best.map_or_else(|| "-".to_owned(), |b| b.to_string())
-            )),
+        if let Some(n) = &c.note {
+            note.push(clean(n));
+        }
+        let mut cells = vec![Cell::from(format!("{:>4}", c.core))];
+        if ranked {
+            cells.push(match ranks.get(&c.core) {
+                Some(&r) => Cell::from(span(
+                    format!("{:>4}", format!("#{r}")),
+                    if r == 1 {
+                        th.fg(th.accent)
+                    } else {
+                        th.fg(th.dim)
+                    },
+                )),
+                None => Cell::from(format!("{:>4}", "-")),
+            });
+        }
+        cells.extend([
+            Cell::from(format!("{:>4}", co_text(c.current))),
+            Cell::from(format!("{:>4}", co_or_dash(c.best))),
             Cell::from(phase_name(&c.phase)),
             Cell::from(span(note.join(", "), th.fg(th.dim))),
-        ])
-        .style(style)
+        ]);
+        Row::new(cells).style(style)
     });
-    Table::new(
-        rows,
-        [
-            Constraint::Length(4),
-            Constraint::Length(4),
-            Constraint::Length(4),
-            Constraint::Length(14),
-            Constraint::Fill(1),
-        ],
-    )
-    .header(Row::new(vec!["Core", " Now", "Best", "Phase", ""]).style(th.fg(th.faint)))
-    .column_spacing(2)
+    let mut widths = vec![Constraint::Length(4)];
+    let mut header = vec!["Core"];
+    if ranked {
+        widths.push(Constraint::Length(4));
+        header.push("Rank");
+    }
+    widths.extend([
+        Constraint::Length(4),
+        Constraint::Length(4),
+        Constraint::Length(14),
+        Constraint::Fill(1),
+    ]);
+    header.extend([" Now", "Best", "Phase", ""]);
+    Table::new(rows, widths)
+        .header(Row::new(header).style(th.fg(th.faint)))
+        .column_spacing(2)
 }
 
 /// The pairing block beside the QR: where to type the code, the code, who is paired.
@@ -922,7 +1033,7 @@ fn draw_status(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
         if y < right.y + right.height && !s.cores.is_empty() {
             let r = Rect::new(right.x, y, right.width, right.y + right.height - y);
             if usize::from(r.height) > s.cores.len() {
-                f.render_widget(cores_table(s, th), r);
+                f.render_widget(cores_table(s, &app.ranks(), th), r);
             } else {
                 f.render_widget(
                     Paragraph::new(cores_grid(
@@ -989,7 +1100,7 @@ fn draw_status(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
     }
     let r = Rect::new(col.x, y, col.width, bottom - y);
     if usize::from(r.height) > s.cores.len() {
-        f.render_widget(cores_table(s, th), r);
+        f.render_widget(cores_table(s, &app.ranks(), th), r);
     } else {
         f.render_widget(
             Paragraph::new(cores_grid(
@@ -1045,7 +1156,7 @@ fn draw_session(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
         (
             "S",
             "Start a session with the saved settings (asks twice)",
-            !active && !checking,
+            app.can_start(),
         ),
         (
             "P",
@@ -1073,7 +1184,13 @@ fn draw_session(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
             status == "completed" && !checking,
         ),
     ];
-    for (key, text, on) in entries {
+    // Offered only when the firmware supports it.
+    let firmware = app.firmware_setup().then_some((
+        "B",
+        "Restart into BIOS: the machine restarts and opens its firmware setup (asks twice)",
+        true,
+    ));
+    for (key, text, on) in entries.into_iter().chain(firmware) {
         let (ks, ts) = if on {
             (th.fg(th.accent), th.fg(th.text))
         } else {
@@ -1233,7 +1350,7 @@ fn form_lines(app: &App, th: &Theme, width: usize) -> Vec<Line<'static>> {
                             .get(c)
                             .copied()
                             .flatten()
-                            .map_or_else(|| "-".into(), |v| v.to_string()),
+                            .map_or_else(|| "-".into(), co_text),
                     };
                     let mut style = th.fg(if f.preset == Preset::Typed {
                         th.text
@@ -1272,7 +1389,7 @@ fn form_lines(app: &App, th: &Theme, width: usize) -> Vec<Line<'static>> {
                 let i = shapes.iter().position(|s| *s == f.shape).unwrap_or(0);
                 spans.extend(choice(th, &items, i, focus));
             }
-            Field::Mode => {
+            Field::Mode if applies => {
                 spans.extend(choice(
                     th,
                     &strs(&["each alone", "together"]),
@@ -1288,7 +1405,7 @@ fn form_lines(app: &App, th: &Theme, width: usize) -> Vec<Line<'static>> {
                     focus,
                 ));
             }
-            Field::Minutes => {
+            Field::Minutes if applies => {
                 let v = match (&f.edit, focus) {
                     (Some(e), true) => format!("{e}_"),
                     _ => f.minutes.to_string(),
@@ -1311,6 +1428,22 @@ fn form_lines(app: &App, th: &Theme, width: usize) -> Vec<Line<'static>> {
                     th.fg(th.faint),
                 ));
             }
+            Field::Plan if applies => {
+                spans.extend(choice(
+                    th,
+                    &strs(&["high performance", "balanced"]),
+                    usize::from(!f.high_performance),
+                    focus,
+                ));
+                spans.push(span(
+                    if f.high_performance {
+                        "  as Windows' plan: every core at its highest clock"
+                    } else {
+                        "  clocks ramp up with the load"
+                    },
+                    th.fg(th.faint),
+                ));
+            }
             Field::Run => {
                 spans.clear();
                 let style = if focus {
@@ -1323,7 +1456,20 @@ fn form_lines(app: &App, th: &Theme, width: usize) -> Vec<Line<'static>> {
                 spans.push(span("  Enter twice; X stops a run", th.fg(th.faint)));
             }
             Field::Instructions | Field::Fft => spans.push(span("mprime only", th.fg(th.faint))),
-            Field::Shape => spans.push(span("not for memory", th.fg(th.faint))),
+            Field::Shape => spans.push(span(
+                if f.bench() {
+                    "not for the benchmark"
+                } else {
+                    "not for memory"
+                },
+                th.fg(th.faint),
+            )),
+            Field::Mode => spans.push(span("each alone (benchmark)", th.fg(th.faint))),
+            Field::Minutes => spans.push(span("as long as the tuner's benchmark", th.fg(th.faint))),
+            Field::Plan => spans.push(span(
+                "balanced, as the stock benchmark ran",
+                th.fg(th.faint),
+            )),
             Field::Others => spans.push(span("at their offsets (together)", th.fg(th.faint))),
         }
         // Long rows (16 cores) wrap under the label.
@@ -1370,9 +1516,14 @@ fn run_lines(c: &Check, s: Option<&Status>, th: &Theme, width: usize) -> Vec<Lin
     out.push(Line::from(span(head, state_style)));
     let what = if c.recheck() {
         format!(
-            "The session's values on cores {}: each alone under zencurve's load for {} min, then all together, or Prime95 on a core that fails",
+            "The session's values on cores {}: each alone under zencurve's load for {} min, then the best cores together and all together, or Prime95 on a core that fails",
             cores_text(&c.cores),
             c.minutes
+        )
+    } else if c.bench() {
+        format!(
+            "Cores {} each alone, the tuner's single-core benchmark",
+            cores_text(&c.cores)
         )
     } else {
         format!(
@@ -1388,6 +1539,7 @@ fn run_lines(c: &Check, s: Option<&Status>, th: &Theme, width: usize) -> Vec<Lin
             if c.mode == "together" { "" } else { " each" }
         )
     };
+    let what = format!("{what}; power plan {}", c.plan_text());
     out.extend(row(th, "", &what, th.fg(th.dim), width));
     if let Some(r) = &c.reason {
         out.extend(row(th, "", r, state_style, width));
@@ -1396,7 +1548,7 @@ fn run_lines(c: &Check, s: Option<&Status>, th: &Theme, width: usize) -> Vec<Lin
     for (core, words) in c.per_core() {
         let value =
             c.co.get(&core.to_string())
-                .map_or_else(String::new, |v| format!(" at {v}"));
+                .map_or_else(String::new, |v| format!(" at {}", co_text(*v)));
         out.extend(row(
             th,
             "",
@@ -1405,10 +1557,26 @@ fn run_lines(c: &Check, s: Option<&Status>, th: &Theme, width: usize) -> Vec<Lin
             width,
         ));
     }
+    if let Some(p) = c.pair() {
+        let cores = p
+            .cores
+            .as_deref()
+            .map_or_else(String::new, |k| format!(" (cores {})", cores_text(k)));
+        out.extend(row(
+            th,
+            "",
+            &format!("Best cores together{cores}: {}", p.state.replace('_', " ")),
+            th.fg(th.dim),
+            width,
+        ));
+    }
     for st in c.steps.iter().filter(|st| st.message.is_some()) {
-        let who = st
-            .core
-            .map_or_else(|| "All".to_owned(), |k| format!("Core {k}"));
+        let who = if st.role.as_deref() == Some("pair") {
+            "Best cores together".to_owned()
+        } else {
+            st.core
+                .map_or_else(|| "All".to_owned(), |k| format!("Core {k}"))
+        };
         out.extend(row(
             th,
             "",
@@ -1441,7 +1609,16 @@ fn history_table<'a>(checks: &'a [Check], th: &Theme) -> Table<'a> {
             } else {
                 workload_text(&c.workload)
             }),
-            Cell::from(format!("{:>3}", c.minutes)),
+            Cell::from(if c.bench() {
+                "  -".to_owned()
+            } else {
+                format!("{:>3}", c.minutes)
+            }),
+            Cell::from(if c.plan_text() == "balanced" {
+                "balanced"
+            } else {
+                "high perf"
+            }),
             Cell::from(span(c.state.clone(), style)),
             Cell::from(span(
                 clean(c.reason.as_deref().unwrap_or("")),
@@ -1458,6 +1635,7 @@ fn history_table<'a>(checks: &'a [Check], th: &Theme) -> Table<'a> {
             Constraint::Length(10),
             Constraint::Length(24),
             Constraint::Length(3),
+            Constraint::Length(9),
             Constraint::Length(7),
             Constraint::Fill(1),
         ],
@@ -1469,6 +1647,7 @@ fn history_table<'a>(checks: &'a [Check], th: &Theme) -> Table<'a> {
             "Cores",
             "Test",
             "Min",
+            "Plan",
             "Outcome",
             "",
         ])
@@ -1559,7 +1738,10 @@ fn perf_note(c: &crate::model::ResultCore) -> String {
     }
     if let Some(p) = &c.perf {
         match (p.suspect, p.checked, p.recommended) {
-            (_, _, Some(r)) => note.push(format!("slows its clock deeper: {r} recommended")),
+            (_, _, Some(r)) => note.push(format!(
+                "slows its clock deeper: {} recommended",
+                co_text(r)
+            )),
             (true, true, None) => note.push("re-run measured normally".into()),
             (true, false, None) => note.push("gains less than expected, not checked yet".into()),
             (false, _, None) => {}
@@ -1652,17 +1834,10 @@ fn draw_results(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
         Row::new(vec![
             Cell::from(format!("{:>4}", c.core)),
             Cell::from(span(
-                format!(
-                    "{:>5}",
-                    c.recommended_bios
-                        .map_or_else(|| "-".into(), |v| v.to_string())
-                ),
+                format!("{:>5}", co_or_dash(c.recommended_bios)),
                 th.fg(th.accent),
             )),
-            Cell::from(format!(
-                "{:>9}",
-                c.validated.map_or_else(|| "-".into(), |v| v.to_string())
-            )),
+            Cell::from(format!("{:>9}", co_or_dash(c.validated))),
             Cell::from(format!("{gain:>9}")),
             Cell::from(format!("{expected:>8}")),
             Cell::from(span(perf_note(c), th.fg(th.dim))),
@@ -1702,9 +1877,25 @@ fn draw_results(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
     if y >= area.y + area.height {
         return;
     }
-    let perf = performance_lines(app, th, w);
+    // Each core's note (the daemon's sentence) under the table, then the performance.
+    let mut below: Vec<Line<'static>> = Vec::new();
+    for c in &r.cores {
+        if let Some(n) = &c.note {
+            below.extend(row(
+                th,
+                "",
+                &format!("Core {}: {n}", c.core),
+                th.fg(th.dim),
+                w,
+            ));
+        }
+    }
+    if !below.is_empty() {
+        below.push(Line::default());
+    }
+    below.extend(performance_lines(app, th, w));
     f.render_widget(
-        Paragraph::new(perf),
+        Paragraph::new(below),
         Rect::new(area.x, y, area.width, area.y + area.height - y),
     );
 }
@@ -1789,7 +1980,7 @@ fn performance_lines(app: &App, th: &Theme, width: usize) -> Vec<Line<'static>> 
                 "Core {} gains {:.0} MHz at {} where about {:.0} were expected",
                 c.core,
                 p.gain_mhz.unwrap_or(0.0),
-                p.offset.map_or_else(|| "?".into(), |o| o.to_string()),
+                p.offset.map_or_else(|| "?".into(), co_text),
                 p.expected_mhz.unwrap_or(0.0)
             );
             let runs: Vec<String> = p
@@ -1798,7 +1989,7 @@ fn performance_lines(app: &App, th: &Theme, width: usize) -> Vec<Line<'static>> 
                 .map(|r| {
                     format!(
                         "{} {}",
-                        r.offset,
+                        co_text(r.offset),
                         r.effective_mhz
                             .map_or_else(|| "-".into(), |m| format!("{m:.0} MHz"))
                     )
@@ -1808,7 +1999,10 @@ fn performance_lines(app: &App, th: &Theme, width: usize) -> Vec<Line<'static>> 
                 text.push_str(&format!("; clock check: {}", runs.join(", ")));
             }
             text.push_str(&match (p.checked, p.recommended) {
-                (_, Some(r)) => format!(". It slows its own clock deeper down: recommended {r}."),
+                (_, Some(r)) => format!(
+                    ". It slows its own clock deeper down: recommended {}.",
+                    co_text(r)
+                ),
                 (true, None) => ". The re-run measured normally: nothing changes.".into(),
                 (false, None) => ". Not checked yet: 2 Session, C checks it.".into(),
             });
@@ -1944,7 +2138,10 @@ mod tests {
             "checks": [check.clone(), check]
         })).unwrap()));
         app.system = Some(serde_json::from_value::<System>(json!({
-            "cpu": { "cores": (0..16).map(|i| json!({ "core": i })).collect::<Vec<_>>() }, "smu": { "co_range": [-50, 30] }
+            "cpu": { "cores": (0..16).map(|i| json!({ "core": i, "rating": 196 - i, "rank": i + 1 })).collect::<Vec<_>>() }, "smu": { "co_range": [-50, 30] },
+            "firmware_setup": true,
+            "curve_shaper": { "supported": true, "check": { "verdict": "works", "at": 1765741300000_u64 } },
+            "exchange": { "present": true, "written_at": 1765741300000_u64, "error": null }
         })).unwrap());
         app.form.set_cores(&app.cores());
         app
@@ -1995,6 +2192,130 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The rank column appears with the ranks and goes away when `/api/system` has none.
+    #[test]
+    fn the_cores_table_shows_ranks_only_when_known() {
+        let mut app = busy_app();
+        app.tab = Tab::Status;
+        let rows = screen(&app, 200, 60).join("\n");
+        assert!(rows.contains("Rank"), "{rows}");
+        assert!(rows.contains("#16"), "{rows}");
+        app.system = Some(
+            serde_json::from_value::<System>(json!({
+                "cpu": { "cores": (0..16).map(|i| json!({ "core": i, "rating": null, "rank": null })).collect::<Vec<_>>() }
+            }))
+            .unwrap(),
+        );
+        let rows = screen(&app, 200, 60).join("\n");
+        assert!(!rows.contains("Rank"), "{rows}");
+    }
+
+    /// Without a session (no cores table) the ranks show on one line, best first, equal
+    /// ranks together; no line when no core has a rank.
+    #[test]
+    fn without_a_session_status_names_the_best_cores() {
+        let mut app = busy_app();
+        app.tab = Tab::Status;
+        let status = app.status.as_mut().unwrap();
+        status.session = None;
+        status.cores.clear();
+        let ratings = [196, 196, 191, 166, 176, 171, 186, 181];
+        let ranks = [1, 1, 3, 8, 6, 7, 4, 5];
+        app.system = Some(
+            serde_json::from_value::<System>(json!({
+                "cpu": { "cores": (0..8).map(|i| json!({ "core": i, "rating": ratings[i], "rank": ranks[i] })).collect::<Vec<_>>() }
+            }))
+            .unwrap(),
+        );
+        let rows = screen(&app, 200, 60).join("\n");
+        assert!(
+            rows.contains(
+                "best first: 0, 1 (#1) \u{00B7} 2 (#3) \u{00B7} 6 (#4) \u{00B7} 7 (#5) \u{00B7} 4 (#6) \u{00B7} 5 (#7) \u{00B7} 3 (#8)"
+            ),
+            "{rows}"
+        );
+        app.system = Some(
+            serde_json::from_value::<System>(json!({
+                "cpu": { "cores": (0..8).map(|i| json!({ "core": i, "rating": null, "rank": null })).collect::<Vec<_>>() }
+            }))
+            .unwrap(),
+        );
+        assert!(!screen(&app, 200, 60).join("\n").contains("best first"));
+    }
+
+    /// "S starts one" only where the daemon accepts a start; the error state points at
+    /// its reason instead.
+    #[test]
+    fn the_start_invitation_only_when_a_start_is_accepted() {
+        let mut app = busy_app();
+        app.tab = Tab::Status;
+        let set = |app: &mut App, state: &str| {
+            let s = app.status.as_mut().unwrap();
+            s.session = None;
+            s.machine = None;
+            s.daemon.state = state.into();
+            s.daemon.reason = (state == "error").then(|| "The SMU does not answer.".into());
+        };
+        set(&mut app, "idle");
+        assert!(screen(&app, 200, 60).join("\n").contains("S starts one"));
+        set(&mut app, "error");
+        let rows = screen(&app, 200, 60).join("\n");
+        assert!(!rows.contains("S starts one"), "{rows}");
+        assert!(rows.contains("The SMU does not answer."), "{rows}");
+        assert!(rows.contains("once the reason above is fixed"), "{rows}");
+    }
+
+    /// Positive offsets carry their `+`; the daemon's per-core note shows on Status and
+    /// under the Results table.
+    #[test]
+    fn positive_offsets_show_their_plus_and_core_notes_show() {
+        let mut app = busy_app();
+        let status = app.status.as_mut().unwrap();
+        status.cores[3].current = 5;
+        status.cores[3].best = Some(5);
+        status.cores[3].note = Some("Needs a positive offset to pass.".into());
+        if let Some(Ok(r)) = app.results.as_mut() {
+            r.cores[3].recommended_bios = Some(3);
+            r.cores[3].note = Some("Holds +3: below it the core failed.".into());
+        }
+        app.tab = Tab::Status;
+        let rows = screen(&app, 200, 60).join("\n");
+        assert!(rows.contains("  +5    +5"), "{rows}");
+        // The table's last column: as much of the note as fits.
+        assert!(rows.contains("provisional, Needs a positive"), "{rows}");
+        app.tab = Tab::Results;
+        let rows = screen(&app, 200, 60).join("\n");
+        assert!(rows.contains("   +3"), "{rows}");
+        assert!(
+            rows.contains("Core 3: Holds +3: below it the core failed."),
+            "{rows}"
+        );
+    }
+
+    /// The Curve Shaper verdict and the ZENCURVE drive, one line each on Status.
+    #[test]
+    fn status_names_the_curve_shaper_verdict_and_the_drive() {
+        let mut app = busy_app();
+        app.tab = Tab::Status;
+        app.qr_override = Some(false);
+        app.system = Some(
+            serde_json::from_value::<System>(json!({
+                "curve_shaper": { "supported": true, "reason": null, "check": { "verdict": "no_effect", "at": 1765741300000_u64 } },
+                "exchange": { "present": true, "written_at": null, "error": "The ZENCURVE drive could not be mounted." }
+            }))
+            .unwrap(),
+        );
+        let rows = screen(&app, 200, 60).join("\n");
+        assert!(
+            rows.contains("Curve Shaper has no effect on this CPU"),
+            "{rows}"
+        );
+        assert!(
+            rows.contains("ZENCURVE drive: The ZENCURVE drive could not be mounted."),
+            "{rows}"
+        );
     }
 
     #[test]

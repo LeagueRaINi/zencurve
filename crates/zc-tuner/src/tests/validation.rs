@@ -585,3 +585,38 @@ fn completion_without_validation_stays_provisional() {
         SessionPhase::Validating { stage: 1, .. }
     ));
 }
+
+/// Windows' High performance plan wakes light work straight into the highest clock: the
+/// validation tests whose load has idle in it run under it; sustained Prime95 does not, and
+/// neither does the search (stock and tuned results stay comparable).
+#[test]
+fn validation_tests_with_idle_in_their_load_run_under_high_performance() {
+    use zc_core::{Backend, PowerPlan};
+    let plan_at =
+        |stage: u8, f: fn(&mut TunerConfig)| run(&mut validating_with(stage, f)).power_plan;
+    assert_eq!(
+        plan_at(2, |_| {}),
+        PowerPlan::Balanced,
+        "sustained Prime95, all cores"
+    );
+    assert_eq!(
+        plan_at(4, |_| {}),
+        PowerPlan::HighPerformance,
+        "load/idle transitions"
+    );
+    assert_eq!(plan_at(5, |_| {}), PowerPlan::HighPerformance, "bursts");
+    assert_eq!(
+        plan_at(1, |c| c.backend = Backend::Zencurve),
+        PowerPlan::HighPerformance,
+        "zencurve's own load"
+    );
+    let mut searching = tuner(
+        &topo_dual_ccd(),
+        cfg_with(|c| c.backend = Backend::Zencurve),
+    );
+    assert_eq!(
+        run(&mut searching).power_plan,
+        PowerPlan::Balanced,
+        "the search"
+    );
+}

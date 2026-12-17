@@ -18,6 +18,7 @@
 //! | the error exit code before the start line (bad arguments, not the lane's CPUs) | `Unavailable` |
 //! | the error exit code after it (a worker lost its CPU) | `Apparatus` |
 //! | the summary of a clean run that covered the lane as scheduled | `Pass` |
+//! | a clean run whose lone wakes never came out of the core's deepest idle state, or under `high_performance` never ran at its top clock | `Apparatus` |
 //! | anything else: killed without a summary, a summary that proves nothing, another exit code | `Apparatus` |
 //!
 //! A summary proves a clean run when it ends a run stopped by a signal (or at its own
@@ -25,6 +26,17 @@
 //! them verified blocks and completed bursts, and no CPU and no pattern dropped more of
 //! its schedule than [`MAX_SKIPPED_SHARE`]. In benchmark mode the run must also end with a
 //! `bench` record that gives every CPU a throughput, none far below the best.
+//!
+//! The `wake` pattern tests one moment: a core alone, woken from its deepest idle state
+//! straight to its highest clock. A run that never produced that moment did not test it,
+//! whatever else it did: once it has [`WAKE_JUDGED_FROM`] wake bursts, at least one of
+//! them must have followed a sleep in the deepest idle state, where the kernel has idle
+//! states to watch, and under the `high_performance` plan at least one must have reached
+//! 97 % of the highest clock any burst of the run reached (APERF, or the work rate where
+//! APERF cannot be read). A machine without a cpuidle driver (a VM) has no deepest state
+//! to leave, and the log says that waking from deep idle was not tested. Under `balanced`
+//! the clock ramps after a wake and a burst of microseconds may end before it is up: the
+//! log reports what the wake bursts reached, the verdict does not depend on it.
 //!
 //! Every lane of one test follows the same schedule: the backend hands each launch its
 //! seed and the instant the schedule began ([`Zencurve::new`]), and the tool joins the
@@ -46,6 +58,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use zc_core::PowerPlan;
 use zc_torture::protocol::{
     EXIT_CLEAN, EXIT_FAULT, EXIT_INTERNAL, EXIT_STALL, EXIT_STOPPED, Fault, Reason, Record,
 };
@@ -67,6 +80,9 @@ use super::{
 pub const MAX_SKIPPED_SHARE: u64 = 4;
 /// Steps a CPU or a pattern may drop whatever its share: a short run has few steps.
 pub const SKIP_ALLOWANCE: u64 = 4;
+/// Wake bursts a run must have had before it is judged by the clock and the idle state
+/// they reached: a load segment of a few seconds may hold only a handful.
+pub const WAKE_JUDGED_FROM: u64 = 20;
 /// Benchmark mode: a CPU below this share of the best CPU's throughput in the same run
 /// was held back by something else than its clock, and the run is not a measurement.
 pub const MIN_RATE_SHARE: f64 = 0.5;
@@ -79,6 +95,8 @@ const LOGGED_FROM: u64 = 60_000;
 struct LaneNote {
     /// The CPUs the lane was launched on.
     threads: usize,
+    /// The test's power plan: whether a wake must reach the top clock.
+    plan: PowerPlan,
     /// Benchmark mode: verified blocks per second, once the lane's run was judged a pass.
     rate: Option<f64>,
 }
@@ -203,7 +221,7 @@ impl<'a> Seen<'a> {
 /// tolerance for a slow wake were set on a virtual machine; these lines are what a real
 /// one is judged by, and what says whether its cores reached deep idle at all (a wake
 /// from it takes hundreds of microseconds, one from a shallow state a few).
-fn log_timing(work_dir: &Path, records: &[Record]) {
+fn log_timing(work_dir: &Path, records: &[Record], plan: Option<PowerPlan>) {
     let Some(Record::End {
         t_ms,
         bursts,
@@ -214,14 +232,45 @@ fn log_timing(work_dir: &Path, records: &[Record]) {
     else {
         return;
     };
+    let Some(Record::Start {
+        clock,
+        deepest,
+        sweep_mib,
+        sweep_wanted_mib,
+        ..
+    }) = records.first()
+    else {
+        return;
+    };
+    // the tool takes less than it should only when the memory available is short
+    let lane = work_dir.file_name().unwrap_or_default().to_string_lossy();
+    if sweep_mib < sweep_wanted_mib {
+        let table = match sweep_mib {
+            0 => "ran without its memory sweep".to_owned(),
+            mib => format!("ran its memory sweep on a table of {mib} MiB"),
+        };
+        tracing::info!(
+            "zc-torture in {lane}: memory is short, it {table} instead of \
+             {sweep_wanted_mib} MiB (twice the L3); the lanes share a quarter of the \
+             available memory"
+        );
+    }
+    let unit = if clock == "aperf" {
+        " MHz"
+    } else {
+        " per mille"
+    };
     let total = |counts: &[(u32, u64)]| counts.iter().map(|(_, count)| count).sum::<u64>();
     let mut line = format!(
-        "zc-torture in {}: {} s, {} bursts, {} steps skipped, {slow} slow bursts",
-        work_dir.file_name().unwrap_or_default().to_string_lossy(),
+        "zc-torture in {lane}: {} s, {} bursts, {} steps skipped, {slow} slow bursts, \
+         {sweep_mib} MiB sweep table",
         t_ms / 1000,
         total(bursts),
         total(skipped),
     );
+    if !judges_top_clock(plan) {
+        line.push_str("; balanced plan: the wake bursts' clock is reported, not judged");
+    }
     for record in records {
         if let Record::Pattern {
             name,
@@ -229,6 +278,14 @@ fn log_timing(work_dir: &Path, records: &[Record]) {
             skipped,
             late_us,
             late_max_us,
+            clocked,
+            top,
+            deep_top,
+            peak,
+            probed,
+            deep,
+            probed_us,
+            deep_us,
             ..
         } = record
         {
@@ -236,8 +293,17 @@ fn log_timing(work_dir: &Path, records: &[Record]) {
             let _ = write!(
                 line,
                 "; {name}: {bursts} bursts, {skipped} skipped, begun {mean} us late on \
-                 average and {late_max_us} us at worst"
+                 average and {late_max_us} us at worst, {top} of {clocked} measured at the \
+                 top clock (best {peak}{unit}, by {clock})"
             );
+            if *probed > 0 {
+                let share = 100.0 * *deep_us as f64 / (*probed_us).max(1) as f64;
+                let _ = write!(
+                    line,
+                    ", {deep} of {probed} sleeps watched reached {deepest} ({share:.0} % of \
+                     their time), {deep_top} bursts at the top clock right after one"
+                );
+            }
         }
     }
     // where the CPUs' time went, all of them together: the share of the deepest state
@@ -257,7 +323,7 @@ fn log_timing(work_dir: &Path, records: &[Record]) {
     }
     let run_us = (t_ms * 1000 * cpus).max(1);
     if idle.is_empty() {
-        line.push_str("; no cpuidle states to read");
+        line.push_str("; no cpuidle states to read: waking from deep idle was not tested");
     }
     for (index, (name, us)) in idle.iter().enumerate() {
         let lead = if index == 0 { "; idle states:" } else { "," };
@@ -274,6 +340,16 @@ fn log_timing(work_dir: &Path, records: &[Record]) {
     }
 }
 
+/// Whether a test under `plan` must show a wake at the top clock: only under
+/// `high_performance`, which wakes a core straight into it. `None`: a lane the backend
+/// was not told about, which proves nothing anyway.
+fn judges_top_clock(plan: Option<PowerPlan>) -> bool {
+    match plan {
+        Some(PowerPlan::HighPerformance) => true,
+        Some(PowerPlan::Balanced) | None => false,
+    }
+}
+
 fn dropped_too_much(bursts: u64, skipped: u64) -> bool {
     skipped > SKIP_ALLOWANCE + (bursts + skipped) / MAX_SKIPPED_SHARE
 }
@@ -284,10 +360,11 @@ fn of_cpu(counts: &[(u32, u64)], cpu: u32) -> u64 {
     own.map_or(0, |(_, count)| *count)
 }
 
-/// Why the records and the return code do not prove a clean run of a lane with `threads`
-/// CPUs, if they do not.
-fn unproven(records: &[Record], rc: ReturnCode, threads: Option<usize>) -> Option<String> {
-    let Some(Record::Start { cpus, .. }) = records.first() else {
+/// Why the records and the return code do not prove a clean run of the lane noted as
+/// `note`, if they do not.
+fn unproven(records: &[Record], rc: ReturnCode, note: Option<LaneNote>) -> Option<String> {
+    let threads = note.map(|note| note.threads);
+    let Some(Record::Start { cpus, deepest, .. }) = records.first() else {
         return Some("no start line".into());
     };
     let Some(Record::End {
@@ -336,7 +413,7 @@ fn unproven(records: &[Record], rc: ReturnCode, threads: Option<usize>) -> Optio
             of_cpu(skipped, *cpu) + of_cpu(bursts, *cpu)
         ));
     }
-    records.iter().find_map(|record| match record {
+    let dropped = records.iter().find_map(|record| match record {
         Record::Pattern {
             name,
             bursts,
@@ -356,7 +433,45 @@ fn unproven(records: &[Record], rc: ReturnCode, threads: Option<usize>) -> Optio
         | Record::Bench { .. }
         | Record::Idle { .. }
         | Record::End { .. } => None,
-    })
+    });
+    let top_judged = judges_top_clock(note.map(|note| note.plan));
+    dropped.or_else(|| unwoken(records, deepest, top_judged))
+}
+
+/// Why the run's lone wakes did not test what they are for, if they did not: none came
+/// out of the deepest idle state the CPUs have, or (`top_judged`) none ran at the top
+/// clock.
+fn unwoken(records: &[Record], deepest: &str, top_judged: bool) -> Option<String> {
+    let (bursts, top, deep) = records.iter().find_map(|record| {
+        let Record::Pattern {
+            name,
+            bursts,
+            top,
+            deep,
+            ..
+        } = record
+        else {
+            return None;
+        };
+        (name == "wake").then_some((*bursts, *top, *deep))
+    })?;
+    if bursts < WAKE_JUDGED_FROM {
+        return None;
+    }
+    if top_judged && top == 0 {
+        return Some(format!(
+            "none of its {bursts} wake bursts ran at the core's top clock"
+        ));
+    }
+    // an empty name: a version that did not look; `none`: nothing to look at
+    let has_idle_states = !deepest.is_empty() && deepest != "none";
+    if has_idle_states && deep == 0 {
+        return Some(format!(
+            "the core never entered its deepest sleep state ({deepest}) before one of its \
+             {bursts} wake bursts"
+        ));
+    }
+    None
 }
 
 /// Benchmark mode: the throughput of a clean run on `cpus`, or why it has none.
@@ -386,6 +501,7 @@ impl StressBackend for Zencurve {
         std::fs::create_dir_all(work_dir)?;
         let note = LaneNote {
             threads: cfg.threads,
+            plan: cfg.power_plan,
             rate: None,
         };
         self.lanes().insert(work_dir.to_path_buf(), note);
@@ -481,11 +597,11 @@ impl StressBackend for Zencurve {
                 "zc-torture stopped with an internal error while running: no verdict".into(),
             );
         }
-        if self.bench.is_none() {
-            log_timing(work_dir, &records);
-        }
         let note = self.lanes().get(work_dir).copied();
-        if let Some(why) = unproven(&records, rc, note.map(|note| note.threads)) {
+        if self.bench.is_none() {
+            log_timing(work_dir, &records, note.map(|note| note.plan));
+        }
+        if let Some(why) = unproven(&records, rc, note) {
             let ended = if is_killed_by_us(rc) {
                 "was killed"
             } else {
@@ -551,9 +667,10 @@ mod tests {
         }
     }
 
-    /// `backend` judging the output of a lane with `threads` CPUs, and the rate it then
-    /// has for the lane.
-    fn judged(
+    /// `backend` judging the output of a lane with `threads` CPUs tested under `plan`,
+    /// and the rate it then has for the lane.
+    fn judged_under(
+        plan: PowerPlan,
         backend: &Zencurve,
         threads: usize,
         stdout: &str,
@@ -565,10 +682,20 @@ mod tests {
             fft: FftPreset::Small,
             threads,
             memory_mb: None,
+            power_plan: plan,
         };
         backend.prepare(dir.path(), &cfg).expect("prepare");
         let parsed = backend.parse_output(dir.path(), stdout, "", rc);
         (parsed, backend.rate(dir.path()))
+    }
+
+    fn judged(
+        backend: &Zencurve,
+        threads: usize,
+        stdout: &str,
+        rc: ReturnCode,
+    ) -> (Parsed, Option<f64>) {
+        judged_under(PowerPlan::HighPerformance, backend, threads, stdout, rc)
     }
 
     fn judge(backend: &Zencurve, threads: usize, stdout: &str, rc: ReturnCode) -> Parsed {
@@ -620,6 +747,38 @@ mod tests {
                 &line.replace("skipped=0", &format!("skipped={skipped}")),
             )
         };
+        // the run with its wake bursts' evidence replaced, on a machine whose deepest
+        // idle state is `deepest`
+        let woken = |bursts: u64, top: u64, deep: u64, deepest: &str| {
+            let line = SIGTERM
+                .lines()
+                .find(|line| line.starts_with("zct pattern name=wake"))
+                .expect("the fixture has a wake record");
+            let wake = Record::Pattern {
+                name: "wake".into(),
+                bursts,
+                skipped: 0,
+                late_us: 0,
+                late_max_us: 0,
+                burst_us: 0,
+                expected_us: 0,
+                spin_us: 0,
+                sleep_us: 0,
+                clocked: bursts,
+                top,
+                deep_top: top.min(deep),
+                peak: 5750,
+                probed: bursts,
+                deep,
+                probed_us: 0,
+                deep_us: 0,
+            };
+            let start = SIGTERM.lines().next().unwrap_or_default();
+            let start_there = start.replace("deepest=none", &format!("deepest={deepest}"));
+            SIGTERM
+                .replace(line, &wake.to_string())
+                .replace(start, &start_there)
+        };
         let cases: Vec<(String, ReturnCode, Kind)> = vec![
             // stopped by the runner: its own exit code, or the kill arrived as it left
             (SIGTERM.into(), EXIT_STOPPED, Kind::Pass),
@@ -664,6 +823,14 @@ mod tests {
             // one pattern lost while the others ran
             (boot_skipped(4), EXIT_STOPPED, Kind::Pass),
             (boot_skipped(400), EXIT_STOPPED, Kind::Apparatus),
+            // lone wakes that never reached the top clock or never left deep idle did not
+            // test what they are for; a VM has no idle state to leave, a short run few wakes
+            (woken(300, 40, 100, "C3"), EXIT_STOPPED, Kind::Pass),
+            (woken(300, 0, 100, "C3"), EXIT_STOPPED, Kind::Apparatus),
+            (woken(300, 40, 0, "C3"), EXIT_STOPPED, Kind::Apparatus),
+            (woken(300, 40, 0, "none"), EXIT_STOPPED, Kind::Pass),
+            (woken(300, 0, 0, "none"), EXIT_STOPPED, Kind::Apparatus),
+            (woken(10, 0, 0, "C3"), EXIT_STOPPED, Kind::Pass),
             // a wrong result is one whatever happened after it
             (FAULT.into(), EXIT_FAULT, Kind::Computation),
             (FAULT.into(), -11, Kind::Computation),
@@ -705,6 +872,15 @@ mod tests {
         for (n, (stdout, rc, want)) in cases.into_iter().enumerate() {
             let got = judge(&backend, 2, &stdout, rc);
             assert_eq!(kind(&got), want, "case {n}, rc {rc}: {got:?}");
+        }
+        // under balanced a wake ramps: its clock is not judged, its idle state still is
+        for (stdout, want) in [
+            (woken(300, 0, 100, "C3"), Kind::Pass),
+            (woken(300, 40, 0, "C3"), Kind::Apparatus),
+        ] {
+            let balanced = PowerPlan::Balanced;
+            let (got, _) = judged_under(balanced, &backend, 2, &stdout, EXIT_STOPPED);
+            assert_eq!(kind(&got), want, "balanced: {got:?}");
         }
         // the same clean run is no pass for a lane it did not cover
         for threads in [1, 4] {

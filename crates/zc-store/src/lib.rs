@@ -22,8 +22,8 @@ use zc_tuner::{
 mod checks;
 mod machines;
 pub use checks::{
-    CheckMode, CheckRecord, CheckRequest, CheckState, CheckStep, CheckWorkload, LoadShape, Preset,
-    StepRole, StepState,
+    CheckMode, CheckRecord, CheckRequest, CheckState, CheckStep, CheckWorkload, CurveShaperCheck,
+    LoadShape, Preset, ShaperVerdict, StepRole, StepState,
 };
 pub use machines::{
     BoardSummary, CpuAnswer, CpuSummary, MachineId, MachineMatch, MachineSummary, StockProof,
@@ -212,6 +212,11 @@ const MIGRATIONS: &[(i64, &str)] = &[
         "ALTER TABLE test_log RENAME COLUMN crash_charged TO charged;
         ALTER TABLE test_log ADD COLUMN charged_recorded INTEGER NOT NULL DEFAULT 0;
         UPDATE test_log SET charged_recorded = 1 WHERE charged IS NOT NULL;",
+    ),
+    (
+        10,
+        // The machine's Curve Shaper check result (`CurveShaperCheck`); NULL: never checked.
+        "ALTER TABLE machines ADD COLUMN curve_shaper_json TEXT;",
     ),
 ];
 

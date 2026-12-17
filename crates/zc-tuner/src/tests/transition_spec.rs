@@ -257,11 +257,21 @@ fn every_crash_penalty_transition_is_declared() {
             .best_offset
             .unwrap_or_else(|| panic!("{label}: best is None after crash"));
         assert!(cs.crash_count >= 1 && cs.crash_cooldown >= 1, "{label}");
-        assert!(cs.backoff_fail_bound.is_some(), "{label}");
-        assert!(
-            !rules.is_more_aggressive(0, cs.current_offset) || cs.current_offset == 0,
-            "{label}: overshot stock"
-        );
+        // A crash at a stock floor (0) raises the floor one positive step instead: the
+        // search below it is over, bounds included. Nothing else goes past stock.
+        if cs.baseline_offset > 0 {
+            assert_eq!(
+                (s.current, s.baseline, cs.current_offset, cs.best_offset),
+                (0, 0, 2, Some(2)),
+                "{label}"
+            );
+        } else {
+            assert!(cs.backoff_fail_bound.is_some(), "{label}");
+            assert!(
+                !rules.is_more_aggressive(0, cs.current_offset) || cs.current_offset == 0,
+                "{label}: overshot stock"
+            );
+        }
         assert!(
             !rules.is_more_aggressive(best, cs.current_offset),
             "{label}: best more aggressive than current"

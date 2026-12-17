@@ -294,6 +294,12 @@ fn phoenix_class(
     }
 }
 
+/// SMU firmware whose RSMU dispatch table has been disassembled (see `raphael_class`): the
+/// 7700X's 4.84.4.0 from BIOS 3854 (PSP entry SMU_OFFCHIP_FW subprogram 1, decompressed
+/// SHA-256 202a80778a5e68903e115c90b118b77bef427b876c3071148875dae9a26627e1). Writes that
+/// rest on that analysis alone (Curve Shaper, RSMU 0xA6) are sent only on these.
+pub const ANALYSED_SMU_FIRMWARE: &[(Codename, u32)] = &[(Codename::Zen4Raphael, 0x0454_0400)];
+
 /// Why a die zencurve does not drive is refused (after its name).
 pub const NOT_ANALYSED: &str =
     "this CPU's SMU has not been analysed yet: zencurve does not write to it";

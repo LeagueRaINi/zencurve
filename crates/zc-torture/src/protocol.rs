@@ -6,13 +6,13 @@
 //! spaces, except the message of an `error` record, which runs to the end of the line.
 //!
 //! ```text
-//! zct start proto=1 version=0.1.0 seed=42 cpus=0,1 isa=sse2,avx2 paths=muldiv/scalar,fma/avx2 patterns=boot,chatter,ramp duration_ms=0 heartbeat_ms=1000
+//! zct start proto=3 version=0.1.0 seed=42 cpus=0,1 isa=sse2,avx2 paths=muldiv/scalar,fma/avx2 patterns=boot,chatter,ramp,wake duration_ms=0 heartbeat_ms=1000 offset_ms=0 clock=aperf deepest=C3 sweep_mib=64 sweep_wanted_mib=64
 //! zct hb seq=1 t_ms=1000 bursts=0:152,1:149 blocks=16124 slow=0 skipped=0
 //! zct slow cpu=1 kernel=aes path=vaes512 blocks=4 expected_us=21 actual_us=30211
 //! zct fault cpu=1 kernel=aes path=vaes512 seed=17 burst=1523 block=3 expected=0123456789abcdef actual=0123456789abcdee recheck=0123456789abcdef
 //! zct stall cpu=1 silent_ms=10004
 //! zct error msg=cannot pin a worker to CPU 5: Invalid argument
-//! zct pattern name=boot bursts=30 skipped=0 late_us=5400 late_max_us=410 burst_us=1200 expected_us=1100 spin_us=0 sleep_us=4000000
+//! zct pattern name=wake bursts=30 skipped=0 late_us=5400 late_max_us=410 burst_us=1200 expected_us=1100 spin_us=0 sleep_us=4000000 clocked=30 top=21 deep_top=17 peak=5712 probed=28 deep=24 probed_us=3900000 deep_us=3610000
 //! zct bench warmup_ms=3000 window_us=0:16999912,1:16999873 rate=0:268113,1:267911
 //! zct idle cpu=1 POLL=12 C1=40211 C2=181440 C3=3529120
 //! zct end reason=signal t_ms=4012 bursts=0:1523,1:1498 blocks=0:9000,1:8900 faults=0 slow=3 skipped=0:1,1:0 cpu_ms=1234
@@ -23,7 +23,10 @@ use std::str::FromStr;
 
 /// First word of every line.
 pub const TAG: &str = "zct";
-/// Version of this protocol, in the `start` record.
+/// Version of this protocol, in the `start` record. Fields added since (the clock, idle
+/// and sweep-table fields of `start`, the clock and idle evidence of `pattern`) are read
+/// as empty or 0 when a line lacks them, and a reader ignores fields it does not know:
+/// the version changes only when a field's meaning does.
 pub const PROTO: u32 = 3;
 
 /// The requested duration was reached and no block was wrong.
@@ -116,6 +119,18 @@ pub enum Record {
         /// How far into its schedule the run began: 0, or with `--origin` the age of the
         /// origin when the process started.
         offset_ms: u64,
+        /// How the clock of a burst is measured: `aperf` (the cycles the core ran, `peak`
+        /// in MHz) or `rate` (work per time against the fastest the path ran, `peak` in
+        /// per mille); empty from a version that did not measure it.
+        clock: String,
+        /// The deepest idle state the CPUs may enter (`none` without a cpuidle driver);
+        /// empty from a version that did not look.
+        deepest: String,
+        /// The memory sweep's table: its size, and the size it should have (twice the
+        /// L3). Smaller when the memory available was short; 0 without the sweep (the
+        /// benchmark, or no memory to spare at all).
+        sweep_mib: u64,
+        sweep_wanted_mib: u64,
     },
     /// Once per heartbeat interval; all counts are since the start.
     Heartbeat {
@@ -163,6 +178,21 @@ pub enum Record {
         expected_us: u64,
         spin_us: u64,
         sleep_us: u64,
+        /// Bursts whose clock was measured, how many of them reached 97 % of the highest
+        /// clock any burst of the run reached (all patterns, all CPUs), and how many of
+        /// those came right after a sleep in the deepest idle state.
+        clocked: u64,
+        top: u64,
+        deep_top: u64,
+        /// The highest clock a burst of this pattern held over a whole measuring window
+        /// (100 us with APERF, a block by rate), in the unit of `start`'s `clock`.
+        peak: u64,
+        /// Sleeps before a burst over which the deepest idle state was watched, how many
+        /// of them entered it, how long they lasted and how much of that was spent in it.
+        probed: u64,
+        deep: u64,
+        probed_us: u64,
+        deep_us: u64,
     },
     /// The measurement of a `--bench` run, just before `end`. Printed only when the run
     /// ended clean (at its duration or by a signal) and every CPU got past the warm-up.
@@ -225,11 +255,16 @@ impl fmt::Display for Record {
                 duration_ms,
                 heartbeat_ms,
                 offset_ms,
+                clock,
+                deepest,
+                sweep_mib,
+                sweep_wanted_mib,
             } => write!(
                 f,
                 "start proto={PROTO} version={version} seed={seed} cpus={} isa={} paths={} \
                  patterns={} duration_ms={duration_ms} heartbeat_ms={heartbeat_ms} \
-                 offset_ms={offset_ms}",
+                 offset_ms={offset_ms} clock={clock} deepest={deepest} \
+                 sweep_mib={sweep_mib} sweep_wanted_mib={sweep_wanted_mib}",
                 list(cpus),
                 list(isa),
                 list(paths),
@@ -292,11 +327,21 @@ impl fmt::Display for Record {
                 expected_us,
                 spin_us,
                 sleep_us,
+                clocked,
+                top,
+                deep_top,
+                peak,
+                probed,
+                deep,
+                probed_us,
+                deep_us,
             } => write!(
                 f,
                 "pattern name={name} bursts={bursts} skipped={skipped} late_us={late_us} \
                  late_max_us={late_max_us} burst_us={burst_us} expected_us={expected_us} \
-                 spin_us={spin_us} sleep_us={sleep_us}"
+                 spin_us={spin_us} sleep_us={sleep_us} clocked={clocked} top={top} \
+                 deep_top={deep_top} peak={peak} probed={probed} deep={deep} \
+                 probed_us={probed_us} deep_us={deep_us}"
             ),
             Self::Bench {
                 warmup_ms,
@@ -351,6 +396,19 @@ impl<'a> Fields<'a> {
     fn number<T: FromStr>(&self, key: &str) -> Result<T, String> {
         let text = self.text(key)?;
         text.parse().map_err(|_| format!("{key}={text}"))
+    }
+
+    /// A field added after its record: absent is 0, present must be a number.
+    fn later_number(&self, key: &str) -> Result<u64, String> {
+        match self.text(key) {
+            Ok(_) => self.number(key),
+            Err(_) => Ok(0),
+        }
+    }
+
+    /// A field added after its record: absent is empty.
+    fn later_text(&self, key: &str) -> String {
+        self.text(key).unwrap_or_default().to_owned()
     }
 
     fn hex(&self, key: &str) -> Result<u64, String> {
@@ -417,6 +475,10 @@ impl FromStr for Record {
                     duration_ms: f.number("duration_ms")?,
                     heartbeat_ms: f.number("heartbeat_ms")?,
                     offset_ms: f.number("offset_ms")?,
+                    clock: f.later_text("clock"),
+                    deepest: f.later_text("deepest"),
+                    sweep_mib: f.later_number("sweep_mib")?,
+                    sweep_wanted_mib: f.later_number("sweep_wanted_mib")?,
                 })
             }
             "hb" => Ok(Self::Heartbeat {
@@ -460,6 +522,14 @@ impl FromStr for Record {
                 expected_us: f.number("expected_us")?,
                 spin_us: f.number("spin_us")?,
                 sleep_us: f.number("sleep_us")?,
+                clocked: f.later_number("clocked")?,
+                top: f.later_number("top")?,
+                deep_top: f.later_number("deep_top")?,
+                peak: f.later_number("peak")?,
+                probed: f.later_number("probed")?,
+                deep: f.later_number("deep")?,
+                probed_us: f.later_number("probed_us")?,
+                deep_us: f.later_number("deep_us")?,
             }),
             "idle" => {
                 let mut states = Vec::new();
@@ -525,6 +595,10 @@ mod tests {
                 duration_ms: 0,
                 heartbeat_ms: 1000,
                 offset_ms: 20_000,
+                clock: "aperf".into(),
+                deepest: "C3".into(),
+                sweep_mib: 128,
+                sweep_wanted_mib: 256,
             },
             Record::Heartbeat {
                 seq: 3,
@@ -570,6 +644,14 @@ mod tests {
                 expected_us: 1100,
                 spin_us: 0,
                 sleep_us: 4_000_000,
+                clocked: 29,
+                top: 21,
+                deep_top: 17,
+                peak: 5712,
+                probed: 28,
+                deep: 24,
+                probed_us: 3_900_000,
+                deep_us: 3_610_000,
             },
             Record::Idle {
                 cpu: 17,
@@ -593,6 +675,19 @@ mod tests {
         ];
         let text: String = records.iter().map(|r| format!("{r}\n")).collect();
         assert_eq!(parse(&text), Ok(records));
+        // the lines of a version before the clock and idle evidence still read
+        let earlier = "zct pattern name=boot bursts=30 skipped=0 late_us=5400 late_max_us=410 \
+                       burst_us=1200 expected_us=1100 spin_us=0 sleep_us=4000000";
+        match earlier.parse::<Record>() {
+            Ok(Record::Pattern {
+                bursts: 30,
+                clocked: 0,
+                top: 0,
+                probed: 0,
+                ..
+            }) => {}
+            other => panic!("{other:?}"),
+        }
         // a judge must not read anything else as a record
         for line in [
             "zct",
@@ -600,6 +695,7 @@ mod tests {
             "zct end reason=signal",
             "zct hb seq=1 t_ms=1 bursts=0;1 blocks=1 slow=0 skipped=0",
             "zct start proto=2 version=0.1.0 seed=1 cpus=0 isa= paths= patterns= duration_ms=0 heartbeat_ms=1 offset_ms=0",
+            "zct pattern name=boot bursts=30 skipped=0 late_us=5400 late_max_us=410 burst_us=1200 expected_us=1100 spin_us=0 sleep_us=4000000 top=many",
             "zct fault cpu=1",
             "zct bench warmup_ms=3000 window_us=0:17000000 rate=0:268113.5",
             "zct party",

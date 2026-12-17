@@ -57,16 +57,30 @@ pub enum Pattern {
     /// boost, one after another in both directions: the middle of the voltage/frequency
     /// curve, which a sustained load passes through once and never tests.
     Ramp,
+    /// A lone thread wakes to its top clock: sleeps of 0.5 to 200 ms, then one burst of
+    /// 20 us to 5 ms (sometimes a second one a moment later), by one thread of the core
+    /// at a time while the other sleeps on.
+    ///
+    /// The sleeps are long enough for the core to power-gate (CC6) and, with the other
+    /// cores asleep too, for the package to follow. The burst finds one core awake,
+    /// alone on the shared supply and cool, and the boost controller free to give it the
+    /// highest clock the CPU has: the moment a preferred core lives through hundreds of
+    /// times a second on a desktop, and that a sustained load never produces. The bursts
+    /// draw scalar integer and SSE/AVX2 floating-point work and the memory sweep, often
+    /// interleaved block by block, so the core also stalls on L3 and RAM and resumes at
+    /// full clock.
+    Wake,
 }
 
 impl Pattern {
-    pub const ALL: [Self; 3] = [Self::Boot, Self::Chatter, Self::Ramp];
+    pub const ALL: [Self; 4] = [Self::Boot, Self::Chatter, Self::Ramp, Self::Wake];
 
     pub fn name(self) -> &'static str {
         match self {
             Self::Boot => "boot",
             Self::Chatter => "chatter",
             Self::Ramp => "ramp",
+            Self::Wake => "wake",
         }
     }
 
@@ -90,6 +104,9 @@ pub enum Smt {
     Alternate,
     /// Each sibling follows its own steps: every overlap happens sooner or later.
     Free,
+    /// One timeline for the core, each of its bursts given to one sibling: the core never
+    /// has two threads awake.
+    Alone,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -130,8 +147,9 @@ impl Schedule {
     }
 
     /// The phases, without end. The patterns take turns in shuffled rounds: no pattern
-    /// runs more than twice in a row, so a mostly idle stretch lasts 7 s at most (the
-    /// runner calls a lane without CPU time for 30 s a stall).
+    /// runs more than twice in a row, and the two mostly idle ones (boot, wake) fill at
+    /// most four phases in a row, 14 s (the runner calls a lane without CPU time for 30 s
+    /// a stall).
     pub fn phases(&self) -> Phases<'_> {
         Phases {
             patterns: &self.patterns,
@@ -150,7 +168,7 @@ impl Schedule {
             1 + u64::from(slot.core)
         };
         let sibling = match phase.smt {
-            Smt::Together | Smt::Alternate => 0,
+            Smt::Together | Smt::Alternate | Smt::Alone => 0,
             Smt::Free => 1 + u64::from(slot.sibling),
         };
         Steps {
@@ -158,6 +176,7 @@ impl Schedule {
             len: nanos(phase.len),
             alternate: phase.smt == Smt::Alternate,
             second: slot.sibling % 2 == 1,
+            turns: (phase.smt == Smt::Alone).then_some((slot.sibling, slot.siblings.max(1))),
             timeline: Stream::keyed(self.seed, &[TIMELINE, phase.index, core, sibling]),
             choice: Stream::keyed(self.seed, &[CHOICE, phase.index, u64::from(slot.cpu)]),
             cursor: 0,
@@ -198,13 +217,16 @@ impl Iterator for Phases<'_> {
             3..=5 => Smt::Alternate,
             _ => Smt::Free,
         };
+        let cores_together = self.stream.below(2) == 0;
+        // a lone wake is one thread of one core: never a sibling, never the package with it
+        let lone = pattern == Pattern::Wake;
         let phase = Phase {
             index: self.index,
             pattern,
             start: Duration::from_nanos(self.start),
             len: Duration::from_nanos(len),
-            smt,
-            cores_together: self.stream.below(2) == 0,
+            smt: if lone { Smt::Alone } else { smt },
+            cores_together: cores_together && !lone,
         };
         self.index += 1;
         self.start += len;
@@ -219,13 +241,16 @@ pub struct Steps {
     len: u64,
     alternate: bool,
     second: bool,
+    /// [`Smt::Alone`]: this worker's rank among its core's siblings, and their number.
+    turns: Option<(u32, u32)>,
     /// Shared by the workers that move together in this phase.
     timeline: Stream,
     /// This worker's own.
     choice: Stream,
     cursor: u64,
-    /// The (gap, burst) pairs of the figure being played: one wake, one train, one ramp.
-    figure: VecDeque<(u64, u64)>,
+    /// The (gap, burst, sibling) of the figure being played: one wake, one train, one
+    /// ramp. The sibling is the one the burst is for, when it is for one only.
+    figure: VecDeque<(u64, u64, Option<u32>)>,
 }
 
 impl Steps {
@@ -235,11 +260,12 @@ impl Steps {
             Pattern::Boot => {
                 let deep = t.log_uniform(15 * MS, 400 * MS);
                 self.figure
-                    .push_back((deep, t.log_uniform(30 * US, 4 * MS)));
+                    .push_back((deep, t.log_uniform(30 * US, 4 * MS), None));
                 // an interrupt and the work it queued: a second burst before the core is deep again
                 if t.below(6) == 0 {
                     let short = t.log_uniform(80 * US, 1500 * US);
-                    self.figure.push_back((short, t.log_uniform(30 * US, MS)));
+                    self.figure
+                        .push_back((short, t.log_uniform(30 * US, MS), None));
                 }
             }
             Pattern::Chatter => {
@@ -247,8 +273,21 @@ impl Steps {
                 let burst = t.log_uniform(20 * US, 600 * US);
                 let gap = t.log_uniform(3 * US, 2500 * US);
                 let count = 4 + t.below(45);
-                self.figure.push_back((breath, burst));
-                self.figure.extend((1..count).map(|_| (gap, burst)));
+                self.figure.push_back((breath, burst, None));
+                self.figure.extend((1..count).map(|_| (gap, burst, None)));
+            }
+            Pattern::Wake => {
+                let siblings = self.turns.map_or(1, |(_, siblings)| siblings);
+                let who = Some(t.below(u64::from(siblings)) as u32);
+                let sleep = t.log_uniform(500 * US, 200 * MS);
+                self.figure
+                    .push_back((sleep, t.log_uniform(20 * US, 5 * MS), who));
+                // the work the wake queued, a moment later on the same thread
+                if t.below(6) == 0 {
+                    let gap = t.log_uniform(50 * US, 500 * US);
+                    self.figure
+                        .push_back((gap, t.log_uniform(20 * US, MS), who));
+                }
             }
             Pattern::Ramp => {
                 let rest = t.log_uniform(20 * MS, 150 * MS);
@@ -260,7 +299,7 @@ impl Steps {
                     let burst = low * (high / low).powf(height);
                     let duty = 0.1 + 0.8 * height;
                     let gap = (burst * (1.0 - duty) / duty).clamp(60e3, 30e6);
-                    (gap as u64, burst as u64)
+                    (gap as u64, burst as u64, None)
                 };
                 let up_and_down = (0..rungs).chain((0..rungs - 1).rev());
                 self.figure.extend(up_and_down.map(rung));
@@ -276,28 +315,34 @@ impl Iterator for Steps {
     type Item = Step;
 
     fn next(&mut self) -> Option<Step> {
-        if self.figure.is_empty() {
-            self.draw();
+        loop {
+            if self.figure.is_empty() {
+                self.draw();
+            }
+            let (gap, burst, who) = self.figure.pop_front()?;
+            // out of phase, a slot holds both siblings' bursts back to back
+            let (lead, slot) = match (self.alternate, self.second) {
+                (false, _) => (0, burst),
+                (true, false) => (0, 2 * burst),
+                (true, true) => (burst, 2 * burst),
+            };
+            let end = self.cursor + gap + slot;
+            if end > self.len {
+                self.len = 0;
+                return None;
+            }
+            let at = self.cursor + gap + lead;
+            self.cursor = end;
+            // a burst for a sibling: this worker sleeps through it
+            if who.is_some_and(|who| self.turns.is_some_and(|(mine, _)| mine != who)) {
+                continue;
+            }
+            return Some(Step {
+                at: Duration::from_nanos(at),
+                burst: Duration::from_nanos(burst),
+                pick: self.choice.word(),
+            });
         }
-        let (gap, burst) = self.figure.pop_front()?;
-        // out of phase, a slot holds both siblings' bursts back to back
-        let (lead, slot) = match (self.alternate, self.second) {
-            (false, _) => (0, burst),
-            (true, false) => (0, 2 * burst),
-            (true, true) => (burst, 2 * burst),
-        };
-        let end = self.cursor + gap + slot;
-        if end > self.len {
-            self.len = 0;
-            return None;
-        }
-        let at = self.cursor + gap + lead;
-        self.cursor = end;
-        Some(Step {
-            at: Duration::from_nanos(at),
-            burst: Duration::from_nanos(burst),
-            pick: self.choice.word(),
-        })
     }
 }
 
@@ -305,8 +350,13 @@ impl Iterator for Steps {
 mod tests {
     use super::*;
 
-    fn slot(cpu: u32, core: u32, sibling: u32) -> Slot {
-        Slot { cpu, core, sibling }
+    fn slot(cpu: u32, core: u32, sibling: u32, siblings: u32) -> Slot {
+        Slot {
+            cpu,
+            core,
+            sibling,
+            siblings,
+        }
     }
 
     /// The first phases of `seed` with the steps of two SMT siblings and a second core.
@@ -316,7 +366,7 @@ mod tests {
             .phases()
             .take(12)
             .map(|phase| {
-                let steps = [slot(0, 0, 0), slot(1, 0, 1), slot(2, 2, 0)]
+                let steps = [slot(0, 0, 0, 2), slot(1, 0, 1, 2), slot(2, 2, 0, 2)]
                     .map(|slot| schedule.steps(&phase, slot).collect());
                 (phase, steps)
             })
@@ -338,9 +388,15 @@ mod tests {
                 let mut free_from = Duration::ZERO;
                 for step in steps {
                     assert!(step.at >= free_from, "bursts overlap in {phase:?}");
+                    let idle = step.at - free_from;
                     free_from = step.at + step.burst;
                     let micros = step.burst.as_micros();
                     assert!((20..=40_000).contains(&micros), "burst of {micros} us");
+                    if phase.pattern == Pattern::Wake {
+                        assert!(micros <= 5000, "a wake burst of {micros} us");
+                        // a long sleep, or the short gap before the work the wake queued
+                        assert!(idle.as_micros() >= 50, "{idle:?} before a wake burst");
+                    }
                 }
                 assert!(free_from <= phase.len, "a burst leaves {phase:?}");
             }
@@ -353,6 +409,18 @@ mod tests {
                     assert_eq!(handed_over, starts(second));
                 }
                 Smt::Free => assert_ne!(starts(first), starts(second)),
+                Smt::Alone => {
+                    // the siblings take turns: never two threads of the core awake
+                    let awake = |s: &Step| s.at..s.at + s.burst;
+                    for mine in first {
+                        let overlap = second.iter().find(|theirs| {
+                            awake(mine).start < awake(theirs).end
+                                && awake(theirs).start < awake(mine).end
+                        });
+                        assert!(overlap.is_none(), "{mine:?} and {overlap:?} in {phase:?}");
+                    }
+                    assert_eq!(phase.pattern, Pattern::Wake);
+                }
             }
             assert_eq!(
                 starts(first) == starts(other_core),
@@ -360,8 +428,8 @@ mod tests {
                 "cores in {phase:?}"
             );
         }
-        // every pattern in every round of three
-        for round in run.as_chunks::<3>().0 {
+        // every pattern in every round
+        for round in run.as_chunks::<4>().0 {
             for pattern in Pattern::ALL {
                 assert!(round.iter().any(|(phase, _)| phase.pattern == pattern));
             }

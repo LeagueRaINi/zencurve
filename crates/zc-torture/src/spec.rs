@@ -35,6 +35,23 @@ pub const COPY_WORDS: usize = 1024;
 const CHASE_MUL: u32 = 20_077;
 const CHASE_ADD: u32 = 12_345;
 
+/// The sweep table holds `2^bits` 32-bit entries; these are the sizes it comes in (32,
+/// 64, 128 and 256 MiB), one answer row each. A machine uses the smallest that is at
+/// least twice its largest L3 ([`sweep_bits`]).
+pub const SWEEP_BITS: [u32; 4] = [23, 24, 25, 26];
+/// The window of the table each stage of the chase stays in, in entries: 32 KiB (L1),
+/// 1 MiB (L2), 8 MiB (L3 of a CCD); the last stage roams the whole table (RAM).
+pub const SWEEP_STAGES: [u32; 3] = [13, 18, 21];
+/// Dependent loads per stage.
+pub const SWEEP_HOPS: usize = 64;
+/// Entries a block copies from the table and compares.
+pub const SWEEP_COPY: usize = 1024;
+
+/// A full-period linear congruence modulo every power of two: the multiplier is one more
+/// than a multiple of four and the increment is odd.
+const SWEEP_MUL: u32 = 0x9e37_79b5;
+const SWEEP_ADD: u32 = 0x7f4a_7c15;
+
 pub const SHA_IV: [u32; 8] = [
     0x6a09_e667,
     0xbb67_ae85,
@@ -89,10 +106,31 @@ pub enum Kernel {
     /// store paths and the caches, with the core alternating between waiting on a load
     /// and moving data.
     Mem,
+    /// A chase of dependent loads that steps out of L1, L2 and L3 into RAM, then a copy
+    /// and compare of a window of a table that is twice the size of the L3: the core waits
+    /// on memory and resumes the moment the data arrives, so its current drops and jumps
+    /// back within microseconds. Mixed with arithmetic in one burst it is the load of a
+    /// desktop program: SIMD on data that has to be fetched from L3 and RAM. The answer
+    /// depends on the table's size, so it has one row per size ([`SWEEP_BITS`]).
+    Sweep,
 }
 
 impl Kernel {
-    pub const ALL: [Self; 8] = [
+    pub const ALL: [Self; 9] = [
+        Self::MulDiv,
+        Self::Sha,
+        Self::Fma,
+        Self::FDiv,
+        Self::VInt,
+        Self::Aes,
+        Self::Clmul,
+        Self::Mem,
+        Self::Sweep,
+    ];
+
+    /// The kernels whose answer does not depend on the machine: one row each in
+    /// `ANSWERS`. ([`Kernel::Sweep`] has its own table, one row per table size.)
+    pub const FIXED: [Self; 8] = [
         Self::MulDiv,
         Self::Sha,
         Self::Fma,
@@ -113,6 +151,7 @@ impl Kernel {
             Self::Aes => "aes",
             Self::Clmul => "clmul",
             Self::Mem => "mem",
+            Self::Sweep => "sweep",
         }
     }
 
@@ -120,7 +159,8 @@ impl Kernel {
         Self::ALL.into_iter().find(|k| k.name() == name)
     }
 
-    /// Row of this kernel in the answer table.
+    /// Index of this kernel in [`Kernel::ALL`]: its row in `ANSWERS` for the
+    /// [`Kernel::FIXED`] ones, and a key of every block's inputs.
     pub fn row(self) -> usize {
         self as usize
     }
@@ -279,4 +319,101 @@ pub fn chase_next(index: u32) -> u32 {
 /// The copy source at word `index`.
 pub fn data_word(index: usize) -> u64 {
     Stream::keyed(0x6461_7461, &[index as u64]).word()
+}
+
+/// What the sweep table holds at `index`: the next entry of the chase in a table of
+/// `2^bits` entries. Its low `j` bits are the next entry in the first `2^j` entries, so
+/// one table serves every stage.
+pub fn sweep_next(index: u32, bits: u32) -> u32 {
+    index.wrapping_mul(SWEEP_MUL).wrapping_add(SWEEP_ADD) & ((1 << bits) - 1)
+}
+
+/// Where one sweep block starts each stage, which window it copies and what it mixes in.
+#[derive(Debug, Clone, Copy)]
+pub struct SweepInputs {
+    pub starts: [u32; 4],
+    pub offset: usize,
+    pub salt: u32,
+}
+
+pub fn sweep_inputs(seed: u32, bits: u32) -> SweepInputs {
+    let mut stream = Stream::for_block(Kernel::Sweep, seed);
+    let mut starts = [0; 4];
+    for start in &mut starts {
+        *start = stream.word() as u32;
+    }
+    let entries = 1u64 << bits;
+    SweepInputs {
+        starts,
+        offset: stream.below(entries - SWEEP_COPY as u64 + 1) as usize,
+        salt: stream.word() as u32,
+    }
+}
+
+/// The sweep table a process uses, as powers of two of entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SweepSize {
+    /// The size it should have: the smallest of [`SWEEP_BITS`] at least twice the largest
+    /// L3, so that most of the chase misses the L3 and goes to RAM.
+    pub wanted: u32,
+    /// The size it has: `wanted`, or where memory is short the largest that fits;
+    /// `None` when not even the smallest does (the run goes without the sweep).
+    pub chosen: Option<u32>,
+}
+
+impl SweepSize {
+    /// For a machine whose largest L3 holds `l3_bytes`, with `budget` bytes for the table
+    /// (`None`: unknown, no limit). Without a known L3, 64 MiB (twice the L3 of a desktop
+    /// Zen 4 CCD).
+    pub fn new(l3_bytes: Option<u64>, budget: Option<u64>) -> Self {
+        let want = l3_bytes.map_or(64 << 20, |bytes| bytes.saturating_mul(2));
+        let largest = SWEEP_BITS[SWEEP_BITS.len() - 1];
+        let big_enough = |bits: &&u32| sweep_bytes(**bits) >= want;
+        let wanted = SWEEP_BITS
+            .iter()
+            .find(big_enough)
+            .copied()
+            .unwrap_or(largest);
+        let fits = |bits: u32| budget.is_none_or(|budget| sweep_bytes(bits) <= budget);
+        let chosen = if fits(wanted) {
+            Some(wanted)
+        } else {
+            SWEEP_BITS.into_iter().filter(|bits| fits(*bits)).max()
+        };
+        Self { wanted, chosen }
+    }
+}
+
+/// The bytes of a sweep table of `2^bits` entries.
+pub fn sweep_bytes(bits: u32) -> u64 {
+    4 << bits
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_sweep_table_is_twice_the_l3_unless_memory_is_short() {
+        let mib = |n: u64| Some(n << 20);
+        // (largest L3, memory for the table, table entries as a power of two: wanted, chosen)
+        let cases = [
+            (mib(32), None, 24, Some(24)),      // 7700X: 64 MiB
+            (mib(16), None, 23, Some(23)),      // 32 MiB
+            (mib(17), None, 24, Some(24)),      // just over half of 64 MiB
+            (mib(96), None, 26, Some(26)),      // X3D: 256 MiB, as large as it comes
+            (mib(512), None, 26, Some(26)),     // capped
+            (mib(4), None, 23, Some(23)),       // never below 32 MiB
+            (None, None, 24, Some(24)),         // no L3 known
+            (mib(96), mib(1024), 26, Some(26)), // the memory to spare
+            (mib(96), mib(256), 26, Some(26)),  // just enough
+            (mib(96), mib(255), 26, Some(25)),  // the largest that fits
+            (mib(32), mib(40), 24, Some(23)),
+            (mib(32), mib(31), 24, None), // not even the smallest
+        ];
+        for (l3, budget, wanted, chosen) in cases {
+            let size = SweepSize::new(l3, budget);
+            assert_eq!(size, SweepSize { wanted, chosen }, "{l3:?} {budget:?}");
+        }
+    }
 }

@@ -70,7 +70,7 @@ fn an_injected_fault_is_reported_with_its_block_and_ends_the_run() {
     let [fault] = faults.as_slice() else {
         panic!("one fault expected: {faults:?}");
     };
-    let answer = zc_torture::expected(Kernel::Clmul, fault.seed).expect("an answer");
+    let answer = zc_torture::expected(Kernel::Clmul, fault.seed, 0).expect("an answer");
     assert_eq!(
         (
             fault.cpu,
@@ -151,8 +151,8 @@ fn a_run_on_one_cpu_and_on_an_smt_pair_ends_cleanly_at_its_duration() {
     }
 }
 
-/// The share of the run's CPU time in its wall time, per CPU.
-fn busy_share(pattern: &str, cpus: &[u32]) -> f64 {
+/// The share of the run's CPU time in its wall time, per CPU, and the run.
+fn busy_share(pattern: &str, cpus: &[u32]) -> (f64, Ran) {
     let ran = torture(&[
         "--duration",
         "3",
@@ -165,17 +165,40 @@ fn busy_share(pattern: &str, cpus: &[u32]) -> f64 {
         panic!("{pattern}: {:?}", ran.records.last());
     };
     assert_eq!(ran.code, Some(EXIT_CLEAN), "{pattern}");
-    *cpu_ms as f64 / (*t_ms as f64 * cpus.len() as f64)
+    let share = *cpu_ms as f64 / (*t_ms as f64 * cpus.len() as f64);
+    (share, ran)
 }
 
 #[test]
-fn the_mostly_idle_pattern_idles_and_the_busy_one_works() {
+fn the_mostly_idle_patterns_idle_and_the_busy_one_works() {
     let allowed = allowed();
     let cpus = &allowed[allowed.len() / 2..][..2.min(allowed.len() / 2).max(1)];
     // CPU time is the kernel's account of the process, not the program's own estimate
-    let boot = busy_share("boot", cpus);
+    let (boot, _) = busy_share("boot", cpus);
     assert!(boot < 0.05, "boot kept its CPUs {:.1} % busy", 100.0 * boot);
-    let chatter = busy_share("chatter", cpus);
+    let (wake, ran) = busy_share("wake", cpus);
+    assert!(wake < 0.05, "wake kept its CPUs {:.1} % busy", 100.0 * wake);
+    // and it brings the evidence that its bursts ran at the top clock
+    let evidence = ran.records.iter().find_map(|record| {
+        let Record::Pattern {
+            bursts,
+            clocked,
+            top,
+            ..
+        } = record
+        else {
+            return None;
+        };
+        Some((*bursts, *clocked, *top))
+    });
+    let Some((bursts, clocked, top)) = evidence else {
+        panic!("no pattern record: {:?}", ran.records);
+    };
+    assert!(
+        0 < top && top <= clocked && clocked <= bursts,
+        "{top} of {clocked} measured of {bursts} wake bursts at the top clock"
+    );
+    let (chatter, _) = busy_share("chatter", cpus);
     assert!(
         chatter > 0.10,
         "chatter kept its CPUs only {:.1} % busy",

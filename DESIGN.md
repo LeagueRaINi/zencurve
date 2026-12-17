@@ -2,10 +2,13 @@
 
 A bootable USB image (memtest-style) that finds per-core Curve Optimizer offsets for AMD
 Zen 3/4/5 CPUs unattended, validates them as a set, and reports the values to enter in the
-BIOS. Status and control over a web UI on the LAN.
+BIOS. Status and control over a keyboard UI on the PC's own screen (tty1) and a web UI on
+the LAN.
 
-Phase 1 scope: Curve Optimizer only. Out of scope: RAM overclocking, Curve Shaper, writing
-BIOS settings, Secure Boot, Wi-Fi.
+Phase 1 scope: Curve Optimizer (negative, and positive for cores unstable at 0). Curve
+Shaper is only set to 0 during sessions and test runs and checked once for whether the CPU
+acts on it; it is not tuned. Out of scope: RAM overclocking, writing BIOS settings, Secure
+Boot, Wi-Fi.
 
 ## 1. Decisions
 
@@ -75,8 +78,10 @@ Every slice upholds these; each is backed by a test where it can be.
   follow their setting for as long as the daemon runs. When it stops for any reason (clean
   exit, crash, restart, power action) they return to the mode the BIOS left them in;
   `ExecStopPost` does that for a daemon that died. A curve whose sensors cannot be read
-  drives its header at 100 %. A header that is commanded to spin, was spinning, and reads
-  0 RPM for 10 s pauses the session with that reason.
+  drives its header at 100 %. A pump header is never driven below 20 % (a header named
+  pump or AIO, or one that ever spun, counts as one; curves included). A header that is
+  commanded to spin, was spinning, and reads 0 RPM for 10 s pauses the session with that
+  reason.
 - **I11 Nothing crosses machines.** Everything that was learned on or chosen for one
   machine (sessions, offsets, tuner config, fan settings, the fan kernel option) belongs
   to that machine's profile and is used only when the same board and the same CPU boot
@@ -91,6 +96,8 @@ Every slice upholds these; each is backed by a test where it can be.
  USB stick
  ├── ESP (FAT32): EFI/BOOT/BOOTX64.EFI = UKI (kernel + initrd + cmdline), no bootloader
  ├── root (erofs, read-only): Debian minimal + zencurved
+ ├── exchange (FAT32 "ZENCURVE", in the image): tools/ the owner may fill for offline use;
+ │     readable copies of results, test runs and diagnostics (mounted only to write them)
  └── data (ext4, created by systemd-repart on first boot, rest of the stick up to 16 GiB)
        /var/lib/zencurve/{zencurve.db, tools/, devices.json}   /var/log/journal (persistent)
 
@@ -116,7 +123,7 @@ Every slice upholds these; each is backed by a test where it can be.
 | `zc-hw` | SMN debugfs access; topology (CoreId <-> CPUs); telemetry (k10temp, hwmon, cpufreq, RAPL); kernel event reader (journal/kmsg MCE decode, previous-boot forensics); boot id | core |
 | `zc-smu` | SMU mailbox over SMN; per-generation command tables; CO get/set; core-slot map (harvested cores); CO range | core, hw |
 | `zc-stress` | Backends (mprime, y-cruncher, stressapptest, and `zencurve` for zc-torture): config, launch, output parsing, error classes; runner with cgroup containment, thermal guard, MCE watch, stall detection, spectrum/transition/soak profiles; tool fetcher (pinned URL + sha256) | core, torture |
-| `zc-torture` | zencurve's own workload (binary `zc-torture`, opt-in backend `zencurve`): one pinned worker per CPU on a seeded schedule of bursts and idles (boot, chatter, ramp patterns; SMT siblings in and out of phase); burst kernels of different electrical character at every vector width the CPU has; every block compared with an answer embedded at build time; line protocol and exit codes for the backend | - |
+| `zc-torture` | zencurve's own workload (binary `zc-torture`, backend `zencurve`): one pinned worker per CPU on a seeded schedule of bursts and idles (boot, chatter, ramp and wake patterns; wake: one thread of a core at a time wakes from deep idle into a short burst; SMT siblings in and out of phase); burst kernels of different electrical character at every vector width the CPU has, plus `sweep`, a dependent-load walk through L1, L2, L3 and a table larger than L3; every block compared with an answer embedded at build time; per-burst clock (APERF) and idle-state evidence; line protocol and exit codes for the backend | - |
 | `zc-tuner` | Port of linux-corecycler's tuner: config, per-core state machine, test order, crash penalty and attribution, apparatus breaker, hardening tiers, validation stages 1-7, crash hunt, quarantine | core |
 | `zc-store` | SQLite schema + migrations, write-ahead pending row, test log, events, sessions, results | core, tuner |
 | `zc-sim` | Simulated CPU for tests and `zencurved --simulate`: `CoControl`, `TelemetrySource`, `KernelEvents`, `WorkloadRunner` with hidden per-core limits and crash injection | core |
@@ -279,7 +286,11 @@ network. The pairing code and the paired devices' names are served on it
 
 - Debian trixie, kernel from trixie-backports (>= 6.15), UKI as `EFI/BOOT/BOOTX64.EFI`.
 - Root: read-only erofs. Data: ext4 partition created/grown by systemd-repart on first
-  boot (label `zencurve-data`), mounted at `/var/lib/zencurve` and `/var/log/journal`.
+  boot (label `zencurve-data`), mounted at `/var/lib/zencurve` and `/var/log/journal`; it
+  is the only copy of live state. Exchange: FAT32 partition `zencurve-exchange` (Microsoft
+  basic data, label `ZENCURVE`) built into the image, never in fstab; the daemon mounts it
+  only between tests to install tools the owner copied there and to write readable copies,
+  and unmounts it at once (FAT has no journal, and testing resets the PC).
 - Kernel command line: `amd_smn_debugfs_enable modprobe.blacklist=amdgpu,radeon,nouveau
   panic=10 softlockup_panic=1 loglevel=3 efi_pstore.pstore_disable=1`;
   sysctl `kernel.panic_on_oops=1`.

@@ -12,7 +12,7 @@ use zc_hw::kernel::Journalctl;
 use zc_hw::{DebugfsSmn, JournalKernelEvents, SysTelemetry, discover};
 use zc_sim::{SimConfig, SimMachine, SimRunner};
 use zc_smu::mailbox::is_mailbox_wedged;
-use zc_smu::{NOT_ANALYSED, SmuCo, co_vetted};
+use zc_smu::{CurveShaperTier, NOT_ANALYSED, SmuCo, co_vetted};
 use zc_stress::{ContainHelper, RunnerConfig, StressRunner, Tools};
 
 use crate::isolation::{CGROUP_MOUNT, Isolation};
@@ -38,13 +38,128 @@ impl Runner for StressRunner {
     }
 }
 
+/// The Curve Shaper at runtime: SMU RAM, rebuilt from the BIOS settings at every boot.
+/// Nothing can read it back.
+pub trait CurveShaper: Send + Sync {
+    /// Ok when it can be written here; [`HwError::Unsupported`] with the owner's sentence
+    /// when not; another error when the SMU did not answer the question.
+    fn support(&self) -> Result<(), HwError>;
+    /// Every one of the 15 cells (5 frequency tiers x 3 temperature bands) to `value`, in
+    /// Curve Optimizer steps.
+    fn set_all(&self, value: i8) -> Result<(), HwError>;
+    fn zero(&self) -> Result<(), HwError> {
+        self.set_all(0)
+    }
+}
+
+/// The SMU's Curve Shaper (zc-smu: RSMU 0xA6, gated on the confirmed firmware).
+struct SmuShaper(Arc<SmuCo<DebugfsSmn>>);
+
+impl CurveShaper for SmuShaper {
+    fn support(&self) -> Result<(), HwError> {
+        self.0.curve_shaper_support()
+    }
+
+    fn set_all(&self, value: i8) -> Result<(), HwError> {
+        for tier in CurveShaperTier::ALL {
+            self.0.set_curve_shaper_tier(tier, [value; 3])?;
+        }
+        Ok(())
+    }
+
+    fn zero(&self) -> Result<(), HwError> {
+        self.0.zero_curve_shaper()
+    }
+}
+
+/// No Curve Shaper to write, and why (an owner sentence).
+#[derive(Debug)]
+pub struct NoShaper(pub String);
+
+impl CurveShaper for NoShaper {
+    fn support(&self) -> Result<(), HwError> {
+        Err(HwError::Unsupported(self.0.clone()))
+    }
+
+    fn set_all(&self, _: i8) -> Result<(), HwError> {
+        self.support()
+    }
+}
+
+/// `--simulate` with `sim-curve-shaper`: a Curve Shaper whose value raises the simulated
+/// Vcore like Curve Optimizer does (`no_effect` in the file: a CPU that ignores it).
+#[derive(Debug)]
+struct SimShaper {
+    value: std::sync::atomic::AtomicI32,
+    effect: bool,
+}
+
+impl CurveShaper for SimShaper {
+    fn support(&self) -> Result<(), HwError> {
+        Ok(())
+    }
+
+    fn set_all(&self, value: i8) -> Result<(), HwError> {
+        let clamped = i32::from(value).clamp(-50, 30);
+        self.value
+            .store(clamped, std::sync::atomic::Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// The simulated machine's telemetry with a Vcore that follows positive Curve Optimizer
+/// offsets and the simulated Curve Shaper (4 mV per step), so the Curve Shaper check has
+/// something to measure.
+struct SimVcore {
+    sim: Arc<SimMachine>,
+    shaper: Arc<SimShaper>,
+}
+
+/// Simulated Vcore change per Curve Optimizer (or Curve Shaper) step.
+const SIM_VOLTS_PER_STEP: f32 = 0.004;
+
+impl TelemetrySource for SimVcore {
+    fn sample(&self) -> zc_core::Telemetry {
+        let mut t = self.sim.sample();
+        let co = self
+            .sim
+            .topology()
+            .cores
+            .iter()
+            .filter_map(|c| self.sim.get(c.id).ok())
+            .max()
+            .unwrap_or(0)
+            .max(0);
+        let shaper = if self.shaper.effect {
+            self.shaper.value.load(std::sync::atomic::Ordering::SeqCst)
+        } else {
+            0
+        };
+        #[allow(clippy::cast_precision_loss)]
+        let steps = (co + shaper) as f32;
+        t.vcore_v = t.vcore_v.map(|v| v + SIM_VOLTS_PER_STEP * steps);
+        t
+    }
+
+    fn vcore_source(&self) -> Option<&'static str> {
+        Some("simulated")
+    }
+}
+
 /// What the orchestrator needs to tune.
 pub struct Machine {
     pub co: Arc<dyn CoControl>,
     pub kernel: Arc<dyn KernelEvents>,
     pub runner: Box<dyn Runner>,
     pub telemetry: Arc<dyn TelemetrySource>,
+    pub shaper: Arc<dyn CurveShaper>,
+    /// The CPU's fused highest boost clock without any override (MHz; an SMN read, no SMU
+    /// message); None where it cannot be read (simulated).
+    pub fused_fmax: Option<FusedFmax>,
 }
+
+/// Reads the fused Fmax (`SmuCo::fused_fmax_mhz`).
+pub type FusedFmax = Arc<dyn Fn() -> Result<u32, HwError> + Send + Sync>;
 
 impl std::fmt::Debug for Machine {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -404,6 +519,9 @@ impl zc_core::WorkloadRunner for Paced {
 
 impl Runner for Paced {}
 
+/// `--simulate`: the trigger file that gives the simulated CPU a Curve Shaper.
+pub const SIM_CURVE_SHAPER: &str = "sim-curve-shaper";
+
 /// `zencurved --simulate <dir>`: zc-sim as CO control, telemetry, kernel and runner.
 /// `pace`: how long each simulated test takes.
 pub fn simulated(dir: &Path, seed: u64, pace: std::time::Duration) -> Platform {
@@ -413,14 +531,32 @@ pub fn simulated(dir: &Path, seed: u64, pace: std::time::Duration) -> Platform {
             let sim = Arc::new(sim);
             let topo = sim.topology().clone();
             let range = sim.range();
+            let trigger = std::fs::read_to_string(dir.join(SIM_CURVE_SHAPER)).ok();
+            let sim_shaper = Arc::new(SimShaper {
+                value: std::sync::atomic::AtomicI32::new(0),
+                effect: trigger.as_deref().map(str::trim) != Some("no_effect"),
+            });
+            let shaper: Arc<dyn CurveShaper> = if trigger.is_some() {
+                sim_shaper.clone()
+            } else {
+                Arc::new(NoShaper(
+                    "The simulated CPU has no Curve Shaper.".to_owned(),
+                ))
+            };
+            let telemetry = Arc::new(SimVcore {
+                sim: sim.clone(),
+                shaper: sim_shaper,
+            });
             let machine = Machine {
                 co: Arc::clone(&sim) as Arc<dyn CoControl>,
                 kernel: sim.clone(),
-                telemetry: sim.clone(),
+                telemetry,
                 runner: Box::new(Paced {
                     inner: SimRunner::new(sim, dir.to_owned()),
                     pace,
                 }),
+                shaper,
+                fused_fmax: None,
             };
             (topo, Ok(machine), Some((*range.start(), *range.end())))
         }
@@ -503,11 +639,11 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
                 "The kernel gives no access to the CPU's power management: {e}"
             ))
         })?;
-        let co = SmuCo::new(smn, &hw).map_err(|e| {
+        let co = Arc::new(SmuCo::new(smn, &hw).map_err(|e| {
             sentence(format!(
                 "The CPU's power management (SMU) cannot be used: {e}"
             ))
-        })?;
+        })?);
         smu_version = match co.smu_version() {
             Ok(v) => Some(v.to_string()),
             Err(e) if is_mailbox_wedged(&e) => return Err(WEDGED.into()),
@@ -515,8 +651,11 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
         };
         let range = co.range();
         co_range = Some((*range.start(), *range.end()));
-        read_all(&co, &topo).map_err(|f| sentence(f.to_string()))?;
-        let co: Arc<dyn CoControl> = Arc::new(co);
+        read_all(co.as_ref(), &topo).map_err(|f| sentence(f.to_string()))?;
+        let shaper: Arc<dyn CurveShaper> = Arc::new(SmuShaper(co.clone()));
+        let fuses = co.clone();
+        let fused_fmax: FusedFmax = Arc::new(move || fuses.fused_fmax_mhz());
+        let co: Arc<dyn CoControl> = co;
         usable_co = Some(co.clone());
         let kernel = JournalKernelEvents::new(Box::new(Journalctl::default()), topo.clone(), root)
             .map_err(|e| sentence(format!("The kernel log cannot be read: {e}")))?;
@@ -536,6 +675,8 @@ pub fn hardware(data_dir: &Path, isolation: Result<Isolation, String>) -> Platfo
             kernel: Arc::new(kernel),
             runner: Box::new(StressRunner::new(cfg)),
             telemetry: telemetry.clone(),
+            shaper,
+            fused_fmax: Some(fused_fmax),
         })
     })();
 
@@ -597,9 +738,26 @@ pub fn read_all(co: &dyn CoControl, topo: &Topology) -> Result<Vec<(CoreId, i32)
         .collect()
 }
 
+/// Counts the writes through `apply`: a reading of the offsets taken before the count
+/// moved may be stale (`GET /api/checks` reuses one only while it has not).
+static CO_WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Counted when `apply` starts and when it ends: a reading taken while it wrote is stale
+/// by the end count.
+pub fn co_writes() -> u64 {
+    CO_WRITES.load(std::sync::atomic::Ordering::SeqCst)
+}
+
 /// Sets every core in `targets` (read back by `set`). Every core is attempted, except
 /// after a wedged mailbox: nothing more can get through it.
 pub fn apply(co: &dyn CoControl, targets: &BTreeMap<CoreId, CoOffset>) -> Result<(), CoFault> {
+    CO_WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let applied = apply_each(co, targets);
+    CO_WRITES.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    applied
+}
+
+fn apply_each(co: &dyn CoControl, targets: &BTreeMap<CoreId, CoOffset>) -> Result<(), CoFault> {
     let mut failures = Vec::new();
     for (core, v) in targets {
         if let Err(e) = co.set(*core, *v) {

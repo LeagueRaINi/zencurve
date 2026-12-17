@@ -1,6 +1,7 @@
-zct start proto=3 version=0.1.0 seed=7 cpus=6 isa=sse2,ssse3,sse4.1,sha,fma,avx2,avx512f,aes,vaes,pclmulqdq,vpclmulqdq paths=muldiv/scalar,sha/scalar,sha/shani,fma/scalar,fma/xmm,fma/avx2,fma/avx512,fdiv/scalar,fdiv/sse2,fdiv/avx2,fdiv/avx512,vint/scalar,vint/sse2,vint/avx2,vint/avx512,aes/aesni,aes/vaes256,aes/vaes512,clmul/pclmul,clmul/vpclmul256,clmul/vpclmul512,mem/scalar patterns=boot,chatter,ramp duration_ms=0 heartbeat_ms=1000 offset_ms=0
-zct fault cpu=6 kernel=aes path=aesni seed=153 burst=330 block=38 expected=c1451690890597e3 actual=c1451690890597e2 recheck=c1451690890597e3
-zct pattern name=boot bursts=0 skipped=0 late_us=0 late_max_us=0 burst_us=0 expected_us=0 spin_us=0 sleep_us=0
-zct pattern name=chatter bursts=330 skipped=0 late_us=6757 late_max_us=53 burst_us=68342 expected_us=64206 spin_us=266 sleep_us=299757
-zct pattern name=ramp bursts=0 skipped=0 late_us=0 late_max_us=0 burst_us=0 expected_us=0 spin_us=0 sleep_us=0
-zct end reason=fault t_ms=370 bursts=6:330 blocks=6:29953 faults=1 slow=0 skipped=6:0 cpu_ms=73
+zct start proto=3 version=0.1.0 seed=7 cpus=6 isa=sse2,ssse3,sse4.1,sha,fma,avx2,avx512f,aes,vaes,pclmulqdq,vpclmulqdq paths=muldiv/scalar,sha/scalar,sha/shani,fma/scalar,fma/xmm,fma/avx2,fma/avx512,fdiv/scalar,fdiv/sse2,fdiv/avx2,fdiv/avx512,vint/scalar,vint/sse2,vint/avx2,vint/avx512,aes/aesni,aes/vaes256,aes/vaes512,clmul/pclmul,clmul/vpclmul256,clmul/vpclmul512,mem/scalar,sweep/scalar patterns=boot,chatter,ramp,wake duration_ms=0 heartbeat_ms=1000 offset_ms=0 clock=rate deepest=none sweep_mib=64 sweep_wanted_mib=64
+zct fault cpu=6 kernel=aes path=aesni seed=250 burst=548 block=9 expected=d10ce4aac88e0116 actual=d10ce4aac88e0117 recheck=d10ce4aac88e0116
+zct pattern name=boot bursts=0 skipped=0 late_us=0 late_max_us=0 burst_us=0 expected_us=0 spin_us=0 sleep_us=0 clocked=0 top=0 deep_top=0 peak=0 probed=0 deep=0 probed_us=0 deep_us=0
+zct pattern name=chatter bursts=548 skipped=0 late_us=5968 late_max_us=36 burst_us=92575 expected_us=91205 spin_us=2495 sleep_us=276557 clocked=499 top=362 deep_top=0 peak=1000 probed=0 deep=0 probed_us=0 deep_us=0
+zct pattern name=ramp bursts=0 skipped=0 late_us=0 late_max_us=0 burst_us=0 expected_us=0 spin_us=0 sleep_us=0 clocked=0 top=0 deep_top=0 peak=0 probed=0 deep=0 probed_us=0 deep_us=0
+zct pattern name=wake bursts=0 skipped=0 late_us=0 late_max_us=0 burst_us=0 expected_us=0 spin_us=0 sleep_us=0 clocked=0 top=0 deep_top=0 peak=0 probed=0 deep=0 probed_us=0 deep_us=0
+zct end reason=fault t_ms=396 bursts=6:548 blocks=6:36197 faults=1 slow=0 skipped=6:0 cpu_ms=121

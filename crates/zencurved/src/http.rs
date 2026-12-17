@@ -329,6 +329,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/session/resume", post(resume))
         .route("/api/session/check-performance", post(check_performance))
         .route("/api/check", post(start_check).delete(stop_check))
+        .route("/api/curve-shaper/check", post(start_shaper_check))
         .route("/api/checks", get(checks))
         .route("/api/session/stop", post(stop))
         .route("/api/session/cores/{core}", post(core_action))
@@ -840,6 +841,49 @@ async fn start_check(State(shared): AppState, req: Request) -> ApiResult {
     command(&shared, Owner::Check(ask)).await
 }
 
+/// `POST /api/curve-shaper/check`: the Curve Shaper check again (a test run, `check.rs`).
+async fn start_shaper_check(State(shared): AppState, req: Request) -> ApiResult {
+    signed(&shared, req).await?;
+    refuse_while_checking(&shared)?;
+    if running(&shared) {
+        return Err(ApiError::new(
+            409,
+            "A tuning session is active (running, waiting, paused or quarantined): stop it, or let it complete, first.",
+        ));
+    }
+    command(&shared, Owner::Check(crate::check::Ask::CurveShaper)).await
+}
+
+/// How long `GET /api/checks` reuses what every core held: an open endpoint must not let
+/// LAN clients keep the SMU busy against the daemon's own offset writes.
+const CURRENT_FOR: Duration = Duration::from_secs(1);
+
+/// Every core's offset now (`None`: unreadable), read through the SMU at most once per
+/// `CURRENT_FOR` and after every write, one read at a time: requests meanwhile get the
+/// last one.
+async fn current_offsets(shared: &Arc<Shared>) -> Result<Option<BTreeMap<CoreId, i32>>, ApiError> {
+    let mut cached = shared.co_current.lock().await;
+    let writes = crate::platform::co_writes();
+    if let Some((at, read_after, current)) = &*cached
+        && at.elapsed() < CURRENT_FOR
+        && *read_after == writes
+    {
+        return Ok(current.clone());
+    }
+    // (A transaction with the SMU per core: off the async workers.)
+    let reader = Arc::clone(shared);
+    let current = tokio::task::spawn_blocking(move || {
+        let co = reader.co.as_ref()?;
+        crate::platform::read_all(co.0.as_ref(), &reader.topo)
+            .ok()
+            .map(|v| v.into_iter().collect::<BTreeMap<CoreId, i32>>())
+    })
+    .await
+    .map_err(internal)?;
+    *cached = Some((Instant::now(), writes, current.clone()));
+    Ok(current)
+}
+
 /// `DELETE /api/check`: the running step ends now, every core gets its value from before.
 async fn stop_check(State(shared): AppState, req: Request) -> ApiResult {
     signed_with(&shared, req, false).await?;
@@ -864,22 +908,20 @@ async fn checks(State(shared): AppState, Query(q): Query<HashMap<String, String>
         Some(p) => store(&shared)?.checks(p.id, limit).map_err(internal)?,
         None => Vec::new(),
     };
-    // (A transaction with the SMU per core: off the async workers.)
-    let reader = Arc::clone(&shared);
-    let current = tokio::task::spawn_blocking(move || {
-        let co = reader.co.as_ref()?;
-        crate::platform::read_all(co.0.as_ref(), &reader.topo)
-            .ok()
-            .map(|v| v.into_iter().collect::<BTreeMap<CoreId, i32>>())
-    })
-    .await
-    .map_err(internal)?;
+    let current = current_offsets(&shared).await?;
     // (How long a recheck takes, for the UI to say so.)
-    let presets = json!({ "recheck": {
-        "alone_minutes": crate::check::RECHECK_ALONE_MINUTES,
-        "together_minutes": crate::check::RECHECK_TOGETHER_MINUTES,
-        "control_minutes": crate::check::RECHECK_CONTROL_MINUTES,
-    } });
+    let presets = json!({
+        "recheck": {
+            "alone_minutes": crate::check::RECHECK_ALONE_MINUTES,
+            "pair_minutes": crate::check::RECHECK_PAIR_MINUTES,
+            "together_minutes": crate::check::RECHECK_TOGETHER_MINUTES,
+            "control_minutes": crate::check::RECHECK_CONTROL_MINUTES,
+        },
+        "curve_shaper": {
+            "phase_seconds": crate::check::SHAPER_PHASE_SECONDS,
+            "offset": crate::check::SHAPER_OFFSET,
+        },
+    });
     json_ok(json!({ "current": current, "checks": list, "presets": presets }))
 }
 
@@ -1005,6 +1047,7 @@ async fn options(State(shared): AppState, req: Request) -> ApiResult {
 enum PowerBody {
     Reboot,
     Poweroff,
+    Firmware,
 }
 
 #[derive(Deserialize)]
@@ -1017,7 +1060,14 @@ async fn power(State(shared): AppState, req: Request) -> ApiResult {
     let action = match parse_json::<PowerRequest>(&body)?.action {
         PowerBody::Reboot => PowerAction::Reboot,
         PowerBody::Poweroff => PowerAction::Poweroff,
+        PowerBody::Firmware => PowerAction::Firmware,
     };
+    if action == PowerAction::Firmware && !shared.firmware_setup {
+        return Err(ApiError::new(
+            409,
+            "This PC's firmware cannot be asked to open its setup at the next start.",
+        ));
+    }
     if shared.fatal().is_none() && lock(&shared.view).activity == Activity::Starting {
         return Err(ApiError::new(409, "the daemon is still starting"));
     }

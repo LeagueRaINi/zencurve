@@ -1,6 +1,7 @@
 //! Third-party stress tools, fetched on first boot (DESIGN.md §1: published images carry
-//! no third-party binaries): download over HTTPS, verify the pinned sha256, extract
-//! (tar.gz / tar.xz, in Rust), install atomically into `<data>/tools/<name>-<version>/`.
+//! no third-party binaries): download over HTTPS, or take the official archive from a local
+//! directory (a machine without internet), verify the pinned sha256, extract (tar.gz /
+//! tar.xz, in Rust), install atomically into `<data>/tools/<name>-<version>/`.
 //! stressapptest comes from Debian and is not fetched.
 
 use std::collections::BTreeMap;
@@ -51,6 +52,21 @@ pub struct ToolSpec {
     pub strip_prefix: Option<String>,
     /// Must exist (relative to the install) after extraction.
     pub binary: String,
+}
+
+impl ToolSpec {
+    /// The archive's file name as the official download names it (the last part of the
+    /// URL): what the local-file source looks for.
+    pub fn file_name(&self) -> &str {
+        self.url.rsplit('/').next().unwrap_or(&self.url)
+    }
+}
+
+/// Where an archive comes from.
+#[derive(Debug, Clone, Copy)]
+enum Origin<'a> {
+    Download,
+    File(&'a Path),
 }
 
 pub fn mprime() -> ToolSpec {
@@ -205,7 +221,7 @@ impl Tools {
             self.report(spec, ToolStatus::Verified { path: path.clone() }, progress);
             return Ok(path);
         }
-        let result = self.fetch(spec, progress);
+        let result = self.fetch(spec, Origin::Download, progress);
         let status = match &result {
             Ok(path) => ToolStatus::Verified { path: path.clone() },
             Err(e) => ToolStatus::Failed {
@@ -216,16 +232,46 @@ impl Tools {
         result
     }
 
+    /// The local-file source: `dir/<file_name>` is copied, verified against the pinned
+    /// sha256 and installed like a download. `Ok(None)`: there is no such file. A file that
+    /// fails (another hash, a damaged archive) installs nothing and leaves the status as
+    /// it was, for the download to try.
+    pub fn install_from_dir(
+        &self,
+        spec: &ToolSpec,
+        dir: &Path,
+        progress: &mut dyn FnMut(&ToolStatus),
+    ) -> Result<Option<PathBuf>, FetchError> {
+        let archive = dir.join(spec.file_name());
+        if !archive.is_file() {
+            return Ok(None);
+        }
+        match self.fetch(spec, Origin::File(&archive), progress) {
+            Ok(path) => {
+                self.report(spec, ToolStatus::Verified { path: path.clone() }, progress);
+                Ok(Some(path))
+            }
+            Err(e) => {
+                if let Ok(mut live) = self.live.lock() {
+                    live.remove(&Self::key(spec));
+                }
+                progress(&self.status(spec));
+                Err(e)
+            }
+        }
+    }
+
     fn fetch(
         &self,
         spec: &ToolSpec,
+        origin: Origin<'_>,
         progress: &mut dyn FnMut(&ToolStatus),
     ) -> Result<PathBuf, FetchError> {
         fs::create_dir_all(&self.dir)?;
         let staging = self.dir.join(format!(".staging-{}", Self::key(spec)));
         remove_tree(&staging)?;
         fs::create_dir(&staging)?;
-        let result = self.fetch_into(spec, &staging, progress);
+        let result = self.fetch_into(spec, origin, &staging, progress);
         if let Err(e) = remove_tree(&staging) {
             tracing::warn!("removing {}: {e}", staging.display());
         }
@@ -235,11 +281,12 @@ impl Tools {
     fn fetch_into(
         &self,
         spec: &ToolSpec,
+        origin: Origin<'_>,
         staging: &Path,
         progress: &mut dyn FnMut(&ToolStatus),
     ) -> Result<PathBuf, FetchError> {
         let archive = staging.join("archive");
-        self.download(spec, &archive, progress)?;
+        self.receive(spec, origin, &archive, progress)?;
         self.report(spec, ToolStatus::Installing, progress);
         let tree = staging.join("tree");
         fs::create_dir(&tree)?;
@@ -264,29 +311,53 @@ impl Tools {
         Ok(dest)
     }
 
-    fn download(
+    /// The archive into `to` (downloaded, or copied from a local file), hashed on the way;
+    /// the pinned sha256 must match.
+    fn receive(
         &self,
         spec: &ToolSpec,
+        origin: Origin<'_>,
         to: &Path,
         progress: &mut dyn FnMut(&ToolStatus),
     ) -> Result<(), FetchError> {
-        let mut response = agent()
-            .get(&spec.url)
-            .call()
-            .map_err(|e| FetchError::Http(e.to_string()))?;
-        let total = response.body().content_length();
-        let mut body = response.body_mut().as_reader();
+        let (mut from, total, download): (Box<dyn Read>, Option<u64>, bool) = match origin {
+            Origin::Download => {
+                let response = agent()
+                    .get(&spec.url)
+                    .call()
+                    .map_err(|e| FetchError::Http(e.to_string()))?;
+                let total = response.body().content_length();
+                (Box::new(response.into_body().into_reader()), total, true)
+            }
+            Origin::File(path) => {
+                let file = File::open(path)?;
+                let len = file.metadata()?.len();
+                (Box::new(file), Some(len), false)
+            }
+        };
+        let read_error = |e: io::Error| {
+            if download {
+                FetchError::Http(e.to_string())
+            } else {
+                FetchError::Io(e)
+            }
+        };
         let mut file = BufWriter::new(File::create(to)?);
         let mut hasher = Sha256::new();
         let mut buf = vec![0u8; 64 << 10];
         let (mut received, mut reported) = (0u64, 0u64);
-        self.report(spec, ToolStatus::Downloading { received, total }, progress);
+        let reading = if download {
+            ToolStatus::Downloading { received, total }
+        } else {
+            ToolStatus::Verifying
+        };
+        self.report(spec, reading, progress);
         loop {
-            let n = match body.read(&mut buf) {
+            let n = match from.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => n,
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(FetchError::Http(e.to_string())),
+                Err(e) => return Err(read_error(e)),
             };
             let chunk = buf.get(..n).unwrap_or_default();
             hasher.update(chunk);
@@ -295,12 +366,14 @@ impl Tools {
             if received > MAX_ARCHIVE_BYTES {
                 return Err(FetchError::TooLarge);
             }
-            if received - reported >= PROGRESS_STEP {
+            if download && received - reported >= PROGRESS_STEP {
                 reported = received;
                 self.report(spec, ToolStatus::Downloading { received, total }, progress);
             }
         }
-        self.report(spec, ToolStatus::Downloading { received, total }, progress);
+        if download {
+            self.report(spec, ToolStatus::Downloading { received, total }, progress);
+        }
         file.into_inner()
             .map_err(io::IntoInnerError::into_error)?
             .sync_all()?;
@@ -646,6 +719,61 @@ mod tests {
                     && !data.path().join("tools/escaped").exists()
             );
         }
+    }
+
+    /// The offline source: only a file with the download's name and the pinned hash is
+    /// installed, without the network; another hash installs nothing and leaves the tool
+    /// missing for the download.
+    #[test]
+    fn a_local_archive_installs_only_under_its_name_and_hash() {
+        let good = gzip(&tar_with(&[("tool-1/bin/tool", b"#!/bin/sh\n")]));
+        // Nothing listens there: any download attempt would fail.
+        let spec = spec(
+            "http://127.0.0.1:9/dl/tool-1.tar.gz",
+            sha(&good),
+            ArchiveKind::TarGz,
+        );
+        assert_eq!(spec.file_name(), "tool-1.tar.gz");
+
+        let data = tempfile::tempdir().expect("tempdir");
+        let drive = tempfile::tempdir().expect("tempdir");
+        let tools = Tools::new(data.path());
+        // Another name is not looked at.
+        fs::write(drive.path().join("tool.tar.gz"), &good).expect("write");
+        assert!(
+            tools
+                .install_from_dir(&spec, drive.path(), &mut |_| {})
+                .expect("no file")
+                .is_none()
+        );
+        // The right name with other bytes: refused, nothing installed, still missing.
+        fs::write(drive.path().join("tool-1.tar.gz"), b"not the archive").expect("write");
+        let err = tools
+            .install_from_dir(&spec, drive.path(), &mut |_| {})
+            .expect_err("wrong hash");
+        assert!(matches!(err, FetchError::Checksum { .. }), "{err}");
+        assert_eq!(tools.status(&spec), ToolStatus::Missing);
+        assert!(!tools.install_dir(&spec).exists());
+        // The real archive: installed and verified, as a download would be.
+        fs::write(drive.path().join("tool-1.tar.gz"), &good).expect("write");
+        let path = tools
+            .install_from_dir(&spec, drive.path(), &mut |_| {})
+            .expect("installs")
+            .expect("found");
+        assert_eq!(
+            fs::read(path.join("bin/tool")).expect("tool"),
+            b"#!/bin/sh\n"
+        );
+        assert_eq!(
+            tools.status(&spec),
+            ToolStatus::Verified { path: path.clone() }
+        );
+        assert_eq!(
+            Tools::new(data.path())
+                .ensure(&spec, &mut |_| {})
+                .expect("cached"),
+            path
+        );
     }
 
     /// Run by hand: `cargo test -p zc-stress -- --ignored pinned_archives`.

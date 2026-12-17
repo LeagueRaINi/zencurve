@@ -7,7 +7,7 @@ use super::{MachineId, Result, Store, StoreError, from_millis, millis};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use zc_core::{BootId, CoOffset, CoreId, StressSpec, UnixMillis};
+use zc_core::{BootId, CoOffset, CoreId, PowerPlan, StressSpec, UnixMillis};
 
 /// `each`: one chosen core at a time, the others idle; `together`: every chosen core at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -39,6 +39,8 @@ pub enum CheckWorkload {
     },
     /// stressapptest on the chosen cores.
     Memory,
+    /// The tuner's single-core benchmark (zc-torture), each chosen core alone.
+    Bench,
 }
 
 /// A run whose steps the daemon chooses.
@@ -49,6 +51,10 @@ pub enum Preset {
     /// cores together if every one passed, else a Prime95 control of each core that
     /// failed, at the same value.
     Recheck,
+    /// Whether the CPU acts on the Curve Shaper: the best-rated core under a steady load
+    /// at a capped clock, Vcore measured at stock, with Curve Optimizer +10 and with the
+    /// Curve Shaper +10.
+    CurveShaper,
 }
 
 /// What a step is for in a preset run.
@@ -59,8 +65,19 @@ pub enum StepRole {
     Alone,
     /// Every core together at its value.
     Together,
+    /// The best-rated cores (the preferred pair: those that share the best rating, else
+    /// the top two) together at their values, under the high performance power plan:
+    /// where Windows puts light work first.
+    Pair,
     /// The same core at the same value under Prime95, after it failed alone.
     Control,
+    /// Curve Shaper check: every core at stock, the Curve Shaper at 0.
+    Baseline,
+    /// Curve Shaper check: Curve Optimizer +10 on the loaded core (shows that the
+    /// measurement sees a change).
+    Reference,
+    /// Curve Shaper check: the Curve Shaper +10 on all 15 cells, every core at stock.
+    Shaper,
 }
 
 /// What the owner asked for, with the defaults filled in ("run again" posts it back).
@@ -76,6 +93,9 @@ pub struct CheckRequest {
     pub workload: CheckWorkload,
     /// Per core in `each`, in all in `together`.
     pub minutes: u32,
+    /// The power plan every step runs under (rows from before it: `balanced`).
+    #[serde(default)]
+    pub power_plan: PowerPlan,
     /// A run whose steps the daemon chose (`workload` and `minutes` are its first
     /// steps').
     #[serde(default)]
@@ -115,14 +135,24 @@ pub enum StepState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CheckStep {
     pub core: Option<CoreId>,
+    /// A step of several cores that are not the run's (`pair`): which ones.
+    #[serde(default)]
+    pub cores: Option<Vec<CoreId>>,
     /// The load and its length (a preset's steps differ from each other).
     #[serde(default)]
     pub workload: Option<CheckWorkload>,
     #[serde(default)]
     pub minutes: Option<u32>,
+    /// The length of a step shorter than whole minutes (a benchmark, a phase of the
+    /// Curve Shaper check); `minutes` is then null.
+    #[serde(default)]
+    pub seconds: Option<u32>,
     /// A preset run's step: what it is for.
     #[serde(default)]
     pub role: Option<StepRole>,
+    /// The power plan it runs (ran) under (steps from before it: `balanced`).
+    #[serde(default)]
+    pub power_plan: PowerPlan,
     pub state: StepState,
     pub started_at: Option<UnixMillis>,
     pub ended_at: Option<UnixMillis>,
@@ -132,6 +162,23 @@ pub struct CheckStep {
     pub failed_cores: Vec<CoreId>,
     /// The tool's words for a failure, the sentence for an error.
     pub message: Option<String>,
+    /// A benchmark step that passed: verified work per second, effective clock (MHz) and
+    /// package power (W) as measured.
+    #[serde(default)]
+    pub score: Option<f64>,
+    #[serde(default)]
+    pub effective_mhz: Option<f32>,
+    #[serde(default)]
+    pub package_w: Option<f32>,
+    /// A benchmark step against the machine's stock single-core result of the same core
+    /// (when it has one): effective clock difference in MHz and in percent of stock.
+    #[serde(default)]
+    pub delta_mhz: Option<f32>,
+    #[serde(default)]
+    pub delta_pct: Option<f32>,
+    /// A Curve Shaper check step: mean Vcore while measured, volts.
+    #[serde(default)]
+    pub vcore_v: Option<f32>,
 }
 
 impl CheckStep {
@@ -140,20 +187,66 @@ impl CheckStep {
         workload: CheckWorkload,
         minutes: u32,
         role: Option<StepRole>,
+        power_plan: PowerPlan,
     ) -> Self {
         Self {
             core,
             workload: Some(workload),
             minutes: Some(minutes),
             role,
+            power_plan,
+            cores: None,
             state: StepState::Pending,
             started_at: None,
             ended_at: None,
             ran_s: None,
             failed_cores: Vec::new(),
             message: None,
+            seconds: None,
+            score: None,
+            effective_mhz: None,
+            package_w: None,
+            delta_mhz: None,
+            delta_pct: None,
+            vcore_v: None,
         }
     }
+
+    /// The same step, `seconds` long instead of whole minutes.
+    #[must_use]
+    pub fn lasting_seconds(mut self, seconds: u32) -> Self {
+        self.minutes = None;
+        self.seconds = Some(seconds);
+        self
+    }
+}
+
+/// What the Curve Shaper check found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShaperVerdict {
+    /// The Curve Shaper moved Vcore by at least half as much as Curve Optimizer +10.
+    Works,
+    /// By 15 % of that or less.
+    NoEffect,
+    /// In between.
+    Unclear,
+    /// Curve Optimizer +10 itself moved Vcore by less than 10 mV, or no Vcore reading:
+    /// the measurement cannot tell.
+    Unmeasurable,
+}
+
+/// A machine's Curve Shaper check result (kept on its profile).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CurveShaperCheck {
+    pub verdict: ShaperVerdict,
+    /// Mean Vcore (V) at stock, with Curve Optimizer +10, with the Curve Shaper +10.
+    pub baseline_v: Option<f32>,
+    pub reference_v: Option<f32>,
+    pub shaper_v: Option<f32>,
+    /// Where the readings came from (`cpu_driver`, `board_sensor`, `simulated`).
+    pub source: Option<String>,
+    pub at: UnixMillis,
 }
 
 /// A check as kept, and as `/api/checks` shows it.

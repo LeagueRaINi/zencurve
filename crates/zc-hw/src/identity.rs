@@ -163,22 +163,7 @@ fn read_cpu_id(root: &Path, topo: &Topology) -> (CpuIdKind, Option<Secret>) {
             Some(Secret::new(ppin.to_ascii_lowercase())),
         );
     }
-    // One rating per BIOS core, from its first CPU (SMT siblings share the core's value).
-    let ratings: Option<Vec<String>> = topo
-        .cores
-        .iter()
-        .map(|c| {
-            let cpu = c.cpus.first()?;
-            let path = under(
-                root,
-                &format!(
-                    "/sys/devices/system/cpu/cpu{}/acpi_cppc/highest_perf",
-                    cpu.0
-                ),
-            );
-            read_trim(&path).filter(|v| v.parse::<u64>().is_ok())
-        })
-        .collect();
+    let ratings: Option<Vec<String>> = topo.cores.iter().map(|c| rating_text(root, c)).collect();
     match ratings {
         Some(r) if !r.is_empty() => (
             CpuIdKind::Fingerprint,
@@ -186,6 +171,30 @@ fn read_cpu_id(root: &Path, topo: &Topology) -> (CpuIdKind, Option<Secret>) {
         ),
         Some(_) | None => (CpuIdKind::None, None),
     }
+}
+
+/// A core's rating as the file holds it: ACPI CPPC `highest_perf` of its first CPU (SMT
+/// siblings share the core's value).
+fn rating_text(root: &Path, core: &zc_core::CoreInfo) -> Option<String> {
+    let cpu = core.cpus.first()?;
+    let path = under(
+        root,
+        &format!(
+            "/sys/devices/system/cpu/cpu{}/acpi_cppc/highest_perf",
+            cpu.0
+        ),
+    );
+    read_trim(&path).filter(|v| v.parse::<u64>().is_ok())
+}
+
+/// Every core's factory rating (ACPI CPPC `highest_perf`, higher = better), in `topo`'s
+/// core order; None where it cannot be read. Windows and Linux give light work to the
+/// highest-rated cores first.
+pub fn core_ratings(root: &Path, topo: &Topology) -> Vec<Option<u32>> {
+    topo.cores
+        .iter()
+        .map(|c| rating_text(root, c)?.parse().ok())
+        .collect()
 }
 
 /// This boot's identity, under `root` (`/` in production). Read it at daemon start, before

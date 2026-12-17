@@ -12,12 +12,13 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use zc_core::{
-    BootId, CancelFlag, CoControl, CoOffset, CoreId, CrashEvidence, TestReport, TestRequest,
-    Topology, UnixMillis, Verdict,
+    BootId, CancelFlag, CoControl, CoOffset, CoreId, CrashEvidence, HwError, TelemetrySource,
+    TestReport, TestRequest, Topology, UnixMillis, Verdict,
 };
+use zc_smu::mailbox::is_mailbox_wedged;
 use zc_store::{
-    CheckRecord, CheckRequest, CheckState, CpuAnswer, MachineId, MachineInfo, PendingTest,
-    SessionId, SessionStatus, SessionSummary, StepState, Store,
+    CheckRecord, CheckRequest, CheckState, CpuAnswer, MachineId, MachineInfo, PendingTest, Preset,
+    SessionId, SessionStatus, SessionSummary, StepRole, StepState, Store,
 };
 use zc_tuner::{
     ActionError, Command, ConfigError, CoreAction, Level, Narrative, SNAPSHOT_VERSION,
@@ -100,6 +101,38 @@ struct AbandonedTest {
     test: u64,
 }
 
+/// N6: what `OFFSETS_MARKER` holds: the warning, and what every core it names should hold
+/// (None: the writer did not know; the session's resting values and stock elsewhere).
+#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+struct OffsetsMarker {
+    message: String,
+    #[serde(default)]
+    restore: Option<BTreeMap<CoreId, CoOffset>>,
+}
+
+fn write_offsets_marker(
+    run_dir: &std::path::Path,
+    message: &str,
+    restore: Option<&BTreeMap<CoreId, CoOffset>>,
+) {
+    let marker = OffsetsMarker {
+        message: message.to_owned(),
+        restore: restore.cloned(),
+    };
+    match serde_json::to_string(&marker) {
+        Ok(text) => write_marker(run_dir, OFFSETS_MARKER, &text),
+        Err(e) => tracing::error!("writing the offsets marker: {e}"),
+    }
+}
+
+/// The marker as written by `write_offsets_marker`; an older plain-text one is its message.
+fn read_offsets_marker(text: &str) -> OffsetsMarker {
+    serde_json::from_str(text).unwrap_or_else(|_| OffsetsMarker {
+        message: text.trim().to_owned(),
+        restore: None,
+    })
+}
+
 fn write_marker(run_dir: &std::path::Path, name: &str, text: &str) {
     let written =
         std::fs::create_dir_all(run_dir).and_then(|()| std::fs::write(run_dir.join(name), text));
@@ -147,12 +180,14 @@ pub(crate) fn finish_power(
         return;
     }
     let done = std::process::Command::new("systemctl")
-        .args(["--no-block", action.verb()])
+        .arg("--no-block")
+        .args(action.command())
         .status();
+    let command = action.command().join(" ");
     let failure = match done {
         Ok(st) if st.success() => return,
-        Ok(st) => format!("systemctl {} exited with {st}", action.verb()),
-        Err(e) => format!("cannot run systemctl {}: {e}", action.verb()),
+        Ok(st) => format!("systemctl {command} exited with {st}"),
+        Err(e) => format!("cannot run systemctl {command}: {e}"),
     };
     log(Level::Error, &log_line(&format!("No {noun}: {failure}")));
     shared.fans.resume();
@@ -240,7 +275,17 @@ pub struct Orchestrator {
     check: Option<CheckRecord>,
     /// After a thermal stop in a test run: its next step not before this.
     check_cool_until: Option<Instant>,
+    /// The Curve Shaper is set to 0 before the session's next test: it started or resumed
+    /// (or runs on from before this daemon start, maybe after a reboot that gave the
+    /// Curve Shaper its BIOS value back).
+    shaper_zero_due: bool,
 }
+
+/// The log line of `Orchestrator::zero_shaper`.
+const SHAPER_ZEROED: &str = "Curve Shaper set to 0 on all 15 cells (the BIOS value cannot be read back; keep Curve Shaper on Auto in the BIOS while tuning).";
+
+/// Who started the once-per-machine Curve Shaper check ("Test run N started by ...").
+const SHAPER_AUTO_BY: &str = "the first session on this machine";
 
 impl std::fmt::Debug for Orchestrator {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -307,10 +352,10 @@ pub(crate) fn store_failed(e: impl std::fmt::Display) -> ! {
         if let Err(why) = reverted {
             tracing::error!("store failure: cannot put the cores at stock: {why}");
             // The store is what failed: the warning must survive in a file (N6).
-            write_marker(
+            write_offsets_marker(
                 &f.run_dir,
-                OFFSETS_MARKER,
                 "The data store failed and the cores could not be put at stock: test offsets may still be applied, reboot to clear them.",
+                Some(&stock),
             );
         }
         // F3: the row of the test this exit abandons may never be recovered in this boot
@@ -358,6 +403,48 @@ fn rest_error(f: &CoFault) -> String {
             "The resting Curve Optimizer offsets could not be restored: {m}"
         )),
     }
+}
+
+/// How often the Curve Shaper check reads Vcore while it measures.
+const VCORE_EVERY: Duration = Duration::from_millis(250);
+
+/// The mean Vcore from `SHAPER_SETTLE` into the step until `stopped` (its sender
+/// dropped); a step that ended before that (a simulated one) is read once at its end.
+/// None without a reading.
+fn mean_vcore(telemetry: &dyn TelemetrySource, stopped: &Receiver<()>) -> Option<f32> {
+    let from = Instant::now() + crate::check::SHAPER_SETTLE;
+    let mut readings = Vec::new();
+    loop {
+        let wait = from
+            .saturating_duration_since(Instant::now())
+            .max(VCORE_EVERY);
+        match stopped.recv_timeout(wait) {
+            Err(RecvTimeoutError::Timeout) => {
+                if Instant::now() >= from {
+                    readings.extend(telemetry.sample().vcore_v);
+                }
+            }
+            Ok(()) | Err(RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    if readings.is_empty() {
+        readings.extend(telemetry.sample().vcore_v);
+    }
+    #[allow(clippy::cast_precision_loss)]
+    let n = readings.len() as f32;
+    (!readings.is_empty()).then(|| readings.iter().sum::<f32>() / n)
+}
+
+/// The machine's stock single-core benchmark clock of `core`, when it has one (the
+/// stock check it passed as it is now).
+fn step_core_stock_mhz(shared: &Shared, core: Option<CoreId>) -> Option<f32> {
+    lock(&shared.stock_check)
+        .as_ref()?
+        .bench
+        .as_ref()?
+        .single_core
+        .get(&core?)?
+        .effective_mhz
 }
 
 fn apparatus(req: &TestRequest, message: String) -> TestReport {
@@ -467,6 +554,7 @@ impl Orchestrator {
             self_test_owed: true,
             check: None,
             check_cool_until: None,
+            shaper_zero_due: true,
         }
     }
 
@@ -567,10 +655,83 @@ impl Orchestrator {
             // at the first start of a boot: nothing of zencurve's is applied yet, should a
             // query leave the SMU without an answer.
             if !self.shared.simulate {
-                crate::probe::log_pbo_at_startup(&self.topo);
+                self.read_smu_at_boot();
             }
             write_marker(&self.shared.run_dir, OFFSETS_READ_MARKER, boot);
         }
+    }
+
+    /// The first start of a boot: the PBO state, the fused Fmax and whether the Curve
+    /// Shaper can be written, kept under the run directory for every later start of this
+    /// boot (which sends none of these questions again). The boost override follows from
+    /// the first two, said once.
+    fn read_smu_at_boot(&self) {
+        let pbo = crate::probe::log_pbo_at_startup(&self.topo);
+        let machine = self.machine.as_ref();
+        let fused_fmax_mhz = match machine.and_then(|m| m.fused_fmax.as_ref()).map(|f| f()) {
+            Some(Ok(mhz)) => Some(mhz),
+            Some(Err(e)) => {
+                tracing::warn!("fused boost clock: not read ({e})");
+                None
+            }
+            None => None,
+        };
+        let support = machine.map(|m| crate::shared::ShaperSupport::of(m.shaper.support()));
+        let record = crate::shared::SmuAtBoot {
+            pbo,
+            fused_fmax_mhz,
+            curve_shaper: support.clone().filter(|s| s.decided),
+        };
+        record.write(&self.shared.run_dir);
+        *lock(&self.shared.pbo_at_startup) = record.pbo.as_ref().map(|p| p.lines.clone());
+        if let Some(support) = support {
+            let mut view = lock(&self.shared.curve_shaper);
+            let check = view.check.take();
+            *view = crate::shared::CurveShaperView::decided(support, check);
+        }
+        let boost = record.boost_override_mhz();
+        let limit = record.pbo.as_ref().and_then(|p| p.boost_limit_mhz);
+        match (boost, limit, fused_fmax_mhz) {
+            (Some(mhz), Some(limit), Some(fused)) => tracing::info!(
+                "{}",
+                log_line(&format!(
+                    "Boost override: {}{mhz} MHz (limit {limit}, fused {fused}).",
+                    if mhz >= 0 { "+" } else { "" }
+                ))
+            ),
+            (None, Some(limit), Some(fused)) => tracing::warn!(
+                "Boost override: unknown (limit {limit} and fused {fused} MHz differ by more than a BIOS can set)."
+            ),
+            _ => tracing::info!(
+                "Boost override: unknown (the boost limit or the fused clock is not readable)."
+            ),
+        }
+        *lock(&self.shared.boost_override_mhz) = boost;
+    }
+
+    /// Whether the Curve Shaper can be written here; a question that failed earlier (an
+    /// SMU error) is asked again now, and an answer is kept for this boot.
+    fn shaper_supported(&self) -> bool {
+        {
+            let view = lock(&self.shared.curve_shaper);
+            if view.decided {
+                return view.supported;
+            }
+        }
+        let Some(machine) = &self.machine else {
+            return false;
+        };
+        let support = crate::shared::ShaperSupport::of(machine.shaper.support());
+        if support.decided && !self.shared.simulate {
+            let mut record =
+                crate::shared::SmuAtBoot::read(&self.shared.run_dir).unwrap_or_default();
+            record.curve_shaper = Some(support.clone());
+            record.write(&self.shared.run_dir);
+        }
+        let mut view = lock(&self.shared.curve_shaper);
+        let check = view.check.take();
+        *view = crate::shared::CurveShaperView::decided(support, check);
+        view.supported
     }
 
     /// Crash recovery first (I2), before anything else touches the SMU; then the latest
@@ -641,12 +802,17 @@ impl Orchestrator {
     }
 
     /// N6: offsets an earlier start of this boot could not revert are reverted now if the
-    /// Curve Optimizer works (then the marker goes); else every start says so again.
+    /// Curve Optimizer works (then the marker goes); else every start says so again. What
+    /// every core should hold comes from the marker (a test run's values from before it,
+    /// stock after a store failure); a marker that does not say: the session's resting
+    /// values, and stock for every core outside the session. The marker goes only once
+    /// every one of those cores was written and read back.
     fn offsets_marker(&mut self) {
         let path = self.shared.run_dir.join(OFFSETS_MARKER);
         let Ok(text) = std::fs::read_to_string(&path) else {
             return;
         };
+        let marker = read_offsets_marker(&text);
         // While the CPU is undecided nothing of the session reaches it (I11): stock, and
         // the session stays parked as found.
         let undecided = self.undecided();
@@ -654,18 +820,37 @@ impl Orchestrator {
             // A parked session is put at rest by `settle`, not left as found.
             self.boot_parked = false;
         }
-        let reverted = match (&self.co, &self.session) {
-            (Some(_), Some(_)) if !undecided => self.rest().is_ok(),
-            (Some(_), Some(_) | None) => self
-                .revert_to_stock(self.topo.cores.iter().map(|c| c.id))
-                .is_ok(),
-            (None, _) => false,
+        let intended: BTreeMap<CoreId, CoOffset> = match (marker.restore, &self.session) {
+            (Some(restore), _) => restore,
+            (None, Some(s)) if !undecided => {
+                let resting = s.tuner.resting_co();
+                self.topo
+                    .cores
+                    .iter()
+                    .map(|c| (c.id, resting.get(&c.id).copied().unwrap_or(0)))
+                    .collect()
+            }
+            (None, Some(_) | None) => self.topo.cores.iter().map(|c| (c.id, 0)).collect(),
+        };
+        // (`apply` writes every core and reads each one back.)
+        let reverted = match &self.co {
+            Some(co) => match apply(co.as_ref(), &intended) {
+                Ok(()) => true,
+                Err(f) => {
+                    if f == CoFault::Wedged {
+                        self.shared.set_fatal(WEDGED.to_owned());
+                    }
+                    tracing::error!("reverting the offsets an earlier start left: {f}");
+                    false
+                }
+            },
+            None => false,
         };
         if reverted && self.machine.is_some() {
             tracing::info!("the offsets left by an interrupted test were reverted");
             clear_marker(&self.shared.run_dir, OFFSETS_MARKER);
         } else {
-            self.shared.amend_fatal(text.trim());
+            self.shared.amend_fatal(&marker.message);
         }
     }
 
@@ -849,7 +1034,7 @@ impl Orchestrator {
         if !reverted {
             // N6: recorded as an interruption all the same (a reboot must not turn it into
             // a crash charge); the warning lives on in a marker for every start of this boot.
-            write_marker(&self.shared.run_dir, OFFSETS_MARKER, &still_applied);
+            write_offsets_marker(&self.shared.run_dir, &still_applied, None);
             self.shared.amend_fatal(&still_applied);
         }
         let evidence = CrashEvidence {
@@ -1056,6 +1241,8 @@ impl Orchestrator {
                     );
                 // A session found complete was completed before: no power-off now.
                 let completion_seen = tuner.status().phase == SessionPhase::Complete;
+                let mut tuner = tuner;
+                tuner.set_boost_override(*lock(&self.shared.boost_override_mhz));
                 self.session = Some(Loaded {
                     stock_kept: tuner.stock_check(),
                     id: latest.id,
@@ -1168,6 +1355,7 @@ impl Orchestrator {
         *lock(&self.shared.stock_check) =
             must_read(self.store.stock_check(id, &self.shared.stock_fingerprint))
                 .map(crate::shared::StockView::from);
+        lock(&self.shared.curve_shaper).check = must_read(self.store.curve_shaper_check(id));
         self.shared.bump();
         Ok(json!({ "machine": { "id": id.0, "undecided": false } }))
     }
@@ -1316,6 +1504,10 @@ impl Orchestrator {
         if self.self_test_owed && matches!(command, Command::Run(_)) && self.at_rest() {
             self.self_test();
         }
+        if self.shaper_zero_due && matches!(command, Command::Run(_)) {
+            self.shaper_zero_due = false;
+            self.zero_shaper(true);
+        }
         match command {
             Command::Run(req) => self.run_test(req),
             Command::Wait { duration, reason } => {
@@ -1354,6 +1546,10 @@ impl Orchestrator {
         }
         self.persist_aside();
         self.set_status(status, reason);
+        if status == SessionStatus::Completed {
+            // The readable copy of the completed session on the ZENCURVE drive.
+            crate::exchange::request();
+        }
         // A power-off countdown is shown as such from the start, not as `complete` first.
         let grace = status == SessionStatus::Completed
             && self.session.as_ref().is_some_and(|s| {
@@ -1589,6 +1785,8 @@ impl Orchestrator {
         {
             cancel.cancel();
         }
+        // The ZENCURVE drive is not mounted from here until the offsets are back at rest.
+        let exchange_hold = crate::exchange::hold_for_test();
         let report = execute(
             machine,
             &self.topo,
@@ -1609,6 +1807,7 @@ impl Orchestrator {
         {
             tracing::error!("restoring the controller cpuset: {e}");
         }
+        drop(exchange_hold);
         let recorded = s.tuner.record(&report);
         let mut narrative = recorded.narrative;
         match reverted {
@@ -1663,6 +1862,103 @@ impl Orchestrator {
         }
     }
 
+    /// The Curve Shaper to 0 on all 15 cells, when this CPU has one: before a session
+    /// starts or resumes and before a test run, so that a BIOS Curve Shaper value (which
+    /// nothing can read back) plays no part in what is measured. `in_session`: the line
+    /// goes to the session's log.
+    fn zero_shaper(&mut self, in_session: bool) {
+        if !self.shaper_supported() {
+            return;
+        }
+        let Some(machine) = &self.machine else {
+            return;
+        };
+        let (level, line) = match machine.shaper.zero() {
+            Ok(()) => (Level::Info, SHAPER_ZEROED.to_owned()),
+            Err(e) if is_mailbox_wedged(&e) => {
+                self.shared.set_fatal(WEDGED.to_owned());
+                return;
+            }
+            Err(e) => (
+                Level::Warn,
+                format!("The Curve Shaper could not be set to 0: {e}."),
+            ),
+        };
+        if in_session {
+            self.log(level, &line);
+        } else {
+            self.log_outside(level, &line);
+        }
+    }
+
+    /// The Curve Shaper back to 0 after its check's third phase (and once more when the
+    /// check ends): said only when it fails.
+    fn shaper_back_to_zero(&mut self) {
+        let Some(machine) = &self.machine else {
+            return;
+        };
+        if let Err(e) = machine.shaper.zero() {
+            self.shaper_not_zeroed(&e);
+        }
+    }
+
+    fn shaper_not_zeroed(&mut self, e: &HwError) {
+        if is_mailbox_wedged(e) {
+            self.shared.set_fatal(WEDGED.to_owned());
+            return;
+        }
+        self.log_outside(
+            Level::Warn,
+            &format!(
+                "The Curve Shaper could not be set back to 0 after its check ({e}): it may stay at +{} until the next restart.",
+                crate::check::SHAPER_OFFSET
+            ),
+        );
+    }
+
+    /// The best-rated core (rank 1; the lowest-numbered of equals), else the first.
+    fn best_core(&self) -> Option<CoreId> {
+        let rating = |i: usize| self.shared.core_ratings.get(i).copied().flatten();
+        self.topo
+            .cores
+            .iter()
+            .enumerate()
+            .max_by_key(|(i, c)| (rating(*i), std::cmp::Reverse(c.id)))
+            .map(|(_, c)| c.id)
+    }
+
+    /// The once-per-machine Curve Shaper check, as part of a session that just started:
+    /// on a CPU whose Curve Shaper can be written, for a machine that never ran one. It
+    /// runs as a test run before the session's first test (the main loop takes a test
+    /// run first); the session goes on once it ended, however it ended.
+    fn shaper_check_before_session(&mut self) {
+        if !self.shaper_supported() || lock(&self.shared.curve_shaper).check.is_some() {
+            return;
+        }
+        let ran_before = must_read(self.store.checks(self.machine_id, usize::MAX))
+            .iter()
+            .any(|c| c.request.preset == Some(Preset::CurveShaper));
+        if ran_before {
+            return;
+        }
+        let started = self
+            .shaper_check_request()
+            .and_then(|req| self.begin_check(req, SHAPER_AUTO_BY));
+        match started {
+            Ok(_) => self.log(
+                Level::Info,
+                "First, once for this machine: the Curve Shaper check (does this CPU act on the Curve Shaper?). The session goes on when it ends.",
+            ),
+            Err(e) => self.log(
+                Level::Warn,
+                &format!(
+                    "The Curve Shaper check could not run before the session: {}",
+                    e.message
+                ),
+            ),
+        }
+    }
+
     /// Cooldown: sleeps `d`, handling owner commands; ends early once the session is no
     /// longer active (paused, stopped) or on shutdown.
     fn sleep(&mut self, d: Duration) {
@@ -1704,7 +2000,7 @@ impl Orchestrator {
             Owner::Pause => self.pause(),
             Owner::Resume => self.resume(),
             Owner::CheckPerformance => self.check_performance(),
-            Owner::Check(req) => self.start_check(req),
+            Owner::Check(req) => self.start_check(req, BY),
             Owner::StopCheck => {
                 if let Some(check) = self.check.take() {
                     let reason = lock(&self.shared.check).stop.take();
@@ -1907,6 +2203,7 @@ impl Orchestrator {
                 ),
             },
         )?;
+        tuner.set_boost_override(*lock(&self.shared.boost_override_mhz));
         let now = UnixMillis::now();
         let info = MachineInfo {
             cpu_model: self.topo.cpu_model.clone(),
@@ -1938,8 +2235,10 @@ impl Orchestrator {
         });
         self.unloadable = None;
         self.boot_parked = false;
+        self.shaper_zero_due = true;
         self.warn_weak_board();
         self.publish(Activity::Idle, None);
+        self.shaper_check_before_session();
         Ok(json!({ "session_id": id.0 }))
     }
 
@@ -1979,6 +2278,9 @@ impl Orchestrator {
             return Err(undecided_conflict());
         }
         s.tuner.resume();
+        s.tuner
+            .set_boost_override(*lock(&self.shared.boost_override_mhz));
+        self.shaper_zero_due = true;
         self.shared.fans.clear_stalls();
         // The owner accepts the machine as it is now for this session's offsets.
         must(
@@ -2081,7 +2383,10 @@ impl Orchestrator {
             );
         }
         s.completion_seen = false;
+        s.tuner
+            .set_boost_override(*lock(&self.shared.boost_override_mhz));
         self.boot_parked = false;
+        self.shaper_zero_due = true;
         self.log(
             Level::Info,
             &if was_on {
@@ -2100,7 +2405,9 @@ impl Orchestrator {
         Ok(json!({}))
     }
 
-    /// One line of the event log outside any session (the owner's test runs).
+    /// One line of a test run's log: outside any session (the owner's test runs), except
+    /// for a run that is part of an active session (the Curve Shaper check before a
+    /// session's first test), whose lines are the session's.
     fn log_outside(&mut self, level: Level, message: &str) {
         let message = &log_line(message);
         match level {
@@ -2108,9 +2415,10 @@ impl Orchestrator {
             Level::Warn => tracing::warn!("{message}"),
             Level::Error => tracing::error!("{message}"),
         }
+        let session = self.session.as_ref().filter(|s| s.active()).map(|s| s.id);
         must(
             self.store
-                .append_event(None, level, None, message, UnixMillis::now()),
+                .append_event(session, level, None, message, UnixMillis::now()),
         );
         self.shared.bump_events();
     }
@@ -2158,8 +2466,8 @@ impl Orchestrator {
     /// `POST /api/check`: the owner's own test run, on a machine no tuning session is
     /// using (a recheck: of the session's values). Every core's value is read first (what
     /// it gets back afterwards), and the run is on record as running before any offset
-    /// of it is written.
-    fn start_check(&mut self, ask: crate::check::Ask) -> Reply {
+    /// of it is written. `by`: who started it, for the log.
+    fn start_check(&mut self, ask: crate::check::Ask, by: &str) -> Reply {
         if let Some(reason) = self.shared.fatal() {
             return Err(ApiError::new(412, reason));
         }
@@ -2190,12 +2498,37 @@ impl Orchestrator {
         }
         let req: CheckRequest = match ask {
             crate::check::Ask::Run(req) => req,
-            crate::check::Ask::Recheck { co } => {
+            crate::check::Ask::Recheck { co, power_plan } => {
                 let mut values = self.sheet()?;
                 values.extend(co);
-                crate::check::recheck(values)
+                crate::check::recheck(values, power_plan)
             }
+            crate::check::Ask::CurveShaper => self.shaper_check_request()?,
         };
+        self.begin_check(req, by)
+    }
+
+    /// The Curve Shaper check of this machine, if its CPU has a Curve Shaper to write.
+    fn shaper_check_request(&self) -> Result<CheckRequest, ApiError> {
+        self.shaper_supported();
+        let view = lock(&self.shared.curve_shaper).clone();
+        if !view.supported {
+            return Err(ApiError::new(
+                409,
+                view.reason
+                    .unwrap_or_else(|| "This CPU has no Curve Shaper to check.".into()),
+            ));
+        }
+        let core = self
+            .best_core()
+            .ok_or_else(|| ApiError::new(412, "There is no machine to test."))?;
+        Ok(crate::check::curve_shaper(core))
+    }
+
+    /// A test run starts (its own preconditions checked by the caller): every core's value
+    /// read (what it gets back afterwards), the run on record as running, the Curve Shaper
+    /// at 0, the first step next.
+    fn begin_check(&mut self, req: CheckRequest, by: &str) -> Reply {
         let Some(machine) = &self.machine else {
             return Err(ApiError::new(412, "There is no machine to test."));
         };
@@ -2226,7 +2559,7 @@ impl Orchestrator {
                 self.machine_id,
                 &req,
                 &restore,
-                crate::check::steps(&req),
+                crate::check::steps(&req, &cfg),
                 &boot,
                 UnixMillis::now(),
             )
@@ -2235,10 +2568,12 @@ impl Orchestrator {
         self.log_outside(
             Level::Info,
             &format!(
-                "Test run {id} started by {BY}: {}.",
+                "Test run {id} started by {by}: {}.",
                 crate::check::describe(&req)
             ),
         );
+        // (Before the first offset of the run is written.)
+        self.zero_shaper(false);
         *lock(&self.shared.check) = CheckView {
             newest: Some(check.clone()),
             step: None,
@@ -2268,7 +2603,12 @@ impl Orchestrator {
             return;
         };
         let cfg = lock(&self.shared.next_config).clone();
-        let req = crate::check::step_request(&check, index, &cfg);
+        let req = crate::check::step_request(&check, index, &cfg, &self.topo);
+        let role = check.steps[index].role;
+        let measures_vcore = matches!(
+            role,
+            Some(StepRole::Baseline | StepRole::Reference | StepRole::Shaper)
+        );
         let started = UnixMillis::now();
         check.steps[index].state = StepState::Running;
         check.steps[index].started_at = Some(started);
@@ -2293,50 +2633,99 @@ impl Orchestrator {
         let Some(machine) = &self.machine else {
             return;
         };
+        // The ZENCURVE drive is not mounted from here until every core is back (and the Vcore
+        // sampler below starts only once it is unmounted).
+        let exchange_hold = crate::exchange::hold_for_test();
+        // The Curve Shaper check's third phase: +10 on all 15 cells for the step (more
+        // voltage than stock: safe), back to 0 right after it.
+        let shaper_set = if role == Some(StepRole::Shaper) {
+            machine.shaper.set_all(crate::check::SHAPER_OFFSET).err()
+        } else {
+            None
+        };
+        if shaper_set.as_ref().is_some_and(is_mailbox_wedged) {
+            self.shared.set_fatal(WEDGED.to_owned());
+        }
         // (How long the load ran, as the owner lived it: a stopped or refused test's
         // report may say 0, a simulated one its nominal length.)
         let ran = Instant::now();
-        let report = std::thread::scope(|scope| {
-            let (done, ticks) = std::sync::mpsc::channel::<()>();
-            let data_dir = &self.shared.data_dir;
-            let id = check.id;
-            scope.spawn(move || {
-                while let Err(RecvTimeoutError::Timeout) = ticks.recv_timeout(CHECK_ALIVE_EVERY) {
-                    write_alive(data_dir, id);
-                }
-            });
-            let report = execute(
-                machine,
-                &self.topo,
-                self.isolation.as_ref(),
-                &self.shared,
-                &check.restore,
-                &req,
-                &cancel,
-            );
-            drop(done);
-            report
-        });
+        let (report, vcore_v) = match shaper_set {
+            Some(e) => (
+                apparatus(&req, format!("the Curve Shaper could not be set: {e}")),
+                None,
+            ),
+            None => std::thread::scope(|scope| {
+                let (done, ticks) = std::sync::mpsc::channel::<()>();
+                let data_dir = &self.shared.data_dir;
+                let id = check.id;
+                scope.spawn(move || {
+                    while let Err(RecvTimeoutError::Timeout) = ticks.recv_timeout(CHECK_ALIVE_EVERY)
+                    {
+                        write_alive(data_dir, id);
+                    }
+                });
+                let telemetry = machine.telemetry.as_ref();
+                let sampler = measures_vcore.then(|| {
+                    let (stop, stopped) = std::sync::mpsc::channel::<()>();
+                    (stop, scope.spawn(move || mean_vcore(telemetry, &stopped)))
+                });
+                let report = execute(
+                    machine,
+                    &self.topo,
+                    self.isolation.as_ref(),
+                    &self.shared,
+                    &check.restore,
+                    &req,
+                    &cancel,
+                );
+                drop(done);
+                let vcore_v = sampler.and_then(|(stop, sampling)| {
+                    drop(stop);
+                    sampling.join().ok().flatten()
+                });
+                (report, vcore_v)
+            }),
+        };
+        let unzeroed = if role == Some(StepRole::Shaper) {
+            machine.shaper.zero().err()
+        } else {
+            None
+        };
         lock(&self.shared.cancel).flag = None;
         // Every core back BEFORE the controller may use the loaded cores again (I4).
         let reverted = apply(machine.co.as_ref(), &check.restore);
+        if let Some(e) = unzeroed {
+            self.shaper_not_zeroed(&e);
+        }
         if let Some(iso) = &self.isolation
             && let Err(e) = iso.restore()
         {
             tracing::error!("restoring the controller cpuset: {e}");
         }
+        drop(exchange_hold);
         let (state, failed_cores, message) = crate::check::step_outcome(&report);
         // The next core is loaded once the CPU has cooled down, as after a tuner test.
         self.check_cool_until = matches!(report.verdict, Verdict::Thermal { .. }).then(|| {
             Instant::now()
                 + Duration::try_from_secs_f64(cfg.thermal_cooldown_seconds).unwrap_or_default()
         });
+        let stock_mhz = step_core_stock_mhz(&self.shared, check.steps[index].core);
         let step = &mut check.steps[index];
         step.state = state;
         step.ended_at = Some(UnixMillis::now());
         step.ran_s = Some(ran.elapsed().as_secs_f64());
         step.failed_cores = failed_cores;
         step.message = message;
+        step.vcore_v = vcore_v.filter(|_| state == StepState::Passed);
+        if let Some(bench) = report.bench.filter(|_| state == StepState::Passed) {
+            step.score = Some(bench.score);
+            step.effective_mhz = bench.effective_mhz;
+            step.package_w = bench.package_w;
+            if let (Some(now), Some(stock)) = (bench.effective_mhz, stock_mhz) {
+                step.delta_mhz = Some(now - stock);
+                step.delta_pct = Some((now - stock) / stock * 100.0);
+            }
+        }
         lock(&self.shared.check).step = None;
         if let Err(f) = reverted {
             // `end_check` puts them back once more and says so if it cannot.
@@ -2357,7 +2746,11 @@ impl Orchestrator {
         } else {
             // (A recheck goes on once each core ran alone.)
             if !check.steps.iter().any(|s| s.state == StepState::Pending) {
-                check.steps.extend(crate::check::follow_up(&check));
+                let pair = crate::check::preferred_pair(&check.request.cores, |core| {
+                    let i = self.topo.cores.iter().position(|c| c.id == core)?;
+                    self.shared.core_ratings.get(i).copied().flatten()
+                });
+                check.steps.extend(crate::check::follow_up(&check, &pair));
             }
             if check.steps.iter().any(|s| s.state == StepState::Pending) {
                 must(self.store.save_check(&check));
@@ -2401,14 +2794,30 @@ impl Orchestrator {
         };
         let outcome = crate::check::outcome_words(&check);
         let mut reason: Vec<String> = stopped.into_iter().chain(outcome).collect();
+        if check.request.preset == Some(Preset::CurveShaper) {
+            self.shaper_back_to_zero();
+            let source = self
+                .machine
+                .as_ref()
+                .and_then(|m| m.telemetry.vcore_source());
+            if check.state == CheckState::Passed
+                && let Some(result) =
+                    crate::check::shaper_result(&check.steps, source, UnixMillis::now())
+            {
+                must(self.store.set_curve_shaper_check(self.machine_id, &result));
+                reason.push(crate::check::shaper_words(&result));
+                lock(&self.shared.curve_shaper).check = Some(result);
+            }
+        }
         match restored {
             Ok(()) => {}
             Err(f) => {
                 let why = sentence(format!(
                     "The cores could not be put back to their values from before the test run ({f}): reboot to clear them"
                 ));
-                // N6: every start of this boot says so again (and reverts when it can).
-                write_marker(&self.shared.run_dir, OFFSETS_MARKER, &why);
+                // N6: every start of this boot says so again (and puts back these values
+                // when it can).
+                write_offsets_marker(&self.shared.run_dir, &why, Some(&check.restore));
                 if f == CoFault::Wedged {
                     self.shared.set_fatal(WEDGED.to_owned());
                 } else {
@@ -2427,6 +2836,10 @@ impl Orchestrator {
         self.supervisor.disarm();
         let (level, line) = match &check.reason {
             None => (Level::Info, format!("Test run {} passed.", check.id)),
+            // (The Curve Shaper check's result.)
+            Some(why) if check.state == CheckState::Passed => {
+                (Level::Info, format!("Test run {} passed: {why}", check.id))
+            }
             Some(why) => (
                 if check.state == CheckState::Stopped {
                     Level::Info
@@ -2444,6 +2857,7 @@ impl Orchestrator {
         };
         self.check_cool_until = None;
         self.publish(Activity::Idle, None);
+        crate::exchange::request();
     }
 
     /// A test run this machine was running when the daemon or the machine went down. A
@@ -2736,11 +3150,17 @@ mod tests {
             tools: None,
             has_temperature: true,
             bios: crate::sysinfo::Bios::default(),
+            firmware_setup: true,
+            core_ratings: Vec::new(),
             kernel: None,
             identity: crate::sim_identity(topo, "A", None, 166),
             profile: Mutex::new(None),
             stock_fingerprint: "test".into(),
             stock_check: Mutex::new(None),
+            curve_shaper: Mutex::new(crate::shared::CurveShaperView::default()),
+            pbo_at_startup: Mutex::new(None),
+            boost_override_mhz: Mutex::new(None),
+            co_current: tokio::sync::Mutex::new(None),
             watchdog: crate::sysinfo::WatchdogDevice::default(),
             port: 0,
             fatal: Mutex::new(None),
@@ -2807,6 +3227,16 @@ mod tests {
         script: Arc<Script>,
         kernel: Arc<dyn KernelEvents>,
     ) -> Orchestrator {
+        orchestrator_with(db, co.clone(), script, kernel)
+    }
+
+    /// With any Curve Optimizer control in front of the recorded one.
+    fn orchestrator_with(
+        db: &std::path::Path,
+        co: Arc<dyn CoControl>,
+        script: Arc<Script>,
+        kernel: Arc<dyn KernelEvents>,
+    ) -> Orchestrator {
         let hw: Arc<dyn crate::fans::FanHw> = Arc::new(RecFans::default());
         let fans = Arc::new(crate::fans::Fans::new(hw, db.parent(), None));
         let topo = zc_sim::ryzen_7700x();
@@ -2817,6 +3247,8 @@ mod tests {
             kernel,
             runner: Box::new(ScriptRef(script)),
             telemetry: Arc::new(Quiet),
+            shaper: Arc::new(crate::platform::NoShaper("No Curve Shaper here.".into())),
+            fused_fmax: None,
         };
         let mut store = Store::open(db).unwrap();
         let id = test_machine(&mut store);
@@ -3066,6 +3498,98 @@ mod tests {
         }
     }
 
+    /// The recorded control, except that core 5 refuses to go back to 0 while `stuck`.
+    struct Core5Stuck {
+        inner: Arc<RecCo>,
+        stuck: AtomicBool,
+    }
+
+    impl CoControl for Core5Stuck {
+        fn range(&self) -> std::ops::RangeInclusive<CoOffset> {
+            self.inner.range()
+        }
+        fn get(&self, core: CoreId) -> Result<CoOffset, HwError> {
+            self.inner.get(core)
+        }
+        fn set(&self, core: CoreId, offset: CoOffset) -> Result<(), HwError> {
+            if self.stuck.load(Ordering::SeqCst) && core == CoreId(5) && offset == 0 {
+                return Err(HwError::Other("core 5 refuses".into()));
+            }
+            self.inner.set(core, offset)
+        }
+    }
+
+    /// N6 (review of round K2): a test run that could not give a core outside the session
+    /// its value back leaves that core's value in the marker; a restart in the same boot
+    /// puts it back, or keeps the warning, never clears it with the test run's offset
+    /// still applied.
+    #[test]
+    fn a_restart_puts_back_every_core_a_test_run_left_or_keeps_the_warning() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("zencurve.db");
+        let co = Arc::new(RecCo {
+            db: db.clone(),
+            now: Mutex::new(BTreeMap::new()),
+            sets: Mutex::new(Vec::new()),
+        });
+        let script = Arc::new(Script {
+            co: co.clone(),
+            verdicts: Mutex::new(VecDeque::new()),
+            seen: Mutex::new(Vec::new()),
+            self_tests: Mutex::new(Vec::new()),
+        });
+        let flaky = Arc::new(Core5Stuck {
+            inner: co.clone(),
+            stuck: AtomicBool::new(true),
+        });
+        let control = || -> Arc<dyn CoControl> { flaky.clone() };
+        let mut o = orchestrator_with(&db, control(), script.clone(), Arc::new(Quiet));
+        let cfg = TunerConfig {
+            cores_to_test: Some(vec![CoreId(0)]),
+            ..TunerConfig::default()
+        };
+        o.start(Some(cfg)).unwrap();
+        o.stop().unwrap();
+        let req: CheckRequest = serde_json::from_value(json!({
+            "cores": [5], "co": { "5": -40 }, "mode": "each", "keep_others": false,
+            "workload": { "kind": "memory" }, "minutes": 1
+        }))
+        .unwrap();
+        o.start_check(crate::check::Ask::Run(req), BY).unwrap();
+        let check = o.check.take().unwrap();
+        o.check_step(check);
+        let marker = o.shared.run_dir.join(OFFSETS_MARKER);
+        assert!(
+            marker.exists(),
+            "the run could not give core 5 its value back"
+        );
+        assert_eq!(lock(&co.now).get(&CoreId(5)).copied(), Some(-40));
+        drop(o);
+
+        let core5 = || lock(&co.now).get(&CoreId(5)).copied().unwrap_or(0);
+        // A restart in the same boot, core 5 still refusing: the warning stays.
+        let mut o = orchestrator_with(&db, control(), script.clone(), Arc::new(Quiet));
+        o.startup().unwrap();
+        assert_eq!(core5(), -40);
+        assert!(marker.exists(), "core 5 refused, yet the marker went");
+        assert!(
+            o.shared
+                .fatal()
+                .is_some_and(|f| f.contains("could not be put back")),
+            "{:?}",
+            o.shared.fatal()
+        );
+        drop(o);
+
+        // Once core 5 takes it: back at 0, and only then the marker goes.
+        flaky.stuck.store(false, Ordering::SeqCst);
+        let mut o = orchestrator_with(&db, control(), script, Arc::new(Quiet));
+        o.startup().unwrap();
+        assert_eq!(core5(), 0);
+        assert!(!marker.exists());
+        assert!(o.shared.fatal().is_none(), "{:?}", o.shared.fatal());
+    }
+
     /// N6: a test interrupted in this boot whose offsets cannot be reverted (no machine,
     /// the CO control fails) is still recorded as an interruption, so the reboot the
     /// warning asks for charges nobody a crash; the warning lives on in a marker that
@@ -3177,7 +3701,7 @@ mod tests {
             "workload": { "kind": "memory" }, "minutes": 1
         }))
         .unwrap();
-        o.start_check(crate::check::Ask::Run(req)).unwrap();
+        o.start_check(crate::check::Ask::Run(req), BY).unwrap();
         // The daemon dies in the step: on record as running, its offset applied.
         let mut check = o.check.take().unwrap();
         check.steps[0].state = StepState::Running;

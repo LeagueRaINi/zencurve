@@ -21,6 +21,7 @@
 //! | owner cancel | `Cancelled` |
 //! | kernel journal unreadable during the test | `Apparatus` |
 //! | `freq_cap_mhz` cannot be written and read back | `Startup` |
+//! | `power_plan: high_performance` (governor and minimum clock) cannot be written and read back on every CPU | `Startup` |
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -29,9 +30,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use zc_core::{
-    Backend, BenchResult, CancelFlag, CoreId, CoreInfo, FftPreset, KernelEvents, StressMode,
-    StressSpec, TelemetrySource, TestReport, TestRequest, Topology, UnixMillis, Verdict, Workload,
-    WorkloadRunner,
+    Backend, BenchResult, CancelFlag, CoreId, CoreInfo, FftPreset, KernelEvents, PowerPlan,
+    StressMode, StressSpec, TelemetrySource, TestReport, TestRequest, Topology, UnixMillis,
+    Verdict, Workload, WorkloadRunner,
 };
 
 use crate::backend::StressBackend;
@@ -45,6 +46,7 @@ use crate::containment::{Cgroups, ContainHelper};
 use crate::execution::{CpuTimes, Env, LaneVerdict, ProcStat, TestCtx, Timings, WatchEnd, watch};
 use crate::freq::{self, FreqCap};
 use crate::memory_budget::{BudgetSources, memory_budget};
+use crate::power::{self, HighPerformance};
 use crate::tools::{self, Tools};
 use crate::{parallel, scheduler};
 
@@ -87,7 +89,7 @@ pub struct RunnerConfig {
     pub timings: Timings,
     /// `/proc`: CPU times, payload cgroup membership, meminfo.
     pub proc_root: PathBuf,
-    /// `/sys/devices/system/cpu`: frequency caps.
+    /// `/sys/devices/system/cpu`: frequency caps and governors.
     pub cpu_sysfs: PathBuf,
     /// `/dev/cpu`: APERF for the benchmark's effective clock (needs the `msr` module).
     pub msr_root: PathBuf,
@@ -375,6 +377,25 @@ impl StressRunner {
         if let Some(why) = self.torture_untested(&req.workload) {
             return Outcome::refused(why);
         }
+        // Held until the workload is torn down; dropping it restores the previous
+        // governors (after the caps below, which drop first).
+        let plan = match req.power_plan {
+            PowerPlan::HighPerformance => match HighPerformance::apply(&self.cpu_sysfs) {
+                Ok(plan) => Some(plan),
+                Err(why) => {
+                    return Outcome::refused(format!(
+                        "the high performance power plan could not be set (fail closed): {why}"
+                    ));
+                }
+            },
+            PowerPlan::Balanced => None,
+        };
+        tracing::info!("{}", power::describe(req.power_plan, &self.cpu_sysfs));
+        if plan.is_some()
+            && let Some(cppc) = power::cppc_request(&self.msr_root, topo)
+        {
+            tracing::info!("{cppc}");
+        }
         // Held until the workload is torn down; dropping it restores the previous caps.
         let _cap = match req.freq_cap_mhz {
             Some(mhz) => {
@@ -609,6 +630,7 @@ impl WorkloadRunner for StressRunner {
             UnixMillis::now(),
             req.thermal,
         );
+        ctx.power_plan = req.power_plan;
         let outcome = self.execute(req, topo, &mut ctx);
         let verdict = overall(&outcome, &stressed, cancel.is_cancelled());
         let bench = outcome

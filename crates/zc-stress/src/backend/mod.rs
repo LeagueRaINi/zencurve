@@ -14,7 +14,7 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use zc_core::{FftPreset, StressMode};
+use zc_core::{FftPreset, PowerPlan, StressMode};
 
 /// How a process ended, in upstream's `Popen.returncode` convention: `-N` = killed by
 /// signal N, otherwise the exit code.
@@ -88,6 +88,8 @@ pub struct StressConfig {
     pub threads: usize,
     /// Memory per instance, for the tools that take a size.
     pub memory_mb: Option<u32>,
+    /// The test's power plan (a backend may judge clocks by it).
+    pub power_plan: PowerPlan,
 }
 
 /// A command line for the payload (the containment helper is prepended by the runner).

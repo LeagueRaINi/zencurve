@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use rustix::process::Signal;
 use zc_core::{
-    CancelFlag, CoreId, CpuId, FailClass, KernelEvents, MceEvent, TelemetrySource, ThermalLimits,
-    Topology, UnixMillis, Verdict,
+    CancelFlag, CoreId, CpuId, FailClass, KernelEvents, MceEvent, PowerPlan, TelemetrySource,
+    ThermalLimits, Topology, UnixMillis, Verdict,
 };
 
 use crate::backend::{Parsed, ReturnCode, StressBackend, StressConfig, is_killed_by_us};
@@ -285,6 +285,8 @@ pub(crate) struct TestCtx<'a> {
     seen: Vec<MceEvent>,
     /// A verdict ended the test (upstream's stop event, minus the owner's cancel).
     pub stopped: bool,
+    /// The test's power plan, for the backends (`StressConfig::power_plan`).
+    pub power_plan: PowerPlan,
 }
 
 impl<'a> TestCtx<'a> {
@@ -314,6 +316,7 @@ impl<'a> TestCtx<'a> {
             meter: None,
             seen: Vec::new(),
             stopped: false,
+            power_plan: PowerPlan::default(),
         }
     }
 

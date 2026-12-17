@@ -75,6 +75,7 @@ pub(crate) fn single(
         fft: spec.fft,
         threads: lane.cpus.len(),
         memory_mb: None,
+        power_plan: ctx.power_plan,
     };
     let (sustained, bursts, idle) = if spectrum {
         spectrum_split(duration, timings)
@@ -175,11 +176,13 @@ pub(crate) fn transitions(
             })
         })
         .collect();
+    let power_plan = ctx.power_plan;
     let config = |_: &Lane| StressConfig {
         mode: spec.mode,
         fft: spec.fft,
         threads: 1,
         memory_mb: None,
+        power_plan,
     };
     let start = Instant::now();
     let mut out = Outcome::default();

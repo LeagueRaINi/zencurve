@@ -907,6 +907,7 @@ mod tests {
                 require_sensor: true,
             },
             freq_cap_mhz: None,
+            power_plan: zc_core::PowerPlan::Balanced,
         };
         let measured = |stressed: &[CoreId], offset| {
             let SimOutcome::Report(report) = sim.step(&request(stressed, offset)) else {

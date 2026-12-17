@@ -23,6 +23,8 @@ const GROUPS = [
   ['Search', [
     ['start_offset', 'Start offset', 'int'],
     ['max_offset', 'Max offset', 'int', 'Most aggressive offset tried; clamped to the CPU’s CO range.'],
+    ['allow_positive', 'Try positive offsets for a core that is unstable at 0', 'bool', 'Such a core gets more voltage than stock, +2 at a time, up to the max positive offset.'],
+    ['max_positive_offset', 'Max positive offset', 'int', 'The most voltage a core may get that way, from 0 to 30.'],
     ['coarse_step', 'Coarse step', 'int'],
     ['fine_step', 'Fine step', 'int'],
     ['direction', 'Direction', 'enum'],

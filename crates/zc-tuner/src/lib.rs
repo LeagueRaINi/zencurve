@@ -159,6 +159,11 @@ pub struct CoreResult {
     /// Absent in summaries stored before the performance check existed.
     #[serde(default)]
     pub perf: Option<CorePerf>,
+    /// Why the value needs a word, in a sentence: a positive value is more voltage than
+    /// stock ("Needs more voltage than stock with your boost override."), or the core is
+    /// unstable even with the most voltage positive offsets may give.
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 /// A core's performance at its tuned benchmark offset, measured alone in both benchmarks
@@ -270,6 +275,9 @@ pub struct CoreStatus {
     /// The performance check of the tuned benchmark ([`CorePerf`]).
     #[serde(default)]
     pub perf: Option<CorePerf>,
+    /// As [`CoreResult::note`].
+    #[serde(default)]
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

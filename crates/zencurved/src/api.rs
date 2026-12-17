@@ -119,6 +119,7 @@ pub struct TestJson {
     pub stressed: Vec<CoreId>,
     pub co: BTreeMap<CoreId, CoOffset>,
     pub freq_cap_mhz: Option<u32>,
+    pub power_plan: zc_core::PowerPlan,
     pub started_at: UnixMillis,
     pub duration_s: f64,
     pub elapsed_s: f64,
@@ -145,6 +146,9 @@ pub struct CoreJson {
     pub hardening_tier: Option<usize>,
     /// What the benchmark says of the core's clock; as in `/api/results`.
     pub perf: Option<zc_tuner::CorePerf>,
+    /// A sentence on the value: a positive one needs more voltage than stock, or the core
+    /// is unstable even with the most positive offsets may give.
+    pub note: Option<String>,
 }
 
 impl From<&CoreStatus> for CoreJson {
@@ -162,6 +166,7 @@ impl From<&CoreStatus> for CoreJson {
             tested_s: c.cumulative_test_time.as_secs_f64(),
             hardening_tier: c.hardening_tier,
             perf: c.perf.clone(),
+            note: c.note.clone(),
         }
     }
 }
@@ -246,6 +251,7 @@ fn test_json(req: &TestRequest, started_at: UnixMillis, now: UnixMillis) -> Test
         stressed: req.stressed.clone(),
         co: req.co.clone(),
         freq_cap_mhz: req.freq_cap_mhz,
+        power_plan: req.power_plan,
         started_at,
         duration_s: req.duration.as_secs_f64(),
         elapsed_s: now.0.saturating_sub(started_at.0) as f64 / 1000.0,
@@ -394,6 +400,17 @@ pub struct ResultCore {
     /// What the benchmark says of the core's clock (gain, the clock check, its
     /// recommendation); null when the core was not measured alone at stock and tuned.
     pub perf: Option<zc_tuner::CorePerf>,
+    /// As `cores[].note` of `/api/status`.
+    pub note: Option<String>,
+}
+
+/// An offset as the BIOS shows it: "+4" for a positive one.
+fn signed(v: CoOffset) -> String {
+    if v > 0 {
+        format!("+{v}")
+    } else {
+        v.to_string()
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -421,6 +438,7 @@ pub fn results(session: &SessionView, margin: u32) -> Option<ResultsJson> {
                     best: c.best,
                     provisional: c.provisional,
                     perf: c.perf.clone(),
+                    note: c.note.clone(),
                 },
                 c.baseline,
             )
@@ -474,15 +492,22 @@ fn results_json(
                 .best
                 .map(|v| sheet_value(v, margin, baseline, c.perf.as_ref())),
             perf: c.perf,
+            note: c.note,
         })
         .collect();
     let text = cores
         .iter()
-        .map(|c| match (c.recommended_bios, c.provisional) {
-            _ if c.phase == Phase::Excluded => format!("Core {}: (excluded)", c.core.0),
-            (Some(v), false) => format!("Core {}: {v}", c.core.0),
-            (Some(v), true) => format!("Core {}: {v} (provisional)", c.core.0),
-            (None, _) => format!("Core {}: (not finished)", c.core.0),
+        .map(|c| {
+            let line = match (c.recommended_bios, c.provisional) {
+                _ if c.phase == Phase::Excluded => format!("Core {}: (excluded)", c.core.0),
+                (Some(v), false) => format!("Core {}: {}", c.core.0, signed(v)),
+                (Some(v), true) => format!("Core {}: {} (provisional)", c.core.0, signed(v)),
+                (None, _) => format!("Core {}: (not finished)", c.core.0),
+            };
+            match &c.note {
+                Some(note) => format!("{line} – {note}"),
+                None => line,
+            }
         })
         .collect::<Vec<_>>()
         .join("\n");
@@ -658,19 +683,40 @@ pub struct SystemCore {
     pub ccd: u8,
     pub ccx: u8,
     pub max_mhz: Option<u32>,
+    /// ACPI CPPC `highest_perf` of the core's first CPU; null when unreadable.
+    pub rating: Option<u32>,
+    /// 1 = the best-rated core; equal ratings share a rank.
+    pub rank: Option<u32>,
+}
+
+/// Competition ranks of `ratings` (higher is better): 196, 196, 191 rank 1, 1, 3. An
+/// unreadable rating has no rank and does not count.
+fn ranks(ratings: &[Option<u32>]) -> Vec<Option<u32>> {
+    ratings
+        .iter()
+        .map(|r| {
+            let r = (*r)?;
+            let better = ratings.iter().flatten().filter(|o| **o > r).count();
+            Some(u32::try_from(better).unwrap_or(u32::MAX).saturating_add(1))
+        })
+        .collect()
 }
 
 pub fn system(shared: &Shared) -> serde_json::Value {
     let t = &shared.topo;
+    let rank = ranks(&shared.core_ratings);
     let cores: Vec<SystemCore> = t
         .cores
         .iter()
-        .map(|c| SystemCore {
+        .enumerate()
+        .map(|(i, c)| SystemCore {
             core: c.id,
             cpus: c.cpus.iter().map(|x| x.0).collect(),
             ccd: c.ccd,
             ccx: c.ccx,
             max_mhz: c.max_mhz,
+            rating: shared.core_ratings.get(i).copied().flatten(),
+            rank: rank.get(i).copied().flatten(),
         })
         .collect();
     serde_json::json!({
@@ -685,6 +731,8 @@ pub fn system(shared: &Shared) -> serde_json::Value {
             "co_range": shared.co_range.map(|(a, b)| [a, b]),
         },
         "bios": shared.bios,
+        "firmware_setup": shared.firmware_setup,
+        "curve_shaper": lock(&shared.curve_shaper).clone(),
         "kernel": shared.kernel,
         "boot_id": shared.boot.as_ref().map(|b| b.0.clone()),
         "network": {
@@ -692,6 +740,7 @@ pub fn system(shared: &Shared) -> serde_json::Value {
             "addresses": sysinfo::addresses(),
         },
         "machine": machine(shared),
+        "exchange": crate::exchange::status(),
     })
 }
 
@@ -713,6 +762,37 @@ pub fn machine_json(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn equal_ratings_share_a_rank_and_the_next_rank_skips() {
+        assert_eq!(
+            ranks(&[Some(196), Some(196), Some(191)]),
+            [Some(1), Some(1), Some(3)]
+        );
+        // The owner's 7700X, BIOS core order; an unreadable rating ranks nothing.
+        assert_eq!(
+            ranks(&[
+                Some(196),
+                Some(196),
+                Some(191),
+                Some(166),
+                Some(176),
+                Some(171),
+                Some(186),
+                None
+            ]),
+            [
+                Some(1),
+                Some(1),
+                Some(3),
+                Some(7),
+                Some(5),
+                Some(6),
+                Some(4),
+                None
+            ]
+        );
+    }
 
     #[test]
     fn validating_index_counts_only_enabled_stages() {
@@ -752,6 +832,7 @@ mod tests {
             cumulative_test_time: std::time::Duration::ZERO,
             hardening_tier: None,
             perf: None,
+            note: None,
         };
         let view = |phase, provisional| SessionView {
             id: zc_store::SessionId(1),
@@ -823,6 +904,7 @@ mod tests {
                 require_sensor: true,
             },
             freq_cap_mhz: None,
+            power_plan: zc_core::PowerPlan::Balanced,
         };
         let report = zc_core::TestReport {
             test_id: 7,

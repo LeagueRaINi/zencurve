@@ -248,14 +248,17 @@ pub fn pbo_command(codename: Codename, query: PboQuery) -> Option<u32> {
     }
 }
 
+/// `IsOverclockable` bit 2. Raphael firmware analysis (handler 0x1D1A4, fuse/feature id
+/// 0x2CDA): the Curve Shaper capability; AMD's own overclocking menu offers Curve Shaper only
+/// when it is set.
+pub const OC_CAP_CURVE_SHAPER: u32 = 0x4;
+
 /// Capability bits of `IsOverclockable` word 0 ([ZS] Cpu.cs `OcCapabilities`).
 const OC_CAPABILITIES: [(u32, &str); 6] = [
     (0x1, "overclocking enabled"),
     (0x2, "power limits available"),
-    // Raphael firmware analysis: bit 2 is the Curve Shaper capability fuse; AMD's own
-    // overclocking menu offers Curve Shaper only when it is set.
     (
-        0x4,
+        OC_CAP_CURVE_SHAPER,
         "bit 2 (PBO available per ZenStates; Curve Shaper capability per the Raphael firmware)",
     ),
     (0x10, "GPU overclocking available"),

@@ -329,6 +329,8 @@ function onStatus(s) {
     loadSystem();
     if (isRefused()) loadDevices();
   }
+  // A run that ended may change what /api/system says: the Curve Shaper check's result, the ZENCURVE drive's copies.
+  if (prev && str(obj(prev.check).state) === 'running' && str(obj(s.check).state) !== 'running') loadSystem();
   // An undecided CPU, or its answer, arrives with the status (docs/api.md, `machine`).
   if (isObj(s.machine) && JSON.stringify(s.machine) !== JSON.stringify(obj(prev?.machine))) {
     if (prev) { loadSystem(); loadMachines(); queueSessions(); queueResults(0); }
@@ -971,6 +973,11 @@ function renderPower() {
   const why = gate || (daemonState() === 'starting' ? 'The tuner is still starting.' : '');
   for (const b of $$('[data-power]')) b.disabled = !!why || busy;
   setWhy($('#power-why'), why);
+  // restart into BIOS: only where the firmware offers it (EFI OsIndications), else disabled with the reason
+  const fw = obj(S.system).firmware_setup === true;
+  const fwWhy = !S.system ? '' : fw ? '' : 'This machine’s firmware does not offer a restart straight into its setup: restart and press its setup key (often Del or F2) instead.';
+  if (!fw) $('#pw-bios').disabled = true;
+  setWhy($('#bios-why'), why ? '' : fwWhy);
   cfg?.gate();
 }
 
@@ -980,6 +987,7 @@ async function runPower(action) {
   renderPower();
   await command('POST', '/api/power', { action }, action === 'reboot'
     ? 'Reboot requested. A running session is paused and stays paused; this page reconnects when the tuner is back.'
+    : action === 'firmware' ? 'Restart into BIOS requested. A running session is paused and stays paused until you resume it after the next boot.'
     : 'Power off requested. A running session is paused and stays paused until you resume it after the next boot.');
   busy = false;
   renderPower();
@@ -1165,6 +1173,7 @@ async function loadSystem() {
     const was = JSON.stringify(obj(S.system).machine);
     S.system = d;
     if (JSON.stringify(obj(d.machine)) !== was) { loadMachines(); renderSessionFilter(); queueSessions(); }
+    if (S.view === 'pair') renderPairView(); // its link to the tuner's address comes from here
     scheduleRender();
   } catch { /* retried on reconnect and every 5 min */ }
 }
@@ -1385,6 +1394,8 @@ function renderResults() {
     const core = str(c.core);
     const value = kind === 'excluded' || kind === 'none' ? '—' : fmtOff(rec);
     const done = ticking && R.entered.has(core);
+    // the tuner's sentence on this value (more voltage than stock, or none was enough), under the row
+    const note = typo(str(c.note));
     const cells = [
       h('span', { class: 'sr__core' }, 'Core', h('b', {}, core)),
       h('span', { class: 'sr__num' }, value),
@@ -1396,11 +1407,12 @@ function renderResults() {
                 : h('span', { class: 'sr__note' }, kind === 'excluded' ? 'excluded: stays at stock' : phase === 'not_started' ? 'not started' : `not finished: ${phaseLabel(phase)}`),
         moved ? h('span', { class: 'sr__note sr__why' }, `faster here than at ${fmtOff(p.offset)}`) : ''),
       h('span', { class: 'sr__side' }, validated == null ? '' : fmtOff(validated)),
+      note ? h('span', { class: 'sr__say' }, note) : '',
     ];
     if (kind !== 'final') return h('li', {}, h('div', { class: 'sr', 'data-kind': kind }, cells));
     return h('li', {}, h('button', {
       type: 'button', class: 'sr', 'data-kind': kind, 'aria-pressed': done ? 'true' : 'false',
-      'aria-label': `Core ${core}: ${value}, final. Mark as entered`,
+      'aria-label': `Core ${core}: ${value}, final.${note ? ` ${note}` : ''} Mark as entered`,
       onclick: () => {
         if (R.entered.has(core)) R.entered.delete(core); else R.entered.add(core);
         R.tickNote = '';

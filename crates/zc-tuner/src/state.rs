@@ -124,6 +124,10 @@ pub struct CoreState {
     /// ...and the most aggressive offset that passed it.
     #[serde(default)]
     pub tier_pass_bound: Option<CoOffset>,
+    /// It failed at the most voltage positive offsets may give it (`max_positive_offset`):
+    /// unstable even with that.
+    #[serde(default)]
+    pub positive_exhausted: bool,
     pub evidence: CoreEvidence,
 }
 
@@ -150,6 +154,7 @@ impl CoreState {
             curve_point: 0,
             tier_fail_bound: None,
             tier_pass_bound: None,
+            positive_exhausted: false,
             evidence: CoreEvidence::default(),
         }
     }

@@ -2187,6 +2187,7 @@ name = "zencurved"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "flate2",
  "futures-util",
  "getrandom 0.4.4",
  "hmac",
@@ -2197,6 +2198,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2",
+ "tar",
  "tempfile",
  "tokio",
  "tower-service",

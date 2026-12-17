@@ -156,6 +156,11 @@ fn each_invalid_field_is_reported_with_its_key() {
             Box::new(|c| c.crash_penalty_steps = 11),
         ),
         (
+            "max_positive_offset",
+            "Must be between 0 and 30.",
+            Box::new(|c| c.max_positive_offset = 31),
+        ),
+        (
             "resume_crash_quarantine_threshold",
             "Must be between 1 and 20.",
             Box::new(|c| c.resume_crash_quarantine_threshold = 0),

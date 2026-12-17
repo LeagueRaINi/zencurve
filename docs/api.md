@@ -87,9 +87,9 @@ The server, in this order:
    constant time: mismatch 401 `"code":"bad_signature"`;
 5. stores the counter durably (`devices.json` replaced atomically and fsynced) and only
    then acts. A failed check never moves the counter. If the counter cannot be stored,
-   the request fails with 500, except `pause` and `stop`, which act first with the counter
-   held in memory and store it afterwards (a full, dying or hanging stick must not block
-   stopping).
+   the request fails with 500, except `pause`, `stop` and `DELETE /api/check`, which act
+   first with the counter held in memory and store it afterwards (a full, dying or
+   hanging stick must not block stopping).
 
 Steps 1 to 3 happen before a body is read. A malformed or missing header is 401
 `"code":"unpaired"`.
@@ -231,6 +231,7 @@ fine) and loads nothing from other origins.
     "stressed": [0, 1, 2, 3, 4, 5, 6, 7],
     "co": { "0": -39, "1": -40, "2": -35, "3": -30, "4": -32, "5": -29, "6": -9, "7": -34 },
     "freq_cap_mhz": null,
+    "power_plan": "high_performance",
     "started_at": 1765750100000,
     "duration_s": 300,
     "elapsed_s": 42.5
@@ -321,12 +322,21 @@ fine) and loads nothing from other origins.
   `heavy` | `heavy_short`). `zencurve` is zencurve's own load-transition workload
   (`zc-torture`); no default configuration uses it, and it ignores `mode` and `fft` (it runs
   every instruction set the CPU has).
+  `power_plan`: `high_performance` | `balanced`, as for a test run (`POST /api/check`).
+  A session runs its validation tests whose load has idle in it (load/idle transitions,
+  bursts, zencurve's own load) under `high_performance`; its search, benchmark and every
+  other test under `balanced`, so stock and tuned scores stay comparable.
 - `wait`: `{ "reason": "...", "until_at": ms }` during a cooldown, else null.
 - `cores`: empty when `session` is null.
 - `cores[].hardening_tier`: 0-based index into the session's `hardening_tiers` while the
   core hardens, else null. `hardening_t1`/`hardening_t2` alternate from tier to tier and
   do not number the tier.
 - `cores[].perf`: what the benchmark says of the core's clock, as in `/api/results`.
+- `cores[].note`: a sentence on the core's value, else null: a positive value
+  (`Needs more voltage than stock with your boost override.` or `Needs more voltage than
+  stock: unstable at 0.`), or a core unstable at every positive value allowed
+  (`Unstable even with +10, the most voltage positive offsets may give.`). Also in
+  `/api/results` `cores[]`.
 - `cores[].phase`: `not_started` | `coarse_search` | `fine_search` | `settled` |
   `confirming` | `confirmed` | `failed_confirm` | `backoff_preconfirm` |
   `backoff_confirming` | `hardening_t1` | `hardening_t2` | `hardened` | `excluded` (taken
@@ -429,7 +439,9 @@ at its tuned value with a clock reading in both.
   re-run measured normally or nothing was checked.
 
 `text` marks provisional values (`Core 0: -37 (provisional)`) and excluded cores
-(`Core 3: (excluded)`; `validated` and `recommended_bios` null).
+(`Core 3: (excluded)`; `validated` and `recommended_bios` null), writes positive values
+with their sign as the BIOS does (`Core 3: +4`) and adds a core's `note` after its value
+(`Core 3: +4 – Needs more voltage than stock: unstable at 0.`).
 `complete` is true only when the session completed AND no core is provisional. A session
 can complete with provisional values (validation off, or a stage could not run): then
 `/api/status` shows `session.phase.kind` `complete`, `cores[].provisional` true and the
@@ -521,21 +533,104 @@ that stressed that core (the per-core offset history). Detail also carries `"ben
   "cpu": {
     "model": "AMD Ryzen 7 7700X 8-Core Processor",
     "generation": "zen4",
-    "cores": [ { "core": 0, "cpus": [0, 8], "ccd": 0, "ccx": 0, "max_mhz": 5450 } ],
+    "cores": [ { "core": 0, "cpus": [0, 8], "ccd": 0, "ccx": 0, "max_mhz": 5450, "rating": 196, "rank": 1 } ],
     "x3d_ccds": []
   },
   "smu": { "version": "84.79.204", "co_range": [-50, 30] },
   "bios": { "vendor": "American Megatrends Inc.", "version": "3854", "date": "04/03/2026", "board": "ROG STRIX X670E-E GAMING WIFI" },
+  "firmware_setup": true,
   "kernel": "6.17.0-zencurve",
   "boot_id": "7b79c162-a27d-4441-b7c9-a7465da34c5b",
   "network": { "hostname": "zencurve", "addresses": ["192.168.1.50"] },
-  "machine": { "id": 2, "undecided": false, "stock_check": null }
+  "machine": { "id": 2, "undecided": false, "stock_check": null },
+  "exchange": { "present": true, "written_at": 1765741300000, "error": null }
 }
 ```
 
 Any field the daemon cannot determine is null. `machine.id` is this machine's row in
 `/api/machines` (null when the daemon runs without its store); `undecided` is explained
 there, `stock_check` below.
+
+- `cpu.cores[].rating`: the core's rating as fused at the factory (ACPI CPPC
+  `highest_perf` of its first CPU; null when unreadable). `rank`: 1 = the best-rated core;
+  equal ratings share a rank and the next rank skips (196, 196, 191 rank 1, 1, 3); null
+  without a rating. Windows and Linux give light work to the highest-rated cores first;
+  rank 1 is the CPU's best core as fused at the factory. With `--simulate` the ratings
+  are a 7700X's (196, 196, 191, 166, 176, 171, 186, 181, repeated for more cores).
+- `firmware_setup`: the firmware can be asked to open its setup at the next start (the
+  EFI variable `OsIndicationsSupported` has bit 0, EFI_OS_INDICATIONS_BOOT_TO_FW_UI);
+  false when the variable is missing (not booted with EFI, or no support). `POST
+  /api/power` `firmware` needs it. With `--simulate` true unless the file
+  `sim-no-firmware-setup` was in the directory at start.
+- `curve_shaper`: `{ "supported": bool, "reason": string|null, "check": {…}|null }`.
+  `supported`: the Curve Shaper can be written on this CPU (the SMU firmware it was
+  analysed on, with the capability; only read-only questions are asked to find out);
+  `reason`: why not, in a sentence, else null. `check`: this machine's newest Curve
+  Shaper check result (below), null before the first: `{ "verdict": "works" | "no_effect"
+  | "unclear" | "unmeasurable", "baseline_v": 1.212, "reference_v": 1.247, "shaper_v":
+  1.243, "source": "cpu_driver" | "board_sensor" | "simulated" | null, "at": ms }` (mean
+  Vcore in volts of each phase; null without a reading). With `--simulate` the CPU has a
+  Curve Shaper only when the file `sim-curve-shaper` was in the directory at start (its
+  text `no_effect`: one the CPU ignores).
+- `exchange`: the ZENCURVE drive (below). `present`: the stick has it; `written_at`: when
+  the readable copies were last written there in this run of the daemon (null before the
+  first); `error`: why the last attempt to use the drive failed, in a sentence (cleared
+  by the next success), else null. With `--simulate` there is no drive: `present` false.
+
+**The ZENCURVE drive.** The stick's visible FAT32 partition (GPT name
+`zencurve-exchange`, volume label `ZENCURVE`), readable on any PC. The daemon uses it
+only on the disk it booted from, and mounts it only for short moments at
+`/run/zencurve/exchange`, never while a test runs: a test that would start waits until
+it is unmounted (30 s at most), and a drive being repaired gives way to a test before it
+is mounted. A drive that was not cleanly unmounted is repaired (`fsck.fat -a`) before
+the daemon writes to it; one a stopped daemon left mounted is unmounted when the daemon
+starts. The live data stays on the data partition.
+- `tools/`: at start, before any download, a stress tool that is not installed yet is
+  installed from its official archive in this folder: the file name of the download
+  (`p95v3019b20.linux64.tar.gz`, `y-cruncher.v0.8.7.9547-static.tar.xz`) with the
+  pinned SHA-256; a file with another hash is ignored and the log says so. Without a
+  network, the 412 that refuses a session or a test run because of a missing tool names
+  the file to copy there.
+- Readable copies (UTF-8 text): `results/machine-<id>/session-<id>.txt` for every
+  session (the BIOS entry sheet at the session's default margin, why each core has its
+  value, the benchmark stock vs tuned), `results/latest.txt` (the newest session's),
+  `runs/latest.txt` (this machine's newest 10 test runs with their steps and verdicts)
+  and `diagnostics/latest.txt` (the text of `GET /api/diagnostics`). They are written
+  when the daemon starts, when a session completes, when a test run ends, after
+  diagnostics were collected (also once by the daemon itself at start, after its crash
+  recovery), and when the daemon stops (at most 10 s). A file whose text did not change
+  is not written again.
+
+**Curve Shaper.** Its values live in the SMU and cannot be read back; a restart rebuilds
+them from the BIOS settings. Before a session starts or resumes (also when a running
+session goes on after a restart) and before every test run, the daemon sets all 15
+cells to 0 when the CPU has one, and logs `Curve Shaper set to 0 on all 15 cells (the
+BIOS value cannot be read back; keep Curve Shaper on Auto in the BIOS while tuning).`
+Nothing is written on a daemon start by itself.
+
+**Curve Shaper check** (`POST /api/curve-shaper/check`, signed, empty body or `{}`; or
+`POST /api/check` with `{ "preset": "curve_shaper" }`): does this CPU act on the Curve
+Shaper? A test run (`preset` `"curve_shaper"`, in `/api/checks` like any other) on the
+best-rated core (`rank` 1, the lowest number of equals): Prime95 SSE, small FFT on that
+core alone at a capped clock (4.5 GHz, lower on a CPU that cannot boost that far),
+every other core idle, every core at Curve Optimizer 0, three steps of 16 s (`role`
+`baseline`: the Curve Shaper at 0; `reference`: Curve Optimizer +10 on the loaded core;
+`shaper`: the Curve Shaper +10 on all 15 cells), mean Vcore over the last 10 s of each
+(`vcore_v` of the step). Only positive values: more voltage than stock. The Curve
+Shaper goes back to 0 after its step and when the run ends, however it ends. Verdict:
+Curve Optimizer +10 moved Vcore by less than 10 mV (or no reading) → `unmeasurable`; the
+Curve Shaper's shift is at least half of that → `works`; 15 % or less → `no_effect`;
+else `unclear`. A run that passed keeps the result on the machine profile
+(`/api/system` `curve_shaper.check`) and says it in `reason` (`The Curve Shaper works on
+this CPU: +10 on all 15 cells raised Vcore by 31 mV, Curve Optimizer +10 by 35 mV. …`).
+It also runs once per machine as part of the machine's first session: on a CPU that has
+a Curve Shaper, for a machine that never ran one, `POST /api/session/start` starts it
+right after the session (`Test run N started by the first session on this machine: …`),
+before the session's first test; the session goes on when it ends, however it ends, and
+its lines are in the session's log. While it runs, session commands answer 409 `A test
+run is under way: stop it first.` (`DELETE /api/check` ends it). It never starts on an
+idle machine by itself. The answers of `POST /api/curve-shaper/check` are those of `POST
+/api/check`; 409 with `reason` when the CPU has no Curve Shaper to write.
 
 ## Stock check: DELETE /api/machine/stock-check (signed)
 
@@ -578,7 +673,7 @@ It reads only. Collecting takes a few seconds; every part has a time limit and a
 limit, and what could not be had is said in the text. One run at a time: a second request
 meanwhile gets 503 with `Retry-After: 5`; 500 if the text is not there within 90 s.
 With `--simulate` the probe part describes the simulated machine and the journal is not
-read.
+read. The text is also copied to the ZENCURVE drive as `diagnostics/latest.txt`.
 
 ## Machines: GET /api/machines, PATCH /api/machines/{id}, POST /api/machine
 
@@ -709,7 +804,8 @@ crash during one: that is a result, recorded on the next boot.
   "mode": "each",
   "keep_others": false,
   "workload": { "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" }, "shape": "sustained" },
-  "minutes": 5 }
+  "minutes": 5,
+  "power_plan": "high_performance" }
 ```
 
 - `cores`: the cores to load, each a core of this CPU, no duplicates; omitted or null:
@@ -726,9 +822,30 @@ crash during one: that is a result, recorded on the next boot.
   with `backend` `mprime` | `y_cruncher` | `zencurve` (`mode` and `fft` only matter for
   `mprime`), and `shape` `sustained` (default) | `spectrum` (load bursts, then an idle
   watch; `each` only) | `transitions` (rapid load/idle); or `{ "kind": "memory" }`
-  (stressapptest). Each step runs the tuner's test of that kind: `single` (+ `spectrum`)
-  in `each`, `parallel` in `together`, `transitions` or `memory` in either.
-- `minutes`: 1-120, per core in `each`, in all in `together`.
+  (stressapptest); or `{ "kind": "bench" }`: the tuner's single-core benchmark
+  (zc-torture), each chosen core alone at its `co` value (positive values within
+  `smu.co_range` too), its steps as long as the tuner's (`bench_single_core_seconds`,
+  `seconds` of the step), always under `power_plan` `balanced` (as the stock benchmark
+  ran); `together` is refused (400). Each step runs the tuner's test of that kind:
+  `single` (+ `spectrum`) in `each`, `parallel` in `together`, `transitions` or `memory`
+  in either, `bench` on one core.
+- `minutes`: 1-120, per core in `each`, in all in `together`; not for `bench` (left out,
+  stored as 0).
+- `power_plan` (default `balanced`; the UI always sends it): what every step runs under.
+  `high_performance` = Windows' High performance plan (every CPU held at its highest
+  performance state, turbo included): for each step's length every CPU's cpufreq
+  governor is `performance` (EPP 0) and its lowest clock (`scaling_min_freq`) is its
+  highest (`cpuinfo_max_freq`), system-wide as on Windows, so light work runs at the top
+  clock at once instead of ramping up (since Linux 6.13 the `performance` governor alone
+  leaves the lowest clock at the base clock). Both are read back; a step whose plan
+  cannot be set on every CPU does not run (`error`); both come back after the step,
+  however it ends, and a daemon start puts back what a daemon that died left behind.
+  `balanced` = the boot's own policy, untouched. Frequency limits apply under both (a
+  limit below the lowest clock brings that down to it). Each step's start logs one line
+  in the daemon's journal: `Power plan: high performance (governor performance, EPP
+  performance, lowest clock 5791 MHz) on 16 CPUs.`, and under `high_performance`, when
+  the `msr` module is loaded, the CPPC request of each core's first CPU as proof:
+  `CPPC request: core 0 (CPU 0) min 196 max 196 desired 0 EPP 0; …`.
 - 200 `{ "id": n }`; 400 with the sentence in `error` for a body that breaks these rules;
   409 while a tuning session is running, waiting, paused or quarantined (a completed or
   stopped one is fine), while a run is under way, during the power-off countdown or a
@@ -746,18 +863,24 @@ crash during one: that is a result, recorded on the next boot.
 `/api/results` shows for this machine's newest session at its own margin (`co`
 overrides the cores it names, and may add cores); 409 `There is no completed session
 with values to recheck: …` when that session is not complete or has no values. The run
-is `each` with `keep_others` false and `preset` `"recheck"`; its steps, each with its own
-`workload`, `minutes` and `role`:
+is `each` with `keep_others` false and `preset` `"recheck"`, every step under
+`power_plan` `high_performance` (the body may name another `power_plan`); its steps, each
+with its own `workload`, `minutes` and `role`:
 1. `role` `alone`: every core with a value alone at it, zencurve's own load, 5 minutes;
-2. once those ended: if every one passed, one `together` step (all those cores at once,
-   zencurve, 20 minutes); else one `control` step per core that failed (not one that
-   could not run): that core alone at the same value under Prime95 AVX2, small FFT,
-   sustained, 5 minutes. A crash ends the run as always.
+2. once those ended: if every one passed, one `pair` step: the preferred pair together
+   (the cores that share the best `rating`, else the best two; the step's `cores` names
+   them), zencurve, 10 minutes, under `high_performance` whatever the run's plan (where
+   Windows puts light work first; left out without ratings or when the pair is every
+   core of the run), then one `together` step (all those cores at once, zencurve, 20
+   minutes); else one `control` step per core that failed (not one that could not run):
+   that core alone at the same value under Prime95 AVX2, small FFT, sustained, 5
+   minutes. A crash ends the run as always.
 The `reason` of a recheck names each core that failed with what its control did: `Core
 3 failed under zencurve's load after 2 min 10 s; under Prime95 at the same value (-22)
 it passed 5 min.` (`…; under Prime95 at the same value (-22) it failed too, after 40
 s.`). `GET /api/checks` carries the lengths as `"presets": { "recheck": {
-"alone_minutes": 5, "together_minutes": 20, "control_minutes": 5 } }`.
+"alone_minutes": 5, "pair_minutes": 10, "together_minutes": 20, "control_minutes": 5 },
+"curve_shaper": { "phase_seconds": 16, "offset": 10 } }`.
 
 `DELETE /api/check` (signed) → 200 `{}` once the run has stopped and every core has its
 value back; 409 when no run is under way. The run ends `stopped` with `reason`
@@ -768,7 +891,8 @@ stopping.
 
 `GET /api/checks?limit=20` (open; 1-100): `{ "current": { "<core>": offset } | null,
 "checks": [ <run>, … ], "presets": { … } }`: `current` is what every core holds right
-now (null when it cannot be read), `checks` this machine's runs, newest first.
+now (null when it cannot be read; read from the CPU at most once a second, requests
+meanwhile get that reading), `checks` this machine's runs, newest first.
 
 ```json
 {
@@ -776,13 +900,13 @@ now (null when it cannot be read), `checks` this machine's runs, newest first.
   "cores": [0, 3, 6, 7], "co": { "0": -22, "3": -22, "6": -2, "7": -29 },
   "mode": "each", "keep_others": false,
   "workload": { "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" }, "shape": "sustained" },
-  "minutes": 5, "preset": null,
+  "minutes": 5, "power_plan": "balanced", "preset": null,
   "restore": { "0": 0, "1": 0, "2": 0, "3": 0, "4": 0, "5": 0, "6": 0, "7": 0 },
   "state": "crashed",
   "reason": "The machine crashed 9 minutes into the check, core 6 under test. The crashed boot logged a machine check on core 6.",
   "started_at": 1765750000000, "ended_at": 1765750800000,
   "steps": [
-    { "core": 0, "workload": { "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" }, "shape": "sustained" }, "minutes": 5, "role": null,
+    { "core": 0, "workload": { "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" }, "shape": "sustained" }, "minutes": 5, "role": null, "power_plan": "balanced",
       "state": "passed", "started_at": 1765750000000, "ended_at": 1765750300000, "ran_s": 300.0, "failed_cores": [], "message": null },
     { "core": 3, "state": "failed", "started_at": 1765750300000, "ended_at": 1765750432000, "ran_s": 132.0, "failed_cores": [3], "message": "zc-torture: wrong result on CPU 3 (pattern chatter)" },
     { "core": 6, "state": "crashed", "started_at": 1765750432000, "ended_at": null, "ran_s": 115.0, "failed_cores": [6], "message": null },
@@ -791,31 +915,42 @@ now (null when it cannot be read), `checks` this machine's runs, newest first.
 }
 ```
 
-- `cores` … `minutes`: as asked for, defaults filled in (a "run again" posts these six
-  back; a recheck's again is `{ "preset": "recheck", "co": <its co> }`). `preset`:
-  `"recheck"` or null. `restore`: every core's value when the run started, and again
-  after it.
+- `cores` … `power_plan`: as asked for, defaults filled in (a "run again" posts these
+  seven back; a recheck's again is `{ "preset": "recheck", "co": <its co> }`); runs
+  stored before `power_plan` existed read `balanced`, which is how they ran. `preset`:
+  `"recheck"`, `"curve_shaper"` (its again: `{ "preset": "curve_shaper" }`) or null.
+  `restore`: every core's value when the run started, and again after it.
 - `state`: `running` | `passed` (every step passed) | `failed` (a step failed, none ended
   worse; `each` goes on with the next core) | `crashed` (the machine went down during it,
   recorded on the next boot) | `stopped` | `error` (a step could not run or was cut short:
   the tool did not start, a problem of the test apparatus, a thermal stop; `each` goes on
   with the next core). A machine check during a load that otherwise passed is a failure.
-- `reason`: null for `running` and `passed`; otherwise sentences: why it stopped, which
+- `reason`: null for `running` and `passed` (a Curve Shaper check that passed: its
+  result); otherwise sentences: why it stopped, which
   cores failed (`Core 3 failed.`), which could not be tested and why, or for a crash
   `The machine crashed N minutes into the check, core c under test.` (`cores 0-7` in
   `together`) and what the machine checks of the crashed boot name. "N minutes" counts to
   the run's last sign of life (it says so every 30 s).
 - `ended_at`: null while it runs; for `crashed` when the next start recorded it.
 - `steps`: one per chosen core in `each`, one with `core` null in `together` (a recheck:
-  see above). Every step has its `workload` and `minutes`; `role` is null outside a
-  preset. `state`:
+  see above; `cores`: the cores a step loads together when they are not the run's, the
+  `pair` step's, else null). Every step has its `workload` and `minutes` (`minutes` null and `seconds`
+  set for a benchmark step and the Curve Shaper check's); `role` is null outside a
+  preset (`alone` | `pair` | `together` | `control` in a recheck, `baseline` | `reference` |
+  `shaper` in the Curve Shaper check); `power_plan` is the plan it runs (ran) under.
+  A benchmark step that passed adds `score` (verified work per second), `effective_mhz`
+  and `package_w`, and, when this machine has a stock benchmark of that core (its stock
+  check, `machine.stock_check`), `delta_mhz` (effective clock minus stock) and
+  `delta_pct` (that in percent of stock); a Curve Shaper check step that passed adds
+  `vcore_v`. These are null otherwise. `state`:
   `pending` | `running` | `passed` | `failed` | `crashed` | `stopped` | `error` |
   `not_run`. `ran_s`: seconds the step ran, on the daemon's clock (a crash: up to the
   run's last sign of life, so within 30 s), null before it started. `failed_cores`: the
   cores the tool blamed (none when it could not tell), for a crash the core under test
   (`each`) or none (`together`). `message`: the tool's words for `failed`, the sentence
   for `error`, else null.
-- A run's log lines carry `session: null`.
+- A run's log lines carry `session: null`, except the Curve Shaper check that runs as
+  part of a session's start: its lines are that session's.
 
 ## POST /api/session/cores/{core} (signed)
 
@@ -851,20 +986,25 @@ user, so the machine stays on.
 
 ## POST /api/power (signed)
 
-Body `{ "action": "reboot" | "poweroff" }` → 202 `{}`, then, in this order:
-1. a running or waiting session is paused with the reason `<Reboot|Power-off> requested
-   from a paired device.` (running test cancelled, offsets reverted). It stays paused after
-   the next boot: no automatic resume.
+Body `{ "action": "reboot" | "poweroff" | "firmware" }` → 202 `{}`, then, in this order:
+1. a running or waiting session is paused with the reason `<Reboot|Power-off|Restart into
+   BIOS> requested from a paired device.` (running test cancelled, offsets reverted). It
+   stays paused after the next boot: no automatic resume.
 2. the store is flushed.
 3. a present supervisor must confirm `DISARM`. If it does not, nothing more happens and
    the log says why (an armed supervisor would power the PC back on).
-4. `systemctl --no-block reboot|poweroff`.
+4. `systemctl --no-block reboot|poweroff`; for `firmware` (restart into BIOS)
+   `systemctl --no-block reboot --firmware-setup`: the PC restarts straight into its
+   BIOS setup.
 
+`firmware` answers 409 `This PC's firmware cannot be asked to open its setup at the next
+start.` when `/api/system` says `firmware_setup` false. The local socket (the console)
+takes the same actions.
 409 while `daemon.state` is `starting` or while a power action is already under way;
 `start` and `resume` answer 409 during a power action too. It also works when the daemon
 runs without its store (`error` state after a store failure): there is no session to
 pause then, and steps 3 and 4 still run, so the machine can be rebooted from the UI. With
-`--simulate` steps 1-3 run and step 4 only writes the log line `Simulated <reboot|power-off>.`.
+`--simulate` steps 1-3 run and step 4 only writes the log line `Simulated <reboot|power-off|restart into BIOS>.`.
 Every line of the event log is a sentence: capital letter, full stop.
 
 ## GET /api/fans, PUT /api/fans, POST /api/fans/{id}/identify, POST /api/fans/access
@@ -933,7 +1073,10 @@ Fan and pump headers of the board's Super I/O chip, through the kernel's hwmon i
   (2-8 pairs `[temp_c, duty_pct]`, temperatures 0-120 and strictly rising, duties 0-100
   and not falling), linear between points, flat outside them. The duty rises at once and
   falls only after the temperature dropped `hysteresis_c` (0-10, default 3) below where
-  it last rose. Changes are limited to `ramp_pct_per_s` (1-100, default 8).
+  it last rose. Changes are limited to `ramp_pct_per_s` (1-100, default 8). A header that
+  is or may be a pump (its `label` or `name` says pump or AIO, or it ever had a speed
+  under zencurve's control) never gets less than 20 % from its curve: a curve that asks
+  for less drives it at 20 % (`target_pct` 20).
 - `failsafe`: no sensor of the curve was readable for 10 s, so the header runs at 100 %
   until one is; one log line when it starts and when it ends.
 - `stalled`: a `fixed` or `curve` header that was commanded to 20 % or more for 10 s, had

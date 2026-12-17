@@ -26,7 +26,7 @@ futures-util = { version = "0.3", default-features = false }
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "server", "http1"] }
 tower-service = "0.3"
-rustix = { version = "1.1", features = ["fs", "process"] }
+rustix = { version = "1.1", features = ["fs", "mount", "process"] }
 sha2 = "0.11"
 hmac = "0.13"
 getrandom = "0.4"
@@ -34,6 +34,9 @@ unicode-general-category = "1"
 
 [dev-dependencies]
 tempfile.workspace = true
+# a tool archive for the offline install test (both already in the tree through zc-stress)
+tar = "0.4.47"
+flate2 = "1.1.11"
 
 [lints]
 workspace = true

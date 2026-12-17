@@ -111,6 +111,8 @@ pub struct Core {
     pub in_test: bool,
     pub crash_count: u32,
     pub perf: Option<Perf>,
+    /// The daemon's sentence about this core (e.g. why it holds a positive offset).
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -210,6 +212,8 @@ pub struct ResultCore {
     pub provisional: bool,
     pub recommended_bios: Option<i32>,
     pub perf: Option<Perf>,
+    /// The daemon's sentence about this core's result.
+    pub note: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -233,6 +237,34 @@ pub struct Event {
 pub struct System {
     pub cpu: Option<Cpu>,
     pub smu: Option<Smu>,
+    /// The firmware can be asked to open its setup at the next boot (`firmware` power action).
+    pub firmware_setup: bool,
+    pub curve_shaper: Option<CurveShaper>,
+    /// The ZENCURVE drive.
+    pub exchange: Option<Exchange>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct CurveShaper {
+    pub supported: bool,
+    pub check: Option<ShaperCheck>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct ShaperCheck {
+    /// `works` | `no_effect` | `unclear` | `unmeasurable`
+    pub verdict: String,
+    pub at: u64,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Exchange {
+    pub present: bool,
+    pub written_at: Option<u64>,
+    pub error: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -246,6 +278,10 @@ pub struct Cpu {
 #[serde(default)]
 pub struct CpuCore {
     pub core: u32,
+    /// ACPI CPPC highest_perf of the core's first CPU.
+    pub rating: Option<u32>,
+    /// 1 = the best-rated core; equal ratings share a rank.
+    pub rank: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -303,6 +339,8 @@ pub struct Check {
     pub steps: Vec<Step>,
     /// `recheck`: the session's sheet values, rechecked (docs/api.md, Test runs).
     pub preset: Option<String>,
+    /// `high_performance` | `balanced` (absent in runs stored before round K: balanced).
+    pub power_plan: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -316,15 +354,63 @@ pub struct Step {
     /// A preset's steps differ in load and length.
     pub workload: Option<Value>,
     pub minutes: Option<u32>,
-    /// `alone` | `together` | `control` in a recheck.
+    /// Length of a benchmark step (`minutes` null).
+    pub seconds: Option<f64>,
+    /// `alone` | `pair` | `together` | `control` in a recheck.
     pub role: Option<String>,
+    /// The cores a step loads together when they are not the run's (the `pair` step's).
+    pub cores: Option<Vec<u32>>,
+    /// The power plan the step ran under.
+    pub power_plan: Option<String>,
+    /// A benchmark step that passed: its effective clock, and against the stock benchmark.
+    pub effective_mhz: Option<f64>,
+    pub delta_mhz: Option<f64>,
+    pub delta_pct: Option<f64>,
+}
+
+impl Step {
+    fn length_s(&self, run_minutes: u32) -> f64 {
+        self.seconds
+            .unwrap_or_else(|| f64::from(self.minutes.unwrap_or(run_minutes)) * 60.0)
+    }
+
+    /// A benchmark step's clock in short: `5540 MHz, +120 MHz (+2.2 %) vs stock`.
+    pub fn bench_text(&self) -> Option<String> {
+        let mhz = self.effective_mhz?;
+        let mut out = format!("{mhz:.0} MHz");
+        if let Some(d) = self.delta_mhz {
+            out.push_str(&format!(", {d:+.0} MHz"));
+            if let Some(p) = self.delta_pct {
+                out.push_str(&format!(" ({p:+.1} %)"));
+            }
+            out.push_str(" vs stock");
+        }
+        Some(out)
+    }
+}
+
+impl Check {
+    /// The power plan in words: the request's, else the steps' (a recheck runs every step
+    /// under high performance).
+    pub fn plan_text(&self) -> &'static str {
+        let plan = self
+            .power_plan
+            .as_deref()
+            .or_else(|| self.steps.iter().find_map(|s| s.power_plan.as_deref()));
+        match plan {
+            Some("high_performance") => "high performance",
+            _ => "balanced",
+        }
+    }
 }
 
 /// A check's workload in a few words: `mprime AVX2 small, sustained`.
 pub fn workload_text(w: &Value) -> String {
     let kind = w.get("kind").and_then(Value::as_str).unwrap_or("?");
-    if kind != "stress" {
-        return kind.to_owned();
+    match kind {
+        "stress" => {}
+        "bench" => return "benchmark".to_owned(),
+        _ => return kind.to_owned(),
     }
     let spec = w.get("spec");
     let s = |k: &str| {
@@ -364,7 +450,7 @@ impl Check {
             .steps
             .iter()
             .filter(|s| s.state == "pending")
-            .map(|s| f64::from(s.minutes.unwrap_or(self.minutes)) * 60.0)
+            .map(|s| s.length_s(self.minutes))
             .sum();
         let now = test.map_or(0.0, |t| (t.duration_s - t.elapsed_s).max(0.0));
         now + pending
@@ -374,13 +460,24 @@ impl Check {
         self.preset.as_deref() == Some("recheck")
     }
 
+    pub fn bench(&self) -> bool {
+        self.workload.get("kind").and_then(Value::as_str) == Some("bench")
+    }
+
+    /// A recheck's step with the best-rated cores together.
+    pub fn pair(&self) -> Option<&Step> {
+        self.steps
+            .iter()
+            .find(|s| s.role.as_deref() == Some("pair"))
+    }
+
     /// Per core, how it did, in plain words (a recheck: alone, together, its Prime95
     /// control).
     pub fn per_core(&self) -> Vec<(u32, String)> {
-        let together = self
-            .steps
-            .iter()
-            .find(|s| s.core.is_none() || s.role.as_deref() == Some("together"));
+        let together = self.steps.iter().find(|s| {
+            s.role.as_deref() != Some("pair")
+                && (s.core.is_none() || s.role.as_deref() == Some("together"))
+        });
         let ran = |s: &Step| {
             s.ran_s.map_or_else(String::new, |r| {
                 let r = r.max(0.0).round() as u64;
@@ -394,17 +491,19 @@ impl Check {
         self.cores
             .iter()
             .map(|&core| {
-                let alone = self
-                    .steps
-                    .iter()
-                    .find(|s| s.core == Some(core) && s.role.as_deref() != Some("control"));
+                let alone = self.steps.iter().find(|s| {
+                    s.core == Some(core) && !matches!(s.role.as_deref(), Some("control" | "pair"))
+                });
                 let control = self
                     .steps
                     .iter()
                     .find(|s| s.core == Some(core) && s.role.as_deref() == Some("control"));
                 let mut words = match alone.map(|s| s.state.as_str()) {
                     Some("passed") if self.recheck() => "passed alone".to_owned(),
-                    Some("passed") => "passed".to_owned(),
+                    Some("passed") => match alone.and_then(Step::bench_text) {
+                        Some(b) => format!("passed: {b}"),
+                        None => "passed".to_owned(),
+                    },
                     Some("failed") if self.recheck() => format!(
                         "failed under zencurve's load{}",
                         alone.map(ran).unwrap_or_default()
@@ -440,6 +539,20 @@ impl Check {
                         "running" => "; Prime95 control running".to_owned(),
                         "pending" => "; Prime95 control next".to_owned(),
                         other => format!("; Prime95 control {}", other.replace('_', " ")),
+                    });
+                }
+                if alone.is_some()
+                    && let Some(p) = self.pair()
+                    && p.cores.as_ref().is_some_and(|c| c.contains(&core))
+                {
+                    words.push_str(&match p.state.as_str() {
+                        "passed" => ", with the best cores together".to_owned(),
+                        "failed" if p.failed_cores.contains(&core) => {
+                            ", failed with the best cores together".to_owned()
+                        }
+                        "running" => "; best cores together now".to_owned(),
+                        "pending" => "; best cores together next".to_owned(),
+                        _ => String::new(),
                     });
                 }
                 if alone.is_some()

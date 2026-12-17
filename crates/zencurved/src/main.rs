@@ -13,6 +13,7 @@ mod auth;
 mod check;
 mod console;
 mod diagnostics;
+mod exchange;
 mod fans;
 mod http;
 mod isolation;
@@ -112,12 +113,22 @@ usage: zencurved [--listen ADDR]              serve (default 0.0.0.0:80)
   sim-fans.json            the chip's registers, {\"sim-pwm2\":{\"manual\":true,\"duty\":50}};
                            edit it to change a header behind the daemon's back
   sim-kernel-option        present: the fan kernel option is on the stick
+  sim-curve-shaper         read at start: the simulated CPU has a Curve Shaper (its Vcore
+                           follows it); the text no_effect: one that ignores it
+  sim-no-firmware-setup    read at start: the firmware cannot be asked to open its setup
+                           (firmware_setup false; the firmware power action answers 409)
   sim-state.json           the simulated machine (boot number, offsets, crash evidence)
   run/                     what /run/zencurve holds on hardware: delete it to simulate a
                            reboot's loss of per-boot state";
 const SIM_BOARD: &str = "A";
 const SIM_RATINGS: u32 = 166;
+/// The per-core ratings `/api/system` shows when simulated (a 7700X's, by BIOS core,
+/// repeated for more cores).
+const SIM_CORE_RATINGS: [u32; 8] = [196, 196, 191, 166, 176, 171, 186, 181];
 const SIM_BIOS: &str = "simulated";
+/// Under the run directory: every CPU's cpufreq governor and lowest clock as the boot set
+/// them.
+const GOVERNOR_RECORD: &str = "boot-governors";
 
 const POWEROFF_GRACE_MS: u64 = 60_000;
 
@@ -546,11 +557,28 @@ fn serve(opts: ServeOpts) -> ExitCode {
     } else {
         platform::hardware(&data_dir, isolation)
     };
+    // The ZENCURVE drive (none when simulated).
+    exchange::init(simulate);
     let run_dir = if simulate {
         data_dir.join("run")
     } else {
         PathBuf::from("/run/zencurve")
     };
+    if !simulate {
+        // A daemon that died during a high performance test leaves its governors and lowest
+        // clocks behind; the first start of a boot records the boot's own.
+        let cpu_root = Path::new(zc_stress::freq::DEFAULT_CPU_ROOT);
+        match zc_stress::reset_governors(cpu_root, &run_dir.join(GOVERNOR_RECORD)) {
+            Ok(zc_stress::GovernorReset::Recorded(n)) => {
+                tracing::info!("recorded the boot's cpufreq governor and lowest clock of {n} CPUs");
+            }
+            Ok(zc_stress::GovernorReset::Reset(0)) => {}
+            Ok(zc_stress::GovernorReset::Reset(n)) => {
+                tracing::warn!("put {n} CPUs back on the boot's cpufreq governor and lowest clock");
+            }
+            Err(e) => tracing::warn!("resetting cpufreq governors and lowest clocks: {e}"),
+        }
+    }
     let (store, http_store, store_fault) = match (stores, store_failures::read(&run_dir)) {
         // N1: the store failed every start of this run: stay up and say so (I8). Reads
         // for the UI still go through the HTTP side's connection.
@@ -621,6 +649,13 @@ fn serve(opts: ServeOpts) -> ExitCode {
         },
         None => None,
     };
+    let shaper_check = match store.as_ref().zip(profile.as_ref()) {
+        Some((s, p)) => match s.curve_shaper_check(p.id) {
+            Ok(check) => check,
+            Err(e) => orchestrator::store_failed(e),
+        },
+        None => None,
+    };
     // The fan kernel option on the stick follows this machine's choice.
     let driver_note = profile.as_ref().and_then(|p| {
         fans::reconcile_kernel_option(
@@ -681,6 +716,53 @@ fn serve(opts: ServeOpts) -> ExitCode {
         .map(|m| m.kernel.current_boot())
         .or_else(|| zc_hw::read_boot_id(Path::new("/")).ok());
     let history = telemetry_history::History::open(&data_dir, boot.as_ref());
+    let (firmware_setup, core_ratings) = if simulate {
+        (
+            !data_dir.join("sim-no-firmware-setup").exists(),
+            SIM_CORE_RATINGS
+                .iter()
+                .cycle()
+                .take(platform.topo.cores.len())
+                .map(|r| Some(*r))
+                .collect(),
+        )
+    } else {
+        (
+            sysinfo::firmware_setup(),
+            zc_hw::identity::core_ratings(Path::new("/"), &platform.topo),
+        )
+    };
+    // What the first start of this boot read from the SMU (none yet: this is the first,
+    // and the orchestrator reads it before anything else is done). The simulated CPU is
+    // asked at once: it has no SMU.
+    let at_boot = if simulate {
+        None
+    } else {
+        shared::SmuAtBoot::read(&run_dir)
+    };
+    let shaper_view = match (
+        &machine,
+        at_boot.as_ref().and_then(|a| a.curve_shaper.clone()),
+    ) {
+        (None, _) => shared::CurveShaperView::new(
+            Err(zc_core::HwError::Unsupported(
+                "The daemon cannot operate on this machine (see its error).".into(),
+            )),
+            shaper_check,
+        ),
+        (Some(m), _) if simulate => shared::CurveShaperView::new(m.shaper.support(), shaper_check),
+        (Some(_), Some(support)) => shared::CurveShaperView::decided(support, shaper_check),
+        (Some(_), None) => shared::CurveShaperView::decided(
+            shared::ShaperSupport {
+                supported: false,
+                reason: Some(
+                    "Not known yet: the CPU is asked at the first start of a boot.".into(),
+                ),
+                decided: false,
+            },
+            shaper_check,
+        ),
+    };
     let (tx, rx) = mpsc::channel();
     let shared = Arc::new(Shared {
         simulate,
@@ -696,11 +778,26 @@ fn serve(opts: ServeOpts) -> ExitCode {
         tools: platform.tools.clone(),
         has_temperature: platform.has_temperature,
         bios,
+        firmware_setup,
+        core_ratings,
         kernel: sysinfo::kernel_release(),
         identity,
         profile: Mutex::new(profile.clone()),
         stock_fingerprint,
         stock_check: Mutex::new(stock_check),
+        curve_shaper: Mutex::new(shaper_view),
+        pbo_at_startup: Mutex::new(
+            at_boot
+                .as_ref()
+                .and_then(|a| a.pbo.as_ref())
+                .map(|p| p.lines.clone()),
+        ),
+        boost_override_mhz: Mutex::new(
+            at_boot
+                .as_ref()
+                .and_then(shared::SmuAtBoot::boost_override_mhz),
+        ),
+        co_current: tokio::sync::Mutex::new(None),
         watchdog: if simulate {
             sysinfo::WatchdogDevice::default()
         } else {
@@ -777,6 +874,7 @@ fn serve(opts: ServeOpts) -> ExitCode {
     if !simulate && let Some(t) = platform.tools.filter(|_| store_fault.is_none()) {
         tools::spawn_fetcher(shared.clone(), t);
     }
+    exchange::spawn_writer(shared.clone());
     notify::spawn_watchdog(shared.clone(), orchestrator.is_some());
     console::spawn_auth_watch(shared.clone());
 
@@ -819,6 +917,8 @@ fn serve(opts: ServeOpts) -> ExitCode {
         }
     }
     shared.fans.release_all();
+    // No test runs any more: the readable copies once more, in bounded time.
+    exchange::shutdown(Duration::from_secs(10));
     // Its last write: what the file has not got yet.
     if history_writer.is_some_and(|h| h.join().is_err()) {
         tracing::error!("the telemetry history writer panicked");

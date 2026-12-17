@@ -93,6 +93,34 @@ function makeLane(core, index) {
   return k;
 }
 
+/** The core's CPPC rating and rank from /api/system (1 = best; both null when the tuner could not read them). */
+function rankOf(core) {
+  const c = arr(obj(obj(S.system).cpu).cores).find((x) => isObj(x) && num(x.core) === core);
+  return { rating: num(c?.rating), rank: num(c?.rank), of: arr(obj(obj(S.system).cpu).cores).length };
+}
+
+/** Every core of /api/system with its rating and rank, by core; empty when the tuner reads no rating at all. */
+function systemRanks() {
+  const cores = arr(obj(obj(S.system).cpu).cores).filter((c) => isObj(c) && num(c.core) != null);
+  if (!cores.some((c) => num(c.rating) != null && num(c.rank) != null)) return [];
+  return cores.map((c) => ({ core: num(c.core), rating: num(c.rating), rank: num(c.rating) == null ? null : num(c.rank) }))
+    .sort((a, b) => a.core - b.core);
+}
+
+let ranksKey = null;
+function renderRanks(list) {
+  const el = $('#core-ranks');
+  show(el, list.length > 0);
+  const key = JSON.stringify(list);
+  if (key === ranksKey) return;
+  ranksKey = key;
+  el.replaceChildren(...list.map(({ core, rating, rank }) => h('li', {},
+    h('a', { class: 'crank', href: `#/cores/${core}`, 'aria-label': `Core ${core}: ${rating == null ? 'no rating' : `rating ${rating}, rank ${rank}`}. Open details` },
+      h('span', { class: 'lane__id' }, String(core)),
+      h('span', { class: 'crank__rating' }, rating == null ? 'no rating' : ['rating ', h('b', { class: 'num' }, String(rating))]),
+      rank != null ? h('span', { class: `lane__rank num${rank === 1 ? ' is-top' : ''}` }, rank === 1 ? '★ #1' : `#${rank}`) : h('span')))));
+}
+
 function plural(n, word) {
   return `${n} ${word}${n === 1 ? '' : word.endsWith('sh') ? 'es' : 's'}`;
 }
@@ -105,16 +133,20 @@ export function renderLanes() {
   setClass(list, `lanes${dense ? ' lanes--dense' : compact ? ' lanes--compact' : ''}`);
   setAttr($('#axis'), 'data-dense', dense ? 'true' : null);
   show($('#lanes-legend'), rows.length > 0);
-  setText($('#cores-count'), rows.length ? String(rows.length) : '');
 
   const sess = session(), stopped = sessionStopped(), final = valuesFinal();
   const detected = arr(obj(obj(S.system).cpu).cores).length;
+  // without lanes, the cores as /api/system knows them: their factory rating and rank, at any time
+  const ranked = rows.length ? [] : systemRanks();
+  renderRanks(ranked);
+  setText($('#cores-count'), rows.length ? String(rows.length) : ranked.length ? String(ranked.length) : '');
   const empty = $('#cores-empty');
   show(empty, !rows.length);
   if (!rows.length) {
     setText(empty, !S.status ? 'Waiting for the tuner…'
-      : sess ? `${stopped ? 'This session’s per-core state is not available here.' : 'No per-core data yet.'}`
-        : `No session yet${detected ? `: ${detected} cores detected` : ''}. Each core gets a lane here once a session runs.`);
+      : sess ? `${stopped ? 'This session’s per-core state is not available here.' : 'No per-core data yet.'}${ranked.length ? ' Each core’s factory rating:' : ''}`
+        : ranked.length ? 'No session yet: each core gets a lane here once one runs. Until then, the rating each core got at the factory. Windows and Linux give light work to the highest-rated cores first.'
+          : `No session yet${detected ? `: ${detected} cores detected` : ''}. Each core gets a lane here once a session runs.`);
   }
   show($('#axis'), rows.length > 0 && !dense);
   const fin = $('#cores-final');
@@ -152,17 +184,19 @@ export function renderLanes() {
     const clock = testing ? num(mhz[String(r.core)]) : null;
     const alone = testing && single; // the one core of a single-core test: the Status screen says what the test is
     const trying = probing && cur !== best && cur !== range.base;
-    const metaKey = [phase, alone, trying ? cur : '', crashes, thermal, clock == null ? '' : Math.round(clock / 10)].join('|');
+    const { rank } = rankOf(r.core);
+    const metaKey = [phase, alone, trying ? cur : '', crashes, thermal, clock == null ? '' : Math.round(clock / 10), rank].join('|');
     if (metaKey !== k.metaKey && !dense) {
       k.metaKey = metaKey;
       k.meta.replaceChildren(
+        rank != null ? h('span', { class: `lane__rank num${rank === 1 ? ' is-top' : ''}`, title: `Rank ${rank} of the CPU’s cores` }, rank === 1 ? '★ #1' : `#${rank}`) : '',
         h('span', {}, alone ? 'in test' : phaseLabel(phase)),
         trying ? h('b', {}, `at ${fmtOff(cur)}`) : '',
         crashes ? h('span', { class: 'is-bad' }, plural(crashes, 'crash')) : '',
         thermal ? h('span', { class: 'is-warn' }, plural(thermal, 'thermal stop')) : '',
         clock != null ? h('span', { class: 'num' }, `${Math.round(clock)} MHz`) : '');
     }
-    setAttr(k.btn, 'aria-label', `Core ${r.core}: ${alone ? 'in test' : phaseLabel(phase)}, proven best ${fmtOff(best)}${trying ? `, testing ${fmtOff(cur)}` : ''}`
+    setAttr(k.btn, 'aria-label', `Core ${r.core}${rank != null ? `, rank ${rank}` : ''}: ${alone ? 'in test' : phaseLabel(phase)}, proven best ${fmtOff(best)}${trying ? `, testing ${fmtOff(cur)}` : ''}`
       + `${crashes ? `, ${plural(crashes, 'crash')}` : ''}${thermal ? `, ${plural(thermal, 'thermal stop')}` : ''}${final ? ', final' : excluded ? '' : ', provisional'}. Open details`);
   });
   for (const [c, k] of lanes) if (!seen.has(c)) { k.el.remove(); lanes.delete(c); }
@@ -360,6 +394,15 @@ export function renderCore() {
   setText($('#cs-cur'), fmtOff(stopped ? base : cur));
   setText($('#cs-cur-sub'), testing ? 'this test' : stopped ? 'session stopped' : '');
   setText($('#cs-base'), fmtOff(base));
+  // a core unstable at 0 has its floor raised into positive offsets: more voltage than stock
+  setText($('#cs-base-sub'), base == null || base === 0 ? 'stock' : base > 0 ? 'above stock' : 'from the BIOS');
+  const note = typo(str(r?.note));
+  show($('#cs-note'), !!note);
+  setText($('#cs-note'), note);
+  const rk = rankOf(core);
+  show($('#cs-rank'), rk.rating != null && rk.rank != null);
+  setText($('#cs-rank-num'), `Rating ${rk.rating} · rank ${rk.rank} of ${rk.of}`);
+  $('#cs-rank').classList.toggle('is-top', rk.rank === 1);
 
   const hist = testsOffsets(d, core);
   const ticks = uniqueTicks(hist.filter((x) => x.single), true);
@@ -378,9 +421,10 @@ export function renderCore() {
   const scaleKey = `${d.range.base}|${d.range.max}`;
   if (scaleKey !== d.scaleKey) {
     d.scaleKey = scaleKey;
-    const marks = [], step = d.range.max < d.range.base ? -10 : 10;
-    for (let v = d.range.base; (d.range.max - v) * step >= 0; v += step) marks.push(v);
-    if (marks[marks.length - 1] !== d.range.max) marks.push(d.range.max);
+    // both ends, and the round tens between them that keep clear of the ends (a +4 floor: +4, −10 … −40, −50)
+    const { base: a, max: b } = d.range, marks = [a];
+    for (let v = Math.ceil(Math.min(a, b) / 10) * 10; v <= Math.max(a, b); v += 10) if (Math.abs(v - a) >= 5 && Math.abs(v - b) >= 5) marks.push(v);
+    if (b !== a) marks.push(b);
     $('#cs-scale').replaceChildren(...marks.map((v) => {
       const el = h('span', {}, fmtOff(v));
       el.style.left = `${(posOf(d.range, v) * 100).toFixed(2)}%`;
