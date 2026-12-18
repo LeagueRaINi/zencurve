@@ -2606,6 +2606,8 @@ class Sim:
             self.limits = dict(EVIDENCE_LIMITS)
         elif len(order) > 3:  # the last core is the one that slows its clock, the one before it the weak one
             self.limits[order[-1]], self.limits[order[-2]] = -32, -8
+        if self.a.limits:  # another machine's stability limits, one per core (README previews, demos)
+            self.limits = dict(enumerate(self.a.limits))
         if self.a.positive_core is not None and 0 <= self.a.positive_core < self.n:
             self.limits[self.a.positive_core] = 4  # unstable at 0: it needs +4
         rows = [{"core": c, "phase": "not_started", "current": 0, "best": None, "baseline": 0, "provisional": True,
@@ -2991,6 +2993,8 @@ class Sim:
                 "waiting": lambda: self.act["kind"] == "wait",
                 "curve": lambda: self.act["kind"] == "test" and self.act["req"]["freq_cap_mhz"] is not None,
                 "validating": lambda: phase() == "validating" and self.s["phase"]["stage"] >= 4,
+                # the first pass's all-core stage 2, before anything made validation start over
+                "validating_first": lambda: phase() == "validating" and self.s["phase"]["stage"] == 2 and not self.s["validation_dirty"],
                 "hunting": lambda: phase() == "hunting",
                 "complete": lambda: False,
                 "complete_unvalidated": lambda: False,
@@ -3599,6 +3603,8 @@ def main():
     p.add_argument("--positive-core", type=int, default=None, metavar="N",
                    help="core N is unstable at 0 and needs +4: the search gives it more voltage than stock")
     p.add_argument("--no-stock-check", action="store_true", help="this machine has no stock check on record: the first session runs it")
+    p.add_argument("--limits", type=lambda v: [int(x) for x in v.split(",")], default=None, metavar="L0,L1,...",
+                   help="each core's stability limit for the sessions (one per core), instead of the owner's 7700X evidence")
     p.add_argument("--diag-seconds", type=float, default=2.5, help="how long GET /api/diagnostics takes")
     p.add_argument("--no-telemetry-file", action="store_true",
                    help="GET /api/telemetry answers persistent: false and only the last 60 min, as without telemetry.db")
@@ -3606,6 +3612,8 @@ def main():
                    help="start with machine.undecided: same board and CPU model, other per-core ratings")
     p.add_argument("--verbose", action="store_true", help="log every request")
     a = p.parse_args()
+    if a.limits is not None and len(a.limits) != a.cores:
+        p.error(f"--limits needs one value per core ({a.cores})")
     if not 1 <= a.cores <= 256:
         p.error("--cores must be 1-256")
     if a.port == 8080:

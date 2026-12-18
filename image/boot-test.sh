@@ -156,6 +156,15 @@ echo "api-fans: $(http /api/fans | sed '1,/^$/d' | tr -d '\n')"
 echo "failed units after daemon start: [$(systemctl --failed --no-legend --plain | tr '\n' ' ')]"
 echo "ui: $(http / | grep -c zencurve) lines mention zencurve"
 echo "app.js: $(http /app.js | grep -i '^content-type:')"
+# The QR reader's WebAssembly module (web/vendor/zxing-wasm): served as application/wasm,
+# byte for byte, under a CSP that lets the page compile it.
+timeout 20 bash /run/zc-http.sh /vendor/zxing-wasm/zxing_reader.wasm >/run/zc-wasm.resp
+wasm_head=$(sed '/^\r$/q' /run/zc-wasm.resp | wc -c)
+echo "wasm status: $(head -n 1 /run/zc-wasm.resp | tr -d '\r')"
+echo "wasm $(sed '/^\r$/q' /run/zc-wasm.resp | tr -d '\r' | grep -i '^content-type:')"
+echo "wasm $(sed '/^\r$/q' /run/zc-wasm.resp | tr -d '\r' | grep -i '^content-security-policy:')"
+echo "wasm body: $(tail -c +$((wasm_head + 1)) /run/zc-wasm.resp | wc -c) bytes, sha256 $(tail -c +$((wasm_head + 1)) /run/zc-wasm.resp | sha256sum | cut -d' ' -f1)"
+echo "index $(http / | sed '/^$/q' | grep -i '^content-security-policy:')"
 in_ctl daemon
 echo "unit file: $(grep '^LimitNOFILE=' /usr/lib/systemd/system/zencurved.service)"
 echo "daemon limits: $(grep '^Max open files' "/proc/$(main_pid)/limits")"
@@ -1049,7 +1058,7 @@ fi
 # the previous image's daemon (seed_old_checks): the new daemon must migrate that store and
 # serve them. ZC_UPDATE_SH: the update script; ZC_UPDATE_FROM: the previous image.
 update_sh=${ZC_UPDATE_SH:-$image_dir/update.sh}
-update_from=${ZC_UPDATE_FROM:-$image_dir/out/zencurve-5fc1a9b.img}
+update_from=${ZC_UPDATE_FROM:-$image_dir/out/zencurve-98bf568.img}
 # The previous image's own daemon, run with --simulate on this host, makes two test runs;
 # their rows go into the update disk's store as this machine's, as if it had run them
 # before the update (in QEMU the daemon refuses test runs: no Curve Optimizer). Without a
@@ -1293,6 +1302,16 @@ check_py "boot 1: /api/status JSON, state error + reason" probe-1.txt "$(status_
 check_py "boot 2: /api/status JSON, state error + reason" probe-2.txt "$(status_error probe-2.txt boot)"
 check "GET / serves the UI"                               probe-1.txt '^ui: [1-9][0-9]* lines mention zencurve'
 check "/app.js is text/javascript"                        probe-1.txt '^app\.js: [Cc]ontent-[Tt]ype: text/javascript'
+check "zxing_reader.wasm: 200"                            probe-1.txt '^wasm status: HTTP/1\.[01] 200 '
+check "zxing_reader.wasm: application/wasm"               probe-1.txt '^wasm [Cc]ontent-[Tt]ype: application/wasm$'
+check "zxing_reader.wasm: CSP allows wasm-unsafe-eval"    probe-1.txt "^wasm [Cc]ontent-[Ss]ecurity-[Pp]olicy: .*script-src [^;]*'wasm-unsafe-eval'"
+check "index page: CSP allows wasm-unsafe-eval"           probe-1.txt "^index [Cc]ontent-[Ss]ecurity-[Pp]olicy: .*script-src [^;]*'wasm-unsafe-eval'"
+check_py "zxing_reader.wasm: served byte for byte" probe-1.txt "
+import hashlib, re, sys
+want = open('$repo/web/vendor/zxing-wasm/zxing_reader.wasm', 'rb').read()
+n, sha = re.search(r'^wasm body: (\d+) bytes, sha256 ([0-9a-f]{64})$', open(sys.argv[1] + '/probe-1.txt').read(), re.M).groups()
+print(f'{n} bytes, sha256 {sha[:16]}..., repo file {len(want)} bytes')
+sys.exit(not (int(n) == len(want) and sha == hashlib.sha256(want).hexdigest()))"
 for m in nct6775 nct6775-core it87 nct6683 asus-ec-sensors; do
     check "module $m in /lib/modules"                     probe-1.txt "^module file $m: (/usr)?/lib/modules/[^ ]+/kernel/drivers/hwmon/$m\.ko"
 done

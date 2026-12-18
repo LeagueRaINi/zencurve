@@ -202,6 +202,7 @@ Mock only, unsigned. All answer JSON.
 | `waiting` | Thermal cooldown countdown |
 | `curve` | Curve hardening tier (frequency cap set) |
 | `validating` | Validation stage 4 of 7 |
+| `validating_first` | The first validation pass, stage 2 (all cores) under way, before anything made validation start over |
 | `hunting` | Crash hunt after a failed validation stage |
 | `paused` | Paused by the tuner: the system is unstable at stock settings ("Fix the memory profile (EXPO/XMP)…") |
 | `paused_owner` | `Paused by the owner.` |

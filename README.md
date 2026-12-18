@@ -21,8 +21,8 @@ another PC on your LAN.
   <img src="docs/img/status-desktop.png" alt="Status screen on a desktop browser: the current test, live telemetry and one offset track per core" width="100%">
 </p>
 <p align="center">
-  <img src="docs/img/status-phone.png" alt="Status screen on a phone" width="31%">
-  <img src="docs/img/results-phone.png" alt="BIOS entry sheet with the final value per core" width="31%">
+  <img src="docs/img/status-phone.png" alt="Status screen on a phone during a validation stage with all cores under load" width="31%">
+  <img src="docs/img/results-phone.png" alt="BIOS entry sheet with the final value per core and the benchmark gain" width="31%">
   <img src="docs/img/cooling-phone.png" alt="Fan curve editor" width="31%">
 </p>
 
@@ -109,9 +109,11 @@ and older have no Curve Optimizer.
 6. When the session is complete and validated, enter the values from the Results sheet in
    the BIOS. A safety margin of 2 toward zero is already applied; you can change it.
 
-A full run takes many hours (validation alone is about an hour per core) and reboots the
-PC whenever a core proves unstable. It can be paused at any time, also across a reboot
-into another system, and continued later.
+A full run takes many hours (validation alone is about an hour per core). Most unstable
+offsets only produce a wrong result, which the tuner catches without a restart; when an
+offset is deep enough to crash the PC, the watchdog restarts it and the session continues
+by itself. It can be paused at any time, also across a reboot into another system, and
+continued later.
 
 Flashing, BIOS settings and the console are described in [image/README.md](image/README.md).
 

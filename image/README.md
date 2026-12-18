@@ -75,7 +75,7 @@ PASS/FAIL per check (about 25 minutes). Scenarios:
   after it refused a wrong sha256, a partition, a disk with a mounted partition and a disk
   without a data partition; the new image must boot with the data partition, pairing and
   machine kept and nothing recreated, migrate the store and serve the old test runs
-  (`ZC_UPDATE_FROM`: the previous image, default `out/zencurve-5fc1a9b.img`;
+  (`ZC_UPDATE_FROM`: the previous image, default `out/zencurve-98bf568.img`;
   `ZC_UPDATE_SH`).
 
 The serial console and the debug shell are enabled only through QEMU's SMBIOS
@@ -112,7 +112,7 @@ effective after one more reboot.
 ## Flashing
 
 Any stick (or SSD) of **1 GB or more**. Everything on the target disk is erased, whatever
-partition table it had before. What the space goes to: the image is 518 MiB (49 MiB of it
+partition table it had before. What the space goes to: the image is 519 MiB (49 MiB of it
 the ZENCURVE drive); the rest becomes the data partition, which holds the installed stress
 tools (203 MB installed, 240 MB at the peak of the install while an archive is unpacked),
 the database and the journal (systemd-journald keeps it to at most 10 % of the partition
@@ -121,14 +121,14 @@ at the peak of / after the tool install:
 
 | Stick | Data partition | Before | At peak | After |
 |---|---|---|---|---|
-| 1 GB (10⁹ bytes) | 458 MB | 418 MB | 179 MB | 215 MB |
-| 1 GiB | 532 MB | 488 MB | 249 MB | 285 MB |
-| 1.5 GiB | 1068 MB | 1006 MB | 767 MB | 803 MB |
-| 2 GiB | 1605 MB | 1516 MB | 1276 MB | 1312 MB |
+| 1 GB (10⁹ bytes) | 457 MB | 417 MB | 178 MB | 213 MB |
+| 1 GiB | 530 MB | 487 MB | 248 MB | 284 MB |
+| 1.5 GiB | 1067 MB | 1005 MB | 766 MB | 802 MB |
+| 2 GiB | 1604 MB | 1515 MB | 1275 MB | 1311 MB |
 
-At least 200 MB stay free for the database and journal from about 985 MB of stick size on,
-so 1 GB is still the smallest stick that works, with 15 MB to spare. The image itself would
-boot from 774 MiB (image + the data partition's 256 MiB minimum), but then the tools do not
+At least 200 MB stay free for the database and journal from about 987 MB of stick size on,
+so 1 GB is still the smallest stick that works, with 13 MB to spare. The image itself would
+boot from 775 MiB (image + the data partition's 256 MiB minimum), but then the tools do not
 fit.
 
 Two files are published with a `.sha256` each: `zencurve-<version>.img` (raw) and
