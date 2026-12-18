@@ -55,6 +55,20 @@ a circle):
 bun web/dev/check_style.mjs
 ```
 
+## Measuring the QR scan
+
+`scan_bench_photos.py` (Pillow, numpy) turns the boot-test screenshots of tty1 into ten phone
+photos of the console (12 and 24 MP, perspective, moire, glare, dim, codes from 4.6 % to
+42 % of the frame width, one portrait photo with EXIF orientation) in `target/scan-bench/`.
+`scan_bench.mjs` (Node, Playwright) times `web/scan.js` on them stage by stage in WebKit
+and Chromium with the CPU throttled 4x, under the daemon's CSP; `--impl scan_before.js
+--before <rev>` measures the version of another commit, `--no-wasm` the jsQR fallback:
+
+```sh
+python web/dev/scan_bench_photos.py
+node web/dev/scan_bench.mjs --runs 3 --pw <dir with node_modules/playwright>   # options: head of the file
+```
+
 ## What it simulates
 
 Labels, log lines and reasons are the real daemon's wording (taken from a `--simulate`
@@ -199,6 +213,7 @@ Mock only, unsigned. All answer JSON.
 | `complete` | Session complete, results final; the clock check recommends −15 for core 7 |
 | `complete_oneoff` | Complete; core 7's low gain was a one-off: checked, measured normally, nothing changes |
 | `complete_nostretch` | Complete; no core gains too little: no clock check |
+| `complete_owner_crashes` | As `complete_nostretch`, with the owner's session 1 crashes as the tuner stored them: cores 1 and 2 crashed once each in a single-core test (at −41 and −35), charged to nobody (`blamed` and `per_core` null), among their failures |
 | `clock_check` | The clock check of core 7 under way (2 of 4 runs done; `--speed 1` to see it) |
 | `checks_none` | Complete, and no test of the owner's own on record ("Run a test" empty) |
 | `check_running` | Complete, and a test of the owner's own runs: zencurve bursts on each core at the sheet values, core 3 already failed |
@@ -207,7 +222,7 @@ Mock only, unsigned. All answer JSON.
 | `check_passed` | Prime95 AVX2 on each core: passed |
 | `check_together` | zencurve bursts on all cores together for 30 min: failed, cores 3 and 6 named |
 | `check_error` | Prime95 on each core, core 2 stopped by a thermal limit: `error` |
-| `recheck_running` | "Recheck these values" under way: the cores alone, core 3 failed already |
+| `recheck_running` | "Recheck these values" under way: past the full passes, the cores alone, core 3 failed already |
 | `recheck_control` | The recheck with core 6 at 0: cores 3 and 6 failed alone, the Prime95 control of core 3 runs |
 | `recheck_failed` | That recheck to its end: cores 3 and 6 fail under zencurve's load and pass under Prime95 |
 | `recheck_crashed` | The recheck at the sheet values: core 3 fails, core 6 crashes the machine |
@@ -218,6 +233,15 @@ Mock only, unsigned. All answer JSON.
 | `recheck_pair` | As `recheck_passed`, but stopped while the best-rated pair runs together |
 | `check_bench` | The benchmark of every core at the sheet's values, each alone, with clock and change against stock |
 | `check_curve_shaper` | The Curve Shaper check run to its verdict (`--curve-shaper` decides which) |
+| `check_contradicted` | Round L: the owner's session 1 (core 7 at −30 on the sheet), then his run 11: Prime95 AVX2 large bursts, 30 min per core, the others at their offsets, High performance: core 7 fails at FFT 5600K. Its value is `contradicted`, the sheet not final |
+| `check_contradicted_many` | The same, then zencurve bursts at the sheet values: core 3 fails, core 6 crashes the machine (cores 3, 6, 7 contradicted) |
+| `validate_again_running` | `check_contradicted`, then "Validate again": session 2 runs, core 7 backing off under Prime95 AVX2 large (one full pass) |
+| `validated_again` | That session to its end: complete, core 7 on its new value; the old sheet stays in the history |
+| `check_full_pass_running` | Prime95 AVX2 large on cores 0–2, each until one full pass (`coverage: full_pass`), core 1 under way |
+| `check_full_pass` | The same on cores 5–7: 5 and 6 pass one full pass (26 FFT sizes), 7 fails at FFT 5600K |
+| `check_full_pass_capped` | As `check_full_pass`, but core 5 reached the 45 min cap after 17 FFT sizes: no full pass |
+| `recheck_full_pass_running` | The recheck (core 6 at 0) in its first stage: Prime95 AVX2 large full pass of core 2 under way |
+| `recheck_full_pass` | That recheck to its end: core 7 fails its full pass at FFT 5600K; cores 3 and 6 fail alone, their Prime95 controls pass |
 | `complete_unvalidated` | Session finished without validation (switched off in the settings): values stay provisional |
 | `complete_nobench` | Session complete with `benchmark` off: no `session.bench` runs |
 | `grace` | Complete with power off when finished: the grace countdown |

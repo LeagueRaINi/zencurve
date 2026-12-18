@@ -184,11 +184,13 @@ Requests that send no header within 10 s are dropped; a body that is not complet
 
 ### Response headers
 
-Every response: `Content-Security-Policy: default-src 'self'; img-src 'self' data:;
-base-uri 'none'; form-action 'none'; frame-ancestors 'none'`, `X-Content-Type-Options:
-nosniff`, `Referrer-Policy: no-referrer`. Static files: `Cache-Control: no-cache`. The UI
-therefore has no inline scripts, no inline `style` attributes (CSSOM from scripts is
-fine) and loads nothing from other origins.
+Every response: `Content-Security-Policy: default-src 'self'; script-src 'self'
+'wasm-unsafe-eval'; img-src 'self' data:; base-uri 'none'; form-action 'none';
+frame-ancestors 'none'`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`.
+Static files: `Cache-Control: no-cache`. The UI therefore has no inline scripts, no inline
+`style` attributes (CSSOM from scripts is fine) and loads nothing from other origins.
+`'wasm-unsafe-eval'` lets it compile its own WebAssembly (the QR reader); it allows no
+`eval` of JavaScript.
 
 ## GET /api/status
 
@@ -222,7 +224,10 @@ fine) and loads nothing from other origins.
       "tuned": null,
       "margin": 2,
       "margin_steps": 2
-    }
+    },
+    "contradicted_cores": [],
+    "validate_again_s": null,
+    "validated_from": null
   },
   "test": {
     "id": 120,
@@ -234,6 +239,7 @@ fine) and loads nothing from other origins.
     "power_plan": "high_performance",
     "started_at": 1765750100000,
     "duration_s": 300,
+    "full_pass_cap_s": null,
     "elapsed_s": 42.5
   },
   "wait": null,
@@ -250,7 +256,9 @@ fine) and loads nothing from other origins.
       "thermal_aborts": 0,
       "tested_s": 1740,
       "hardening_tier": null,
-      "perf": null
+      "perf": null,
+      "note": null,
+      "contradicted": null
     }
   ],
   "telemetry": {
@@ -293,7 +301,15 @@ fine) and loads nothing from other origins.
   RAM/EXPO first" reason) | `searching` | `validating` | `hunting` | `paused` |
   `quarantined` | `complete`. For `validating`, `stage` is the upstream stage number
   (1-7) and `of` the number of enabled stages, so `stage` can exceed `of` when stages are
-  disabled; `index` is the 1-based position among the enabled stages.
+  disabled; `index` is the 1-based position among the enabled stages. In a session that
+  validates another's values again (`validated_from` set), nothing is searched: while
+  its cores harden again at their values, `phase` is `validating` with `stage` and
+  `index` 0, before stage 1.
+- `session.validated_from`: the id of the session whose values this one validates again
+  (`POST /api/session/validate-again`), null for a session of its own. Such a session
+  carries over each core's `crash_count` and other evidence, not the tests behind them:
+  those are in that session's `tests` (follow `validated_from` again for an earlier
+  one). Also in `/api/sessions` and `/api/sessions/{id}`.
 - `session.max_offset`, `session.direction`: the running session's own search limit and
   direction (its config; the saved config under `/api/config` is the next session's).
 - `session.bench`: the session's benchmark results, null when its saved state cannot be
@@ -322,6 +338,10 @@ fine) and loads nothing from other origins.
   `heavy` | `heavy_short`). `zencurve` is zencurve's own load-transition workload
   (`zc-torture`); no default configuration uses it, and it ignores `mode` and `fft` (it runs
   every instruction set the CPU has).
+  `duration_s`: how long it runs; for a test that runs until one full pass of its tool's
+  set of tests (see "Test runs"), how long it runs at least, and `full_pass_cap_s` how
+  long at most (it ends between the two once the pass is done); `full_pass_cap_s` is null
+  for every other test.
   `power_plan`: `high_performance` | `balanced`, as for a test run (`POST /api/check`).
   A session runs its validation tests whose load has idle in it (load/idle transitions,
   bursts, zencurve's own load) under `high_performance`; its search, benchmark and every
@@ -337,6 +357,26 @@ fine) and loads nothing from other origins.
   stock: unstable at 0.`), or a core unstable at every positive value allowed
   (`Unstable even with +10, the most voltage positive offsets may give.`). Also in
   `/api/results` `cores[]`.
+- `cores[].contradicted`: a test run (`POST /api/check`, a recheck included) of this
+  machine that ended after the session started failed the core, or crashed the machine
+  with it under test, at an offset as aggressive as the core's value in `/api/results`
+  at the session's default margin, or less aggressive (with `direction` negative: an
+  offset at or above that value). Then that value is not final, whatever the session
+  says. The latest such failure, else null:
+  `{ "run_id": 11, "at": ms, "offset": -30, "workload_label": "Prime95 AVX2 large",
+  "message": "FATAL ERROR: Rounding was 0.4999999695, expected less than 0.4", "unit":
+  "5600K" }`. `at`: when the step ended (a crash: the run's last sign of life);
+  `message`: the tool's words (a crash: `The machine crashed during it.`); `unit`: the
+  FFT size (Prime95) or test (y-cruncher) the tool was at, null when it did not say. A
+  failure at a more aggressive offset says nothing about the value. A failure or crash
+  that named no core (several cores loaded together, a machine check naming none)
+  contradicts every core loaded then, when each of them ran at its value or less
+  aggressively (a core not on the sheet does not count either way); its `message` says
+  so: `The machine crashed while cores 0-7 ran at their values; no single core was
+  named.` If one of them ran deeper than its value, it says nothing. A later session
+  starts with none (it started after the failure). `session.contradicted_cores` lists
+  the cores with one, ascending; empty when none. Also in `/api/results` (at the margin
+  asked for) and `/api/sessions/{id}` `cores[]`.
 - `cores[].phase`: `not_started` | `coarse_search` | `fine_search` | `settled` |
   `confirming` | `confirmed` | `failed_confirm` | `backoff_preconfirm` |
   `backoff_confirming` | `hardening_t1` | `hardening_t2` | `hardened` | `excluded` (taken
@@ -386,8 +426,9 @@ last `log` id and the server replays the newer lines.
   "margin": 2,
   "cores": [
     { "core": 0, "phase": "hardened", "validated": -39, "provisional": true, "recommended_bios": -37, "perf": null },
-    { "core": 1, "phase": "hardening_t2", "validated": null, "provisional": true, "recommended_bios": null, "perf": null }
+    { "core": 1, "phase": "hardening_t2", "validated": null, "provisional": true, "recommended_bios": null, "perf": null, "note": null, "contradicted": null }
   ],
+  "contradicted_cores": [],
   "text": "Core 0: -37\nCore 1: (not finished)\n..."
 }
 ```
@@ -438,7 +479,13 @@ at its tuned value with a clock reading in both.
   value nearer to the baseline. `validated` stays the best proven offset. Null when the
   re-run measured normally or nothing was checked.
 
-`text` marks provisional values (`Core 0: -37 (provisional)`) and excluded cores
+`cores[].contradicted` and `contradicted_cores`: as in `/api/status`, held against
+`recommended_bios` at the margin of this answer: a test run that failed a core at that
+value or less aggressively after the session started makes it not final. The values are
+final only when `complete` is true and `contradicted_cores` is empty.
+
+`text` marks values a later test failed (`Core 7: -27 (not final: a later test failed
+it)`), provisional values (`Core 0: -37 (provisional)`) and excluded cores
 (`Core 3: (excluded)`; `validated` and `recommended_bios` null), writes positive values
 with their sign as the BIOS does (`Core 3: +4`) and adds a core's `note` after its value
 (`Core 3: +4 – Needs more voltage than stock: unstable at 0.`).
@@ -499,16 +546,27 @@ to the store (a crash loses at most the last 10 s of the file). `to` defaults to
 ## GET /api/sessions, GET /api/sessions/{id}
 
 List: `{ "sessions": [ { "id", "machine", "created_at", "updated_at", "status",
-"status_reason", "cpu_model", "bios_version", "cores_done", "cores_total" } ] }`, newest
-first; `?machine=<id>` limits it to one machine. `status`:
+"status_reason", "cpu_model", "bios_version", "cores_done", "cores_total",
+"validated_from" } ] }` (`validated_from`: as `session.validated_from` in
+`/api/status`), newest first; `?machine=<id>` limits it to one machine. `status`:
 `running` | `paused` | `quarantined` | `completed` | `stopped`; `status_reason` is set for
 paused, quarantined and stopped.
 
 Detail: the list fields plus `"cores": [ <status core row> ]` and `"tests": [ { "id",
 "label", "verdict": "pass"|"fail"|"thermal"|"startup"|"apparatus"|"cancelled"|"crash"|
 "interrupted", "cores": [..], "co": { ... }, "started_at", "ended_at", "message":
-null|"...", "per_core": null|{ "<core>": "pass"|"fail"|... }, "blamed": null|<core> } ]`
-(newest 200). `crash`: the machine died mid-test (recovered after the
+null|"...", "per_core": null|{ "<core>": "pass"|"fail"|... }, "blamed": null|<core>,
+"coverage_goal": "timed"|"full_pass", "coverage": null|{ "units_done": ["4K", …],
+"full_pass": true|false, "last_unit": null|"5600K" } } ]` (newest first: the newest 200,
+or the newest `n` with `?limit=<n>`; `?limit=0`: every test of the session, for marks
+that must cover the whole session, such as each core's failures and crashes).
+`coverage_goal`: `full_pass` for a test meant to run until one full pass of its tool's
+set of tests (it then passed without one when `coverage.full_pass` is false or
+`coverage` is null), else `timed`. `coverage`: how much of its set of tests a Prime95 or
+y-cruncher test ran, as the tool reported it (`units_done`: the FFT sizes or y-cruncher
+tests finished, in order; `full_pass`: every one of the set ran at least once;
+`last_unit`: the one it was at when it ended); null for other loads, a crash, and when
+the tool did not say. `crash`: the machine died mid-test (recovered after the
 reboot); `interrupted`: the daemon restarted mid-test without a reboot. Both have
 `ended_at: null`. `verdict` is the whole test's; in a test of several cores `per_core`
 says how each stressed core did (the verdict names as above, from the test's report;
@@ -522,9 +580,11 @@ when nobody was charged: a pass, a failure or machine check at stock settings (p
 stock benchmark), a crash the tuner cannot pin on one core yet, machine checks alone
 naming several cores, an interruption. Rows recorded before this version: the core a
 `fail` named, null for a crash. `cores_done`/`cores_total` are null when the session's saved state does
-not fit this machine. `GET /api/sessions/{id}?core=<n>` limits `tests` to the newest 200
-that stressed that core (the per-core offset history). Detail also carries `"bench"`, as
-`session.bench` in `/api/status`.
+not fit this machine. `GET /api/sessions/{id}?core=<n>` limits `tests` to those that
+stressed that core (the per-core offset history), the newest 200 or as `?limit` says.
+A `limit` that is not a number is 400. Detail also carries `"bench"`, as
+`session.bench` in `/api/status`. Its `cores[].contradicted` is as in `/api/status`, for
+that session.
 
 ## GET /api/system
 
@@ -553,10 +613,11 @@ there, `stock_check` below.
 
 - `cpu.cores[].rating`: the core's rating as fused at the factory (ACPI CPPC
   `highest_perf` of its first CPU; null when unreadable). `rank`: 1 = the best-rated core;
-  equal ratings share a rank and the next rank skips (196, 196, 191 rank 1, 1, 3); null
-  without a rating. Windows and Linux give light work to the highest-rated cores first;
-  rank 1 is the CPU's best core as fused at the factory. With `--simulate` the ratings
-  are a 7700X's (196, 196, 191, 166, 176, 171, 186, 181, repeated for more cores).
+  equal ratings share a rank and the next rank follows without a gap (196, 196, 191 rank
+  1, 1, 2); null without a rating. Windows and Linux give light work to the
+  highest-rated cores first; rank 1 is the CPU's best core as fused at the factory. With
+  `--simulate` the ratings are a 7700X's (196, 196, 191, 166, 176, 171, 186, 181,
+  repeated for more cores).
 - `firmware_setup`: the firmware can be asked to open its setup at the next start (the
   EFI variable `OsIndicationsSupported` has bit 0, EFI_OS_INDICATIONS_BOOT_TO_FW_UI);
   false when the variable is missing (not booted with EFI, or no support). `POST
@@ -798,6 +859,39 @@ before it completes.
 - "Power off when done" is switched off by it: it belonged to the completion that
   happened. Switch it on again (`/api/session/options`) to power off after the check.
 
+## POST /api/session/validate-again (signed)
+
+Body `{}` → 200 `{ "session_id": n }`. Puts the values of this machine's newest session
+through validation again, for instance after a test run made one not final
+(`contradicted`). It starts a new session `n` from that session's state: every core's
+value, baseline, crash and machine check evidence, the stock check and stock benchmark,
+and which cores are excluded are carried over; every core that is not excluded goes
+through hardening again from its value, then the whole validation runs from its first
+stage, then the tuned benchmark. Hardening follows the current settings (`/api/config`:
+`hardening_tiers`, `tier_pass_cap_seconds`, `confirm_pass_cap_seconds`; invalid ones:
+412); every other setting stays the session's own. A failure backs a core off as in any
+session, so a value can only stay or become less aggressive. The new session runs like
+any other
+(pause, resume, stop, crash recovery, "power off when done" off until switched on) and
+starts without the earlier test runs' failures (it started after them). The old session
+stays in the history as it was, its results and `contradicted` included.
+
+- `session.validate_again_s` in `/api/status`: how long it would take, in seconds (an
+  estimate from this machine's own full-pass times where it has them), or null where it
+  is refused for this session or this machine as it is: the session is open, has no
+  values or cannot be loaded, the tuner refuses it, the BIOS changed, the CPU is
+  undecided, no temperature can be read, the daemon cannot operate. While something
+  passes (a test run, a power action or its countdown, tools still downloading) it
+  keeps its value and the request is refused until that ended (`status` says what runs).
+- 409 with the reason in `error` while anything runs: an open session (running,
+  waiting, paused or quarantined: stop it first), a test run, the power-off countdown, a
+  power action; also when the BIOS changed since the values were found (start a new
+  session) and while the CPU is undecided.
+- 412 when there is no session with values: none on this machine, one saved by another
+  zencurve version, or one the tuner refuses (stopped before every core had a value,
+  quarantined); also when the daemon cannot operate, the tools are not verified, or no
+  temperature can be read, as for `start`.
+
 ## Test runs: POST /api/check, DELETE /api/check, GET /api/checks
 
 The owner's own test: chosen cores at chosen offsets under a chosen load, outside any
@@ -814,7 +908,8 @@ crash during one: that is a result, recorded on the next boot.
   "keep_others": false,
   "workload": { "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" }, "shape": "sustained" },
   "minutes": 5,
-  "power_plan": "high_performance" }
+  "power_plan": "high_performance",
+  "coverage": "timed" }
 ```
 
 - `cores`: the cores to load, each a core of this CPU, no duplicates; omitted or null:
@@ -838,8 +933,25 @@ crash during one: that is a result, recorded on the next boot.
   ran); `together` is refused (400). Each step runs the tuner's test of that kind:
   `single` (+ `spectrum`) in `each`, `parallel` in `together`, `transitions` or `memory`
   in either, `bench` on one core.
+  For `mprime` the spec may add `torture_minutes` (1-10, default 1): how long Prime95
+  tests each FFT size before the next, and `fft_pin_k` (default null): one FFT size only,
+  in K (`5600`), run for the whole step; it must lie in the `fft` preset's range
+  (`GET /api/checks` `limits.fft_range_k`). Either on another backend, a value outside
+  these bounds, and `fft_pin_k` with `coverage` `full_pass`: 400. Both are kept in the
+  run's and every step's `workload`; a spec without them reads 1 and null.
 - `minutes`: 1-120, per core in `each`, in all in `together`; not for `bench` (left out,
   stored as 0).
+- `coverage` (default `timed`): `timed` = each step runs `minutes`; `full_pass` = each
+  step runs until its tool went through its whole set of tests once (every FFT size of
+  the Prime95 preset, every y-cruncher component test), at least `minutes`, and ends
+  then. At most the longest of: `minutes`, 45 minutes (`limits.full_pass_cap_minutes`)
+  times `torture_minutes`, and half again the pass's nominal length for that load where
+  zencurve knows it; `/api/status` `test.full_pass_cap_s` gives the running step's.
+  Only for `mprime` and `y_cruncher` under the `sustained` shape (400 otherwise). A step
+  that reached its cap, or whose tool did not say how far it got, passes without a full
+  pass, and `reason` says so (`Core 0 passed Prime95 AVX2 large for 45 min without
+  finishing one full pass (7 FFT sizes): not every test of it ran.`, `…, but the tool did
+  not say how much of its tests it ran: coverage unknown.`).
 - `power_plan` (default `balanced`; the UI always sends it): what every step runs under.
   `high_performance` = Windows' High performance plan (every CPU held at its highest
   performance state, turbo included): for each step's length every CPU's cpufreq
@@ -875,22 +987,34 @@ with values to recheck: …` when that session is not complete or has no values.
 is `each` with `keep_others` false and `preset` `"recheck"`, every step under
 `power_plan` `high_performance` (the body may name another `power_plan`); its steps, each
 with its own `workload`, `minutes` and `role`:
-1. `role` `alone`: every core with a value alone at it, zencurve's own load, 5 minutes;
-2. once those ended: if none failed and at least one passed (a core that ended `error`
-   blocks nothing), one `pair` step: the preferred pair together
+1. `role` `full_pass`: every core with a value alone at it under Prime95 AVX2, large FFT,
+   sustained, until one full pass (at least 5 minutes, at most
+   `presets.recheck.full_pass_cap_minutes`, 45 or more), every other core idle
+   at its value (`keep_others` true for these steps; a core without a value at its
+   `restore` value): the load that tuning does not run;
+2. `role` `alone`: every core with a value alone at it, zencurve's own load, 5 minutes,
+   the others at their `restore` values; both stages are planned at the start;
+3. once those ended: if no step of either failed and at least one `alone` passed (a core
+   that ended `error` blocks nothing), one `pair` step: the preferred pair together
    (the cores that share the best `rating`, else the best two; the step's `cores` names
    them), zencurve, 10 minutes, under `high_performance` whatever the run's plan (where
    Windows puts light work first; left out without ratings or when the pair is every
    core of the run), then one `together` step (all those cores at once, zencurve, 20
-   minutes); else one `control` step per core that failed (not one that could not run):
-   that core alone at the same value under Prime95 AVX2, small FFT, sustained, 5
-   minutes; if every one ended `error`, nothing is added. A crash ends the run as always.
-The `reason` of a recheck names each core that failed with what its control did: `Core
-3 failed under zencurve's load after 2 min 10 s; under Prime95 at the same value (-22)
-it passed 5 min.` (`…; under Prime95 at the same value (-22) it failed too, after 40
-s.`). `GET /api/checks` carries the lengths as `"presets": { "recheck": {
-"alone_minutes": 5, "pair_minutes": 10, "together_minutes": 20, "control_minutes": 5 },
-"curve_shaper": { "phase_seconds": 16, "offset": 10 } }`.
+   minutes); else one `control` step per core that failed `alone` (not one that could not
+   run, and not one a `full_pass` step failed already, loaded or idle): that core alone
+   at the same value under Prime95 AVX2, small FFT, sustained, 5 minutes; if every one
+   ended `error`, nothing is added. A crash ends the run as always.
+The `reason` of a recheck names each core that failed its full pass and how far it got
+(`Core 7 failed under Prime95 AVX2 large after 6 min 38 s at FFT 5600K.`; a core idle
+at its value that failed during another core's step: `Core 0 failed while core 1 ran
+Prime95 AVX2 large, after 2 min 5 s.`), each core that failed alone with what its
+control did: `Core 3 failed under zencurve's load after 2 min 10 s; under Prime95 at the
+same value (-22) it passed 5 min.` (`…; under Prime95 at the same value (-22) it failed
+too, after 40 s.`), and each full pass that was not one (see `coverage`).
+`GET /api/checks` carries the lengths as `"presets": { "recheck": { "full_pass_minutes":
+5, "full_pass_cap_minutes": 45, "alone_minutes": 5, "pair_minutes": 10,
+"together_minutes": 20, "control_minutes": 5 }, "curve_shaper": { "phase_seconds": 16,
+"offset": 10 } }`.
 
 `DELETE /api/check` (signed) → 200 `{}` once the run has stopped and every core has its
 value back; 409 when no run is under way. The run ends `stopped` with `reason`
@@ -900,9 +1024,34 @@ a paired device.`), and so does a stalled fan header (its sentence) or the daemo
 stopping.
 
 `GET /api/checks?limit=20` (open; 1-100): `{ "current": { "<core>": offset } | null,
-"checks": [ <run>, … ], "presets": { … } }`: `current` is what every core holds right
-now (null when it cannot be read; read from the CPU at most once a second, requests
-meanwhile get that reading), `checks` this machine's runs, newest first.
+"checks": [ <run>, … ], "presets": { … }, "limits": { … } }`:
+`current` is what every core holds right now (null when it cannot be read; read from the
+CPU at most once a second, requests meanwhile get that reading), `checks` this
+machine's runs, newest first. `limits`:
+
+```json
+{ "full_pass_cap_minutes": 45,
+  "torture_minutes": { "min": 1, "max": 10 },
+  "fft_range_k": { "smallest": [4, 21], "small": [36, 248], "large": [426, 8192], "huge": [8960, 65536],
+                   "all": [4, 65536], "moderate": [1344, 4096], "heavy": [4, 1344], "heavy_short": [4, 160] },
+  "fft_sizes_seen": { "avx2/large": ["448K", "512K", "…", "5600K", "…", "8M"] },
+  "pass_minutes": { "avx2/large": { "nominal_minutes": 30.0, "cap_minutes": 45 },
+                    "avx/huge": { "nominal_minutes": null, "cap_minutes": 45 },
+                    "y_cruncher/avx2": { "nominal_minutes": 4.0, "cap_minutes": 45 } } }
+```
+
+`full_pass_cap_minutes`: a `full_pass` step's cap per minute per FFT size (see
+`coverage`). `pass_minutes`: for every Prime95 instruction set and preset
+(`"<mode>/<fft>"`) and for y-cruncher per instruction set (`"y_cruncher/<mode>"`), at one
+minute per FFT size: `nominal_minutes`, how long one full pass takes on one core
+(measured on a 7700X; null when unknown), and `cap_minutes`, the most a `full_pass` step
+of that load runs. For Prime95 both grow with `torture_minutes`: a step runs at most
+`max(minutes, cap_minutes × torture_minutes)`. `fft_range_k`: each preset's FFT sizes,
+in K, for `fft_pin_k`.
+`fft_sizes_seen`: per `"<mode>/<fft>"`, the FFT sizes Prime95 went through on this
+machine in its test runs, as it reported them (`K`, or `M` = 1024 K), from the newest
+full pass, else the longest list; empty when none. Which sizes a preset has depends on
+the CPU's FFT code, so this is the list to choose one size from.
 
 ```json
 {
@@ -910,7 +1059,7 @@ meanwhile get that reading), `checks` this machine's runs, newest first.
   "cores": [0, 3, 6, 7], "co": { "0": -22, "3": -22, "6": -2, "7": -29 },
   "mode": "each", "keep_others": false,
   "workload": { "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" }, "shape": "sustained" },
-  "minutes": 5, "power_plan": "balanced", "preset": null,
+  "minutes": 5, "power_plan": "balanced", "preset": null, "coverage": "timed",
   "restore": { "0": 0, "1": 0, "2": 0, "3": 0, "4": 0, "5": 0, "6": 0, "7": 0 },
   "state": "crashed",
   "reason": "The machine crashed 9 minutes into the check, core 6 under test. The crashed boot logged a machine check on core 6.",
@@ -929,6 +1078,7 @@ meanwhile get that reading), `checks` this machine's runs, newest first.
   seven back; a recheck's again is `{ "preset": "recheck", "co": <its co> }`); runs
   stored before `power_plan` existed read `balanced`, which is how they ran. `preset`:
   `"recheck"`, `"curve_shaper"` (its again: `{ "preset": "curve_shaper" }`) or null.
+  `coverage`: as asked for; runs stored before it existed read `timed`.
   `restore`: every core's value when the run started, and again after it.
 - `state`: `running` | `passed` (every step passed) | `failed` (a step failed, none ended
   worse; `each` goes on with the next core) | `crashed` (the machine went down during it,
@@ -949,8 +1099,13 @@ meanwhile get that reading), `checks` this machine's runs, newest first.
   see above; `cores`: the cores a step loads together when they are not the run's, the
   `pair` step's, else null). Every step has its `workload` and `minutes` (`minutes` null and `seconds`
   set for a benchmark step and the Curve Shaper check's); `role` is null outside a
-  preset (`alone` | `pair` | `together` | `control` in a recheck, `baseline` | `reference` |
-  `shaper` in the Curve Shaper check); `power_plan` is the plan it runs (ran) under.
+  preset (`full_pass` | `alone` | `pair` | `together` | `control` in a recheck,
+  `baseline` | `reference` | `shaper` in the Curve Shaper check); `power_plan` is the
+  plan it runs (ran) under. `keep_others`: the step's own choice when it differs from the
+  run's (true for a recheck's `full_pass` steps), else null. `coverage_goal`: `timed` |
+  `full_pass` (`minutes` is then the least it runs); `coverage`: what the tool reported,
+  as `coverage` of a session's test row, null until the step ended and when it did not
+  say.
   A benchmark step that passed adds `score` (verified work per second), `effective_mhz`
   and `package_w`, and, when this machine has a stock benchmark of that core (its stock
   check, `machine.stock_check`), `delta_mhz` (effective clock minus stock) and
@@ -1137,5 +1292,5 @@ Everything else is the embedded web UI: `/` serves `index.html`; `.js` as
 `image/png`, `.woff2` as `font/woff2`, `.webmanifest` as `application/manifest+json`.
 `/manifest.webmanifest` and the icons make a home-screen shortcut; there is no service
 worker (it needs HTTPS). `.txt` is served as `text/plain`: the embedded font's licence
-text ships next to it. A home-screen app on iOS has storage separate from Safari and is
-paired on its own.
+text ships next to it. `.wasm` is served as `application/wasm` (the QR reader). A
+home-screen app on iOS has storage separate from Safari and is paired on its own.

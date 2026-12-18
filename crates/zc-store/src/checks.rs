@@ -7,7 +7,17 @@ use super::{MachineId, Result, Store, StoreError, from_millis, millis};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use zc_core::{BootId, CoOffset, CoreId, PowerPlan, StressSpec, UnixMillis};
+use zc_core::{BootId, CoOffset, CoreId, CoverageReport, PowerPlan, StressSpec, UnixMillis};
+
+/// How long a step's load runs: its minutes, or until Prime95 or y-cruncher went once
+/// through every test of its set (at least its minutes, at most the daemon's cap).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckCoverage {
+    #[default]
+    Timed,
+    FullPass,
+}
 
 /// `each`: one chosen core at a time, the others idle; `together`: every chosen core at once.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +89,9 @@ pub enum StepRole {
     Reference,
     /// Curve Shaper check: the Curve Shaper +10 on all 15 cells, every core at stock.
     Shaper,
+    /// Recheck, first stage: one core alone at its value under Prime95 AVX2 large until
+    /// one full pass of its FFT sizes, the others idle at their values.
+    FullPass,
 }
 
 /// What the owner asked for, with the defaults filled in ("run again" posts it back).
@@ -101,6 +114,9 @@ pub struct CheckRequest {
     /// steps').
     #[serde(default)]
     pub preset: Option<Preset>,
+    /// Prime95 and y-cruncher: each step for its minutes, or until one full pass.
+    #[serde(default)]
+    pub coverage: CheckCoverage,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -154,6 +170,17 @@ pub struct CheckStep {
     /// The power plan it runs (ran) under (steps from before it: `balanced`).
     #[serde(default)]
     pub power_plan: PowerPlan,
+    /// Whether the other cores carry their values meanwhile (instead of the run's);
+    /// null: as the run says.
+    #[serde(default)]
+    pub keep_others: Option<bool>,
+    /// Its minutes, or until one full pass (Prime95, y-cruncher).
+    #[serde(default)]
+    pub coverage_goal: CheckCoverage,
+    /// How much of its test set it ran, as the tool reported it (Prime95, y-cruncher);
+    /// null otherwise, and when the tool did not say.
+    #[serde(default)]
+    pub coverage: Option<CoverageReport>,
     pub state: StepState,
     pub started_at: Option<UnixMillis>,
     pub ended_at: Option<UnixMillis>,
@@ -197,6 +224,9 @@ impl CheckStep {
             role,
             power_plan,
             cores: None,
+            keep_others: None,
+            coverage_goal: CheckCoverage::Timed,
+            coverage: None,
             state: StepState::Pending,
             started_at: None,
             ended_at: None,
@@ -218,6 +248,13 @@ impl CheckStep {
     pub fn lasting_seconds(mut self, seconds: u32) -> Self {
         self.minutes = None;
         self.seconds = Some(seconds);
+        self
+    }
+
+    /// The same step, run until one full pass (at least its minutes).
+    #[must_use]
+    pub fn until_full_pass(mut self) -> Self {
+        self.coverage_goal = CheckCoverage::FullPass;
         self
     }
 }

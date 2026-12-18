@@ -110,6 +110,9 @@ pub enum Action {
     Recheck,
     /// `POST /api/power` `{"action":"firmware"}`: restart into the BIOS setup.
     FirmwareSetup,
+    /// `POST /api/session/validate-again`: the finished session's values through every
+    /// validation stage again, from each core's final value.
+    ValidateAgain,
 }
 
 impl Action {
@@ -123,7 +126,8 @@ impl Action {
             | Action::RunCheck(_)
             | Action::StopCheck
             | Action::Recheck
-            | Action::FirmwareSetup => true,
+            | Action::FirmwareSetup
+            | Action::ValidateAgain => true,
             Action::Pause | Action::PowerOffWhenDone(_) => false,
         }
     }
@@ -141,6 +145,7 @@ impl Action {
             Action::StopCheck => "stop the test run",
             Action::Recheck => "recheck these values (a test run)",
             Action::FirmwareSetup => "restart into the BIOS",
+            Action::ValidateAgain => "validate these values again",
         }
     }
 
@@ -156,6 +161,7 @@ impl Action {
             Action::StopCheck => "Stopping the test run...",
             Action::Recheck => "Starting the recheck...",
             Action::FirmwareSetup => "Asking for a restart into the BIOS...",
+            Action::ValidateAgain => "Starting the validation again...",
         }
     }
 
@@ -172,6 +178,7 @@ impl Action {
             Action::StopCheck => "Test run stopped.",
             Action::Recheck => "Recheck started: its progress is here, on Run a test.",
             Action::FirmwareSetup => "The machine restarts into the BIOS setup.",
+            Action::ValidateAgain => "Validation started again: its progress is here, on Status.",
         }
     }
 
@@ -196,6 +203,7 @@ impl Action {
                 r#"{"preset":"recheck","power_plan":"high_performance"}"#.into(),
             ),
             Action::FirmwareSetup => ("POST", "/api/power", r#"{"action":"firmware"}"#.into()),
+            Action::ValidateAgain => ("POST", "/api/session/validate-again", "{}".into()),
         }
     }
 }
@@ -253,6 +261,8 @@ pub const BACKENDS: [(&str, &str); 5] = [
     ("bench", "benchmark"),
 ];
 pub const MODES: [&str; 4] = ["sse", "avx", "avx2", "avx512"];
+/// Prime95's minutes on each FFT size before the next (`spec.torture_minutes`).
+pub const TORTURE_MINUTES: [u8; 3] = [1, 3, 6];
 pub const FFTS: [&str; 8] = [
     "smallest",
     "small",
@@ -274,25 +284,31 @@ pub enum Field {
     Test,
     Instructions,
     Fft,
+    PerSize,
+    Pin,
     Shape,
     Mode,
     Others,
+    Length,
     Minutes,
     Plan,
     Run,
 }
 
 impl Field {
-    pub const ALL: [Field; 12] = [
+    pub const ALL: [Field; 15] = [
         Field::Cores,
         Field::Offsets,
         Field::Values,
         Field::Test,
         Field::Instructions,
         Field::Fft,
+        Field::PerSize,
+        Field::Pin,
         Field::Shape,
         Field::Mode,
         Field::Others,
+        Field::Length,
         Field::Minutes,
         Field::Plan,
         Field::Run,
@@ -306,9 +322,12 @@ impl Field {
             Field::Test => "Test",
             Field::Instructions => "Instructions",
             Field::Fft => "FFT size",
+            Field::PerSize => "Per FFT size",
+            Field::Pin => "One FFT size",
             Field::Shape => "Load shape",
             Field::Mode => "Cores run",
             Field::Others => "Other cores",
+            Field::Length => "Length",
             Field::Minutes => "Minutes",
             Field::Plan => "Power plan",
             Field::Run => "",
@@ -337,6 +356,13 @@ pub struct CheckForm {
     /// Windows' High performance plan (every core asked for its highest clock), else
     /// Balanced.
     pub high_performance: bool,
+    /// Prime95 and y-cruncher: run until one full pass of the test set (at least the
+    /// minutes), instead of exactly the minutes.
+    pub full_pass: bool,
+    /// Prime95: index into `TORTURE_MINUTES`.
+    pub torture: usize,
+    /// Prime95: one FFT size in K, run continuously (`None`: the whole range).
+    pub pin_k: Option<u32>,
     /// Every core of this CPU is selected until the owner picks.
     touched: bool,
 }
@@ -359,6 +385,9 @@ impl Default for CheckForm {
             keep_others: false,
             minutes: 5,
             high_performance: true,
+            full_pass: false,
+            torture: 0,
+            pin_k: None,
             touched: false,
         }
     }
@@ -378,6 +407,21 @@ impl CheckForm {
         BACKENDS.get(self.backend).is_some_and(|b| b.0 == "bench")
     }
 
+    /// The chosen test can run until one full pass (Prime95: every FFT size of its range;
+    /// y-cruncher: every test), under the sustained shape only.
+    pub fn has_pass(&self) -> bool {
+        BACKENDS
+            .get(self.backend)
+            .is_some_and(|b| matches!(b.0, "mprime" | "y_cruncher"))
+            && SHAPES.get(self.shape) == Some(&"sustained")
+            && !(self.mprime() && self.pin_k.is_some())
+    }
+
+    /// The run goes on until one full pass.
+    pub fn until_pass(&self) -> bool {
+        self.full_pass && self.has_pass()
+    }
+
     /// The shapes the chosen test offers: spectrum only one core at a time (docs/api.md,
     /// Test runs).
     pub fn shapes(&self) -> Vec<usize> {
@@ -388,10 +432,12 @@ impl CheckForm {
 
     pub fn applies(&self, f: Field) -> bool {
         match f {
-            Field::Instructions | Field::Fft => self.mprime(),
+            Field::Instructions | Field::Fft | Field::Pin => self.mprime(),
+            Field::PerSize => self.mprime() && self.pin_k.is_none(),
             Field::Shape => !self.memory() && !self.bench(),
             Field::Others => !self.together,
             Field::Mode | Field::Minutes | Field::Plan => !self.bench(),
+            Field::Length => self.has_pass(),
             Field::Cores | Field::Offsets | Field::Values | Field::Test | Field::Run => true,
         }
     }
@@ -477,9 +523,20 @@ impl CheckForm {
             } else {
                 ("avx2", "small")
             };
+            let mut spec = json!({ "backend": BACKENDS[self.backend].0, "mode": mode, "fft": fft });
+            // A pinned size runs the whole time: no minutes per size then.
+            if self.mprime() {
+                let per = if self.pin_k.is_some() {
+                    1
+                } else {
+                    TORTURE_MINUTES[self.torture]
+                };
+                spec["torture_minutes"] = json!(per);
+                spec["fft_pin_k"] = json!(self.pin_k);
+            }
             json!({
                 "kind": "stress",
-                "spec": { "backend": BACKENDS[self.backend].0, "mode": mode, "fft": fft },
+                "spec": spec,
                 "shape": SHAPES[self.shape],
             })
         };
@@ -491,6 +548,7 @@ impl CheckForm {
             "workload": workload,
             "minutes": self.minutes,
             "power_plan": if self.high_performance { "high_performance" } else { "balanced" },
+            "coverage": if self.until_pass() { "full_pass" } else { "timed" },
         })
     }
 }
@@ -552,6 +610,72 @@ impl App {
     pub fn show_qr(&self) -> bool {
         self.qr_override
             .unwrap_or_else(|| self.pairing.as_ref().is_none_or(|p| p.devices.is_empty()))
+    }
+
+    fn limits(&self) -> Option<&crate::model::Limits> {
+        Some(&self.checks.as_ref()?.as_ref().ok()?.limits)
+    }
+
+    /// `/api/checks` `limits.pass_minutes` of the chosen test.
+    pub fn pass_minutes(&self) -> Option<&crate::model::PassMinutes> {
+        let f = &self.form;
+        let key = if f.mprime() {
+            format!("{}/{}", MODES[f.mode], FFTS[f.fft])
+        } else {
+            // y-cruncher runs as the form sends it: AVX2.
+            "y_cruncher/avx2".to_owned()
+        };
+        self.limits()?.pass_minutes.get(&key)
+    }
+
+    /// Prime95's minutes on each FFT size (1 for y-cruncher).
+    fn per_size(&self) -> u32 {
+        if self.form.mprime() {
+            u32::from(TORTURE_MINUTES[self.form.torture])
+        } else {
+            1
+        }
+    }
+
+    /// Minutes a full-pass step of the form runs at most: `max(minutes, cap x minutes per
+    /// FFT size)`, the cap of the chosen test from `/api/checks`; `false` when only the
+    /// general limit is known (45 until it is read), so the daemon may allow more.
+    pub fn pass_cap_minutes(&self) -> (u32, bool) {
+        let (cap, exact) = match self.pass_minutes() {
+            Some(p) => (p.cap_minutes, true),
+            None => (
+                self.limits()
+                    .and_then(|l| l.full_pass_cap_minutes)
+                    .unwrap_or(45),
+                false,
+            ),
+        };
+        (self.form.minutes.max(cap * self.per_size()), exact)
+    }
+
+    /// How long one full pass of the chosen test takes, in minutes, when known.
+    pub fn pass_nominal_minutes(&self) -> Option<f64> {
+        let n = self.pass_minutes()?.nominal_minutes?;
+        Some(n * f64::from(self.per_size()))
+    }
+
+    /// The chosen Prime95 preset's FFT sizes, lowest and highest in K (`/api/checks`).
+    pub fn fft_range(&self) -> Option<(u32, u32)> {
+        self.limits()?.fft_range_k.get(FFTS[self.form.fft]).copied()
+    }
+
+    /// The FFT sizes Prime95 reported on this machine for the chosen instructions and
+    /// preset, in K, ascending.
+    pub fn fft_sizes_seen(&self) -> Vec<u32> {
+        let key = format!("{}/{}", MODES[self.form.mode], FFTS[self.form.fft]);
+        let mut out: Vec<u32> = self
+            .limits()
+            .and_then(|l| l.fft_sizes_seen.get(&key))
+            .map(|v| v.iter().filter_map(|s| crate::model::fft_k(s)).collect())
+            .unwrap_or_default();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// "Restart into the BIOS" is offered (`/api/system` `firmware_setup`).
@@ -718,8 +842,8 @@ impl App {
             }
         }
         // Digits type a number on the value and minutes rows of "Run a test".
-        let typing =
-            self.tab == Tab::Test && matches!(self.form.field, Field::Values | Field::Minutes);
+        let typing = self.tab == Tab::Test
+            && matches!(self.form.field, Field::Values | Field::Minutes | Field::Pin);
         match key {
             Key::Char(c @ '1'..='5') if !typing => {
                 self.tab = Tab::from_index(usize::from(c as u8 - b'1'));
@@ -756,6 +880,17 @@ impl App {
             Tab::Test => self.test_key(key, now),
             Tab::Results => match key {
                 Key::Char('v' | 'V') => self.press(Key::Char('v'), Action::Recheck, now),
+                Key::Char('a' | 'A') => {
+                    if self.session_active() || self.running_check() {
+                        self.notice(
+                            Tone::Warn,
+                            "A session or a test run is under way: validate again once it has ended.",
+                            now,
+                        );
+                        return None;
+                    }
+                    self.press(Key::Char('a'), Action::ValidateAgain, now)
+                }
                 Key::Char(_)
                 | Key::Enter
                 | Key::Esc
@@ -848,14 +983,18 @@ impl App {
             return self.press(Key::Char('x'), Action::StopCheck, now);
         }
         let cores = self.cores();
+        let seen = self.fft_sizes_seen();
         let f = &mut self.form;
         // Typing a number: the value under the cursor, or the minutes.
-        if matches!(f.field, Field::Values | Field::Minutes) {
+        if matches!(f.field, Field::Values | Field::Minutes | Field::Pin) {
             match key {
                 // A sign only first; `+` for the positive offsets some cores need.
                 Key::Char(ch @ ('0'..='9' | '-' | '+')) => {
                     let e = f.edit.get_or_insert_with(String::new);
-                    if (ch.is_ascii_digit() || e.is_empty()) && e.len() < 4 {
+                    // Signs only for offsets; an FFT size in K has up to five digits.
+                    let max = if f.field == Field::Pin { 5 } else { 4 };
+                    let sign_ok = f.field == Field::Values && e.is_empty();
+                    if (ch.is_ascii_digit() || sign_ok) && e.len() < max {
                         e.push(ch);
                     }
                     return None;
@@ -913,7 +1052,22 @@ impl App {
                         f.fix_shape();
                     }
                     Field::Instructions => f.mode = step(f.mode, MODES.len()),
-                    Field::Fft => f.fft = step(f.fft, FFTS.len()),
+                    // Another range: a pinned size of the old one may not be in it.
+                    Field::Fft => {
+                        f.fft = step(f.fft, FFTS.len());
+                        f.pin_k = None;
+                    }
+                    Field::PerSize => f.torture = step(f.torture, TORTURE_MINUTES.len()),
+                    // The whole range, then each size Prime95 reported here; digits
+                    // type any other.
+                    Field::Pin => {
+                        let i = f
+                            .pin_k
+                            .and_then(|k| seen.iter().position(|s| *s == k))
+                            .map_or(0, |i| i + 1);
+                        let j = step(i, seen.len() + 1);
+                        f.pin_k = j.checked_sub(1).and_then(|j| seen.get(j).copied());
+                    }
                     Field::Shape => {
                         let shapes = f.shapes();
                         let i = shapes.iter().position(|s| *s == f.shape).unwrap_or(0);
@@ -925,6 +1079,7 @@ impl App {
                     }
                     Field::Others => f.keep_others = !f.keep_others,
                     Field::Plan => f.high_performance = !f.high_performance,
+                    Field::Length => f.full_pass = !f.full_pass,
                     Field::Minutes => {
                         f.minutes = if right {
                             (f.minutes + 1).min(120)
@@ -977,6 +1132,22 @@ impl App {
         };
         if self.form.field == Field::Minutes {
             self.form.minutes = u32::try_from(n.clamp(1, 120)).unwrap_or(1);
+            return;
+        }
+        // 0 is the whole range again; a size outside the preset's range is refused.
+        if self.form.field == Field::Pin {
+            let k = u32::try_from(n).ok().filter(|k| *k > 0);
+            match (k, self.fft_range()) {
+                (Some(k), Some((lo, hi))) if !(lo..=hi).contains(&k) => self.notice(
+                    Tone::Warn,
+                    format!(
+                        "FFT sizes of the {} range go from {lo}K to {hi}K.",
+                        FFTS[self.form.fft].replace('_', " ")
+                    ),
+                    now,
+                ),
+                _ => self.form.pin_k = k,
+            }
             return;
         }
         let Some(&core) = cores.get(self.form.value_cursor) else {
@@ -1039,6 +1210,11 @@ impl App {
             // The run's progress and outcome are on Run a test.
             Ok(()) if *action == Action::Recheck => {
                 self.tab = Tab::Test;
+                self.notice(Tone::Good, action.done(), now);
+            }
+            // The session's progress is on Status.
+            Ok(()) if *action == Action::ValidateAgain => {
+                self.tab = Tab::Status;
                 self.notice(Tone::Good, action.done(), now);
             }
             Ok(()) => self.notice(Tone::Good, action.done(), now),
@@ -1311,6 +1487,176 @@ mod tests {
                 ),
                 (2, "passed alone; all cores together now".to_owned()),
             ]
+        );
+    }
+
+    #[test]
+    fn validate_again_asks_twice_and_waits_while_a_session_runs() {
+        let t0 = Instant::now();
+        let mut app = app_with_session("running");
+        app.tab = Tab::Results;
+        assert_eq!(app.key(Key::Char('a'), t0), None);
+        assert_eq!(
+            app.key(Key::Char('a'), t0),
+            None,
+            "refused while a session runs"
+        );
+        assert!(app.notice.as_ref().is_some_and(|n| n.tone == Tone::Warn));
+        let mut app = app_with_session("completed");
+        app.tab = Tab::Results;
+        assert_eq!(
+            app.key(Key::Char('a'), t0),
+            None,
+            "the first press only asks"
+        );
+        assert_eq!(app.key(Key::Char('A'), t0), Some(Action::ValidateAgain));
+        assert_eq!(
+            Action::ValidateAgain.request(),
+            ("POST", "/api/session/validate-again", "{}".to_owned())
+        );
+        app.answered(&Action::ValidateAgain, Ok(()), t0);
+        assert_eq!(app.tab, Tab::Status);
+    }
+
+    /// One full pass only for Prime95 and y-cruncher; its cap follows `/api/checks`.
+    #[test]
+    fn one_full_pass_is_sent_only_for_a_test_that_has_one() {
+        let mut app = App::new("test".into(), false);
+        app.checks = Some(Ok(serde_json::from_value(
+            json!({ "limits": { "full_pass_cap_minutes": 60 } }),
+        )
+        .unwrap()));
+        app.form.selected = [0].into();
+        app.form.full_pass = true;
+        app.form.minutes = 10;
+        assert!(app.form.applies(Field::Length));
+        assert_eq!(app.form.body(&BTreeMap::new())["coverage"], "full_pass");
+        assert_eq!(app.pass_cap_minutes(), (60, false));
+        app.form.minutes = 90;
+        assert_eq!(app.pass_cap_minutes(), (90, false));
+        app.form.backend = BACKENDS.iter().position(|b| b.0 == "zencurve").unwrap();
+        assert!(!app.form.applies(Field::Length));
+        assert_eq!(app.form.body(&BTreeMap::new())["coverage"], "timed");
+    }
+
+    /// One FFT size: typed in K within the preset's range or picked from the sizes seen on
+    /// this machine; it then runs the whole time (no minutes per size, no full pass).
+    #[test]
+    fn one_fft_size_is_typed_or_picked_and_stays_inside_its_range() {
+        let t0 = Instant::now();
+        let mut app = App::new("test".into(), false);
+        app.tab = Tab::Test;
+        app.checks = Some(Ok(serde_json::from_value(json!({ "limits": {
+            "full_pass_cap_minutes": 45,
+            "fft_range_k": { "large": [426, 8192] },
+            "fft_sizes_seen": { "avx2/large": ["448K", "5600K", "8M"] }
+        } }))
+        .unwrap()));
+        app.form.selected = [7].into();
+        app.form.fft = FFTS.iter().position(|f| *f == "large").unwrap();
+        app.form.torture = 1;
+        assert_eq!(
+            app.pass_cap_minutes(),
+            (135, false),
+            "45 min per minute on each size"
+        );
+        app.checks
+            .as_mut()
+            .unwrap()
+            .as_mut()
+            .unwrap()
+            .limits
+            .pass_minutes = [(
+            "avx2/large".to_owned(),
+            crate::model::PassMinutes {
+                nominal_minutes: Some(26.0),
+                cap_minutes: 50,
+            },
+        )]
+        .into();
+        assert_eq!(app.pass_cap_minutes(), (150, true));
+        assert_eq!(app.pass_nominal_minutes(), Some(78.0));
+        app.form.field = Field::Pin;
+        for k in ['1', '0', '0'] {
+            app.key(Key::Char(k), t0);
+        }
+        app.key(Key::Enter, t0);
+        assert_eq!(app.form.pin_k, None);
+        assert_eq!(
+            app.current_notice(t0).unwrap().text,
+            "FFT sizes of the large range go from 426K to 8192K."
+        );
+        for k in ['5', '6', '0', '0'] {
+            app.key(Key::Char(k), t0);
+        }
+        app.key(Key::Enter, t0);
+        assert_eq!(app.form.pin_k, Some(5600));
+        assert!(!app.form.applies(Field::PerSize) && !app.form.applies(Field::Length));
+        let spec = &app.form.body(&BTreeMap::new())["workload"]["spec"];
+        assert_eq!(spec["fft_pin_k"], 5600);
+        assert_eq!(spec["torture_minutes"], 1);
+        // Right: the next size seen here (8M = 8192K), then the whole range again.
+        app.key(Key::Right, t0);
+        assert_eq!(app.form.pin_k, Some(8192));
+        app.key(Key::Right, t0);
+        assert_eq!(app.form.pin_k, None);
+        let spec = &app.form.body(&BTreeMap::new())["workload"]["spec"];
+        assert_eq!(spec["torture_minutes"], 3);
+        assert_eq!(spec["fft_pin_k"], Value::Null);
+        assert_eq!(
+            crate::model::load_name(
+                &json!({ "kind": "stress", "spec": { "backend": "mprime", "mode": "avx2", "fft": "large", "torture_minutes": 3 } })
+            ),
+            "Prime95 AVX2 large, 3 min per FFT size"
+        );
+        assert_eq!(
+            crate::model::workload_text(
+                &json!({ "kind": "stress", "spec": { "backend": "mprime", "mode": "avx2", "fft": "large", "fft_pin_k": 5600 }, "shape": "sustained" })
+            ),
+            "mprime AVX2 5600K, sustained"
+        );
+    }
+
+    #[test]
+    fn steps_say_how_far_through_their_fft_sizes_they_got() {
+        let sizes = |n: usize| {
+            (0..n)
+                .map(|i| json!(format!("{}K", 448 + i * 64)))
+                .collect::<Vec<_>>()
+        };
+        let run: crate::model::Check = serde_json::from_value(json!({
+            "id": 11, "cores": [6, 7], "mode": "each", "minutes": 30, "state": "failed", "coverage": "full_pass",
+            "workload": { "kind": "stress", "spec": { "backend": "mprime", "mode": "avx2", "fft": "large" }, "shape": "spectrum" },
+            "steps": [
+                { "core": 6, "state": "passed", "ran_s": 1800.0, "coverage": { "units_done": sizes(26), "full_pass": true, "last_unit": "448K" } },
+                { "core": 7, "state": "failed", "ran_s": 398.0, "failed_cores": [7], "coverage": { "units_done": sizes(9), "full_pass": false, "last_unit": "5600K" } }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            run.per_core(),
+            [
+                (6, "passed, one full pass (26 FFT sizes)".to_owned()),
+                (
+                    7,
+                    "failed after 6 min 38 s, at FFT 5600K (9 FFT sizes done)".to_owned()
+                ),
+            ]
+        );
+        // A recheck's Prime95 full pass comes before zencurve's load.
+        let recheck: crate::model::Check = serde_json::from_value(json!({
+            "id": 12, "preset": "recheck", "cores": [7], "mode": "each", "minutes": 5, "state": "running",
+            "steps": [
+                { "core": 7, "role": "full_pass", "state": "passed", "ran_s": 1500.0,
+                  "workload": { "kind": "stress", "spec": { "backend": "mprime", "mode": "avx2", "fft": "large" }, "shape": "sustained" },
+                  "coverage": { "units_done": sizes(26), "full_pass": true, "last_unit": null } },
+                { "core": 7, "role": "alone", "state": "running" }
+            ]
+        }))
+        .unwrap();
+        assert_eq!(
+            recheck.per_core()[0].1,
+            "passed Prime95 AVX2 large, one full pass (26 FFT sizes); under test now"
         );
     }
 

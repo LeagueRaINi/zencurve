@@ -193,11 +193,7 @@ static TORTURE_BINARY: LazyLock<PathBuf> = LazyLock::new(|| {
 });
 
 fn spec(backend: Backend) -> StressSpec {
-    StressSpec {
-        backend,
-        mode: StressMode::Sse,
-        fft: FftPreset::Small,
-    }
+    StressSpec::new(backend, StressMode::Sse, FftPreset::Small)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -275,6 +271,9 @@ struct Scenario {
     timings: Timings,
     /// `zencurve` backend: what happened to zc-torture's self-test before the test.
     self_test: SelfTest,
+    coverage: zc_core::Coverage,
+    /// A real mprime binary instead of the fake one.
+    mprime: Option<PathBuf>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -308,6 +307,8 @@ fn scenario(name: &'static str, body: &str) -> Scenario {
         cpufreq: true,
         timings: fast(),
         self_test: SelfTest::Passed,
+        coverage: zc_core::Coverage::Timed,
+        mprime: None,
     }
 }
 
@@ -341,7 +342,7 @@ impl Scenario {
             }
         };
         let binaries = Binaries {
-            mprime: bin.join("mprime"),
+            mprime: self.mprime.clone().unwrap_or_else(|| bin.join("mprime")),
             y_cruncher: bin.join("y-cruncher"),
             stressapptest: bin.join("stressapptest"),
             zc_torture: bin.join("zc-torture"),
@@ -439,6 +440,7 @@ impl Scenario {
             },
             freq_cap_mhz: self.freq_cap_mhz,
             power_plan: zc_core::PowerPlan::Balanced,
+            coverage: self.coverage,
         };
         let cancel = CancelFlag::new();
         let kernel = FakeKernel {
@@ -572,6 +574,160 @@ fn within(want: Expect, max_wall: Duration) -> Check {
         }
         Ok(())
     })
+}
+
+/// mprime 30.19b20's torture lines for two threads of one core (`t <thread> <size>`: a test
+/// starts; `p <thread> <size>`: the size passed).
+const TORTURE_LINES: &str = r#"t() { echo "[Worker Dec 18 13:08] Test 1 (thread $1 of 2), 480000 Lucas-Lehmer in-place iterations of M827279 using FMA3 FFT length $2, Pass1=32, Pass2=1280, clm=4."; }
+p() { echo "[Worker Dec 18 13:08] Self-test $2 (thread $1 of 2) passed!"; }
+"#;
+
+/// A full-pass test runs past its duration until every torture thread started a size it
+/// had finished (thread 2 wraps first, thread 1 half a second later), at most to its cap,
+/// and reports its coverage; stopped by the owner past its duration but short of the pass,
+/// it earns no pass.
+#[test]
+fn a_full_pass_test_stops_after_the_pass_or_at_its_cap() {
+    if !contained_runs_possible() {
+        return;
+    }
+    let full_pass = |cap| zc_core::Coverage::FullPass { cap: ms(cap) };
+    let wraps = format!(
+        "{TORTURE_LINES}t 1 40K; t 2 40K; sleep 0.5; p 2 40K; p 1 40K; t 1 48K; t 2 48K; sleep 0.5; \
+         p 1 48K; p 2 48K; t 2 40K; sleep 0.5; t 1 40K; burn"
+    );
+    let never = format!(
+        "{TORTURE_LINES}t 1 40K; t 2 40K; sleep 0.5; p 2 40K; p 1 40K; t 1 48K; t 2 48K; burn"
+    );
+    let coverage = |full: bool, done: &'static [&'static str]| -> Check {
+        Box::new(move |ran| {
+            let got = ran.report.coverage.as_ref().ok_or("no coverage")?;
+            ensure(got.full_pass == full, "full pass")?;
+            ensure(got.units_done == done, "units done")
+        })
+    };
+    let both = |a: Check, b: Check| -> Check { Box::new(move |ran| a(ran).and_then(|()| b(ran))) };
+    run_all(vec![
+        (
+            Scenario {
+                duration: ms(1000),
+                coverage: full_pass(8000),
+                ..scenario("full_pass_wraps", &wraps)
+            },
+            both(
+                within(Expect::Pass, ms(4000)),
+                Box::new(move |ran| {
+                    ensure(ran.wall >= ms(1500), "stopped before thread 1 wrapped")?;
+                    coverage(true, &["40K", "48K"])(ran)
+                }),
+            ),
+        ),
+        (
+            Scenario {
+                duration: ms(1000),
+                coverage: full_pass(3000),
+                ..scenario("full_pass_cap", &never)
+            },
+            both(
+                within(Expect::Pass, ms(5000)),
+                Box::new(move |ran| {
+                    ensure(ran.wall >= ms(3000), "stopped before the cap")?;
+                    coverage(false, &["40K"])(ran)
+                }),
+            ),
+        ),
+        (
+            Scenario {
+                duration: ms(1000),
+                coverage: full_pass(8000),
+                cancel_after: Some(ms(2000)),
+                ..scenario("full_pass_cancelled", &never)
+            },
+            within(Expect::Cancelled, ms(5000)),
+        ),
+    ]);
+}
+
+/// Real mprime 30.19b20 (`ZC_MPRIME`, default `/root/mp/mprime`) through the real runner on
+/// quiet core 4 (CPUs 8 and 9), with the daemon's timings:
+/// - SSE small, one full pass, at least 60 s, at most 15 min: it stops once both threads
+///   went through all 15 sizes (about 5 min on a 7700X), not at the cap;
+/// - SSE small pinned to 40K for 60 s: mprime runs that size only.
+///
+/// `cargo test -p zc-stress --test exit_paths -- --ignored real_mprime --nocapture`, with
+/// nothing else running on CPUs 8 and 9.
+#[test]
+#[ignore = "runs real mprime for about 7 minutes"]
+fn real_mprime_runs_one_full_pass_and_a_pinned_size() {
+    if !contained_runs_possible() {
+        return;
+    }
+    let mprime =
+        std::env::var_os("ZC_MPRIME").map_or_else(|| "/root/mp/mprime".into(), PathBuf::from);
+    if !mprime.is_file() {
+        eprintln!("SKIPPED: no mprime at {}", mprime.display());
+        return;
+    }
+    let real = |name, workload, duration, coverage| Scenario {
+        script: None,
+        mprime: Some(mprime.clone()),
+        workload,
+        stressed: vec![4],
+        duration,
+        coverage,
+        timings: Timings::default(),
+        ..scenario(name, "")
+    };
+    let sse_small = |pin| Workload::Single {
+        spec: StressSpec {
+            fft_pin_k: pin,
+            ..spec(Backend::Mprime)
+        },
+        spectrum: false,
+    };
+    let cap = Duration::from_secs(15 * 60);
+    let full = real(
+        "real_full_pass",
+        sse_small(None),
+        Duration::from_secs(60),
+        zc_core::Coverage::FullPass { cap },
+    )
+    .run()
+    .expect("full pass ran");
+    let coverage = full.report.coverage.clone().unwrap_or_default();
+    eprintln!(
+        "full pass: {:?} after {:?} (wall {:?}), {} sizes {:?}, full_pass {}",
+        full.report.verdict,
+        full.report.elapsed,
+        full.wall,
+        coverage.units_done.len(),
+        coverage.units_done,
+        coverage.full_pass
+    );
+    assert_eq!(full.report.verdict, Verdict::Pass);
+    assert!(coverage.full_pass);
+    assert_eq!(coverage.units_done.len(), 15, "{:?}", coverage.units_done);
+    assert!(
+        full.report.elapsed >= Duration::from_secs(60) && full.wall < cap - Duration::from_secs(60),
+        "stopped on the pass, not the cap"
+    );
+
+    let pinned = real(
+        "real_pinned",
+        sse_small(Some(40)),
+        Duration::from_secs(60),
+        zc_core::Coverage::Timed,
+    )
+    .run()
+    .expect("pinned run ran");
+    let coverage = pinned.report.coverage.clone().unwrap_or_default();
+    eprintln!(
+        "pinned 40K: {:?} after {:?}, sizes {:?}, last {:?}",
+        pinned.report.verdict, pinned.report.elapsed, coverage.units_done, coverage.last_unit
+    );
+    assert_eq!(pinned.report.verdict, Verdict::Pass);
+    assert_eq!(coverage.units_done, ["40K"]);
+    assert_eq!(coverage.last_unit.as_deref(), Some("40K"));
 }
 
 #[test]

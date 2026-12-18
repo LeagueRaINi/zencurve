@@ -67,7 +67,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-const CSP: &str = "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
+const CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
 
 /// docs/api.md "Response headers": on every response.
 async fn security_headers(mut resp: Response) -> Response {
@@ -328,6 +328,7 @@ pub fn router(shared: Arc<Shared>) -> Router {
         .route("/api/session/pause", post(pause))
         .route("/api/session/resume", post(resume))
         .route("/api/session/check-performance", post(check_performance))
+        .route("/api/session/validate-again", post(validate_again))
         .route("/api/check", post(start_check).delete(stop_check))
         .route("/api/curve-shaper/check", post(start_shaper_check))
         .route("/api/checks", get(checks))
@@ -495,19 +496,30 @@ async fn results(State(shared): AppState, Query(q): Query<HashMap<String, String
     if q.contains_key("session") {
         // Any stored session, of any machine (history).
         let id: i64 = parse_query(&q, "session", 0)?;
-        let stored = store(&shared)?
-            .session_results(SessionId(id))
-            .map_err(internal)?
-            .ok_or_else(|| ApiError::new(404, format!("no session {id}")))?;
+        let (stored, failures) = {
+            let store = store(&shared)?;
+            let stored = store
+                .session_results(SessionId(id))
+                .map_err(internal)?
+                .ok_or_else(|| ApiError::new(404, format!("no session {id}")))?;
+            let failures = check_failures(&store, stored.summary.machine)?;
+            (stored, failures)
+        };
         let results = stored.results.ok_or_else(|| {
             ApiError::new(404, format!("session {id}: its saved state cannot be read"))
         })?;
+        let against = api::Against {
+            failures: &failures,
+            since: stored.summary.created_at,
+            direction: stored.direction,
+        };
         return json_ok(api::stored_results(
             id,
             stored.summary.machine,
             results,
             &stored.baselines,
             asked.unwrap_or(stored.default_margin),
+            Some(against),
         ));
     }
     // This machine's latest: the loaded session.
@@ -517,6 +529,19 @@ async fn results(State(shared): AppState, Query(q): Query<HashMap<String, String
         .and_then(|s| api::results(&s, asked.unwrap_or(s.default_margin)))
         .ok_or_else(|| ApiError::new(404, "no session"))?;
     json_ok(results)
+}
+
+/// `machine`'s test-run failures: a session value one of them failed is not final.
+fn check_failures(
+    store: &Store,
+    machine: MachineId,
+) -> Result<Vec<(CoreId, crate::check::Contradiction)>, ApiError> {
+    Ok(store
+        .checks(machine, usize::MAX)
+        .map_err(internal)?
+        .iter()
+        .flat_map(crate::check::failures)
+        .collect())
 }
 
 /// The HTTP side's store connection; without one (state `error`) the reason.
@@ -593,11 +618,21 @@ async fn session(
                 .map_err(|_| ApiError::new(400, "core must be a number"))?,
         )),
     };
-    let detail = store(&shared)?
-        .session(SessionId(id))
-        .map_err(internal)?
-        .ok_or_else(|| ApiError::new(404, format!("no session {id}")))?;
-    json_ok(api::session_detail(&shared, detail, core))
+    // (0: every test, for a whole session's marks.)
+    let limit = match parse_query(&q, "limit", 200_usize)? {
+        0 => usize::MAX,
+        n => n,
+    };
+    let (detail, failures) = {
+        let store = store(&shared)?;
+        let detail = store
+            .session(SessionId(id))
+            .map_err(internal)?
+            .ok_or_else(|| ApiError::new(404, format!("no session {id}")))?;
+        let failures = check_failures(&store, detail.summary.machine)?;
+        (detail, failures)
+    };
+    json_ok(api::session_detail(&shared, detail, core, limit, &failures))
 }
 
 async fn system(State(shared): AppState) -> ApiResult {
@@ -904,10 +939,13 @@ async fn stop_check(State(shared): AppState, req: Request) -> ApiResult {
 /// core holds now.
 async fn checks(State(shared): AppState, Query(q): Query<HashMap<String, String>>) -> ApiResult {
     let limit = parse_query(&q, "limit", 20_usize)?.clamp(1, 100);
-    let list = match shared.profile() {
-        Some(p) => store(&shared)?.checks(p.id, limit).map_err(internal)?,
+    // (Every run, for the FFT sizes Prime95 went through on this machine.)
+    let all = match shared.profile() {
+        Some(p) => store(&shared)?.checks(p.id, usize::MAX).map_err(internal)?,
         None => Vec::new(),
     };
+    let sizes = crate::check::fft_sizes_seen(&all);
+    let list = &all[..all.len().min(limit)];
     let current = current_offsets(&shared).await?;
     // (How long a recheck takes, for the UI to say so.)
     let presets = json!({
@@ -916,13 +954,34 @@ async fn checks(State(shared): AppState, Query(q): Query<HashMap<String, String>
             "pair_minutes": crate::check::RECHECK_PAIR_MINUTES,
             "together_minutes": crate::check::RECHECK_TOGETHER_MINUTES,
             "control_minutes": crate::check::RECHECK_CONTROL_MINUTES,
+            "full_pass_minutes": crate::check::RECHECK_FULL_PASS_MINUTES,
+            "full_pass_cap_minutes": crate::check::recheck_full_pass_cap_minutes(),
         },
         "curve_shaper": {
             "phase_seconds": crate::check::SHAPER_PHASE_SECONDS,
             "offset": crate::check::SHAPER_OFFSET,
         },
     });
-    json_ok(json!({ "current": current, "checks": list, "presets": presets }))
+    let ranges: serde_json::Map<String, serde_json::Value> = crate::check::FFT_PRESETS
+        .into_iter()
+        .map(|p| {
+            let (lo, hi) = zc_stress::backend::mprime::fft_range(p);
+            (
+                json!(p).as_str().unwrap_or_default().to_owned(),
+                json!([lo, hi]),
+            )
+        })
+        .collect();
+    let limits = json!({
+        // (A step that runs until one full pass stops at this at the latest per minute
+        // per FFT size, unless its minutes or its nominal pass say longer.)
+        "full_pass_cap_minutes": crate::check::FULL_PASS_CAP_MINUTES,
+        "torture_minutes": { "min": 1, "max": crate::check::MAX_TORTURE_MINUTES },
+        "fft_range_k": ranges,
+        "fft_sizes_seen": sizes,
+        "pass_minutes": crate::check::pass_lengths(),
+    });
+    json_ok(json!({ "current": current, "checks": list, "presets": presets, "limits": limits }))
 }
 
 async fn start(State(shared): AppState, req: Request) -> ApiResult {
@@ -994,6 +1053,18 @@ async fn check_performance(State(shared): AppState, req: Request) -> ApiResult {
         return Err(ApiError::new(409, crate::shared::CHECK_NEEDS_COMPLETE));
     }
     command(&shared, Owner::CheckPerformance).await
+}
+
+async fn validate_again(State(shared): AppState, req: Request) -> ApiResult {
+    signed(&shared, req).await?;
+    // A test runs on the orchestrator thread: answer without waiting for it.
+    if running(&shared) {
+        return Err(ApiError::new(
+            409,
+            "The session is still open (running, waiting, paused or quarantined): stop it first.",
+        ));
+    }
+    command(&shared, Owner::ValidateAgain).await
 }
 
 async fn stop(State(shared): AppState, req: Request) -> ApiResult {
@@ -1427,6 +1498,7 @@ fn content_type(path: &str) -> Option<&'static str> {
         "woff2" => "font/woff2",
         "webmanifest" => "application/manifest+json",
         "txt" => "text/plain; charset=utf-8",
+        "wasm" => "application/wasm",
         _ => return None,
     })
 }

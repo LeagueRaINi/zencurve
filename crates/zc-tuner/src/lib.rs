@@ -17,8 +17,10 @@ mod order;
 mod perf;
 mod state;
 
-pub use config::{ConfigIssue, HardeningTier, TestOrder, TierProfile, TunerConfig};
-pub use engine::{SNAPSHOT_VERSION, Tuner, TunerSnapshot};
+pub use config::{
+    ConfigIssue, HardeningTier, MAX_TORTURE_MINUTES, TestOrder, TierProfile, TunerConfig,
+};
+pub use engine::{SNAPSHOT_VERSION, Tuner, TunerSnapshot, nominal_pass};
 pub use state::Phase;
 
 use serde::{Deserialize, Serialize};

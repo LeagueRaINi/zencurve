@@ -474,6 +474,7 @@ fn spawn_keeper(shared: Arc<Shared>, rx: mpsc::Receiver<shared::OwnerMsg>, conne
                     | shared::Owner::Pause
                     | shared::Owner::Resume
                     | shared::Owner::CheckPerformance
+                    | shared::Owner::ValidateAgain
                     | shared::Owner::Check(_)
                     | shared::Owner::StopCheck
                     | shared::Owner::Stop

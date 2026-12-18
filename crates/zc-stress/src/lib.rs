@@ -12,6 +12,7 @@
 pub mod backend;
 pub mod bench;
 pub mod containment;
+pub mod coverage;
 pub mod execution;
 pub mod freq;
 pub mod memory_budget;

@@ -30,9 +30,9 @@ use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use zc_core::{
-    Backend, BenchResult, CancelFlag, CoreId, CoreInfo, FftPreset, KernelEvents, PowerPlan,
-    StressMode, StressSpec, TelemetrySource, TestReport, TestRequest, Topology, UnixMillis,
-    Verdict, Workload, WorkloadRunner,
+    Backend, BenchResult, CancelFlag, CoreId, CoreInfo, Coverage, CoverageReport, FftPreset,
+    KernelEvents, PowerPlan, StressMode, StressSpec, TelemetrySource, TestReport, TestRequest,
+    Topology, UnixMillis, Verdict, Workload, WorkloadRunner,
 };
 
 use crate::backend::StressBackend;
@@ -412,6 +412,11 @@ impl StressRunner {
             None => None,
         };
         let work = &self.work_dir;
+        // Only a workload with a pass notion runs past its duration for one.
+        let cover = match req.coverage {
+            Coverage::FullPass { cap } if req.workload.has_full_pass() => Some(cap),
+            Coverage::FullPass { .. } | Coverage::Timed => None,
+        };
         match &req.workload {
             Workload::Soak => soak(ctx, req),
             Workload::Bench => {
@@ -437,9 +442,9 @@ impl StressRunner {
                     ctx,
                     &backend,
                     &cores,
-                    (StressMode::Sse, FftPreset::Small),
+                    &StressSpec::new(Backend::Zencurve, StressMode::Sse, FftPreset::Small),
                     None,
-                    req.duration,
+                    (req.duration, None),
                     &bench_work,
                     "benchmark",
                 );
@@ -467,19 +472,19 @@ impl StressRunner {
                     spec,
                     *spectrum,
                     req.duration,
+                    cover,
                     work,
                 )
             }
             Workload::Parallel { spec } => {
                 let backend = self.backend(spec, topo);
-                let mode = (spec.mode, spec.fft);
                 parallel::run(
                     ctx,
                     backend.as_ref(),
                     &cores,
-                    mode,
+                    spec,
                     None,
-                    req.duration,
+                    (req.duration, cover),
                     work,
                     "parallel stress",
                 )
@@ -500,14 +505,13 @@ impl StressRunner {
                 };
                 let backend = Stressapptest::new(&self.binaries.stressapptest);
                 let memory_work = work.join("memory");
-                let mode = (StressMode::Sse, FftPreset::Small);
                 parallel::run(
                     ctx,
                     &backend,
                     &cores,
-                    mode,
+                    &StressSpec::new(Backend::Stressapptest, StressMode::Sse, FftPreset::Small),
                     Some(mb),
-                    req.duration,
+                    (req.duration, None),
                     &memory_work,
                     "memory stress",
                 )
@@ -537,6 +541,8 @@ pub(crate) struct Outcome {
     pub test_level: Option<LaneVerdict>,
     /// A benchmark's score; only ever set when every lane passed.
     pub score: Option<f64>,
+    /// How much of the tool's test set ran (tools with a pass notion).
+    pub coverage: Option<CoverageReport>,
 }
 
 impl Outcome {
@@ -670,6 +676,7 @@ impl WorkloadRunner for StressRunner {
             max_temp_c: ctx.max_temp,
             unattributed_mce: ctx.unattributed,
             bench,
+            coverage: outcome.coverage,
         }
     }
 }

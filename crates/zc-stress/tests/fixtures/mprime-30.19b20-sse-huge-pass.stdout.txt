@@ -1,0 +1,175 @@
+[Main thread Dec 18 13:08] Starting worker.
+[Worker Dec 18 13:08] Worker starting
+[Worker Dec 18 13:08] Beginning a continuous torture test on your computer.
+[Worker Dec 18 13:08] Please read stress.txt.  Hit ^C to end this test.
+[Worker Dec 18 13:08] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 8960K, Pass1=896, Pass2=10K, clm=4, 2 threads.
+[Worker Dec 18 13:08] Self-test 8960K passed!
+[Worker Dec 18 13:08] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 9M, Pass1=1K, Pass2=9K, clm=4, 2 threads.
+[Worker Dec 18 13:08] Self-test 9216K passed!
+[Worker Dec 18 13:08] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 9600K, Pass1=768, Pass2=12800, clm=4, 2 threads.
+[Worker Dec 18 13:08] Self-test 9600K passed!
+[Worker Dec 18 13:08] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 10M, Pass1=1K, Pass2=10K, clm=4, 2 threads.
+[Worker Dec 18 13:08] Self-test 10240K passed!
+[Worker Dec 18 13:08] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 10752K, Pass1=3584, Pass2=3K, clm=4, 2 threads.
+[Worker Dec 18 13:09] Self-test 10752K passed!
+[Worker Dec 18 13:09] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 11200K, Pass1=896, Pass2=12800, clm=4, 2 threads.
+[Worker Dec 18 13:09] Self-test 11200K passed!
+[Worker Dec 18 13:09] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 11520K, Pass1=2560, Pass2=4608, clm=4, 2 threads.
+[Worker Dec 18 13:09] Self-test 11520K passed!
+[Worker Dec 18 13:09] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 12M, Pass1=768, Pass2=16K, clm=4, 2 threads.
+[Worker Dec 18 13:09] Self-test 12288K passed!
+[Worker Dec 18 13:09] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 12800K, Pass1=1K, Pass2=12800, clm=4, 2 threads.
+[Worker Dec 18 13:09] Self-test 12800K passed!
+[Worker Dec 18 13:09] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 13440K, Pass1=3584, Pass2=3840, clm=4, 2 threads.
+[Worker Dec 18 13:10] Self-test 13440K passed!
+[Worker Dec 18 13:10] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 13824K, Pass1=3K, Pass2=4608, clm=4, 2 threads.
+[Worker Dec 18 13:10] Self-test 13824K passed!
+[Worker Dec 18 13:10] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 14M, Pass1=3584, Pass2=4K, clm=4, 2 threads.
+[Worker Dec 18 13:10] Self-test 14336K passed!
+[Worker Dec 18 13:10] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 15M, Pass1=1K, Pass2=15K, clm=4, 2 threads.
+[Worker Dec 18 13:10] Self-test 15360K passed!
+[Worker Dec 18 13:10] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 16000K, Pass1=640, Pass2=25K, clm=4, 2 threads.
+[Worker Dec 18 13:11] Self-test 16000K passed!
+[Worker Dec 18 13:11] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 16M, Pass1=4K, Pass2=4K, clm=4, 2 threads.
+[Worker Dec 18 13:11] Self-test 16384K passed!
+[Worker Dec 18 13:11] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 17920K, Pass1=3584, Pass2=5K, clm=4, 2 threads.
+[Worker Dec 18 13:11] Self-test 17920K passed!
+[Worker Dec 18 13:11] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 18M, Pass1=4K, Pass2=4608, clm=4, 2 threads.
+[Worker Dec 18 13:11] Self-test 18432K passed!
+[Worker Dec 18 13:11] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 19200K, Pass1=768, Pass2=25K, clm=4, 2 threads.
+[Worker Dec 18 13:11] Self-test 19200K passed!
+[Worker Dec 18 13:11] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 20M, Pass1=4K, Pass2=5K, clm=4, 2 threads.
+[Worker Dec 18 13:12] Self-test 20480K passed!
+[Worker Dec 18 13:12] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 21M, Pass1=3584, Pass2=6K, clm=4, 2 threads.
+[Worker Dec 18 13:12] Self-test 21504K passed!
+[Worker Dec 18 13:12] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 22400K, Pass1=896, Pass2=25K, clm=4, 2 threads.
+[Worker Dec 18 13:12] Self-test 22400K passed!
+[Worker Dec 18 13:12] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 23040K, Pass1=1536, Pass2=15K, clm=4, 2 threads.
+[Worker Dec 18 13:12] Self-test 23040K passed!
+[Worker Dec 18 13:12] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 24M, Pass1=4K, Pass2=6K, clm=4, 2 threads.
+[Worker Dec 18 13:13] Self-test 24576K passed!
+[Worker Dec 18 13:13] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 25M, Pass1=1K, Pass2=25K, clm=4, 2 threads.
+[Worker Dec 18 13:13] Self-test 25600K passed!
+[Worker Dec 18 13:13] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 26880K, Pass1=3584, Pass2=7680, clm=4, 2 threads.
+[Worker Dec 18 13:13] Self-test 26880K passed!
+[Worker Dec 18 13:13] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 27M, Pass1=3K, Pass2=9K, clm=4, 2 threads.
+[Worker Dec 18 13:13] Self-test 27648K passed!
+[Worker Dec 18 13:13] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 28M, Pass1=3584, Pass2=8K, clm=4, 2 threads.
+[Worker Dec 18 13:14] Self-test 28672K passed!
+[Worker Dec 18 13:14] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 30M, Pass1=4K, Pass2=7680, clm=4, 2 threads.
+[Worker Dec 18 13:14] Self-test 30720K passed!
+[Worker Dec 18 13:14] Test 1, 100 Lucas-Lehmer in-place iterations of M560000001 using FFT length 32000K, Pass1=1280, Pass2=25K, clm=4, 2 threads.
+[Worker Dec 18 13:14] Self-test 32000K passed!
+[Worker Dec 18 13:14] Test 1, 100 Lucas-Lehmer in-place iterations of M560000001 using FFT length 32M, Pass1=4K, Pass2=8K, clm=4, 2 threads.
+[Worker Dec 18 13:14] Self-test 32768K passed!
+[Worker Dec 18 13:14] Test 1, 500 Lucas-Lehmer in-place iterations of M110000001 using FFT length 8960K, Pass1=896, Pass2=10K, clm=4, 2 threads.
+[Worker Dec 18 13:15] Self-test 8960K passed!
+[Worker Dec 18 13:15] Test 1, 500 Lucas-Lehmer in-place iterations of M110000001 using FFT length 9M, Pass1=1K, Pass2=9K, clm=4, 2 threads.
+[Worker Dec 18 13:15] Self-test 9216K passed!
+[Worker Dec 18 13:15] Test 1, 500 Lucas-Lehmer in-place iterations of M110000001 using FFT length 9600K, Pass1=768, Pass2=12800, clm=4, 2 threads.
+[Worker Dec 18 13:15] Self-test 9600K passed!
+[Worker Dec 18 13:15] Test 1, 500 Lucas-Lehmer in-place iterations of M110000001 using FFT length 10M, Pass1=1K, Pass2=10K, clm=4, 2 threads.
+[Worker Dec 18 13:15] Self-test 10240K passed!
+[Worker Dec 18 13:15] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 10752K, Pass1=3584, Pass2=3K, clm=4, 2 threads.
+[Worker Dec 18 13:16] Self-test 10752K passed!
+[Worker Dec 18 13:16] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 11200K, Pass1=896, Pass2=12800, clm=4, 2 threads.
+[Worker Dec 18 13:16] Self-test 11200K passed!
+[Worker Dec 18 13:16] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 11520K, Pass1=2560, Pass2=4608, clm=4, 2 threads.
+[Worker Dec 18 13:16] Self-test 11520K passed!
+[Worker Dec 18 13:16] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 12M, Pass1=768, Pass2=16K, clm=4, 2 threads.
+[Worker Dec 18 13:16] Self-test 12288K passed!
+[Worker Dec 18 13:16] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 12800K, Pass1=1K, Pass2=12800, clm=4, 2 threads.
+[Worker Dec 18 13:17] Self-test 12800K passed!
+[Worker Dec 18 13:17] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 13440K, Pass1=3584, Pass2=3840, clm=4, 2 threads.
+[Worker Dec 18 13:17] Self-test 13440K passed!
+[Worker Dec 18 13:17] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 13824K, Pass1=3K, Pass2=4608, clm=4, 2 threads.
+[Worker Dec 18 13:17] Self-test 13824K passed!
+[Worker Dec 18 13:17] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 14M, Pass1=3584, Pass2=4K, clm=4, 2 threads.
+[Worker Dec 18 13:17] Self-test 14336K passed!
+[Worker Dec 18 13:17] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 15M, Pass1=1K, Pass2=15K, clm=4, 2 threads.
+[Worker Dec 18 13:18] Self-test 15360K passed!
+[Worker Dec 18 13:18] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 16000K, Pass1=640, Pass2=25K, clm=4, 2 threads.
+[Worker Dec 18 13:18] Self-test 16000K passed!
+[Worker Dec 18 13:18] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 16M, Pass1=4K, Pass2=4K, clm=4, 2 threads.
+[Worker Dec 18 13:18] Self-test 16384K passed!
+[Worker Dec 18 13:18] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 17920K, Pass1=3584, Pass2=5K, clm=4, 2 threads.
+[Worker Dec 18 13:18] Self-test 17920K passed!
+[Worker Dec 18 13:18] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 18M, Pass1=4K, Pass2=4608, clm=4, 2 threads.
+[Worker Dec 18 13:19] Self-test 18432K passed!
+[Worker Dec 18 13:19] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 19200K, Pass1=768, Pass2=25K, clm=4, 2 threads.
+[Worker Dec 18 13:19] Self-test 19200K passed!
+[Worker Dec 18 13:19] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 20M, Pass1=4K, Pass2=5K, clm=4, 2 threads.
+[Worker Dec 18 13:19] Self-test 20480K passed!
+[Worker Dec 18 13:19] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 21M, Pass1=3584, Pass2=6K, clm=4, 2 threads.
+[Worker Dec 18 13:20] Self-test 21504K passed!
+[Worker Dec 18 13:20] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 22400K, Pass1=896, Pass2=25K, clm=4, 2 threads.
+[Worker Dec 18 13:20] Self-test 22400K passed!
+[Worker Dec 18 13:20] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 23040K, Pass1=1536, Pass2=15K, clm=4, 2 threads.
+[Worker Dec 18 13:20] Self-test 23040K passed!
+[Worker Dec 18 13:20] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 24M, Pass1=4K, Pass2=6K, clm=4, 2 threads.
+[Worker Dec 18 13:21] Self-test 24576K passed!
+[Worker Dec 18 13:21] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 25M, Pass1=1K, Pass2=25K, clm=4, 2 threads.
+[Worker Dec 18 13:21] Self-test 25600K passed!
+[Worker Dec 18 13:21] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 26880K, Pass1=3584, Pass2=7680, clm=4, 2 threads.
+[Worker Dec 18 13:21] Self-test 26880K passed!
+[Worker Dec 18 13:21] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 27M, Pass1=3K, Pass2=9K, clm=4, 2 threads.
+[Worker Dec 18 13:22] Self-test 27648K passed!
+[Worker Dec 18 13:22] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 28M, Pass1=3584, Pass2=8K, clm=4, 2 threads.
+[Worker Dec 18 13:22] Self-test 28672K passed!
+[Worker Dec 18 13:22] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 30M, Pass1=4K, Pass2=7680, clm=4, 2 threads.
+[Worker Dec 18 13:22] Self-test 30720K passed!
+[Worker Dec 18 13:22] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 32000K, Pass1=1280, Pass2=25K, clm=4, 2 threads.
+[Worker Dec 18 13:22] Self-test 32000K passed!
+[Worker Dec 18 13:22] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 32M, Pass1=4K, Pass2=8K, clm=4, 2 threads.
+[Worker Dec 18 13:23] Self-test 32768K passed!
+[Worker Dec 18 13:23] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 8960K, Pass1=896, Pass2=10K, clm=4, 2 threads.
+[Worker Dec 18 13:23] Self-test 8960K passed!
+[Worker Dec 18 13:23] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 9M, Pass1=1K, Pass2=9K, clm=4, 2 threads.
+[Worker Dec 18 13:23] Self-test 9216K passed!
+[Worker Dec 18 13:23] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 9600K, Pass1=768, Pass2=12800, clm=4, 2 threads.
+[Worker Dec 18 13:23] Self-test 9600K passed!
+[Worker Dec 18 13:23] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 10M, Pass1=1K, Pass2=10K, clm=4, 2 threads.
+[Worker Dec 18 13:23] Self-test 10240K passed!
+[Worker Dec 18 13:23] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 10752K, Pass1=3584, Pass2=3K, clm=4, 2 threads.
+[Worker Dec 18 13:24] Self-test 10752K passed!
+[Worker Dec 18 13:24] Test 1, 400 Lucas-Lehmer in-place iterations of M140000001 using FFT length 11200K, Pass1=896, Pass2=12800, clm=4, 2 threads.
+[Worker Dec 18 13:24] Self-test 11200K passed!
+[Worker Dec 18 13:24] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 11520K, Pass1=2560, Pass2=4608, clm=4, 2 threads.
+[Worker Dec 18 13:24] Self-test 11520K passed!
+[Worker Dec 18 13:24] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 12M, Pass1=768, Pass2=16K, clm=4, 2 threads.
+[Worker Dec 18 13:24] Self-test 12288K passed!
+[Worker Dec 18 13:24] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 12800K, Pass1=1K, Pass2=12800, clm=4, 2 threads.
+[Worker Dec 18 13:24] Self-test 12800K passed!
+[Worker Dec 18 13:24] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 13440K, Pass1=3584, Pass2=3840, clm=4, 2 threads.
+[Worker Dec 18 13:25] Self-test 13440K passed!
+[Worker Dec 18 13:25] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 13824K, Pass1=3K, Pass2=4608, clm=4, 2 threads.
+[Worker Dec 18 13:25] Self-test 13824K passed!
+[Worker Dec 18 13:25] Test 1, 300 Lucas-Lehmer in-place iterations of M210000001 using FFT length 14M, Pass1=3584, Pass2=4K, clm=4, 2 threads.
+[Worker Dec 18 13:25] Self-test 14336K passed!
+[Worker Dec 18 13:25] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 15M, Pass1=1K, Pass2=15K, clm=4, 2 threads.
+[Worker Dec 18 13:25] Self-test 15360K passed!
+[Worker Dec 18 13:25] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 16000K, Pass1=640, Pass2=25K, clm=4, 2 threads.
+[Worker Dec 18 13:25] Self-test 16000K passed!
+[Worker Dec 18 13:25] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 16M, Pass1=4K, Pass2=4K, clm=4, 2 threads.
+[Worker Dec 18 13:26] Self-test 16384K passed!
+[Worker Dec 18 13:26] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 17920K, Pass1=3584, Pass2=5K, clm=4, 2 threads.
+[Worker Dec 18 13:26] Self-test 17920K passed!
+[Worker Dec 18 13:26] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 18M, Pass1=4K, Pass2=4608, clm=4, 2 threads.
+[Worker Dec 18 13:26] Self-test 18432K passed!
+[Worker Dec 18 13:26] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 19200K, Pass1=768, Pass2=25K, clm=4, 2 threads.
+[Worker Dec 18 13:26] Self-test 19200K passed!
+[Worker Dec 18 13:26] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 20M, Pass1=4K, Pass2=5K, clm=4, 2 threads.
+[Worker Dec 18 13:26] Self-test 20480K passed!
+[Worker Dec 18 13:26] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 21M, Pass1=3584, Pass2=6K, clm=4, 2 threads.
+[Worker Dec 18 13:27] Self-test 21504K passed!
+[Worker Dec 18 13:27] Test 1, 200 Lucas-Lehmer in-place iterations of M280000001 using FFT length 22400K, Pass1=896, Pass2=25K, clm=4, 2 threads.
+[Worker Dec 18 13:27] Self-test 22400K passed!
+[Worker Dec 18 13:27] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 23040K, Pass1=1536, Pass2=15K, clm=4, 2 threads.
+[Worker Dec 18 13:27] Self-test 23040K passed!
+[Worker Dec 18 13:27] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 24M, Pass1=4K, Pass2=6K, clm=4, 2 threads.
+[Worker Dec 18 13:27] Self-test 24576K passed!
+[Worker Dec 18 13:27] Test 1, 150 Lucas-Lehmer in-place iterations of M420000001 using FFT length 25M, Pass1=1K, Pass2=25K, clm=4, 2 threads.
+[Main thread Dec 18 13:28] Stopping all worker windows.
+[Worker Dec 18 13:28] Torture Test completed 83 tests in 20 minutes - 0 errors, 0 warnings.
+[Worker Dec 18 13:28] Worker stopped.
+[Main thread Dec 18 13:28] Execution halted.

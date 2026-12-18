@@ -18,7 +18,7 @@ use std::io::{self, Read};
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -293,8 +293,8 @@ impl LaneCgroup {
             Ok((stdout, stderr)) => Ok(Payload {
                 child,
                 rc: None,
-                stdout: Some(stdout),
-                stderr: Some(stderr),
+                stdout: Stream::new(stdout),
+                stderr: Stream::new(stderr),
             }),
             Err(e) => {
                 // The payload may already be in the cgroup: take it down before reporting.
@@ -445,8 +445,57 @@ pub fn helper_main(args: impl IntoIterator<Item = OsString>) -> i32 {
 pub struct Payload {
     child: Child,
     rc: Option<ReturnCode>,
-    stdout: Option<Receiver<Vec<u8>>>,
-    stderr: Option<Receiver<Vec<u8>>>,
+    stdout: Stream,
+    stderr: Stream,
+}
+
+/// One captured output stream: what arrived so far (its last [`CAPTURE_CAP`] bytes), and
+/// what arrived since it was last read live.
+#[derive(Debug)]
+struct Stream {
+    rx: Option<Receiver<Vec<u8>>>,
+    all: Vec<u8>,
+    fresh: Vec<u8>,
+}
+
+impl Stream {
+    fn new(rx: Receiver<Vec<u8>>) -> Self {
+        Self {
+            rx: Some(rx),
+            all: Vec::new(),
+            fresh: Vec::new(),
+        }
+    }
+
+    fn keep(&mut self, chunk: &[u8]) {
+        for buf in [&mut self.all, &mut self.fresh] {
+            buf.extend_from_slice(chunk);
+            if buf.len() > 2 * CAPTURE_CAP {
+                buf.drain(..buf.len() - CAPTURE_CAP);
+            }
+        }
+    }
+
+    /// Everything that already arrived.
+    fn pull(&mut self) {
+        while let Some(Ok(chunk)) = self.rx.as_ref().map(Receiver::try_recv) {
+            self.keep(&chunk);
+        }
+    }
+
+    /// The rest, once every writer has closed its end, waiting at most `timeout`.
+    fn take(&mut self, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        while let Some(rx) = self.rx.as_ref() {
+            match rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+                Ok(chunk) => self.keep(&chunk),
+                Err(RecvTimeoutError::Timeout | RecvTimeoutError::Disconnected) => {
+                    self.rx = None;
+                }
+            }
+        }
+        String::from_utf8_lossy(&std::mem::take(&mut self.all)).into_owned()
+    }
 }
 
 /// Upstream's `returncode`: `-N` for a signal death.
@@ -508,39 +557,40 @@ impl Payload {
     /// The captured output once every writer has closed its end, waiting at most
     /// `timeout` per stream. Taken once; later calls return empty strings.
     pub fn take_output(&mut self, timeout: Duration) -> (String, String) {
-        let take = |rx: Option<Receiver<Vec<u8>>>| {
-            rx.and_then(|rx| rx.recv_timeout(timeout).ok())
-                .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
-                .unwrap_or_default()
-        };
-        let out = take(self.stdout.take());
-        let err = take(self.stderr.take());
-        (out, err)
+        (self.stdout.take(timeout), self.stderr.take(timeout))
+    }
+
+    /// The stdout that arrived since the last call (also after [`Self::take_output`], for
+    /// the part that arrived last).
+    pub fn new_stdout(&mut self) -> Vec<u8> {
+        self.stdout.pull();
+        std::mem::take(&mut self.stdout.fresh)
     }
 }
 
-/// Read `stream` to its end on a thread, keeping the last [`CAPTURE_CAP`] bytes.
+/// Read `stream` to its end on a thread, handing each read on as it arrives; the channel
+/// closes at the end.
 fn capture(mut stream: impl Read + Send + 'static) -> io::Result<Receiver<Vec<u8>>> {
     let (tx, rx) = mpsc::channel();
     thread::Builder::new()
         .name("zc-stress-capture".into())
         .spawn(move || {
-            let mut buf = Vec::new();
             let mut chunk = [0u8; 8192];
             loop {
                 match stream.read(&mut chunk) {
                     Ok(0) => break,
                     Ok(n) => {
-                        buf.extend_from_slice(chunk.get(..n).unwrap_or_default());
-                        if buf.len() > 2 * CAPTURE_CAP {
-                            buf.drain(..buf.len() - CAPTURE_CAP);
+                        if tx
+                            .send(chunk.get(..n).unwrap_or_default().to_vec())
+                            .is_err()
+                        {
+                            break;
                         }
                     }
                     Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
                     Err(_) => break,
                 }
             }
-            let _ = tx.send(buf);
         })?;
     Ok(rx)
 }

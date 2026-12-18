@@ -7,6 +7,7 @@ use zc_core::{CoOffset, CoreId, Telemetry, TestRequest, UnixMillis, Verdict, Wor
 use zc_store::{SessionDetail, SessionSummary, TestLogRow, TestOutcome};
 use zc_tuner::{CoreStatus, Phase, SessionPhase, Tuner, TunerConfig, TunerStatus};
 
+use crate::check::Contradiction;
 use crate::shared::{Activity, SessionView, Shared, SupervisorView, VERSION, View, lock};
 use crate::sysinfo::{self, WatchdogDevice};
 use crate::tools::{self, ToolRow};
@@ -46,9 +47,16 @@ fn stage_enabled(cfg: &TunerConfig, stage: u8) -> bool {
     }
 }
 
-pub fn phase_json(phase: SessionPhase, cfg: &TunerConfig) -> PhaseJson {
+/// `again`: a session that validates another's values again. Nothing is searched there:
+/// its hardening (the tuner's searching phase) is validation, stage 0, before stage 1.
+pub fn phase_json(phase: SessionPhase, cfg: &TunerConfig, again: bool) -> PhaseJson {
     match phase {
         SessionPhase::Preflight => PhaseJson::Preflight,
+        SessionPhase::Searching if again => PhaseJson::Validating {
+            stage: 0,
+            of: cfg.validation_stage_count(),
+            index: 0,
+        },
         SessionPhase::Searching => PhaseJson::Searching,
         SessionPhase::Validating { stage, of } => PhaseJson::Validating {
             stage,
@@ -80,6 +88,14 @@ pub struct SessionJson {
     pub direction: Option<&'static str>,
     /// Stock and tuned benchmark; null when the session cannot be loaded here.
     pub bench: Option<BenchJson>,
+    /// Cores whose sheet value (at the default margin) a later test run failed at, or
+    /// failed less aggressively: not final.
+    pub contradicted_cores: Vec<CoreId>,
+    /// How long `POST /api/session/validate-again` would take, in seconds; null where it
+    /// is refused.
+    pub validate_again_s: Option<f64>,
+    /// The session whose values this one validates again; null for a session of its own.
+    pub validated_from: Option<i64>,
 }
 
 /// A session's benchmark results.
@@ -121,7 +137,10 @@ pub struct TestJson {
     pub freq_cap_mhz: Option<u32>,
     pub power_plan: zc_core::PowerPlan,
     pub started_at: UnixMillis,
+    /// Its length; one that runs until one full pass: at least this long...
     pub duration_s: f64,
+    /// ...and at most this long (null: it runs `duration_s`).
+    pub full_pass_cap_s: Option<f64>,
     pub elapsed_s: f64,
 }
 
@@ -149,6 +168,9 @@ pub struct CoreJson {
     /// A sentence on the value: a positive one needs more voltage than stock, or the core
     /// is unstable even with the most positive offsets may give.
     pub note: Option<String>,
+    /// A later test run failed the core at its sheet value (default margin) or less
+    /// aggressively: the value is not final.
+    pub contradicted: Option<Contradiction>,
 }
 
 impl From<&CoreStatus> for CoreJson {
@@ -167,6 +189,7 @@ impl From<&CoreStatus> for CoreJson {
             hardening_tier: c.hardening_tier,
             perf: c.perf.clone(),
             note: c.note.clone(),
+            contradicted: None,
         }
     }
 }
@@ -254,6 +277,10 @@ fn test_json(req: &TestRequest, started_at: UnixMillis, now: UnixMillis) -> Test
         power_plan: req.power_plan,
         started_at,
         duration_s: req.duration.as_secs_f64(),
+        full_pass_cap_s: match req.coverage {
+            zc_core::Coverage::FullPass { cap } => Some(cap.max(req.duration).as_secs_f64()),
+            zc_core::Coverage::Timed => None,
+        },
         elapsed_s: now.0.saturating_sub(started_at.0) as f64 / 1000.0,
     }
 }
@@ -268,6 +295,20 @@ pub fn status(shared: &Shared) -> StatusJson {
         tools::fetching(&tool_rows),
     );
     let now = UnixMillis::now();
+    // The sheet at its default margin, held against the test runs since.
+    let sheet = view
+        .session
+        .as_ref()
+        .and_then(|s| results(s, s.default_margin));
+    let contradicted = |core: CoreId| {
+        sheet
+            .as_ref()?
+            .cores
+            .iter()
+            .find(|c| c.core == core)?
+            .contradicted
+            .clone()
+    };
     let session = view.session.as_ref().map(|s| SessionJson {
         id: s.id.0,
         created_at: s.created_at,
@@ -285,6 +326,12 @@ pub fn status(shared: &Shared) -> StatusJson {
             .tuner
             .as_ref()
             .map(|t| BenchJson::new(t.bench.clone(), s.default_margin)),
+        contradicted_cores: sheet
+            .as_ref()
+            .map(|r| r.contradicted_cores.clone())
+            .unwrap_or_default(),
+        validate_again_s: s.validate_again_s,
+        validated_from: s.validated_from.map(|v| v.0),
     });
     let tuner = view.session.as_ref().and_then(|s| s.tuner.as_ref());
     let check = lock(&shared.check).clone();
@@ -317,7 +364,15 @@ pub fn status(shared: &Shared) -> StatusJson {
         | Activity::Checking => None,
     };
     let cores = tuner
-        .map(|t| t.cores.iter().map(CoreJson::from).collect())
+        .map(|t| {
+            t.cores
+                .iter()
+                .map(|c| CoreJson {
+                    contradicted: contradicted(c.core),
+                    ..CoreJson::from(c)
+                })
+                .collect()
+        })
         .unwrap_or_default();
     StatusJson {
         at: now,
@@ -402,6 +457,19 @@ pub struct ResultCore {
     pub perf: Option<zc_tuner::CorePerf>,
     /// As `cores[].note` of `/api/status`.
     pub note: Option<String>,
+    /// A later test run failed the core at `recommended_bios` or less aggressively: the
+    /// value is not final.
+    pub contradicted: Option<Contradiction>,
+}
+
+/// A session's test-run failures, to hold its sheet against (`check::contradictions`):
+/// those of its machine after it started.
+#[derive(Debug, Clone, Copy)]
+pub struct Against<'a> {
+    pub failures: &'a [(CoreId, Contradiction)],
+    pub since: UnixMillis,
+    /// Its search direction (−1: toward negative offsets).
+    pub direction: i32,
 }
 
 /// An offset as the BIOS shows it: "+4" for a positive one.
@@ -421,6 +489,9 @@ pub struct ResultsJson {
     pub complete: bool,
     pub margin: u32,
     pub cores: Vec<ResultCore>,
+    /// Cores whose `recommended_bios` a later test run failed (at it or less
+    /// aggressively): not final, whatever `complete` says.
+    pub contradicted_cores: Vec<CoreId>,
     pub text: String,
 }
 
@@ -444,12 +515,18 @@ pub fn results(session: &SessionView, margin: u32) -> Option<ResultsJson> {
             )
         })
         .collect();
+    let against = Against {
+        failures: &session.failures,
+        since: session.created_at,
+        direction: session.search.map_or(-1, |(_, d)| d),
+    };
     Some(results_json(
         session.id.0,
         session.machine,
         tuner.phase == SessionPhase::Complete,
         cores,
         margin,
+        Some(against),
     ))
 }
 
@@ -460,6 +537,7 @@ pub fn stored_results(
     r: zc_tuner::ResultSummary,
     baselines: &BTreeMap<CoreId, CoOffset>,
     margin: u32,
+    against: Option<Against<'_>>,
 ) -> ResultsJson {
     // (A stored state that does not name a baseline: stock.)
     let cores = r
@@ -470,18 +548,20 @@ pub fn stored_results(
             (c, baseline)
         })
         .collect();
-    results_json(id, machine, r.completed, cores, margin)
+    results_json(id, machine, r.completed, cores, margin, against)
 }
 
-/// `cores`: each with its baseline.
+/// `cores`: each with its baseline. `against`: the test-run failures that may make a
+/// value not final.
 fn results_json(
     session_id: i64,
     machine: zc_store::MachineId,
     completed: bool,
     cores: Vec<(zc_tuner::CoreResult, CoOffset)>,
     margin: u32,
+    against: Option<Against<'_>>,
 ) -> ResultsJson {
-    let cores: Vec<ResultCore> = cores
+    let mut cores: Vec<ResultCore> = cores
         .into_iter()
         .map(|(c, baseline)| ResultCore {
             core: c.core,
@@ -493,13 +573,34 @@ fn results_json(
                 .map(|v| sheet_value(v, margin, baseline, c.perf.as_ref())),
             perf: c.perf,
             note: c.note,
+            contradicted: None,
         })
+        .collect();
+    if let Some(a) = against {
+        let sheet: BTreeMap<CoreId, CoOffset> = cores
+            .iter()
+            .filter_map(|c| Some((c.core, c.recommended_bios?)))
+            .collect();
+        let mut found = crate::check::contradictions(a.failures, a.since, a.direction, &sheet);
+        for c in &mut cores {
+            c.contradicted = found.remove(&c.core);
+        }
+    }
+    let contradicted_cores = cores
+        .iter()
+        .filter(|c| c.contradicted.is_some())
+        .map(|c| c.core)
         .collect();
     let text = cores
         .iter()
         .map(|c| {
             let line = match (c.recommended_bios, c.provisional) {
                 _ if c.phase == Phase::Excluded => format!("Core {}: (excluded)", c.core.0),
+                (Some(v), _) if c.contradicted.is_some() => format!(
+                    "Core {}: {} (not final: a later test failed it)",
+                    c.core.0,
+                    signed(v)
+                ),
                 (Some(v), false) => format!("Core {}: {}", c.core.0, signed(v)),
                 (Some(v), true) => format!("Core {}: {} (provisional)", c.core.0, signed(v)),
                 (None, _) => format!("Core {}: (not finished)", c.core.0),
@@ -519,6 +620,7 @@ fn results_json(
         complete: completed && cores.iter().all(|c| !c.provisional),
         margin,
         cores,
+        contradicted_cores,
         text,
     }
 }
@@ -535,6 +637,9 @@ pub struct SessionListItem {
     pub bios_version: String,
     pub cores_done: Option<usize>,
     pub cores_total: Option<usize>,
+    /// The session whose values this one validates again (its crash counts carried
+    /// over, its tests there); null for a session of its own.
+    pub validated_from: Option<i64>,
 }
 
 /// The tuner status of a persisted snapshot, if it fits this machine's topology.
@@ -556,6 +661,7 @@ pub fn session_item(s: &SessionSummary, status: Option<&TunerStatus>) -> Session
         bios_version: s.bios_version.clone(),
         cores_done: status.map(|st| st.cores.iter().filter(|c| c.phase.is_terminal()).count()),
         cores_total: status.map(|st| st.cores.len()),
+        validated_from: s.validated_from.map(|v| v.0),
     }
 }
 
@@ -574,6 +680,11 @@ pub struct TestRowJson {
     pub per_core: Option<BTreeMap<CoreId, &'static str>>,
     /// The core the failure or crash was charged to; null when nobody was.
     pub blamed: Option<CoreId>,
+    /// The test ran until one full pass of its test set (`full_pass`), or for its time.
+    pub coverage_goal: zc_store::CheckCoverage,
+    /// How much of its test set a Prime95 or y-cruncher test ran, as the tool reported
+    /// it; null for other loads, a crash, and when the tool did not say.
+    pub coverage: Option<zc_core::CoverageReport>,
 }
 
 fn verdict_message(v: &Verdict) -> Option<String> {
@@ -633,6 +744,14 @@ fn test_row(t: &TestLogRow) -> TestRowJson {
         message,
         per_core,
         blamed,
+        coverage_goal: match t.request.coverage {
+            zc_core::Coverage::Timed => zc_store::CheckCoverage::Timed,
+            zc_core::Coverage::FullPass { .. } => zc_store::CheckCoverage::FullPass,
+        },
+        coverage: match &t.outcome {
+            TestOutcome::Report { report } => report.coverage.clone(),
+            TestOutcome::Crash { .. } => None,
+        },
     }
 }
 
@@ -647,13 +766,28 @@ pub struct SessionDetailJson {
     pub tests: Vec<TestRowJson>,
 }
 
-/// `core`: only the tests that stressed it (the per-core offset history).
+/// `core`: only the tests that stressed it (the per-core offset history); the newest
+/// `limit` of them. `failures`: its machine's test-run failures (a value one of them
+/// failed is not final).
 pub fn session_detail(
     shared: &Shared,
     d: SessionDetail,
     core: Option<CoreId>,
+    limit: usize,
+    failures: &[(CoreId, Contradiction)],
 ) -> SessionDetailJson {
     let status = d.snapshot.and_then(|snap| snapshot_status(shared, snap));
+    let mut contradicted = status
+        .as_ref()
+        .map(|s| {
+            crate::check::contradictions(
+                failures,
+                d.summary.created_at,
+                d.config.direction,
+                &sheet(s, bench_margin(&d.config)),
+            )
+        })
+        .unwrap_or_default();
     SessionDetailJson {
         item: session_item(&d.summary, status.as_ref()),
         bench: status
@@ -663,14 +797,22 @@ pub fn session_detail(
             .map(|bench| BenchJson::new(bench, bench_margin(&d.config))),
         cores: status
             .as_ref()
-            .map(|s| s.cores.iter().map(CoreJson::from).collect())
+            .map(|s| {
+                s.cores
+                    .iter()
+                    .map(|c| CoreJson {
+                        contradicted: contradicted.remove(&c.core),
+                        ..CoreJson::from(c)
+                    })
+                    .collect()
+            })
             .unwrap_or_default(),
         tests: d
             .tests
             .iter()
             .rev()
             .filter(|t| core.is_none_or(|c| t.request.stressed.contains(&c)))
-            .take(200)
+            .take(limit)
             .map(test_row)
             .collect(),
     }
@@ -689,14 +831,18 @@ pub struct SystemCore {
     pub rank: Option<u32>,
 }
 
-/// Competition ranks of `ratings` (higher is better): 196, 196, 191 rank 1, 1, 3. An
-/// unreadable rating has no rank and does not count.
+/// Dense ranks of `ratings` (higher is better): equal ratings share a rank and the next
+/// rank follows without a gap (196, 196, 191 rank 1, 1, 2). An unreadable rating has no
+/// rank and does not count.
 fn ranks(ratings: &[Option<u32>]) -> Vec<Option<u32>> {
+    let mut distinct: Vec<u32> = ratings.iter().flatten().copied().collect();
+    distinct.sort_unstable_by(|a, b| b.cmp(a));
+    distinct.dedup();
     ratings
         .iter()
         .map(|r| {
             let r = (*r)?;
-            let better = ratings.iter().flatten().filter(|o| **o > r).count();
+            let better = distinct.partition_point(|o| *o > r);
             Some(u32::try_from(better).unwrap_or(u32::MAX).saturating_add(1))
         })
         .collect()
@@ -763,34 +909,19 @@ pub fn machine_json(
 mod tests {
     use super::*;
 
+    /// The owner's 7700X, BIOS core order: two cores share the best rating, and the next
+    /// core is #2, not #3 (no rank is missing). An unreadable rating ranks nothing.
     #[test]
-    fn equal_ratings_share_a_rank_and_the_next_rank_skips() {
+    fn equal_ratings_share_a_rank_and_the_next_rank_follows() {
+        let owner = [196, 196, 191, 166, 176, 171, 186, 181].map(Some);
         assert_eq!(
-            ranks(&[Some(196), Some(196), Some(191)]),
-            [Some(1), Some(1), Some(3)]
+            ranks(&owner),
+            [1, 1, 2, 7, 5, 6, 3, 4].map(Some),
+            "{owner:?}"
         );
-        // The owner's 7700X, BIOS core order; an unreadable rating ranks nothing.
         assert_eq!(
-            ranks(&[
-                Some(196),
-                Some(196),
-                Some(191),
-                Some(166),
-                Some(176),
-                Some(171),
-                Some(186),
-                None
-            ]),
-            [
-                Some(1),
-                Some(1),
-                Some(3),
-                Some(7),
-                Some(5),
-                Some(6),
-                Some(4),
-                None
-            ]
+            ranks(&[Some(186), None, Some(196), Some(186)]),
+            [Some(2), None, Some(1), Some(2)]
         );
     }
 
@@ -799,7 +930,7 @@ mod tests {
         let index = |cfg: &TunerConfig, stage: u8| {
             let of = cfg.validation_stage_count();
             let PhaseJson::Validating { index, .. } =
-                phase_json(SessionPhase::Validating { stage, of }, cfg)
+                phase_json(SessionPhase::Validating { stage, of }, cfg, false)
             else {
                 panic!("validating maps to validating");
             };
@@ -815,6 +946,26 @@ mod tests {
         // Stages 1, 2, 3, 5, 7 run: spectrum is the 4th, the soak the 5th of 5.
         assert_eq!((index(&some, 5), index(&some, 7)), (4, 5));
         assert_eq!(some.validation_stage_count(), 5);
+    }
+
+    /// Validating again, every core hardens at its value first (the tuner's searching
+    /// phase): that is validation before stage 1, not a search. A session of its own
+    /// that hardens is searching, as ever.
+    #[test]
+    fn hardening_again_is_validation_not_a_search() {
+        let cfg = TunerConfig::default();
+        assert_eq!(
+            phase_json(SessionPhase::Searching, &cfg, true),
+            PhaseJson::Validating {
+                stage: 0,
+                of: cfg.validation_stage_count(),
+                index: 0
+            }
+        );
+        assert_eq!(
+            phase_json(SessionPhase::Searching, &cfg, false),
+            PhaseJson::Searching
+        );
     }
 
     #[test]
@@ -840,6 +991,9 @@ mod tests {
             search: None,
             default_margin: 2,
             stock_check_owed: false,
+            failures: Vec::new(),
+            validate_again_s: None,
+            validated_from: None,
             created_at: UnixMillis(0),
             status: zc_store::SessionStatus::Completed,
             status_reason: None,
@@ -905,6 +1059,7 @@ mod tests {
             },
             freq_cap_mhz: None,
             power_plan: zc_core::PowerPlan::Balanced,
+            coverage: zc_core::Coverage::Timed,
         };
         let report = zc_core::TestReport {
             test_id: 7,
@@ -919,6 +1074,7 @@ mod tests {
             max_temp_c: Some(70.0),
             unattributed_mce: false,
             bench: None,
+            coverage: None,
         };
         let mut row = TestLogRow {
             id: 1,

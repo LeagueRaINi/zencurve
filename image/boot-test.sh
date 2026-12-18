@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Headless boot test of image/out/zencurve-<version>.img in QEMU + OVMF (Secure Boot off,
-# TCG, no KVM needed). Run as root in the WSL builder after build.sh:
-#   wsl.exe -d co-builder -u root -e bash /mnt/c/Users/RaINi/zencurve/image/boot-test.sh [image]
+# TCG, no KVM needed). Run as root on the build host after build.sh:
+#   sudo bash image/boot-test.sh [image]
 #
 # Scenarios (ZC_SCENARIOS="main stale min nvme big second machines sizes update" selects; default all):
 #   main    a 4 GiB USB stick booted twice (grown to 5 GiB in between), the full probe

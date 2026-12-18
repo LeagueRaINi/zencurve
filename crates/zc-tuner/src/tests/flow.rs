@@ -161,6 +161,21 @@ fn each_invalid_field_is_reported_with_its_key() {
             Box::new(|c| c.max_positive_offset = 31),
         ),
         (
+            "tier_pass_cap_seconds",
+            "Must be 0 (a fixed duration) or between 1 and 14400.",
+            Box::new(|c| c.tier_pass_cap_seconds = 14401),
+        ),
+        (
+            "confirm_pass_cap_seconds",
+            "Must be 0 (a fixed duration) or between 1 and 14400.",
+            Box::new(|c| c.confirm_pass_cap_seconds = 14401),
+        ),
+        (
+            "hardening_tiers.0.torture_minutes",
+            "Must be between 1 and 60.",
+            Box::new(|c| c.hardening_tiers[0].torture_minutes = 0),
+        ),
+        (
             "resume_crash_quarantine_threshold",
             "Must be between 1 and 20.",
             Box::new(|c| c.resume_crash_quarantine_threshold = 0),
@@ -263,14 +278,14 @@ fn each_invalid_field_is_reported_with_its_key() {
             Box::new(|c| c.bench_margin_steps = 11),
         ),
         (
-            "hardening_tiers.4.points_pct",
+            "hardening_tiers.6.points_pct",
             "Must be a list of at least one value, each between 1 and 100.",
-            Box::new(|c| c.hardening_tiers[4].points_pct = vec![55, 101]),
+            Box::new(|c| c.hardening_tiers[6].points_pct = vec![55, 101]),
         ),
         (
-            "hardening_tiers.4.curve_point_seconds",
+            "hardening_tiers.6.curve_point_seconds",
             AT_LEAST_1,
-            Box::new(|c| c.hardening_tiers[4].curve_point_seconds = 0),
+            Box::new(|c| c.hardening_tiers[6].curve_point_seconds = 0),
         ),
     ];
     let mut keys_in_cases = BTreeSet::new();
@@ -703,7 +718,14 @@ fn complete_session_promotes_confirmed_cores_into_hardening() {
     core0.evidence.best_pass = Some(-12);
     let req = run(&mut t);
     assert_eq!(cs(&t, c(0)).phase, Phase::HardeningT1);
+    // The first tier: one full pass of Prime95 AVX2 large, 300 s to 45 min.
     assert_eq!(req.duration, Duration::from_secs(300));
+    assert_eq!(
+        req.coverage,
+        Coverage::FullPass {
+            cap: Duration::from_secs(45 * 60)
+        }
+    );
     match &req.workload {
         Workload::Single {
             spec,
@@ -711,7 +733,7 @@ fn complete_session_promotes_confirmed_cores_into_hardening() {
         } => {
             assert_eq!(
                 (spec.backend, spec.mode, spec.fft),
-                (Backend::Mprime, StressMode::Sse, FftPreset::Small)
+                (Backend::Mprime, StressMode::Avx2, FftPreset::Large)
             );
         }
         other => panic!("{other:?}"),
@@ -1050,7 +1072,9 @@ fn every_label_of_a_session_is_plain_language() {
         let report = match req.stressed.as_slice() {
             [core] if req.co[core] < limit(*core) => fail(req.id, *core),
             // Core 0 passes the search at its limit but never confirms there: it backs off.
-            [core] if *core == c(0) && req.label == "Core 0: confirming -12" => fail(req.id, *core),
+            [core] if *core == c(0) && req.label.starts_with("Core 0: confirming -12,") => {
+                fail(req.id, *core)
+            }
             _ if !failed_stage && req.label.contains("Validation stage 2") => {
                 failed_stage = true;
                 fail(req.id, c(1))
@@ -1080,7 +1104,11 @@ fn every_label_of_a_session_is_plain_language() {
         "Core 0: coarse search at ",
         ": fine search at ",
         ": confirming ",
+        ", one full pass (at most 30 min)",
         ": backing off, ",
+        ": hardening, AVX2 large FFT, at ",
+        ", one full pass (at most 45 min)",
+        ": hardening, SSE huge FFT, at ",
         ": hardening, SSE small FFT, at ",
         ": hardening, y-cruncher all tests, at ",
         "Benchmark at stock settings: all cores together",

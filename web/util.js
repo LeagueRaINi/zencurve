@@ -181,6 +181,9 @@ export function fmtDateTime(ms) {
   return d ? `${d.toLocaleDateString([], { year: 'numeric', month: 'short', day: 'numeric' })} ${two(d.getHours())}:${two(d.getMinutes())}` : '—';
 }
 
+/** A unit of a full pass in words: "FFT 5600K" (Prime95's sizes end in K), "test BKT" (y-cruncher's component tests). */
+export const unitName = (u) => (/^\d+K$/.test(str(u)) ? `FFT ${u}` : `test ${str(u)}`);
+
 /** "just now", "42 s ago", "5 min ago", "3 h ago", "2 d ago" relative to `now`. */
 export function fmtAgo(ms, now) {
   const n = num(ms);

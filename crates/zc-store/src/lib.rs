@@ -22,8 +22,8 @@ use zc_tuner::{
 mod checks;
 mod machines;
 pub use checks::{
-    CheckMode, CheckRecord, CheckRequest, CheckState, CheckStep, CheckWorkload, CurveShaperCheck,
-    LoadShape, Preset, ShaperVerdict, StepRole, StepState,
+    CheckCoverage, CheckMode, CheckRecord, CheckRequest, CheckState, CheckStep, CheckWorkload,
+    CurveShaperCheck, LoadShape, Preset, ShaperVerdict, StepRole, StepState,
 };
 pub use machines::{
     BoardSummary, CpuAnswer, CpuSummary, MachineId, MachineMatch, MachineSummary, StockProof,
@@ -224,6 +224,11 @@ const MIGRATIONS: &[(i64, &str)] = &[
         // run, or one that came to no verdict).
         "ALTER TABLE checks ADD COLUMN curve_shaper_json TEXT;",
     ),
+    (
+        12,
+        // The session whose values a session validates again; NULL: a session of its own.
+        "ALTER TABLE sessions ADD COLUMN validated_from INTEGER REFERENCES sessions(id);",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -343,6 +348,10 @@ pub struct SessionSummary {
     pub machine: MachineId,
     /// Owner option, changed while the session runs: power off once it completes.
     pub poweroff_when_done: bool,
+    /// The session whose values this one validates again (its evidence, crash counts
+    /// included, carried over); None for a session of its own.
+    #[serde(default)]
+    pub validated_from: Option<SessionId>,
 }
 
 /// A session's results by id, whatever machine or build wrote it (history).
@@ -358,6 +367,8 @@ pub struct SessionResults {
     /// Each core's offset when the session started (a recommended value backs off toward
     /// it); empty when the stored state does not say.
     pub baselines: BTreeMap<CoreId, CoOffset>,
+    /// Its search direction (−1: toward negative offsets), as its config says.
+    pub direction: i32,
 }
 
 /// Each core's baseline offset in a stored snapshot of any version
@@ -514,12 +525,14 @@ impl Store {
         Ok(rows.collect::<std::result::Result<_, _>>()?)
     }
 
+    /// `validated_from`: the session whose values this one validates again, if any.
     pub fn create_session(
         &mut self,
         config: &TunerConfig,
         snapshot: &TunerSnapshot,
         machine: MachineId,
         info: &MachineInfo,
+        validated_from: Option<SessionId>,
         at: UnixMillis,
     ) -> Result<SessionId> {
         snapshot.validate()?;
@@ -529,8 +542,8 @@ impl Store {
         let tx = self.conn.transaction()?;
         machines::ensure_machine(&tx, machine)?;
         tx.execute(
-            "INSERT INTO sessions (created_at, updated_at, status, config_json, cpu_model, bios_version, kernel, machine, snapshot_json, results_json, stock_fingerprint)
-             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            "INSERT INTO sessions (created_at, updated_at, status, config_json, cpu_model, bios_version, kernel, machine, snapshot_json, results_json, stock_fingerprint, validated_from)
+             VALUES (?1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
             params![
                 millis(at),
                 SessionStatus::Running.as_str(),
@@ -541,7 +554,8 @@ impl Store {
                 machine.0,
                 snapshot_json,
                 results_json,
-                info.stock_fingerprint
+                info.stock_fingerprint,
+                validated_from.map(|s| s.0)
             ],
         )?;
         let id = SessionId(tx.last_insert_rowid());
@@ -927,6 +941,7 @@ impl Store {
                 .bench_margin_steps
                 .saturating_mul(config.fine_step.unsigned_abs()),
             baselines: snapshot_baselines(&snapshot),
+            direction: config.direction,
         }))
     }
 
@@ -1136,7 +1151,7 @@ impl Store {
     }
 }
 
-const SUMMARY_SELECT: &str = "SELECT id, created_at, updated_at, status, status_reason, cpu_model, bios_version, kernel, machine, poweroff_when_done FROM sessions";
+const SUMMARY_SELECT: &str = "SELECT id, created_at, updated_at, status, status_reason, cpu_model, bios_version, kernel, machine, poweroff_when_done, validated_from FROM sessions";
 
 struct RawSummary {
     id: i64,
@@ -1149,6 +1164,7 @@ struct RawSummary {
     kernel: String,
     machine: Option<i64>,
     poweroff_when_done: bool,
+    validated_from: Option<i64>,
 }
 
 impl RawSummary {
@@ -1166,6 +1182,7 @@ impl RawSummary {
                 StoreError::Corrupt(format!("session {} has no machine", self.id))
             })?),
             poweroff_when_done: self.poweroff_when_done,
+            validated_from: self.validated_from.map(SessionId),
         })
     }
 }
@@ -1182,6 +1199,7 @@ fn summary_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawSummary> {
         kernel: r.get(7)?,
         machine: r.get(8)?,
         poweroff_when_done: r.get(9)?,
+        validated_from: r.get(10)?,
     })
 }
 

@@ -128,6 +128,15 @@ pub struct CoreState {
     /// unstable even with that.
     #[serde(default)]
     pub positive_exhausted: bool,
+    /// Its last full-pass test passed without finishing the pass: the same test runs again
+    /// with twice the cap.
+    #[serde(default)]
+    pub pass_retry: bool,
+    /// Full-pass tests that could not finish their pass even with twice the cap, in plain
+    /// sentences ("Prime95 AVX2 large could not finish one full pass in 90 min."): the
+    /// value stays provisional. Cleared when the core is confirmed again from scratch.
+    #[serde(default)]
+    pub coverage_short: Vec<String>,
     pub evidence: CoreEvidence,
 }
 
@@ -155,6 +164,8 @@ impl CoreState {
             tier_fail_bound: None,
             tier_pass_bound: None,
             positive_exhausted: false,
+            pass_retry: false,
+            coverage_short: Vec::new(),
             evidence: CoreEvidence::default(),
         }
     }

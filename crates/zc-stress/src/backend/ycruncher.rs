@@ -13,12 +13,13 @@ use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 
 use regex::Regex;
-use zc_core::{Generation, StressMode};
+use zc_core::{CoverageReport, Generation, StressMode};
 
 use super::{
     LaunchSpec, Parsed, ReturnCode, StressBackend, StressConfig, crash_signal, is_killed_by_us,
     require_binary,
 };
+use crate::coverage::PassTracker;
 
 const HEADLESS_FLAGS: [&str; 3] = ["skip-warnings", "pause:-2", "status:none"];
 const DEFAULT_MEMORY_MIB: u32 = 1024;
@@ -65,6 +66,54 @@ static ENVIRONMENT: LazyLock<Regex> = LazyLock::new(|| {
 static FAIL_WORD: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bFAIL(?:ED)?\b"));
 static ERROR_WORD: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)\bError\b"));
 static CHECKING_AFTER: LazyLock<Regex> = LazyLock::new(|| re(r"(?i)^\s+Checking"));
+/// `Iteration: 1  Total Elapsed Time: 41.548 seconds  ( 0.692 minutes )`: the loop over
+/// every enabled component test starts again (0.8.7, measured).
+static ITERATION: LazyLock<Regex> = LazyLock::new(|| re(r"^Iteration:\s*(\d+)\b"));
+/// `Running SFTv4: Passed  Test Speed: ...`, printed when the test ends.
+static RUNNING: LazyLock<Regex> = LazyLock::new(|| re(r"^Running (\S+):\s*(\S*)"));
+
+/// One full loop over y-cruncher's enabled component tests, read from its stdout: the
+/// `Iteration:` line after the first. `last_unit` is the last test that reported (a test
+/// prints its line when it ends, so the one running when the run stopped is not named).
+#[derive(Debug, Default)]
+pub struct YCruncherPasses {
+    loops: u64,
+    tests: Vec<String>,
+    last: Option<String>,
+}
+
+impl PassTracker for YCruncherPasses {
+    fn line(&mut self, line: &str) {
+        let line = ANSI.replace_all(line, "");
+        let line = line.trim();
+        if let Some(n) = ITERATION
+            .captures(line)
+            .and_then(|c| c.get(1)?.as_str().parse::<u64>().ok())
+        {
+            self.loops = self.loops.max(n);
+        } else if let Some(c) = RUNNING.captures(line) {
+            let Some(tag) = c.get(1).map(|m| m.as_str().to_string()) else {
+                return;
+            };
+            if c.get(2).is_some_and(|m| m.as_str() == "Passed") && !self.tests.contains(&tag) {
+                self.tests.push(tag.clone());
+            }
+            self.last = Some(tag);
+        }
+    }
+
+    fn full_pass(&self) -> bool {
+        self.loops >= 1
+    }
+
+    fn report(&self) -> CoverageReport {
+        CoverageReport {
+            units_done: self.tests.clone(),
+            full_pass: self.full_pass(),
+            last_unit: self.last.clone(),
+        }
+    }
+}
 
 /// Upstream `(?<!Stop on )\bError\b(?!\s+Checking)`: a bare "Error" that is not the
 /// "Stop on Error" option line nor an "Error Checking" label.
@@ -133,6 +182,10 @@ impl StressBackend for YCruncher {
         })
     }
 
+    fn pass_tracker(&self) -> Option<Box<dyn PassTracker>> {
+        Some(Box::new(YCruncherPasses::default()))
+    }
+
     fn parse_output(&self, _work_dir: &Path, stdout: &str, stderr: &str, rc: ReturnCode) -> Parsed {
         let raw = format!("{stdout}\n{stderr}");
         let plain = ANSI.replace_all(&raw, "");
@@ -194,10 +247,35 @@ mod tests {
         include_str!("../../tests/fixtures/ycruncher-0.8.7-stress-sigterm.stdout.txt");
     const INVALID: &str =
         include_str!("../../tests/fixtures/ycruncher-0.8.7-invalid-parameter.stdout.txt");
+    /// Every component test at 5 s each, three loops, then SIGTERM.
+    const ALL_TESTS: &str =
+        include_str!("../../tests/fixtures/ycruncher-0.8.7-all-tests-sigterm.stdout.txt");
     const CPUSET_SEGV: &str =
         include_str!("../../tests/fixtures/ycruncher-0.8.7-cpuset-worker-segv.stdout.txt");
     const TIME_LIMIT: &str =
         include_str!("../../tests/fixtures/ycruncher-0.8.7-time-limit-exit.stdout.txt");
+
+    /// One loop of y-cruncher 0.8.7 over all eight component tests is done at the second
+    /// `Iteration:` line, not before; each test is counted once, in the order it ran.
+    #[test]
+    fn a_pass_is_one_loop_over_every_component_test() {
+        let mut passes = YCruncherPasses::default();
+        let done_at = ALL_TESTS.lines().enumerate().find_map(|(i, line)| {
+            passes.line(line);
+            passes.full_pass().then(|| (i, passes.report()))
+        });
+        let second_loop = ALL_TESTS
+            .lines()
+            .enumerate()
+            .filter(|(_, l)| l.contains("Iteration:"))
+            .nth(1)
+            .map(|(i, _)| i);
+        let (line, report) = done_at.expect("a full pass");
+        assert_eq!(Some(line), second_loop);
+        let tests = ["BKT", "BBP", "SFTv4", "SNT", "SVT", "FFTv4", "N63", "VT3"];
+        assert_eq!(report.units_done, tests);
+        assert_eq!(report.last_unit.as_deref(), Some("VT3"));
+    }
 
     #[derive(Debug, PartialEq)]
     enum Kind {

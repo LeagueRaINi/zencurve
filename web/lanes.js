@@ -4,11 +4,12 @@
 // A track runs from the core's baseline (left) to the session's max offset (right). The
 // proven best is the fill, the offset under test is the marker that moves along it, and
 // failures, crashes and thermal stops are ticks at the offsets where they happened.
-import { $, h, isObj, obj, arr, num, str, clamp, setText, setAttr, setClass, show, flash, typo, fmtOff, fmtDur, fmtTime } from './util.js';
+import { $, h, isObj, obj, arr, num, str, clamp, setText, setAttr, setClass, show, flash, typo, fmtOff, fmtDur, fmtTime, coreRanges } from './util.js';
 import {
   S, getJSON, command, daemonState, session, sessionStopped, sessionLive, coreRows, valuesFinal,
-  trackEnd, generalGate, setWhy,
+  trackEnd, generalGate, setWhy, contradicted, contradictionText,
 } from './state.js';
+import { coverageWords } from './check.js';
 
 // A core's own state between tests. What a running test does is the tuner's sentence on
 // the Status screen (`test.label`); nothing here rephrases it, so the two cannot disagree.
@@ -95,9 +96,16 @@ function makeLane(core, index) {
 
 /** The core's CPPC rating and rank from /api/system (1 = best; both null when the tuner could not read them). */
 function rankOf(core) {
-  const c = arr(obj(obj(S.system).cpu).cores).find((x) => isObj(x) && num(x.core) === core);
-  return { rating: num(c?.rating), rank: num(c?.rank), of: arr(obj(obj(S.system).cpu).cores).length };
+  const all = arr(obj(obj(S.system).cpu).cores).filter(isObj);
+  const c = all.find((x) => num(x.core) === core), rank = num(c?.rank);
+  // equal ratings share a rank (dense: 196, 196, 191 -> 1, 1, 2): the cores this one shares it with. "Rank 2 of 8" only
+  // reads right while no two cores share one: `of` is null otherwise.
+  const ranks = all.map((x) => num(x.rank)).filter((r) => r != null);
+  const tied = rank == null ? [] : all.filter((x) => num(x.rank) === rank && num(x.core) !== core).map((x) => num(x.core)).filter((x) => x != null);
+  return { rating: num(c?.rating), rank, of: new Set(ranks).size === all.length ? all.length : null, tied };
 }
+/** "tied with core 1", "tied with cores 1, 4": where a rank is shared, said where there is room. */
+const tiedWords = (tied) => (tied.length ? `tied with core${tied.length > 1 ? 's' : ''} ${coreRanges(tied)}` : '');
 
 /** Every core of /api/system with its rating and rank, by core; empty when the tuner reads no rating at all. */
 function systemRanks() {
@@ -114,11 +122,14 @@ function renderRanks(list) {
   const key = JSON.stringify(list);
   if (key === ranksKey) return;
   ranksKey = key;
-  el.replaceChildren(...list.map(({ core, rating, rank }) => h('li', {},
-    h('a', { class: 'crank', href: `#/cores/${core}`, 'aria-label': `Core ${core}: ${rating == null ? 'no rating' : `rating ${rating}, rank ${rank}`}. Open details` },
-      h('span', { class: 'lane__id' }, String(core)),
-      h('span', { class: 'crank__rating' }, rating == null ? 'no rating' : ['rating ', h('b', { class: 'num' }, String(rating))]),
-      rank != null ? h('span', { class: `lane__rank num${rank === 1 ? ' is-top' : ''}` }, rank === 1 ? '★ #1' : `#${rank}`) : h('span')))));
+  el.replaceChildren(...list.map(({ core, rating, rank }) => {
+    const tie = rank == null ? '' : tiedWords(list.filter((x) => x.rank === rank && x.core !== core).map((x) => x.core));
+    return h('li', {},
+      h('a', { class: 'crank', href: `#/cores/${core}`, 'aria-label': `Core ${core}: ${rating == null ? 'no rating' : `rating ${rating}, rank ${rank}${tie ? `, ${tie}` : ''}`}. Open details` },
+        h('span', { class: 'lane__id' }, String(core)),
+        h('span', { class: 'crank__rating' }, rating == null ? 'no rating' : ['rating ', h('b', { class: 'num' }, String(rating)), tie ? ` · ${tie}` : '']),
+        rank != null ? h('span', { class: `lane__rank num${rank === 1 ? ' is-top' : ''}` }, rank === 1 ? '★ #1' : `#${rank}`) : h('span')));
+  }));
 }
 
 function plural(n, word) {
@@ -150,9 +161,12 @@ export function renderLanes() {
   }
   show($('#axis'), rows.length > 0 && !dense);
   const fin = $('#cores-final');
+  // a value a later test failed is not final (round L): the header says which
+  const contra = final ? contradicted() : new Map(), contraCores = [...contra.keys()].sort((a, b) => a - b);
   show(fin, rows.length > 0);
-  setAttr(fin, 'data-tone', final ? 'ok' : stopped ? null : 'warn');
-  setText($('#cores-final-text'), final ? 'Final: validated' : stopped ? 'Stopped session' : 'Provisional');
+  setAttr(fin, 'data-tone', final && !contra.size ? 'ok' : stopped && !final ? null : 'warn');
+  setText($('#cores-final-text'), contra.size ? `Not final: core${contraCores.length > 1 ? 's' : ''} ${coreRanges(contraCores)}`
+    : final ? 'Final: validated' : stopped ? 'Stopped session' : 'Provisional');
 
   const running = daemonState() === 'running' && !S.stale;
   const mhz = obj(obj(S.status?.telemetry).core_mhz);
@@ -174,7 +188,7 @@ export function renderLanes() {
     const range = rangeOf(r, ticks.map((x) => x.off));
     if (!axisRange) axisRange = range;
     const probing = !excluded && !stopped && (testing || SEARCHING.test(phase)) && cur != null;
-    setTrack(k.t, range, { best, cur, mark: probing, final, ticks });
+    setTrack(k.t, range, { best, cur, mark: probing, final: final && !contra.has(r.core), ticks });
     setClass(k.btn, `lane${testing && running ? ' is-load' : ''}${excluded ? ' is-excluded' : ''}${k.btn.classList.contains('glitch') ? ' glitch' : ''}`);
     setAttr(k.btn, 'aria-current', S.core === r.core ? 'true' : null);
     setText(k.num, excluded ? 'excluded' : fmtOff(best));
@@ -184,20 +198,20 @@ export function renderLanes() {
     const clock = testing ? num(mhz[String(r.core)]) : null;
     const alone = testing && single; // the one core of a single-core test: the Status screen says what the test is
     const trying = probing && cur !== best && cur !== range.base;
-    const { rank } = rankOf(r.core);
-    const metaKey = [phase, alone, trying ? cur : '', crashes, thermal, clock == null ? '' : Math.round(clock / 10), rank].join('|');
+    const { rank, tied } = rankOf(r.core);
+    const metaKey = [phase, alone, trying ? cur : '', crashes, thermal, clock == null ? '' : Math.round(clock / 10), rank, tied.join(',')].join('|');
     if (metaKey !== k.metaKey && !dense) {
       k.metaKey = metaKey;
       k.meta.replaceChildren(
-        rank != null ? h('span', { class: `lane__rank num${rank === 1 ? ' is-top' : ''}`, title: `Rank ${rank} of the CPU’s cores` }, rank === 1 ? '★ #1' : `#${rank}`) : '',
+        rank != null ? h('span', { class: `lane__rank num${rank === 1 ? ' is-top' : ''}`, title: `Rank ${rank} of the CPU’s cores${tied.length ? `, ${tiedWords(tied)}` : ''}` }, rank === 1 ? '★ #1' : `#${rank}`) : '',
         h('span', {}, alone ? 'in test' : phaseLabel(phase)),
         trying ? h('b', {}, `at ${fmtOff(cur)}`) : '',
         crashes ? h('span', { class: 'is-bad' }, plural(crashes, 'crash')) : '',
         thermal ? h('span', { class: 'is-warn' }, plural(thermal, 'thermal stop')) : '',
-        clock != null ? h('span', { class: 'num' }, `${Math.round(clock)} MHz`) : '');
+        clock != null ? h('span', { class: 'num lane__clock' }, `${Math.round(clock)} MHz`) : '');
     }
-    setAttr(k.btn, 'aria-label', `Core ${r.core}${rank != null ? `, rank ${rank}` : ''}: ${alone ? 'in test' : phaseLabel(phase)}, proven best ${fmtOff(best)}${trying ? `, testing ${fmtOff(cur)}` : ''}`
-      + `${crashes ? `, ${plural(crashes, 'crash')}` : ''}${thermal ? `, ${plural(thermal, 'thermal stop')}` : ''}${final ? ', final' : excluded ? '' : ', provisional'}. Open details`);
+    setAttr(k.btn, 'aria-label', `Core ${r.core}${rank != null ? `, rank ${rank}${tied.length ? `, ${tiedWords(tied)}` : ''}` : ''}: ${alone ? 'in test' : phaseLabel(phase)}, proven best ${fmtOff(best)}${trying ? `, testing ${fmtOff(cur)}` : ''}`
+      + `${crashes ? `, ${plural(crashes, 'crash')}` : ''}${thermal ? `, ${plural(thermal, 'thermal stop')}` : ''}${contra.has(r.core) ? ', not final: a later test failed it' : final ? ', final' : excluded ? '' : ', provisional'}. Open details`);
   });
   for (const [c, k] of lanes) if (!seen.has(c)) { k.el.remove(); lanes.delete(c); }
   if (axisRange) {
@@ -258,28 +272,62 @@ export function watchHistory() {
   histTimer = setTimeout(loadHistory, 250);
 }
 
+/** A test's marks on the lanes: an offset pinned on the core the tuner charged (it may not have been under load), else a single-core test on its core. */
+function addMarks(byCore, t) {
+  for (const core of new Set([...arr(t.cores).map(num), num(t.blamed)])) {
+    if (core == null) continue;
+    const { tick } = corePart(t, core), off = num(obj(t.co)[String(core)]);
+    if (!tick || off == null) continue;
+    if (!byCore.has(core)) byCore.set(core, []);
+    byCore.get(core).push({ off, v: tick });
+  }
+}
+
+// A session made by "Validate again" carries its values and crash counts over from the session named by
+// `validated_from` (which may be one too): that session's tests hold the failures and crashes behind them. A finished
+// session no longer changes, so its tests are fetched once per core filter.
+const pastSessions = new Map(); // `<sid>|<core or ''>` -> Promise<{ tests, from }>
+function pastSession(sid, core) {
+  const key = `${sid}|${core ?? ''}`;
+  if (!pastSessions.has(key)) {
+    const p = getJSON(`/api/sessions/${sid}?${core == null ? 'limit=0' : `core=${core}`}`)
+      .then((d) => ({ tests: arr(obj(d).tests).filter(isObj), from: num(obj(d).validated_from) }));
+    p.catch(() => pastSessions.delete(key)); // a failed load is tried again next time
+    pastSessions.set(key, p);
+  }
+  return pastSessions.get(key);
+}
+/** The sessions a validate-again session came from, newest first: [{ sid, tests }]; `core` limits their tests to that core's. */
+async function pastChain(from, core) {
+  const out = [], seen = new Set();
+  while (from != null && !seen.has(from)) {
+    seen.add(from);
+    const p = await pastSession(from, core);
+    out.push({ sid: from, tests: p.tests });
+    from = p.from;
+  }
+  return out;
+}
+
 async function loadHistory() {
   const seq = ++histSeq;
-  const sid = num(session()?.id);
+  const sess = session(), sid = num(sess?.id);
   if (sid == null) { S.hist = null; seenTests = null; seenSid = null; return renderLanes(); }
-  let d;
-  try { d = obj(await getJSON(`/api/sessions/${sid}`)); } catch { return; } // the next test change retries
+  let d, past = [];
+  try {
+    // every test of the session: the marks of a long session's early crashes and failures must not fall off a newest-200 list
+    [d, past] = await Promise.all([getJSON(`/api/sessions/${sid}?limit=0`).then(obj), pastChain(num(sess.validated_from), null)]);
+  } catch { return; } // the next test change retries
   if (seq !== histSeq) return;
   const byCore = new Map(), fresh = [];
   const first = seenSid !== sid;
   if (first) { seenTests = new Set(); seenSid = sid; }
   for (const t of arr(d.tests).filter(isObj)) {
-    const cores = arr(t.cores).map(num).filter((c) => c != null), id = num(t.id);
+    const id = num(t.id);
     if (id != null && !seenTests.has(id)) { seenTests.add(id); if (!first) fresh.push(t); }
-    // A test pins an offset on the core the tuner charged (it may not have been under load), else a single-core test on its core.
-    for (const core of new Set([...cores, num(t.blamed)])) {
-      if (core == null) continue;
-      const { tick } = corePart(t, core), off = num(obj(t.co)[String(core)]);
-      if (!tick || off == null) continue;
-      if (!byCore.has(core)) byCore.set(core, []);
-      byCore.get(core).push({ off, v: tick });
-    }
+    addMarks(byCore, t);
   }
+  for (const p of past) for (const t of p.tests) addMarks(byCore, t);
   S.hist = { sid, byCore };
   renderLanes();
   for (const t of fresh.slice(0, 4)) animateTest(t);
@@ -297,7 +345,7 @@ function ensureDetail() {
   t.el.append(pickEl);
   $('#cs-track-inner').replaceWith(t.el);
   t.el.id = 'cs-track-inner';
-  detail = { t, pickEl, tests: null, pick: null, seq: 0, range: { base: 0, max: -50 }, histKey: null, scaleKey: null };
+  detail = { t, pickEl, tests: null, past: [], pick: null, seq: 0, range: { base: 0, max: -50 }, histKey: null, scaleKey: null };
   return detail;
 }
 
@@ -314,7 +362,7 @@ let opener = null;
 export function openCore(core) {
   const d = ensureDetail();
   const fresh = S.core == null, other = S.core !== core;
-  if (other) { d.tests = null; d.pick = null; d.histKey = null; }
+  if (other) { d.tests = null; d.past = []; d.pick = null; d.histKey = null; }
   S.core = core;
   const sheet = $('#core-sheet');
   if (fresh) opener = document.activeElement instanceof HTMLElement && document.activeElement !== document.body ? document.activeElement : null;
@@ -348,13 +396,14 @@ export function closeCore() {
 }
 
 async function loadCoreHistory() {
-  const d = ensureDetail(), core = S.core, sid = num(session()?.id);
+  const d = ensureDetail(), sess = session(), core = S.core, sid = num(sess?.id);
   if (core == null || sid == null) return;
   const seq = ++d.seq;
   try {
-    const data = obj(await getJSON(`/api/sessions/${sid}?core=${core}`));
+    const [data, past] = await Promise.all([getJSON(`/api/sessions/${sid}?core=${core}`), pastChain(num(sess.validated_from), core)]);
     if (seq !== d.seq || S.core !== core) return;
-    d.tests = arr(data.tests).filter(isObj);
+    d.tests = arr(obj(data).tests).filter(isObj);
+    d.past = past; // the sessions this one validated again: their tests come after its own
     d.error = '';
   } catch (e) {
     if (seq !== d.seq) return;
@@ -364,9 +413,8 @@ async function loadCoreHistory() {
 }
 
 function testsOffsets(d, core) {
-  return arr(d.tests).map((t) => ({
-    off: num(obj(t.co)[String(core)]), v: str(t.verdict), single: arr(t.cores).length === 1,
-  }));
+  const at = (t) => ({ off: num(obj(t.co)[String(core)]), v: str(t.verdict), single: arr(t.cores).length === 1 });
+  return [...arr(d.tests).map(at), ...arr(d.past).flatMap((p) => p.tests.map(at))];
 }
 
 function setPick(off) {
@@ -388,8 +436,15 @@ export function renderCore() {
   setAttr($('#cs-phase'), 'data-tone', testing ? 'ok' : null);
   setAttr($('#cs-phase'), 'data-live', testing && !S.stale ? 'true' : null);
   const best = num(r?.best), cur = num(r?.current), base = num(r?.baseline);
+  // a later test failed this core's value on the sheet: not final, and the sheet says why (round L)
+  const ct = final ? contradicted().get(core) : null;
   setText($('#cs-best'), fmtOff(best));
-  setText($('#cs-best-sub'), !r || excluded ? '' : best == null ? 'none yet' : final ? 'final' : 'provisional');
+  setText($('#cs-best-sub'), !r || excluded ? '' : best == null ? 'none yet' : ct ? 'not final' : final ? 'final' : 'provisional');
+  show($('#cs-contra'), !!ct);
+  if (ct) {
+    setText($('#cs-contra-text'), contradictionText(core, ct).replace(/^Not final: a/, 'A'));
+    setText($('#cs-contra-tool'), typo(str(ct.message)));
+  }
   setText($('#cs-cur-label'), testing ? 'Under test' : 'Applied now');
   setText($('#cs-cur'), fmtOff(stopped ? base : cur));
   setText($('#cs-cur-sub'), testing ? 'this test' : stopped ? 'session stopped' : '');
@@ -401,7 +456,7 @@ export function renderCore() {
   setText($('#cs-note'), note);
   const rk = rankOf(core);
   show($('#cs-rank'), rk.rating != null && rk.rank != null);
-  setText($('#cs-rank-num'), `Rating ${rk.rating} · rank ${rk.rank} of ${rk.of}`);
+  setText($('#cs-rank-num'), `Rating ${rk.rating} · rank ${rk.rank}${rk.of ? ` of ${rk.of}` : ''}${rk.tied.length ? `, ${tiedWords(rk.tied)}` : ''}`);
   $('#cs-rank').classList.toggle('is-top', rk.rank === 1);
 
   const hist = testsOffsets(d, core);
@@ -409,7 +464,7 @@ export function renderCore() {
   d.range = rangeOf(r ?? {}, ticks.map((x) => x.off));
   if (d.pick == null) d.pick = clamp(best ?? cur ?? d.range.base, Math.min(d.range.base, d.range.max), Math.max(d.range.base, d.range.max));
   const probing = !!r && !excluded && !stopped && (testing || SEARCHING.test(phase)) && cur != null;
-  setTrack(d.t, d.range, { best, cur, mark: probing, final, ticks });
+  setTrack(d.t, d.range, { best, cur, mark: probing, final: final && !ct, ticks });
   d.pickEl.style.transform = `translateX(${(posOf(d.range, d.pick) * 100).toFixed(2)}%)`;
   setText($('#cs-from'), fmtOff(d.pick));
   const slider = $('#cs-track');
@@ -469,35 +524,47 @@ export function renderCore() {
   if (metaBox.childElementCount !== meta.length) metaBox.replaceChildren(...meta.map(([k]) => h('div', {}, h('dt', {}, k), h('dd', {}))));
   meta.forEach(([, v], i) => setText(metaBox.children[i].lastElementChild, v));
 
-  const hk = d.error || (d.tests ? `${d.tests.length}|${str(d.tests[0]?.id)}|${str(d.tests[0]?.verdict)}` : 'loading');
+  const past = arr(d.past), total = (d.tests?.length ?? 0) + past.reduce((n, p) => n + p.tests.length, 0);
+  const hk = d.error || (d.tests ? `${total}|${str(d.tests[0]?.id)}|${str(d.tests[0]?.verdict)}` : 'loading');
   if (hk !== d.histKey) {
     d.histKey = hk;
-    setText($('#cs-hist-count'), d.tests?.length ? String(d.tests.length) : '');
+    setText($('#cs-hist-count'), total ? String(total) : '');
     $('#cs-hist').replaceChildren(...(d.error ? [h('li', { class: 'empty' }, d.error)]
       : !d.tests ? [h('li', { class: 'empty' }, session() ? 'Loading…' : 'No session.')]
-        : !d.tests.length ? [h('li', { class: 'empty' }, 'No test has stressed this core yet.')]
-          : d.tests.map((t) => {
-            // This core's own verdict. A result the tuner charged to another core is said quietly here;
-            // a core charged although its own load passed says it was backed off.
-            const { v: own, blamed, named, tick, report } = corePart(t, core);
-            const verdict = str(t.verdict);
-            const [v, word] = blamed === core && !own && verdict === 'crash' ? ['crash', 'crash']
-              : blamed === core && (own === 'pass' || !own) ? [tick, 'backed off']
-                : !own && named != null && named !== core ? ['other', `core ${named} ${verdict === 'crash' ? 'crashed' : 'failed'}`]
-                  : [own || verdict || 'unknown', own || verdict || 'unknown'];
-            // why: who failed, and who paid for it when those differ
-            const note = blamed === core ? (named != null && named !== core ? `Core ${named} failed; this core was backed off for it.` : '')
-              : report && !own && named != null && named !== core && verdict !== 'crash' ? `Its load was stopped when core ${named} failed.${blamed != null && blamed !== named ? ` Core ${blamed} was backed off for it.` : ''}`
-                : blamed == null || (v === 'other' && named === blamed) ? ''
-                  : verdict === 'pass' ? `Core ${blamed} was backed off: the hardware reported an error on it.` : `Core ${blamed} was backed off for it.`;
-            return h('li', {},
-              h('time', {}, fmtTime(t.started_at)),
-              h('span', { class: 'off' }, fmtOff(obj(t.co)[String(core)])),
-              h('span', { class: 'v', 'data-v': v }, word),
-              h('span', { class: 'what' }, typo(t.label) || `Test ${str(t.id)}`,
-                t.message ? h('small', {}, typo(t.message)) : '', note ? h('small', {}, note) : ''));
-          })));
+        : !total ? [h('li', { class: 'empty' }, 'No test has stressed this core yet.')]
+          // a validate-again session's own tests, then those of the session(s) it took the values from
+          : [...d.tests.map((t) => histRow(t, core)), ...past.flatMap((p) => p.tests.length
+            ? [h('li', { class: 'hist__from' }, `Session ${p.sid}, whose values were validated again`), ...p.tests.map((t) => histRow(t, core))] : [])]));
   }
+}
+
+/** One test in a core's history: this core's own verdict, its offset, the tuner's words. */
+function histRow(t, core) {
+  // This core's own verdict. A result the tuner charged to another core is said quietly here;
+  // a core charged although its own load passed says it was backed off.
+  const { v: own, blamed, named, tick, report } = corePart(t, core);
+  const verdict = str(t.verdict);
+  const [v, word] = blamed === core && !own && verdict === 'crash' ? ['crash', 'crash']
+    : blamed === core && (own === 'pass' || !own) ? [tick, 'backed off']
+      : !own && named != null && named !== core ? ['other', `core ${named} ${verdict === 'crash' ? 'crashed' : 'failed'}`]
+        : [own || verdict || 'unknown', own || verdict || 'unknown'];
+  // why: who failed, and who paid for it when those differ
+  const note = blamed === core ? (named != null && named !== core ? `Core ${named} failed; this core was backed off for it.` : '')
+    : report && !own && named != null && named !== core && verdict !== 'crash' ? `Its load was stopped when core ${named} failed.${blamed != null && blamed !== named ? ` Core ${blamed} was backed off for it.` : ''}`
+      : blamed == null || (v === 'other' && named === blamed) ? ''
+        : verdict === 'pass' ? `Core ${blamed} was backed off: the hardware reported an error on it.` : `Core ${blamed} was backed off for it.`;
+  // how far its load got through its sizes (round L `coverage`): one full pass, or where it failed
+  const st = { pass: 'passed', fail: 'failed', crash: 'crashed' }[v] ?? '';
+  // a timed test covers part of the set by design: only a full pass's goal is said
+  const cov = st ? coverageWords(t.coverage, st, t.coverage_goal === 'full_pass' ? 'full_pass' : null) : null;
+  const covText = cov ? [cov.at, cov.words].filter(Boolean).join(', ') : '';
+  return h('li', {},
+    h('time', {}, fmtTime(t.started_at)),
+    h('span', { class: 'off' }, fmtOff(obj(t.co)[String(core)])),
+    h('span', { class: 'v', 'data-v': v }, word),
+    h('span', { class: 'what' }, typo(t.label) || `Test ${str(t.id)}`,
+      covText ? h('small', { class: 'cov', 'data-tone': cov.tone }, covText.charAt(0).toUpperCase() + covText.slice(1)) : '',
+      t.message ? h('small', {}, typo(t.message)) : '', note ? h('small', {}, note) : ''));
 }
 
 let busy = false;

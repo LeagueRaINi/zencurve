@@ -72,6 +72,30 @@ fn sessions_converge_to_the_hidden_limits() {
     }
 }
 
+/// Full passes end to end: a core whose pass outlasts the caps (30 min for a confirmation,
+/// 45 min for a tier) finishes it on the retries (60 and 90 min); one whose pass outlasts
+/// those too completes with a provisional value and the reason, the others with final ones.
+#[test]
+fn a_pass_the_cap_cuts_short_leaves_the_value_provisional() {
+    let mut cfg = SimConfig::seeded(3);
+    cfg.pass_seconds = BTreeMap::from([(CoreId(2), 50 * 60), (CoreId(5), 100 * 60)]);
+    let sim = SimMachine::new(cfg);
+    let mut t = new_tuner(&sim, TunerConfig::default());
+    let profile = drive(&mut t, &sim, |_| {}).unwrap();
+    assert_near_limits(&sim, &profile, "seed 3");
+    let summary = t.snapshot().results();
+    for core in &summary.cores {
+        let short = core.core == CoreId(5);
+        assert_eq!(core.provisional, short, "{}: {:?}", core.core, core.note);
+        assert_eq!(core.note.is_some(), short, "{}", core.core);
+    }
+    let note = summary.cores[5].note.clone().unwrap_or_default();
+    assert!(
+        note.contains("Prime95 AVX2 large could not finish one full pass in 90 min."),
+        "{note}"
+    );
+}
+
 fn custom(
     limits: impl Fn(u16) -> CoreLimits,
     crash_depth: i32,

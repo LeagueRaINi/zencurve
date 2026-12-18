@@ -220,6 +220,8 @@ struct Loaded {
     /// not whenever it is there, so that "run it again"
     /// (`DELETE /api/machine/stock-check`) stays forgotten.
     stock_kept: Option<zc_tuner::StockCheck>,
+    /// The session whose values this one validates again.
+    validated_from: Option<SessionId>,
 }
 
 impl Loaded {
@@ -275,6 +277,9 @@ pub struct Orchestrator {
     check: Option<CheckRecord>,
     /// After a thermal stop in a test run: its next step not before this.
     check_cool_until: Option<Instant>,
+    /// This machine's test-run failures (each core and the offset it failed at): what
+    /// the session's sheet is held against (`check::contradictions`).
+    check_failures: Vec<(CoreId, crate::check::Contradiction)>,
     /// The Curve Shaper is set to 0 before the session's next test: it started or resumed
     /// (or runs on from before this daemon start, maybe after a reboot that gave the
     /// Curve Shaper its BIOS value back).
@@ -485,6 +490,7 @@ fn apparatus(req: &TestRequest, message: String) -> TestReport {
         max_temp_c: None,
         unattributed_mce: false,
         bench: None,
+        coverage: None,
     }
 }
 
@@ -533,7 +539,13 @@ fn execute(
     if let Err(e) = apply(machine.co.as_ref(), &targets) {
         return apparatus(req, format!("Curve Optimizer write failed: {e}"));
     }
-    shared.set_deadline(Some(req.duration.saturating_add(TEARDOWN_GRACE)));
+    // (A test that runs until one full pass may run up to its cap, not only its minimum:
+    // short of that the watchdog would take the daemon for hung.)
+    let longest = match req.coverage {
+        zc_core::Coverage::FullPass { cap } => cap.max(req.duration),
+        zc_core::Coverage::Timed => req.duration,
+    };
+    shared.set_deadline(Some(longest.saturating_add(TEARDOWN_GRACE)));
     let report = machine.runner.run(
         req,
         topo,
@@ -585,6 +597,7 @@ impl Orchestrator {
             self_test_owed: true,
             check: None,
             check_cool_until: None,
+            check_failures: Vec::new(),
             shaper_zero_due: true,
             shaper_refused,
             shaper_raised: false,
@@ -777,6 +790,7 @@ impl Orchestrator {
         lock(&self.shared.check).newest = must_read(self.store.checks(self.machine_id, 1))
             .into_iter()
             .next();
+        self.load_check_failures();
         let pending = self.store.pending(self.machine_id);
         // A row of this boot is the daemon's own doing (no reboot in between): a store
         // failure while it is recovered leaves it abandoned (F3). A row of an earlier
@@ -1228,7 +1242,18 @@ impl Orchestrator {
             default_margin: zc_tuner::SessionBench::default().margin_steps,
             stock_check_owed: false,
             poweroff_when_done: s.poweroff_when_done,
+            failures: Vec::new(),
+            validate_again_s: None,
+            validated_from: s.validated_from,
         });
+    }
+
+    /// This machine's test-run failures, from the store (at startup, and when a run ended).
+    fn load_check_failures(&mut self) {
+        self.check_failures = must_read(self.store.checks(self.machine_id, usize::MAX))
+            .iter()
+            .flat_map(crate::check::failures)
+            .collect();
     }
 
     /// Makes `tuner` the loaded session `id`, with its persisted status.
@@ -1247,6 +1272,7 @@ impl Orchestrator {
                 .map_or(SessionStatus::Running, |s| s.status),
             status_reason: summary.as_ref().and_then(|s| s.status_reason.clone()),
             poweroff_when_done: summary.as_ref().is_some_and(|s| s.poweroff_when_done),
+            validated_from: summary.as_ref().and_then(|s| s.validated_from),
             bios_version: summary.map(|s| s.bios_version).unwrap_or_default(),
             completion_seen,
         });
@@ -1287,6 +1313,7 @@ impl Orchestrator {
                     bios_version: latest.bios_version,
                     poweroff_when_done: latest.poweroff_when_done,
                     completion_seen,
+                    validated_from: latest.validated_from,
                 });
             }
             // Only a working machine proves the state unusable (an error state may have
@@ -1442,15 +1469,27 @@ impl Orchestrator {
                     created_at: s.created_at,
                     status: s.status,
                     status_reason: s.status_reason.clone(),
-                    phase: Some(phase_json(tuner.phase, cfg)),
+                    phase: Some(phase_json(tuner.phase, cfg, s.validated_from.is_some())),
+                    validated_from: s.validated_from,
                     search: Some((cfg.max_offset, cfg.direction)),
                     default_margin: crate::api::bench_margin(cfg),
                     stock_check_owed: cfg.preflight
                         && s.stock_kept.is_none()
                         && !s.stopped()
                         && matches!(tuner.phase, SessionPhase::Preflight | SessionPhase::Paused),
+                    // (Offered only where it is not refused.)
+                    validate_again_s: self
+                        .validate_again_refused()
+                        .is_ok()
+                        .then(|| {
+                            s.tuner
+                                .validate_again_estimate(&lock(&self.shared.next_config))
+                        })
+                        .flatten()
+                        .map(|d| d.as_secs_f64()),
                     tuner: Some(tuner),
                     poweroff_when_done: s.poweroff_when_done,
+                    failures: self.check_failures.clone(),
                 })
             }
             None => self.unloadable.clone(),
@@ -2115,6 +2154,7 @@ impl Orchestrator {
             Owner::Pause => self.pause(),
             Owner::Resume => self.resume(),
             Owner::CheckPerformance => self.check_performance(),
+            Owner::ValidateAgain => self.validate_again(),
             Owner::Check(req) => self.start_check(req, BY),
             Owner::StopCheck => {
                 if let Some(check) = self.check.take() {
@@ -2319,6 +2359,7 @@ impl Orchestrator {
             },
         )?;
         tuner.set_boost_override(*lock(&self.shared.boost_override_mhz));
+        let validated_from = None;
         let now = UnixMillis::now();
         let info = MachineInfo {
             cpu_model: self.topo.cpu_model.clone(),
@@ -2328,7 +2369,14 @@ impl Orchestrator {
         };
         let id = self
             .store
-            .create_session(&cfg, &tuner.snapshot(), self.machine_id, &info, now)
+            .create_session(
+                &cfg,
+                &tuner.snapshot(),
+                self.machine_id,
+                &info,
+                validated_from,
+                now,
+            )
             .map_err(internal)?;
         let narrative = tuner.take_narrative();
         self.store
@@ -2347,6 +2395,7 @@ impl Orchestrator {
             poweroff_when_done: false,
             completion_seen: false,
             stock_kept,
+            validated_from,
         });
         self.unloadable = None;
         self.boot_parked = false;
@@ -2520,6 +2569,146 @@ impl Orchestrator {
         Ok(json!({}))
     }
 
+    /// `POST /api/session/validate-again`: this machine's newest session, completed or
+    /// stopped with a value for every core, goes through validation again as a new
+    /// session: its values, baselines, evidence and stock check carried over, every core
+    /// hardened again from its value, then a fresh validation and the tuned benchmark.
+    /// The old session stays in the history as it was.
+    fn validate_again(&mut self) -> Reply {
+        let s = self.validate_again_refused()?;
+        // (Passing states: the request is refused while they last.)
+        if self.check.is_some() {
+            return Err(ApiError::new(409, CHECK_RUNS));
+        }
+        if self.shared.power_busy.load(Ordering::SeqCst) {
+            return Err(ApiError::new(409, "a power action is under way"));
+        }
+        if self.grace {
+            return Err(ApiError::new(
+                409,
+                "The machine is about to power off: cancel that first.",
+            ));
+        }
+        tools::ready(&self.shared).map_err(|e| ApiError::new(412, e))?;
+        let old = s.id;
+        // (The old session keeps its own state: the copy is reopened.)
+        let mut tuner = s.tuner.clone();
+        // It hardens by the owner's current settings (its hardening tiers and how long a
+        // full pass may take); the rest is the session's own. (The reason is the owner's
+        // answer: no value yet for a core, quarantined, invalid settings.)
+        let current = lock(&self.shared.next_config).clone();
+        tuner
+            .validate_again(&current)
+            .map_err(|reason| ApiError::new(412, reason))?;
+        tuner.set_boost_override(*lock(&self.shared.boost_override_mhz));
+        let cfg = tuner.config().clone();
+        let validated_from = Some(old);
+        let now = UnixMillis::now();
+        let info = MachineInfo {
+            cpu_model: self.topo.cpu_model.clone(),
+            bios_version: self.shared.bios.version.clone().unwrap_or_default(),
+            kernel: self.shared.kernel.clone().unwrap_or_default(),
+            stock_fingerprint: self.shared.stock_fingerprint.clone(),
+        };
+        let id = self
+            .store
+            .create_session(
+                &cfg,
+                &tuner.snapshot(),
+                self.machine_id,
+                &info,
+                validated_from,
+                now,
+            )
+            .map_err(internal)?;
+        let narrative = tuner.take_narrative();
+        self.store
+            .save_snapshot(id, &tuner.snapshot(), &narrative, now)
+            .map_err(internal)?;
+        self.shared.bump_events();
+        let stock_kept = tuner.stock_check();
+        self.session = Some(Loaded {
+            id,
+            created_at: now,
+            tuner,
+            status: SessionStatus::Running,
+            status_reason: None,
+            bios_version: info.bios_version,
+            poweroff_when_done: false,
+            completion_seen: false,
+            stock_kept,
+            validated_from,
+        });
+        self.boot_parked = false;
+        self.shaper_zero_due = true;
+        self.log(
+            Level::Info,
+            &format!(
+                "Validating the values of session {} again, started by {BY}: every core hardens again from its value, then all of validation and the benchmark run again.",
+                old.0
+            ),
+        );
+        self.warn_weak_board();
+        self.publish(Activity::Idle, None);
+        self.shaper_check_before_session();
+        Ok(json!({ "session_id": id.0 }))
+    }
+
+    /// `POST /api/session/validate-again` without the passing states that refuse it (a
+    /// test run, a power action, the tools still coming): why this machine and its newest
+    /// session cannot have its values validated again (no such session, one still open,
+    /// another BIOS or machine, no temperature sensor); else that session, which the tuner
+    /// may still refuse. `session.validate_again_s` is null exactly when this refuses or
+    /// the tuner would.
+    fn validate_again_refused(&self) -> Result<&Loaded, ApiError> {
+        if let Some(reason) = self.shared.fatal() {
+            return Err(ApiError::new(412, reason));
+        }
+        if self.machine.is_none() {
+            return Err(ApiError::new(412, "no machine to tune"));
+        }
+        if self.undecided() {
+            return Err(undecided_conflict());
+        }
+        let unloadable = self.unloadable.is_some();
+        let Some(s) = self.session.as_ref() else {
+            return Err(ApiError::new(
+                412,
+                if unloadable {
+                    "This machine's newest session was saved by another zencurve version and cannot be continued here: there are no values to validate again."
+                } else {
+                    "This machine has no session with values to validate again."
+                },
+            ));
+        };
+        if !s.stopped() && s.phase() != SessionPhase::Complete {
+            return Err(ApiError::new(
+                409,
+                "The session is still open (running, waiting, paused or quarantined): stop it first.",
+            ));
+        }
+        // The values hold for the machine they were found on: after a BIOS update (or
+        // with another memory speed or CPU) their baselines and stock check do not.
+        let bios_changed = self.shared.bios.version.as_deref().is_some_and(|now| {
+            !now.is_empty() && !s.bios_version.is_empty() && s.bios_version != now
+        });
+        let machine_changed = must_read(self.store.session_fingerprint(s.id))
+            .is_some_and(|then| then != self.shared.stock_fingerprint);
+        if bios_changed || machine_changed {
+            return Err(ApiError::new(
+                409,
+                "The BIOS changed since these values were found: start a new session.",
+            ));
+        }
+        if !self.shared.has_temperature && !s.tuner.config().allow_missing_thermal_sensor {
+            return Err(ApiError::new(
+                412,
+                "no readable CPU temperature sensor: refusing to stress (I7)",
+            ));
+        }
+        Ok(s)
+    }
+
     /// One line of a test run's log: outside any session (the owner's test runs), except
     /// for a run that is part of an active session (the Curve Shaper check before a
     /// session's first test), whose lines are the session's.
@@ -2565,6 +2754,7 @@ impl Orchestrator {
                     results,
                     &stored.baselines,
                     stored.default_margin,
+                    None,
                 )
                 .cores
                 .into_iter()
@@ -2849,6 +3039,7 @@ impl Orchestrator {
         step.ran_s = Some(ran.elapsed().as_secs_f64());
         step.failed_cores = failed_cores;
         step.message = message;
+        step.coverage = report.coverage.clone();
         step.vcore_v = vcore_v.filter(|_| state == StepState::Passed);
         if let Some(bench) = report.bench.filter(|_| state == StepState::Passed) {
             step.score = Some(bench.score);
@@ -2978,6 +3169,8 @@ impl Orchestrator {
         check.ended_at = Some(UnixMillis::now());
         must(self.store.save_check(&check));
         clear_marker(&self.shared.data_dir, CHECK_ALIVE);
+        // (What it failed makes the session's values there not final.)
+        self.check_failures.extend(crate::check::failures(&check));
         self.supervisor.disarm();
         let (level, line) = match &check.reason {
             None => (Level::Info, format!("Test run {} passed.", check.id)),
@@ -3254,6 +3447,7 @@ mod tests {
                 max_temp_c: Some(60.0),
                 unattributed_mce: false,
                 bench: None,
+                coverage: None,
             }
         }
     }

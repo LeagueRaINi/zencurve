@@ -12,8 +12,8 @@ use std::time::{Duration, Instant};
 
 use rustix::process::Signal;
 use zc_core::{
-    CancelFlag, CoreId, CpuId, FailClass, KernelEvents, MceEvent, PowerPlan, TelemetrySource,
-    ThermalLimits, Topology, UnixMillis, Verdict,
+    CancelFlag, CoreId, CoverageReport, CpuId, FailClass, KernelEvents, MceEvent, PowerPlan,
+    TelemetrySource, ThermalLimits, Topology, UnixMillis, Verdict,
 };
 
 use crate::backend::{Parsed, ReturnCode, StressBackend, StressConfig, is_killed_by_us};
@@ -22,6 +22,7 @@ use crate::containment::{
     Cgroups, ContainHelper, HELPER_CONTAINMENT_FAILED, HELPER_NOT_FOUND, HELPER_TAG, LaneCgroup,
     Payload, cpu_list,
 };
+use crate::coverage::{self, PassWatch};
 
 /// Every interval of the loop. Defaults are upstream's.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -421,7 +422,35 @@ pub(crate) struct Batch<'b> {
     pub lanes: &'b [Lane],
     pub config: &'b dyn Fn(&Lane) -> StressConfig,
     pub duration: Duration,
+    /// [`zc_core::Coverage::FullPass`]: run past `duration` until every lane finished one
+    /// full pass of its test set, at most this long.
+    pub cover: Option<Duration>,
     pub phase: &'b str,
+}
+
+impl Batch<'_> {
+    /// The longest the batch runs: its duration, or the cap of a full pass.
+    fn longest(&self) -> Duration {
+        self.cover
+            .map_or(self.duration, |cap| cap.max(self.duration))
+    }
+
+    /// The batch ran its course after `elapsed`: its duration, and for a full pass that pass
+    /// on every lane (or the cap).
+    fn ran_out(&self, elapsed: Duration, runs: &[LaneRun<'_>]) -> bool {
+        elapsed >= self.longest()
+            || (elapsed >= self.duration
+                && (self.cover.is_none() || runs.iter().all(LaneRun::full_pass)))
+    }
+}
+
+/// What one batch ended with.
+pub(crate) struct Supervised {
+    /// Per lane; None for a lane that earned no verdict.
+    pub verdicts: BTreeMap<CoreId, Option<LaneVerdict>>,
+    /// The test set covered by the lane that got least far; None for a tool without a pass
+    /// notion (or one that never started).
+    pub coverage: Option<CoverageReport>,
 }
 
 struct LaneRun<'l> {
@@ -443,6 +472,8 @@ struct LaneRun<'l> {
     stdout: String,
     stderr: String,
     drained: bool,
+    /// Its way through the tool's test set, read from its output as it runs.
+    pass: Option<PassWatch>,
 }
 
 impl<'l> LaneRun<'l> {
@@ -462,6 +493,19 @@ impl<'l> LaneRun<'l> {
             stdout: String::new(),
             stderr: String::new(),
             drained: false,
+            pass: None,
+        }
+    }
+
+    /// One full pass done, or nothing to pass through (a tool without a pass notion).
+    fn full_pass(&self) -> bool {
+        self.pass.as_ref().is_none_or(PassWatch::full_pass)
+    }
+
+    /// Hand the output that arrived since the last call to the pass watch.
+    fn follow(&mut self) {
+        if let (Some(pass), Some(proc)) = (self.pass.as_mut(), self.proc.as_mut()) {
+            pass.feed(&proc.new_stdout());
         }
     }
 
@@ -508,6 +552,10 @@ impl<'l> LaneRun<'l> {
         if let Some(proc) = self.proc.as_mut() {
             (self.stdout, self.stderr) = proc.take_output(timings.kill_wait);
         }
+        self.follow();
+        if let Some(pass) = self.pass.as_mut() {
+            pass.finish();
+        }
         self.drained = true;
     }
 }
@@ -523,10 +571,7 @@ fn settle(ctx: &mut TestCtx<'_>, run: &mut LaneRun<'_>, verdict: LaneVerdict) {
 
 /// Run one batch to per-lane verdicts. A lane without an earned verdict when the batch
 /// stops early stays `None`: an invented pass would enter the record as a proven offset.
-pub(crate) fn supervise(
-    ctx: &mut TestCtx<'_>,
-    batch: &Batch<'_>,
-) -> BTreeMap<CoreId, Option<LaneVerdict>> {
+pub(crate) fn supervise(ctx: &mut TestCtx<'_>, batch: &Batch<'_>) -> Supervised {
     let start = Instant::now();
     let mut runs: Vec<LaneRun<'_>> = batch
         .lanes
@@ -542,9 +587,17 @@ pub(crate) fn supervise(
         poll_until_done(ctx, batch, &mut runs, start);
     }
     finish(ctx, batch, &mut runs, start);
-    runs.into_iter()
-        .map(|run| (run.lane.core, run.verdict))
-        .collect()
+    let coverage = coverage::least(
+        runs.iter()
+            .filter_map(|r| r.pass.as_ref().map(PassWatch::report)),
+    );
+    Supervised {
+        verdicts: runs
+            .into_iter()
+            .map(|run| (run.lane.core, run.verdict))
+            .collect(),
+        coverage,
+    }
 }
 
 fn refused(ctx: &mut TestCtx<'_>, run: &mut LaneRun<'_>, why: &str) -> bool {
@@ -589,6 +642,7 @@ fn launch(ctx: &mut TestCtx<'_>, batch: &Batch<'_>, run: &mut LaneRun<'_>) -> bo
             let now = Instant::now();
             run.proc = Some(proc);
             run.cgroup = Some(cgroup);
+            run.pass = batch.backend.pass_tracker().map(PassWatch::new);
             (run.started_at, run.last_seen_alive) = (now, now);
             (run.last_active, run.last_watchdog) = (now, now);
             true
@@ -610,11 +664,14 @@ fn poll_until_done(
 ) {
     let env = ctx.env;
     let timings = &env.timings;
-    let deadline = start + batch.duration;
+    let deadline = start + batch.longest();
     let mut last_error_poll = start;
-    while !ctx.halted() && Instant::now() < deadline {
+    while !ctx.halted() && !batch.ran_out(start.elapsed(), runs) {
         if poll_exits_stalls_watchdog(ctx, batch, runs, start) {
             break;
+        }
+        for run in runs.iter_mut() {
+            run.follow();
         }
         if !runs.iter_mut().any(LaneRun::running) {
             break;
@@ -917,7 +974,8 @@ fn finish(ctx: &mut TestCtx<'_>, batch: &Batch<'_>, runs: &mut [LaneRun<'_>], st
     }
     apply_mce(ctx, runs, batch.phase);
     let elapsed = start.elapsed();
-    let interrupted = ctx.halted() && elapsed < batch.duration;
+    // Stopped before its course ran out (a full pass stopped short included): no pass.
+    let interrupted = ctx.halted() && !batch.ran_out(elapsed, runs);
     for run in runs.iter_mut() {
         if run.verdict.is_none() && run.proc.is_some() {
             run.verdict = final_verdict(ctx, batch, run, interrupted);

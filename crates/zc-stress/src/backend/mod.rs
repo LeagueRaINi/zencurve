@@ -14,7 +14,9 @@ use std::fmt;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use zc_core::{FftPreset, PowerPlan, StressMode};
+use zc_core::{FftPreset, PowerPlan, StressMode, StressSpec};
+
+use crate::coverage::PassTracker;
 
 /// How a process ended, in upstream's `Popen.returncode` convention: `-N` = killed by
 /// signal N, otherwise the exit code.
@@ -79,17 +81,42 @@ pub enum Parsed {
     Apparatus(String),
 }
 
-/// Per-lane tool configuration (upstream `StressConfig` minus the custom FFT range).
+/// Per-lane tool configuration (upstream `StressConfig`; the custom FFT range is one pinned
+/// size).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct StressConfig {
     pub mode: StressMode,
     pub fft: FftPreset,
+    /// mprime: minutes on each FFT size ([`StressSpec::torture_minutes`]).
+    pub torture_minutes: u8,
+    /// mprime: the one FFT size (K) to run instead of the preset's range.
+    pub fft_pin_k: Option<u32>,
     /// Worker threads: the lane's logical CPUs.
     pub threads: usize,
     /// Memory per instance, for the tools that take a size.
     pub memory_mb: Option<u32>,
     /// The test's power plan (a backend may judge clocks by it).
     pub power_plan: PowerPlan,
+}
+
+impl StressConfig {
+    /// `spec`'s settings for a lane of `threads` logical CPUs.
+    pub fn of(
+        spec: &StressSpec,
+        threads: usize,
+        memory_mb: Option<u32>,
+        power_plan: PowerPlan,
+    ) -> Self {
+        Self {
+            mode: spec.mode,
+            fft: spec.fft,
+            torture_minutes: spec.torture_minutes,
+            fft_pin_k: spec.fft_pin_k,
+            threads,
+            memory_mb,
+            power_plan,
+        }
+    }
 }
 
 /// A command line for the payload (the containment helper is prepended by the runner).
@@ -133,6 +160,12 @@ pub trait StressBackend: Send + Sync + fmt::Debug {
     /// Remove run files; `preserve_on_error` keeps diagnostics for post-mortem.
     fn cleanup(&self, work_dir: &Path, preserve_on_error: bool) {
         let _ = (work_dir, preserve_on_error);
+    }
+
+    /// Follows one run's progress through the tool's test set from its output; None for a
+    /// tool without a pass notion.
+    fn pass_tracker(&self) -> Option<Box<dyn PassTracker>> {
+        None
     }
 }
 

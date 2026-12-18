@@ -16,6 +16,7 @@ import copy
 import hashlib
 import hmac
 import json
+import math
 import random
 import re
 import secrets
@@ -41,8 +42,9 @@ TYPES = {
     ".webmanifest": "application/manifest+json",
     ".json": "application/json",
     ".txt": "text/plain; charset=utf-8",
+    ".wasm": "application/wasm",
 }
-CSP = "default-src 'self'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+CSP = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; img-src 'self' data:; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
 CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ234567"
 MAX_DEVICES, MAX_PENDING_CODES, CODE_TTL_S = 16, 4, 300
 MAX_BODY = 64 * 1024
@@ -82,7 +84,15 @@ def now_ms() -> int:
 
 
 def tier(backend, mode, fft, profile):
-    return {"backend": backend, "stress_mode": mode, "fft_preset": fft, "profile": profile}
+    return {"backend": backend, "stress_mode": mode, "fft_preset": fft, "profile": profile, "torture_minutes": 1}
+
+
+def tier_spec(t):
+    """A hardening tier's stress spec; Prime95's minutes on each FFT size where the tier sets more than 1."""
+    spec = {"backend": t["backend"], "mode": t["stress_mode"], "fft": t["fft_preset"]}
+    if t.get("torture_minutes", 1) != 1:
+        spec["torture_minutes"] = t["torture_minutes"]
+    return spec
 
 
 # zc-tuner TunerConfig::default(), plus a "curve" hardening tier (frequency-capped tests).
@@ -100,7 +110,11 @@ DEFAULT_CONFIG = {
     "over_temp_grace_seconds": 3.0, "over_temp_hard_margin_c": 8.0,
     "max_thermal_retries": 3, "thermal_cooldown_seconds": 5.0, "max_apparatus_retries": 3,
     "inherit_current": False, "auto_validate": True, "backoff_preconfirm_multiplier": 2.0,
+    # round L: the load that failed core 7 of the owner's 7700X first, then CoreCycler's default (highest single-core boost);
+    # every Prime95 and y-cruncher tier runs one full pass (at least 300 s, at most 45 min)
     "hardening_tiers": [
+        tier("mprime", "avx2", "large", "sustained"),
+        tier("mprime", "sse", "huge", "sustained"),
         tier("mprime", "sse", "small", "sustained"),
         tier("mprime", "sse", "large", "sustained"),
         tier("y_cruncher", "avx2", "small", "sustained"),
@@ -113,7 +127,18 @@ DEFAULT_CONFIG = {
     # the stock check (once per machine) and the benchmark stages, stock and tuned
     "preflight": True, "preflight_memory_seconds": 900, "preflight_cpu_seconds": 300,
     "benchmark": True, "bench_all_core_seconds": 60, "bench_single_core_seconds": 20, "bench_margin_steps": 2,
+    # the settings format (zc-tuner CONFIG_VERSION): a config read is brought up to date and saved with this one
+    "config_version": 1,
 }
+# The tiers the owner's session 1 ran with (before round L): the scripted sessions of /dev/jump reproduce it, timed 300 s
+# slots included, so their Prime95 tests cover only part of a pass and Prime95 AVX2 large never ran.
+SESSION1_TIERS = [
+    tier("mprime", "sse", "small", "sustained"),
+    tier("mprime", "sse", "large", "sustained"),
+    tier("y_cruncher", "avx2", "small", "sustained"),
+    tier("mprime", "sse", "small", "spectrum"),
+    tier("mprime", "sse", "small", "curve"),
+]
 ENUMS = {
     "test_order": ["sequential", "round_robin", "weakest_first", "ccd_alternating", "ccd_round_robin"],
     "backend": ["mprime", "y_cruncher", "stressapptest", "zencurve"],
@@ -159,7 +184,105 @@ CHECK_SHAPES = {b: ("sustained", "spectrum", "transitions") for b in ("mprime", 
 RUN_BUSY = "A test run is under way: stop it first."  # every session command while a test run is under way
 # "Recheck these values" (POST /api/check {"preset": "recheck", "co": ...}): every core alone under zencurve's own
 # load, then all together if no core failed, else a Prime95 control on each core that failed, at the same value.
-RECHECK = {"alone_minutes": 5, "pair_minutes": 10, "together_minutes": 20, "control_minutes": 5}
+# Round L: the recheck starts with Prime95 AVX2 large on each core alone until one full pass (at least 5, at most 45 min).
+RECHECK = {"full_pass_minutes": 5, "full_pass_cap_minutes": 45, "alone_minutes": 5, "pair_minutes": 10, "together_minutes": 20, "control_minutes": 5}
+P95_LARGE = {"kind": "stress", "spec": {"backend": "mprime", "mode": "avx2", "fft": "large"}, "shape": "sustained"}
+# "One full pass" (zc-core Coverage::FullPass): a test runs until its workload has done every unit of its set once
+# (every FFT size of the Prime95 preset, every component test of y-cruncher), at least its minutes, at most the cap.
+FULL_PASS_CAP_MINUTES = 45
+# Prime95's minutes on each FFT size in a test run (StressSpec `torture_minutes`), and the sizes `fft_pin_k` may pin, per
+# FFT range (K)
+TORTURE_MINUTES = {"min": 1, "max": 10}
+FFT_RANGE_K = {"smallest": [4, 21], "small": [36, 248], "large": [426, 8192], "huge": [8960, 65536], "all": [4, 65536],
+               "moderate": [1344, 4096], "heavy": [4, 1344], "heavy_short": [4, 160]}
+# The units of a pass, in the order the mock's workers run them (not ascending: Prime95 does not either), and how long
+# one pass takes one core (CoreCycler's 5900X figures). 5600K, where core 7 of the owner's 7700X failed, comes 10th.
+FFT_UNITS = {
+    "smallest": ["4K", "5K", "6K", "8K", "10K", "12K", "14K", "16K", "18K", "20K", "21K"],
+    "small": ["36K", "40K", "48K", "56K", "64K", "72K", "80K", "96K", "112K", "128K", "144K", "160K", "192K", "224K", "240K", "248K"],
+    "large": ["1792K", "2048K", "2304K", "2688K", "3072K", "3584K", "4096K", "4608K", "5120K", "5600K", "6144K", "6720K", "7168K",
+              "7680K", "8000K", "8192K", "448K", "512K", "576K", "640K", "768K", "896K", "1024K", "1152K", "1344K", "1536K"],
+    "huge": ["8960K", "10240K", "12288K", "14336K", "16384K", "20480K", "24576K", "28672K", "32768K", "40960K", "49152K", "65536K"],
+}
+YC_UNITS = ["BKT", "BBP", "SFT", "SFTv4", "SNT", "SVT", "FFT", "N32", "N64", "HNT", "VST", "C17"]
+PASS_SECONDS = {"smallest": 600, "small": 1020, "large": 1200, "huge": 960, "y_cruncher": 720}
+
+
+def pass_units(spec):
+    """The units of one full pass of a stress spec, or None for a workload without a pass (zencurve, memory, soak, bench).
+    One pinned FFT size runs that size the whole time: its one unit."""
+    spec = spec or {}
+    if spec.get("backend") == "y_cruncher":
+        return YC_UNITS
+    if spec.get("backend") == "mprime":
+        if spec.get("fft_pin_k"):
+            return [f"{spec['fft_pin_k']}K"]
+        return FFT_UNITS.get(spec.get("fft"), FFT_UNITS["small"])
+    return None
+
+
+def pass_seconds(spec):
+    """One full pass on one core; Prime95 stays `torture_minutes` on each size (1 by default)."""
+    if spec.get("backend") == "y_cruncher":
+        return PASS_SECONDS["y_cruncher"]
+    if spec.get("fft_pin_k"):
+        return 60 * (spec.get("torture_minutes") or 1)
+    return PASS_SECONDS.get(spec.get("fft"), 1080) * (spec.get("torture_minutes") or 1)
+
+
+def pass_minutes():
+    """GET /api/checks `limits.pass_minutes`: per `<mode>/<preset>` (y-cruncher: `y_cruncher/<mode>`) how long one pass
+    takes one core at 1 min per FFT size (null when unknown) and its cap: max(45 min, 1.5 × the pass)."""
+    out = {}
+    for mode in ENUMS["stress_mode"]:
+        for fft in ENUMS["fft_preset"]:
+            nominal = PASS_SECONDS[fft] / 60 if fft in PASS_SECONDS else None
+            out[f"{mode}/{fft}"] = {"nominal_minutes": nominal, "cap_minutes": max(FULL_PASS_CAP_MINUTES, math.ceil(1.5 * nominal)) if nominal else FULL_PASS_CAP_MINUTES}
+        out[f"y_cruncher/{mode}"] = {"nominal_minutes": PASS_SECONDS["y_cruncher"] / 60, "cap_minutes": FULL_PASS_CAP_MINUTES}
+    return out
+
+
+def mprime_knobs(spec):
+    """", 3 min per FFT size" / " FFT size 5600K": the Prime95 knobs of a spec, as zc-tuner's labels say them."""
+    if spec.get("fft_pin_k"):
+        return f"FFT size {spec['fft_pin_k']}K"
+    return f", {spec['torture_minutes']} min per FFT size" if (spec.get("torture_minutes") or 1) != 1 else ""
+
+
+def coverage_report(spec, secs, fail_unit=None, failed=False):
+    """What the runner reports (zc-core CoverageReport): the units done in order, whether one full pass finished, and the
+    unit running at the end (for a failure: the unit that failed). None for a workload without a pass."""
+    units = pass_units(spec)
+    if units is None:
+        return None
+    n, per = len(units), pass_seconds(spec) / len(units)
+    if fail_unit in units:
+        return {"units_done": units[:units.index(fail_unit)], "full_pass": False, "last_unit": fail_unit}
+    done = int((secs or 0) // per)
+    if failed:  # failed in the unit it was running
+        done = min(done, n - 1)
+        return {"units_done": units[:done], "full_pass": False, "last_unit": units[done]}
+    full = done >= n
+    return {"units_done": list(units) if full else units[:done], "full_pass": full, "last_unit": units[min(done, n - 1)] if not full else units[-1]}
+
+
+def workload_label(w):
+    """A test's load in a few words, as zencurved writes `contradicted.workload_label`."""
+    w = w or {}
+    if w.get("kind") == "memory":
+        return "memory test (stressapptest)"
+    if w.get("kind") == "bench":
+        return "benchmark"
+    spec = w.get("spec") or {}
+    if spec.get("backend") == "mprime":
+        if spec.get("fft_pin_k"):
+            return f"Prime95 {spec.get('mode', '').upper()} {mprime_knobs(spec)}"
+        return f"Prime95 {spec.get('mode', '').upper()} {spec.get('fft', '').replace('_', ' ')}{mprime_knobs(spec)}"
+    if spec.get("backend") == "y_cruncher":
+        return "y-cruncher"
+    return "zencurve bursts"
+
+
 # The Curve Shaper check (docs/api.md): three steps of 16 s on the best-rated core, +10 in the reference and shaper steps.
 SHAPER = {"phase_seconds": 16, "offset": 10}
 SHAPER_LOAD = {"kind": "stress", "spec": {"backend": "mprime", "mode": "sse", "fft": "small"}, "shape": "sustained"}
@@ -172,7 +295,7 @@ SHAPER_REFUSED = ("This CPU's firmware refuses Curve Shaper changes at runtime, 
 ZEN_LOAD = {"kind": "stress", "spec": {"backend": "zencurve", "mode": "avx2", "fft": "small"}, "shape": "sustained"}
 P95_CONTROL = {"kind": "stress", "spec": {"backend": "mprime", "mode": "avx2", "fft": "small"}, "shape": "sustained"}
 CHECK_FAIL = {"zencurve": "zc-torture: wrong result on CPU {c} (pattern chatter)",
-              "mprime": "mprime: FATAL ERROR: Rounding was 0.5, expected less than 0.4 (worker on CPU {c})",
+              "mprime": "mprime: FATAL ERROR: Rounding was 0.4999999695, expected less than 0.4. Hardware failure detected running {u} FFT size (worker on CPU {c})",
               "y_cruncher": "y-cruncher: Redundancy check failed on CPU {c}",
               "memory": "stressapptest: miscompare on CPU {c}"}
 
@@ -218,8 +341,10 @@ def core_ranges(cores):
 
 
 def spec_label(spec):
-    """As zc-tuner writes it in labels: `SSE small FFT` (the backend is in `workload.spec`)."""
-    return f"{spec['mode'].upper()} {spec['fft'].replace('_', ' ')} FFT"
+    """As zc-tuner writes it in labels: `SSE small FFT`, `AVX2 large FFT, 3 min per FFT size`, `AVX2 FFT size 5600K`."""
+    if spec.get("fft_pin_k"):
+        return f"{spec['mode'].upper()} {mprime_knobs(spec)}"
+    return f"{spec['mode'].upper()} {spec['fft'].replace('_', ' ')} FFT{mprime_knobs(spec)}"
 
 
 CHAOS_VALUES = (None, None, None, "garbage", -1, 1e308, [], {}, True, "", {"kind": 7}, [None, "x"])
@@ -275,6 +400,7 @@ def read_config(data):
             cfg[key] = value
     for t in cfg["hardening_tiers"]:
         t.setdefault("profile", "sustained")
+    cfg["config_version"] = DEFAULT_CONFIG["config_version"]  # as TunerConfig::from_json: always this build's format
     return cfg, warnings
 
 
@@ -285,6 +411,9 @@ def validate(c):
     for i, t in enumerate(c["hardening_tiers"]):
         if t.get("profile") == "curve" and "points_pct" in t and (not t["points_pct"] or any(not 1 <= p <= 100 for p in t["points_pct"])):
             err(f"hardening_tiers.{i}.points_pct", "Must be a list of at least one value, each between 1 and 100.")
+        tm = t.get("torture_minutes", 1)
+        if not is_int(tm) or not 1 <= tm <= 60:
+            err(f"hardening_tiers.{i}.torture_minutes", f"Must be a whole number of minutes from 1 to 60, not {tm}.")
     if c["direction"] not in (-1, 1):
         err("direction", f"Must be -1 or 1, not {c['direction']}.")
     if c["coarse_step"] < 1:
@@ -1004,7 +1133,23 @@ class Sim:
 
     def check_rows(self, limit=20):
         return {"current": self.check_current(), "checks": copy.deepcopy(self.checks[:limit]),
-                "presets": {"recheck": dict(RECHECK), "curve_shaper": dict(SHAPER)}}
+                "presets": {"recheck": dict(RECHECK), "curve_shaper": dict(SHAPER)},
+                "limits": {"full_pass_cap_minutes": FULL_PASS_CAP_MINUTES, "torture_minutes": dict(TORTURE_MINUTES),
+                           "fft_range_k": copy.deepcopy(FFT_RANGE_K), "fft_sizes_seen": self.fft_sizes_seen(),
+                           "pass_minutes": pass_minutes()}}
+
+    def fft_sizes_seen(self):
+        """The FFT sizes Prime95 reported in this machine's test runs, per `<mode>/<preset>`, ascending."""
+        seen = {}
+        for rec in self.checks:
+            for st in rec["steps"]:
+                spec = (st.get("workload") or rec.get("workload") or {}).get("spec") or {}
+                cov = st.get("coverage") or {}
+                if spec.get("backend") != "mprime" or not cov:
+                    continue
+                units = seen.setdefault(f"{spec['mode']}/{spec['fft']}", set())
+                units.update(u for u in cov.get("units_done", []) + [cov.get("last_unit")] if u)
+        return {k: sorted(v, key=lambda u: int(u[:-1]) * (1024 if u.endswith("M") else 1)) for k, v in seen.items()}
 
     def _recheck_body(self, body):
         """The recheck preset: the cores are the keys of `co`, each run alone under zencurve's own load."""
@@ -1046,14 +1191,15 @@ class Sim:
             raise ApiError(400, "The power plan must be high_performance or balanced.")
         if body.get("preset") == "curve_shaper":
             return self.shaper_start(who)
+        coverage = "timed"
         if body.get("preset") is not None:  # the recheck preset runs every step under high performance unless told otherwise
             plan = body.get("power_plan", "high_performance")
             cores, co, mode, keep, w, minutes = self._recheck_body({k: v for k, v in body.items() if k != "power_plan"})
         else:
-            cores, co, mode, keep, w, minutes = self._check_body(body)
+            cores, co, mode, keep, w, minutes, coverage = self._check_body(body)
             if w["kind"] == "bench":  # as the stock benchmark ran
                 plan = "balanced"
-        return self._check_create(cores, co, mode, keep, w, minutes, body.get("preset"), who, plan)
+        return self._check_create(cores, co, mode, keep, w, minutes, body.get("preset"), who, plan, coverage)
 
     def shaper_start(self, who=WHO):
         """POST /api/curve-shaper/check: the Curve Shaper check as a test run on the best-rated core."""
@@ -1099,7 +1245,19 @@ class Sim:
                 raise ApiError(400, "This test cannot run with this kind of load.")
             if shape == "spectrum" and mode != "each":
                 raise ApiError(400, "Bursts with an idle watch run on one core at a time: choose each core alone.")
+            # Prime95's knobs (StressSpec): minutes on each FFT size, one FFT size only; echoed in the run and its steps
+            tm, pin = spec.get("torture_minutes", 1), spec.get("fft_pin_k")
+            if not is_int(tm) or not TORTURE_MINUTES["min"] <= tm <= TORTURE_MINUTES["max"]:
+                raise ApiError(400, f"The minutes per FFT size must be a whole number from {TORTURE_MINUTES['min']} to {TORTURE_MINUTES['max']}.")
+            if spec["backend"] != "mprime" and (tm != 1 or pin is not None):
+                raise ApiError(400, "Minutes per FFT size and one FFT size only apply to Prime95.")
+            if pin is not None:
+                lo, hi = FFT_RANGE_K[spec["fft"]]
+                if not is_int(pin) or not lo <= pin <= hi:
+                    raise ApiError(400, f"One FFT size of the {spec['fft']} range lies between {lo}K and {hi}K.")
             w = {"kind": "stress", "spec": {k: spec[k] for k in ("backend", "mode", "fft")}, "shape": shape}
+            if spec["backend"] == "mprime":
+                w["spec"].update(torture_minutes=tm, fft_pin_k=pin)
         else:
             raise ApiError(400, "The tuner does not know this test.")
         minutes = body.get("minutes")
@@ -1107,9 +1265,19 @@ class Sim:
             minutes = 0
         elif not is_int(minutes) or not 1 <= minutes <= 120:
             raise ApiError(400, "The minutes must be a whole number from 1 to 120.")
-        return cores, co, mode, keep, w, minutes
+        # "one full pass" for Prime95 and y-cruncher: at least the minutes, at most max(minutes, 45 min)
+        coverage = body.get("coverage", "timed")
+        if coverage not in ("timed", "full_pass"):
+            raise ApiError(400, "The length must be timed or full_pass.")
+        if coverage == "full_pass" and pass_units(w.get("spec")) is None:
+            raise ApiError(400, "One full pass applies to Prime95 and y-cruncher only.")
+        if coverage == "full_pass" and w.get("shape") != "sustained":
+            raise ApiError(400, "One full pass runs a sustained load: bursts and on/off have no pass.")
+        if coverage == "full_pass" and (w.get("spec") or {}).get("fft_pin_k") is not None:
+            raise ApiError(400, "One FFT size runs for its minutes: one full pass does not apply to it.")
+        return cores, co, mode, keep, w, minutes, coverage
 
-    def _check_create(self, cores, co, mode, keep, w, minutes, preset, who, plan="balanced"):
+    def _check_create(self, cores, co, mode, keep, w, minutes, preset, who, plan="balanced", coverage="timed"):
         n = self.n
         s = self.s
         if self.power_at:
@@ -1131,11 +1299,15 @@ class Sim:
             steps = [self._step(cores[0], role, w, None, plan, SHAPER["phase_seconds"]) for role in ("baseline", "reference", "shaper")]
         elif w["kind"] == "bench":
             steps = [self._step(c, None, w, None, plan, self.config.get("bench_single_core_seconds", 20)) for c in cores]
+        elif preset == "recheck":  # both stages up front: Prime95 AVX2 large one full pass per core, then zencurve alone
+            steps = [self._step(c, "full_pass", P95_LARGE, RECHECK["full_pass_minutes"], plan, goal="full_pass", keep=True) for c in cores]
+            steps += [self._step(c, "alone", w, minutes, plan) for c in cores]
         else:
-            steps = [self._step(c, "alone" if preset else None, w, minutes, plan) for c in (cores if mode == "each" else [None])]
+            steps = [self._step(c, None, w, minutes, plan, goal=coverage) for c in (cores if mode == "each" else [None])]
         rec = {"id": self.next_check, "machine": self.machine_id, "preset": preset, "cores": cores,
                "co": {str(k): v for k, v in sorted((int(k), v) for k, v in co.items())},
                "mode": mode, "keep_others": keep if mode == "each" else False, "workload": w, "minutes": minutes, "power_plan": plan,
+               "coverage": coverage,
                "restore": {str(c): 0 for c in range(n)}, "state": "running", "reason": None,
                "started_at": now_ms(), "ended_at": None, "steps": steps,
                "curve_shaper": None}  # a Curve Shaper check's verdict once it reached one (as on the machine profile)
@@ -1150,8 +1322,8 @@ class Sim:
             self.log("info", None, f"Check asked for from {who}: benchmark, cores {core_ranges(cores)} one at a time, "
                                    f"{steps[0]['seconds']} s each.")
         elif preset:
-            self.log("info", None, f"Recheck asked for from {who}: cores {core_ranges(cores)} alone under zencurve's load, "
-                                   f"{RECHECK['alone_minutes']} min each, then together or a Prime95 control.")
+            self.log("info", None, f"Recheck asked for from {who}: cores {core_ranges(cores)} alone under Prime95 AVX2 large until one full pass, "
+                                   f"then under zencurve's load, {RECHECK['alone_minutes']} min each, then together or a Prime95 control.")
         else:
             self.log("info", None, f"Check asked for from {who}: {name}, " + (f"cores {core_ranges(cores)} one at a time, {minutes} min each."
                                                                              if mode == "each" else f"cores {core_ranges(cores)} together for {minutes} min."))
@@ -1159,11 +1331,13 @@ class Sim:
         return {"id": rec["id"]}
 
     @staticmethod
-    def _step(core, role, w, minutes, plan, seconds=None, cores=None):
+    def _step(core, role, w, minutes, plan, seconds=None, cores=None, goal="timed", keep=False):
         """A pending step: under which load and plan and for how long (`seconds` instead of `minutes` for a benchmark
-        and the Curve Shaper check); `role` only in a preset; `cores` the pair's. The measurements are null until it passed."""
+        and the Curve Shaper check); `role` only in a preset; `cores` the pair's. The measurements are null until it passed.
+        `coverage_goal` full_pass: until one full pass (`minutes` the least); `coverage` the runner's report once it ended."""
         return {"core": core, "cores": cores, "state": "pending", "started_at": None, "ended_at": None, "ran_s": None, "failed_cores": [],
                 "message": None, "role": role, "workload": copy.deepcopy(w), "minutes": minutes, "seconds": seconds, "power_plan": plan,
+                "coverage_goal": goal, "coverage": None, "keep_others": keep,
                 "score": None, "effective_mhz": None, "package_w": None, "delta_mhz": None, "delta_pct": None, "vcore_v": None}
 
     def _recheck_next(self, rec):
@@ -1171,11 +1345,16 @@ class Sim:
         without a result does not block it), else a Prime95 control of each core that failed."""
         alone = [st for st in rec["steps"] if st.get("role") == "alone"]
         failed = [st["core"] for st in alone if st["state"] == "failed"]
-        if failed:
-            rec["steps"] += [self._step(c, "control", P95_CONTROL, RECHECK["control_minutes"], rec["power_plan"]) for c in failed]
-            self.log("info", None, f"Recheck: core{'s' if len(failed) > 1 else ''} {and_list(failed)} failed alone; "
+        # a core Prime95 already caught in the full pass gets no Prime95 control; any failure blocks the cores together
+        caught = {st["core"] for st in rec["steps"] if st.get("role") == "full_pass" and st["state"] in ("failed", "crashed")}
+        controls = [c for c in failed if c not in caught]
+        if controls:
+            rec["steps"] += [self._step(c, "control", P95_CONTROL, RECHECK["control_minutes"], rec["power_plan"]) for c in controls]
+            self.log("info", None, f"Recheck: core{'s' if len(controls) > 1 else ''} {and_list(controls)} failed alone; "
                                    "a Prime95 control at the same value follows.")
-        elif any(st["state"] == "passed" for st in alone):
+        if failed or caught:
+            return
+        if any(st["state"] == "passed" for st in alone):
             # the preferred pair: the cores that share the best rating, else the best two (where Windows puts light work first)
             pair = []
             if not self.a.no_core_rating:
@@ -1191,6 +1370,7 @@ class Sim:
     def _recheck_reason(self, rec):
         """As zencurved writes it: one sentence per core that failed alone, with its Prime95 control."""
         steps = rec["steps"]
+        full = [st for st in steps if st.get("role") == "full_pass" and st["state"] == "failed"]
         alone = [st for st in steps if st.get("role") == "alone" and st["state"] == "failed"]
         ctl = {st["core"]: st for st in steps if st.get("role") == "control"}
         together = next((st for st in steps if st.get("role") == "together"), None)
@@ -1200,8 +1380,9 @@ class Sim:
             sec = int(round(sec or 0))
             m, s = divmod(sec, 60)
             return f"{m} min {s} s" if m and s else f"{m} min" if m else f"{s} s"
-        if alone:
-            out = []
+        if full or alone:
+            out = [f"Core {st['core']} failed under Prime95 AVX2 large after {span(st['ran_s'])}"
+                   + (f", at FFT {st['coverage']['last_unit']}." if (st.get("coverage") or {}).get("last_unit") else ".") for st in full]
             for st in alone:
                 c, v, k = st["core"], rec["co"][str(st["core"])], ctl.get(st["core"])
                 line = f"Core {c} failed under zencurve's load after {span(st['ran_s'])}"
@@ -1229,17 +1410,36 @@ class Sim:
             return sustained
         if w["spec"]["backend"] == "zencurve":
             return BURST_LIMITS[c] if self.n == 8 else (0 if c == self.n - 2 else -22 if c == 3 else -28)
-        return sustained + (0 if w["shape"] == "sustained" else 1)
+        pin = w["spec"].get("fft_pin_k")
+        return self._large_limit(c, sustained) if w["spec"].get("fft") == "large" and w["spec"].get("mode") == "avx2" and pin in (None, 5600) \
+            else sustained + (0 if w["shape"] == "sustained" else 1)
+
+    def _large_limit(self, c, sustained):
+        """Prime95 AVX2 large: the owner's core 7 fails it at −30 (FFT 5600K), three counts short of its sustained limit."""
+        return -29 if self.n == 8 and c == 7 else sustained
+
+    def _fail_unit(self, c, w):
+        """The unit a failure of core `c` under `w` happens in, when the mock knows it (core 7, Prime95 AVX2 large)."""
+        spec = w.get("spec") or {}
+        return "5600K" if self.n == 8 and c == 7 and spec.get("backend") == "mprime" and spec.get("fft") == "large" \
+            and spec.get("fft_pin_k") in (None, 5600) else None
 
     def _check_begin(self, i):
         rec, t = self.chk, time.time()
         step = rec["steps"][i]
         w, each = step.get("workload") or rec["workload"], step["core"] is not None
         secs = step["seconds"] if step.get("seconds") else (step.get("minutes") or rec["minutes"]) * 60
+        # one full pass: as long as the pass takes, at least the minutes, at most the cap, which grows with Prime95's
+        # minutes on each size: max(minutes, 45 min × those, 1.5 × the pass)
+        full = step.get("coverage_goal") == "full_pass" and pass_units(w.get("spec")) is not None
+        tm = (w.get("spec") or {}).get("torture_minutes") or 1
+        cap = max(secs, FULL_PASS_CAP_MINUTES * 60 * tm, 1.5 * pass_seconds(w["spec"])) if full else secs
+        if full:
+            secs = min(max(pass_seconds(w["spec"]), secs), cap)
         loaded = [step["core"]] if each else step.get("cores") or rec["cores"]
         co = dict(rec["restore"])
         for k, v in rec["co"].items():
-            if not each or rec["keep_others"] or int(k) == step["core"]:
+            if not each or rec["keep_others"] or step.get("keep_others") or int(k) == step["core"]:
                 co[k] = v
         if rec.get("preset") == "curve_shaper":  # every core at 0; the reference step puts +10 on the loaded core
             co = {k: 0 for k in co}
@@ -1250,6 +1450,12 @@ class Sim:
         crash = [c for c in loaded if depth[c] >= 2]
         failed = [c for c in loaded if 0 <= depth[c] < 2]
         outcome, frac = ("crash", 0.63) if crash else ("fail", 0.44) if failed else ("pass", 1.0)
+        unit = self._fail_unit(failed[0], w) if failed else None
+        units = pass_units(w.get("spec"))
+        if unit and units and len(units) == 1:  # one pinned size: it fails a while into it
+            frac = 0.3
+        elif unit and units:  # it fails when the pass reaches that unit
+            frac = min(1.0, units.index(unit) * pass_seconds(w["spec"]) / len(units) / secs + 0.01)
         # no result: zc-torture cannot prove a clean run
         if step.get("role") == "alone" and step["core"] == self.inconclusive:
             outcome, frac = "error", 1.0
@@ -1267,6 +1473,8 @@ class Sim:
                  "shaper": f"the Curve Shaper {signed(SHAPER['offset'])} on all 15 cells"}.get(step.get("role"))
         label = (f"Curve Shaper check: core {step['core']} alone, {phase}" if rec.get("preset") == "curve_shaper"
                  else f"Check: benchmark of core {step['core']} at {signed(co[str(step['core'])])}, the others idle" if w["kind"] == "bench"
+                 else f"Check: core {step['core']} alone at {co[str(step['core'])]} under Prime95 AVX2 large, one full pass, the others idle at their offsets"
+                 if step.get("role") == "full_pass"
                  else f"Check: cores {core_ranges(loaded)} together, the best-rated pair" if step.get("role") == "pair"
                  else f"Check: core {step['core']} alone at {co[str(step['core'])]} under Prime95 (control), the others idle" if step.get("role") == "control"
                  else f"Check: core {step['core']} alone at {co[str(step['core'])]}, the others idle{' at their offsets' if rec['keep_others'] else ''}" if each
@@ -1274,9 +1482,12 @@ class Sim:
                  else f"Check: core {loaded[0]} at {co[str(loaded[0])]}, the others idle")
         dur = self.real(secs)
         step.update(state="running", started_at=now_ms())
+        # a full-pass step: `duration_s` the least it runs (its minutes), `full_pass_cap_s` the most; it ends once the pass is done
+        least = (step.get("minutes") or rec["minutes"] or 0) * 60
         self.chk_act = {"i": i, "id": self.next_test, "label": label, "workload": workload, "stressed": loaded, "co": co,
                         "started": t, "started_at": now_ms(), "duration": dur, "end": t + dur * frac,
-                        "outcome": outcome, "frac": frac, "failed": failed, "secs": secs, "w": w}
+                        "outcome": outcome, "frac": frac, "failed": failed, "secs": secs, "w": w, "unit": unit,
+                        "shown": self.real(least) if full else dur, "cap": self.real(cap) if full else None}
         self.next_test += 1
         self.bump()
 
@@ -1314,6 +1525,7 @@ class Sim:
         step = rec["steps"][a["i"]]
         nominal = a["secs"] * a["frac"]
         step.update(ran_s=round(nominal, 1))
+        step["coverage"] = coverage_report(a["w"].get("spec"), nominal, a["unit"], failed=a["outcome"] in ("fail", "crash"))
         if a["outcome"] == "crash":
             step.update(state="crashed", failed_cores=[step["core"]] if step["core"] is not None else [])
             self.chk, self.chk_act, self.chk_down = None, None, (rec, step)
@@ -1327,12 +1539,12 @@ class Sim:
         elif a["outcome"] == "fail":
             backend = "memory" if a["w"]["kind"] == "memory" else a["w"]["spec"]["backend"]
             step.update(state="failed", ended_at=now_ms(), failed_cores=list(a["failed"]),
-                        message=CHECK_FAIL[backend].format(c=a["failed"][0]))
+                        message=CHECK_FAIL[backend].format(c=a["failed"][0], u=(step["coverage"] or {}).get("last_unit") or "448K"))
             self.log("error", a["failed"][0], f"{a['label']}: failed. {step['message']}")
         else:
             step.update(state="passed", ended_at=now_ms())
             self._measure(rec, step, a)
-        if rec.get("preset") == "recheck" and a["i"] + 1 == len(rec["steps"]) and all(st.get("role") == "alone" for st in rec["steps"]):
+        if rec.get("preset") == "recheck" and a["i"] + 1 == len(rec["steps"]) and all(st.get("role") in ("full_pass", "alone") for st in rec["steps"]):
             self._recheck_next(rec)
         if a["i"] + 1 < len(rec["steps"]) and rec["steps"][a["i"] + 1].get("role") == "shaper" and self.a.curve_shaper == "refused":
             self._shaper_refused()  # the SMU answers the +10 write 0xFD: the step does not run
@@ -1395,6 +1607,7 @@ class Sim:
         a, rec = self.chk_act, self.chk
         step = rec["steps"][a["i"]]
         step.update(state="stopped", ended_at=now_ms(), ran_s=round((time.time() - a["started"]) * self.a.speed, 1))
+        step["coverage"] = coverage_report(a["w"].get("spec"), step["ran_s"])
         self._check_end("stopped", reason)
         return {}
 
@@ -1454,14 +1667,18 @@ class Sim:
             r = a["req"]
             test = {"id": a["id"], "label": r["label"], "workload": r["workload"], "stressed": r["stressed"],
                     "co": r["co"], "freq_cap_mhz": r["freq_cap_mhz"], "started_at": a["started_at"],
-                    "duration_s": round(a["duration"], 1), "elapsed_s": round(min(t - a["started"], a["duration"]), 1)}
-        if self.chk_act:  # a step of a check, shown as any test
+                    "duration_s": round(self.real(r["least"]) if r.get("least") else a["duration"], 1),
+                    "elapsed_s": round(min(t - a["started"], a["duration"]), 1),
+                    "full_pass_cap_s": round(self.real(r["cap_s"]), 1) if r.get("cap_s") else None}
+        if self.chk_act:  # a step of a check, shown as any test (coverage only once it ended: the runner reports it then)
             c = self.chk_act
+            el = min(t - c["started"], c["duration"])
             test = {"id": c["id"], "label": c["label"], "workload": c["workload"], "stressed": c["stressed"], "co": c["co"],
-                    "freq_cap_mhz": None, "started_at": c["started_at"], "duration_s": round(c["duration"], 1),
-                    "elapsed_s": round(min(t - c["started"], c["duration"]), 1)}
+                    "freq_cap_mhz": None, "started_at": c["started_at"], "duration_s": round(c["shown"], 1),
+                    "elapsed_s": round(el, 1), "full_pass_cap_s": None if c["cap"] is None else round(c["cap"], 1)}
         if s and a and a["kind"] == "wait":
             wait = {"reason": a["reason"], "until_at": int(a["end"] * 1000)}
+        contra = self.contradictions(s, self.sheet_values(s)) if s and "rows" in s and "order" in s else {}
         if s and a and a["kind"] == "complete" and a.get("poweroff_at"):
             wait = {"reason": "Powering off.", "until_at": int(a["poweroff_at"] * 1000)}
         sup = {"present": False, "armed": False, "lost": False, "last": None}
@@ -1476,6 +1693,12 @@ class Sim:
             "clock": self.clock(),
             "daemon": {"state": st, "reason": reason, "since_at": self.since_at, "version": "0.1.0", "simulate": self.a.simulate_flag},
             "session": None if not s else {"id": s["id"], "created_at": s["created_at"], "status": s["status"],
+                                           # round L: sheet values a later test run failed (default margin), and how long
+                                           # "validate again" would take
+                                           "contradicted_cores": sorted(contra),
+                                           "validate_again_s": self.validate_again_estimate(s),
+                                           # the session a validate-again session took its values from, else null
+                                           "validated_from": s.get("validated_from"),
                                            "status_reason": s["status_reason"], "phase": s["phase"],
                                            "reason": s["reason"], "validation_dirty": s["validation_dirty"],
                                            "poweroff_when_done": s["poweroff_when_done"],
@@ -1488,13 +1711,142 @@ class Sim:
             "wait": wait,
             # this machine's newest check, running or ended (target/round-h-api-draft.md)
             "check": copy.deepcopy(self.checks[0]) if self.checks else None,
-            "cores": [] if not s else [dict(r) for r in s["rows"]],
+            "cores": [] if not s else [dict(r, contradicted=contra.get(r["core"])) for r in s["rows"]],
             "telemetry": self.tel,
             "tools": [{k: v for k, v in tl.items() if not k.startswith("_")} for tl in self.tools],
             "supervisor": sup,
             "watchdog": {"device": "sp5100-tco", "timeout_s": 20},
             "machine": self.machine_part(),
         }
+
+    # ----------------------------------------------------------------- round L: contradicted values, validate again
+    def sheet_value(self, s, r, margin):
+        """A row's value on the sheet at `margin` (None without one), as /api/results gives it."""
+        v = r["best"] if r["phase"] == "hardened" else None
+        rec = None if v is None else recommended_bios(v, margin, r["baseline"])
+        perf = (s.get("perf") or {}).get(r["core"])
+        if perf and perf["recommended"] is not None and rec is not None:
+            # the clock check's offset is the sheet value; a larger margin than the benchmark's still moves it toward 0
+            rec = max(rec, perf["recommended"]) if perf["recommended"] <= 0 else min(rec, perf["recommended"])
+        return rec
+
+    def sheet_values(self, s, margin=None):
+        if margin is None:
+            margin = min(10, (s.get("bench") or {}).get("margin", 2))
+        out = {}
+        for r in s["rows"]:
+            if r["core"] in s["order"] and (v := self.sheet_value(s, r, margin)) is not None:
+                out[r["core"]] = v
+        return out
+
+    def contradictions(self, s, values):
+        """docs/api.md `contradicted`: the latest test run, after the session completed, that failed a core at its sheet
+        value or a value nearer stock (`offset >= value`), on this machine. A newer completed session clears it."""
+        since = s.get("completed_at")
+        if since is None or s["status"] != "completed" or s.get("machine") != self.machine_id:
+            return {}
+        out = {}
+        for rec in self.checks:  # newest first
+            if rec.get("machine") != s.get("machine"):
+                continue
+            for st in reversed(rec["steps"]):
+                if st["state"] not in ("failed", "crashed"):
+                    continue
+                at = st.get("ended_at") or rec.get("ended_at") or st.get("started_at")
+                if at is None or at < since:
+                    continue
+                for c in st["failed_cores"] or ([st["core"]] if st["core"] is not None else []):
+                    off = rec["co"].get(str(c), rec["restore"].get(str(c), 0))
+                    if c in out or c not in values or off < values[c]:
+                        continue  # deeper than the sheet: it says nothing about the sheet's value
+                    failed = st["state"] == "failed"
+                    out[c] = {"run_id": rec["id"], "at": at, "offset": off, "workload_label": workload_label(st.get("workload") or rec["workload"]),
+                              "message": st.get("message") if failed else "The machine crashed during it.",
+                              "unit": (st.get("coverage") or {}).get("last_unit") if failed else None}
+        return out
+
+    def validate_again_estimate(self, s):
+        """`session.validate_again_s`: every hardening tier of the current list on every core (one full pass where it has
+        one), then the validation stages; null where validate-again is refused for the session or machine as it is (an
+        open session, no values, the CPU undecided, the daemon cannot operate). Through passing states (a test run, a power
+        action or its countdown, the tools downloading) it keeps its number while the request answers 409/412."""
+        if not s or "cfg" not in s or s["status"] not in ("completed", "stopped") or self.undecided or self.error_reason:
+            return None
+        n = sum(1 for r in s["rows"] if r["best"] is not None and r["phase"] != "excluded")
+        if not n:
+            return None
+        cfg, base = self.config, s["cfg"]["confirm_duration_seconds"]
+        per_core = 0
+        for t in cfg["hardening_tiers"]:
+            spec = tier_spec(t)
+            full = t["profile"] == "sustained" and pass_units(spec) is not None
+            per_core += min(max(pass_seconds(spec), base), 45 * 60 * (spec.get("torture_minutes") or 1)) if full else base
+        vd = cfg["validate_duration_seconds"]
+        return n * per_core + 2 * n * vd + 4 * vd + cfg["soak_duration_seconds"]
+
+    def validate_again(self, who=WHO):
+        """POST /api/session/validate-again: a new session with the old one's values, tested again from the hardening
+        tiers of the current list (one full pass each), then every validation stage; the old session stays as it was."""
+        old = self.s
+        if self.power_at or (self.act and self.act["kind"] == "complete" and self.act.get("poweroff_at")):
+            raise ApiError(409, "The machine is about to reboot or power off.")
+        if old and old["status"] in ("running", "paused", "quarantined"):
+            raise ApiError(409, "A session is active: it has to complete or be stopped first.")
+        if self.chk:
+            raise ApiError(409, "A test run is under way. Stop it first.")
+        if not old or "cfg" not in old or not any(r["best"] is not None and r["phase"] != "excluded" for r in old["rows"]):
+            raise ApiError(412, "There is no session with results to validate again.")
+        if self.undecided:
+            raise ApiError(409, "Answer first whether this is still the same CPU.")
+        sid = self.next_session
+        self.next_session += 1
+        rec = {k: copy.deepcopy(v) for k, v in old.items() if k != "script"}
+        # its cores harden again first: validation stage 0, before stage 1
+        stages = 3 + sum(bool(old["cfg"][k]) for k in ("validate_transitions", "validate_spectrum", "validate_memory", "validate_soak"))
+        rec.update(id=sid, created_at=now_ms(), updated_at=now_ms(), status="running", status_reason=None, reason=None,
+                   phase={"kind": "validating", "stage": 0, "of": stages, "index": 0}, validation_dirty=False, tests=[], perf={},
+                   val_attempts=1, memory_fail_done=True, validated_once=True, completed_at=None, unvalidated=None, retest={},
+                   replan=False, poweroff_when_done=False, full_pass=True, validated_from=old["id"])
+        rec["cfg"] = {**rec["cfg"], "hardening_tiers": copy.deepcopy(self.config["hardening_tiers"])}  # the current tier list
+        rec["bench"]["tuned"] = None
+        for r in rec["rows"]:
+            live = r["best"] is not None and r["phase"] != "excluded"
+            r.update(provisional=r["phase"] != "excluded", in_test=False, hardening_tier=None,
+                     phase="hardened" if live else r["phase"], current=r["best"] if live else r["baseline"])
+        self.sessions.append(rec)
+        self.s = rec
+        self.log("info", None, f"Validate again asked for from {who}: the values of session {old['id']} are tested again as session {sid}, "
+                               "every hardening test for one full pass, then every validation stage.")
+        rec["script"] = self.validate_again_script()
+        self._advance(None)
+        return {"session_id": sid}
+
+    def validate_again_script(self):
+        s = self.s
+        cfg, rows, d = s["cfg"], s["rows"], s["cfg"]["direction"]
+        for c in s["order"]:
+            row = rows[c]
+            if row["phase"] == "excluded" or row["best"] is None:
+                continue
+            off, i, tiers = row["best"], 0, cfg["hardening_tiers"]
+            while i < len(tiers):
+                t = tiers[i]
+                row["hardening_tier"] = i
+                spec = tier_spec(t)
+                curve = t.get("profile") == "curve"
+                cap = (self.max_mhz[c] - 1250) // 50 * 50 if curve else None
+                res = yield from self.run_core(c, off, "hardening_t1" if i % 2 == 0 else "hardening_t2", cfg["confirm_duration_seconds"], spec,
+                                               spectrum=t.get("profile") == "spectrum", cap=cap, stage="curve" if curve else "hardening")
+                if res == "pass":
+                    i += 1
+                    continue
+                off -= d * cfg["fine_step"]
+                row["best"] = off
+                self.log("info", c, f"Backed off core {c}: offset {off} (was {off + d * cfg['fine_step']}).")
+            row.update(phase="hardened", hardening_tier=None, current=off)
+        yield from self.validation()
+        if cfg["benchmark"]:
+            yield from self.tuned_stage()
 
     def machine_part(self):
         return {"id": self.machine_id, "undecided": self.undecided, "stock_check": copy.deepcopy(self.stock_check)}
@@ -1503,8 +1855,8 @@ class Sim:
         per_ccd = 6 if self.n in (6, 12) else 8
         null = self.a.no_core_rating
         rating = lambda c: None if null else self.rating[c]
-        # 1 = best; equal ratings share a rank and the next rank skips (196,196,191 -> 1,1,3)
-        rank = lambda c: None if null else 1 + sum(r > self.rating[c] for r in self.rating)
+        # 1 = best; equal ratings share a rank, dense (196,196,191 -> 1,1,2): the owner's cores 0 and 1 tie at #1
+        rank = lambda c: None if null else 1 + len({r for r in self.rating if r > self.rating[c]})
         return {
             "cpu": {"model": CPU_MODELS.get(self.n), "generation": "zen4",
                     "cores": [{"core": c, "cpus": [c, c + self.n], "ccd": c // per_ccd, "ccx": c // per_ccd,
@@ -1808,8 +2160,12 @@ class Sim:
             req = item[1]
             dur = self.real(req["nominal"])
             frac = 1.0 if req["outcome"] == "pass" else self.rng.uniform(0.35, 0.8)
+            fail_unit = "5600K" if "5600K" in (req.get("msg") or "") else None
+            units = pass_units(req["workload"].get("spec"))
+            if fail_unit and units:  # it fails when the pass reaches that unit
+                frac = min(1.0, units.index(fail_unit) * pass_seconds(req["workload"]["spec"]) / len(units) / req["nominal"] + 0.01)
             self.act = {"kind": "test", "req": req, "id": self.next_test, "started": t, "started_at": now_ms(),
-                        "duration": dur, "end": t + dur * frac}
+                        "duration": dur, "end": t + dur * frac, "frac": frac, "unit": fail_unit}
             self.next_test += 1
             for c in req["stressed"]:
                 s["rows"][c]["in_test"] = True
@@ -1857,10 +2213,15 @@ class Sim:
             # `blame` None = the tuner could charge nobody
             named = blame if blame is not None else cores[min(5, len(cores) - 1)]
             per_core, blamed = {str(named): "fail"}, blame
+        # what the runner reports of a Prime95 / y-cruncher test: the units of its pass it got through (round L)
+        ran = r["nominal"] * a.get("frac", 1.0) if self.ff else (time.time() - a["started"]) * self.a.speed
+        cov = coverage_report((r["workload"] or {}).get("spec"), ran, a.get("unit"), failed=verdict in ("fail", "crash")) \
+            if r["workload"].get("kind") in ("single", "parallel") else None
         self.s["tests"].append({"id": a["id"], "label": r["label"], "verdict": verdict, "cores": r["stressed"],
                                 "co": r["co"], "started_at": a["started_at"],
                                 "ended_at": None if verdict in ("crash", "interrupted") else now_ms(), "message": message,
-                                "per_core": per_core, "blamed": blamed})
+                                "per_core": per_core, "blamed": blamed, "coverage": cov,
+                                "coverage_goal": "full_pass" if r.get("cap_s") else "timed"})
         self.s["updated_at"] = now_ms()
 
     def _finish(self, outcome):
@@ -1884,6 +2245,7 @@ class Sim:
         unvalidated = s.get("unvalidated")  # finished without validation: values stay provisional
         s["phase"] = {"kind": "complete"}
         s["status"], s["status_reason"] = "completed", unvalidated
+        s["completed_at"] = now_ms()  # a test run that fails a sheet value after this contradicts it
         s["reason"] = unvalidated
         for r in s["rows"]:
             r.update(provisional=bool(unvalidated) and r["phase"] != "excluded", in_test=False,
@@ -1929,9 +2291,22 @@ class Sim:
     def run_core(self, c, off, phase, nominal, spec, spectrum=False, cap=None, stage=None):
         s, row = self.s, self.s["rows"][c]
         row["phase"], row["current"] = phase, off
+        # round L: confirm (cap 30 min) and the Prime95 / y-cruncher hardening tiers (cap 45 min) run one full pass;
+        # the search stays 60 s. A session from before (`full_pass` False) ran timed slots.
+        full = s.get("full_pass", True) and (stage or phase) in ("confirming", "backoff_confirming", "hardening") \
+            and not spectrum and pass_units(spec) is not None
+        least, cap_s = nominal, max(nominal, (45 if stage == "hardening" else 30) * 60 * (spec.get("torture_minutes") or 1))
+        if full:
+            nominal = min(max(pass_seconds(spec), nominal), cap_s)
         while True:
             out = self.outcome(c, off, stage or phase)
-            msg = {"fail": "mprime: FATAL ERROR: Rounding was 0.5, expected less than 0.4",
+            unit = None
+            # Prime95 AVX2 large fails core 7 three counts short of its sustained limit, at FFT 5600K (the owner's run 11)
+            if out == "pass" and spec.get("fft") == "large" and spec.get("mode") == "avx2" and self._fail_unit(c, {"spec": spec}) \
+                    and (off - self._large_limit(c, 0)) * s["cfg"]["direction"] >= 0:
+                out, unit = "fail", "5600K"
+            msg = {"fail": f"mprime: FATAL ERROR: Rounding was 0.4999999695, expected less than 0.4. Hardware failure detected running {unit} FFT size"
+                   if unit else "mprime: FATAL ERROR: Rounding was 0.5, expected less than 0.4",
                    "thermal": f"Tctl 96.4 °C above {s['cfg']['max_temperature_c']} °C for 3 s",
                    "crash": "Kernel panic - not syncing: Fatal machine check"}.get(out)
             what = {"coarse_search": f"coarse search at {off}", "fine_search": f"fine search at {off}",
@@ -1942,9 +2317,12 @@ class Sim:
             elif stage == "hardening":
                 what = f"hardening, {spec_label(spec)}{' with varying load' if spectrum else ''}, at {off}"
             self.log("info", c, f"Testing core {c}: {what}")
-            res = yield self.T(f"core {c}: {what}",
-                               {"kind": "single", "spec": spec, "spectrum": spectrum}, [c],
-                               {c: off}, nominal, out, cap, msg)
+            if full:
+                what += ", one full pass"
+            item = self.T(f"core {c}: {what}", {"kind": "single", "spec": spec, "spectrum": spectrum}, [c], {c: off}, nominal, out, cap, msg)
+            if full:  # /api/status `test`: `duration_s` the least it runs, `full_pass_cap_s` the most
+                item[1].update(least=least, cap_s=cap_s)
+            res = yield item
             self._replan_if(res, c)
             if res == "thermal":
                 row["thermal_aborts"] += 1
@@ -2033,7 +2411,7 @@ class Sim:
         while i < len(tiers):
             t = tiers[i]
             row["hardening_tier"] = i
-            spec = {"backend": t["backend"], "mode": t["stress_mode"], "fft": t["fft_preset"]}
+            spec = tier_spec(t)
             curve = t.get("profile") == "curve"
             cap = (self.max_mhz[c] - 1250) // 50 * 50 if curve else None
             res = yield from self.run_core(c, off, "hardening_t1" if i % 2 == 0 else "hardening_t2",
@@ -2441,13 +2819,19 @@ class Sim:
         rows = lambda: self.s["rows"] if self.s else []
         phase = lambda: (self.s or {}).get("phase", {}).get("kind")
         self.net_down = False
-        if to.startswith("check") or to.startswith("recheck"):  # "Run a test" and "Recheck these values": on a completed session
-            self.jump("complete")
+        if to.startswith("check") or to.startswith("recheck") or to.startswith("validate"):  # test runs: on a completed session
+            # round L: the owner's session 1 as it was (core 7 on −30 on the sheet, no clock check), where Prime95 AVX2 large
+            # fails core 7 at its sheet value
+            evidence = to.startswith("validate") or "contradicted" in to or "full_pass" in to
+            self.jump("complete_nostretch" if evidence else "complete")
             self.checks = self.checks[-1:]  # the one seeded run stays as history
-            sheet = {str(r["core"]): r["best"] + 2 for r in rows() if r["best"] is not None}
-            if self.n == 8:
-                sheet["7"] = -15  # the clock check's value
+            sheet = {str(c): v for c, v in self.sheet_values(self.s).items()}
             zen = {"kind": "stress", "spec": {"backend": "zencurve", "mode": "avx2", "fft": "small"}, "shape": "sustained"}
+            large = {"kind": "stress", "spec": {"backend": "mprime", "mode": "avx2", "fft": "large"}, "shape": "sustained"}
+            # values every load passes: a count short of every burst limit, and core 7 where Prime95 AVX2 large holds
+            passing = {str(c): (BURST_LIMITS[c] if self.n == 8 else -10) + 1 for c in range(self.n)}
+            if self.n == 8:
+                passing["7"] = -28
             ask = {"co": sheet, "mode": "each", "workload": zen, "minutes": 5}
             weak = self.n - 2
 
@@ -2481,8 +2865,9 @@ class Sim:
                 rec = self.checks[0]
                 rec["steps"][min(2, self.n - 1)].update(state="error", ran_s=41.0, message="Stopped: the CPU reached 96.0 °C, above the limit of 95 °C.")
                 rec.update(state="error", reason=f"Core {min(2, self.n - 1)} could not be tested: the CPU got too hot.")
-            elif to == "recheck_running":  # the cores alone, core 3 failed already
-                run({"preset": "recheck"}, lambda: self.chk_act["i"] >= min(4, self.n - 1))
+            elif to == "recheck_running":  # past the full passes, the cores alone: core 3 failed already
+                run({"preset": "recheck"}, lambda: self.chk["steps"][self.chk_act["i"]].get("role") == "alone"
+                    and self.chk["steps"][self.chk_act["i"]]["core"] >= min(4, self.n - 1))
             elif to == "recheck_control":  # cores 3 and 6 failed alone; the Prime95 control of core 3 runs
                 run({"preset": "recheck", "co": {str(weak): 0}}, lambda: (self.chk["steps"][self.chk_act["i"]].get("role") == "control"))
             elif to == "recheck_failed":  # cores 3 and 6 fail under zencurve's load and pass under Prime95
@@ -2492,19 +2877,49 @@ class Sim:
             elif to in ("recheck_error", "recheck_error_alone"):  # as recheck_passed, but core 0's step alone has no result
                 self.inconclusive = 0
                 try:
-                    run({"preset": "recheck", "co": {str(c): (BURST_LIMITS[c] if self.n == 8 else -10) + 1 for c in range(self.n)}})
+                    run({"preset": "recheck", "co": passing})
                 finally:
                     self.inconclusive = None
                 if to == "recheck_error_alone":  # as recorded before round K: a core without a result kept the cores apart
                     self.checks[0]["steps"] = [s for s in self.checks[0]["steps"] if s.get("role") == "alone"]
             elif to == "recheck_passed":  # values a count short of every burst limit: alone and together pass
-                run({"preset": "recheck", "co": {str(c): (BURST_LIMITS[c] if self.n == 8 else -10) + 1 for c in range(self.n)}})
+                run({"preset": "recheck", "co": passing})
             elif to == "recheck_together":  # as recheck_passed, stopped once all cores together run
-                run({"preset": "recheck", "co": {str(c): (BURST_LIMITS[c] if self.n == 8 else -10) + 1 for c in range(self.n)}},
-                    lambda: self.chk["steps"][self.chk_act["i"]].get("role") == "together")
+                run({"preset": "recheck", "co": passing}, lambda: self.chk["steps"][self.chk_act["i"]].get("role") == "together")
             elif to == "recheck_pair":  # as recheck_passed, stopped once the best-rated pair runs
-                run({"preset": "recheck", "co": {str(c): (BURST_LIMITS[c] if self.n == 8 else -10) + 1 for c in range(self.n)}},
-                    lambda: self.chk["steps"][self.chk_act["i"]].get("role") == "pair")
+                run({"preset": "recheck", "co": passing}, lambda: self.chk["steps"][self.chk_act["i"]].get("role") == "pair")
+            # ---- round L
+            elif to == "recheck_full_pass_running":  # the full pass of core 2 under way
+                run({"preset": "recheck", "co": {str(weak): 0}}, lambda: self.chk["steps"][self.chk_act["i"]].get("role") == "full_pass"
+                    and self.chk["steps"][self.chk_act["i"]]["core"] >= min(2, self.n - 1))
+            elif to == "recheck_full_pass":  # core 7 fails its full pass at FFT 5600K; cores 3 and 6 fail alone, their controls pass
+                run({"preset": "recheck", "co": {str(weak): 0}})
+            elif to in ("check_contradicted", "validate_again_running", "validated_again"):
+                # the owner's run 11: Prime95 AVX2 large with bursts, 30 min per core, the others idle at their offsets,
+                # High performance: core 7 fails at its sheet value −30, at FFT 5600K
+                run({"cores": list(range(self.n)), "co": sheet, "mode": "each", "keep_others": True, "minutes": 30,
+                     "workload": {**large, "shape": "spectrum"}, "power_plan": "high_performance"})
+                if to != "check_contradicted":
+                    self.validate_again()
+                    if to == "validate_again_running":  # core 7 backing off under Prime95 AVX2 large
+                        ff(lambda: self.act["kind"] == "test" and self.act["req"]["stressed"] == [7] and "AVX2 large" in self.act["req"]["label"]
+                           and self.act["req"]["co"].get("7") == -30)
+                    else:
+                        ff(lambda: False)
+            elif to == "check_contradicted_many":  # and a later zencurve run: core 3 fails at its value, core 6 crashes the machine
+                run({"cores": list(range(self.n)), "co": sheet, "mode": "each", "keep_others": True, "minutes": 30,
+                     "workload": {**large, "shape": "spectrum"}, "power_plan": "high_performance"})
+                run({**ask, "co": sheet})
+            elif to == "check_full_pass_running":  # one full pass of Prime95 AVX2 large per core, core 1 under way
+                run({"cores": [0, 1, 2], "co": sheet, "mode": "each", "minutes": 5, "workload": large, "coverage": "full_pass",
+                     "power_plan": "high_performance"}, lambda: self.chk_act["i"] >= 1)
+            elif to in ("check_full_pass", "check_full_pass_capped"):  # cores 5 and 6 pass one full pass, core 7 fails at FFT 5600K
+                run({"cores": [5, 6, 7][:self.n], "co": sheet, "mode": "each", "minutes": 5, "workload": large, "coverage": "full_pass",
+                     "power_plan": "high_performance"})
+                if to == "check_full_pass_capped":  # as if core 5's pass had taken longer than 45 min: no full pass at the cap
+                    st = self.checks[0]["steps"][0]
+                    units = FFT_UNITS["large"]
+                    st.update(ran_s=2700.0, coverage={"units_done": units[:17], "full_pass": False, "last_unit": units[17]})
             elif to == "check_bench":  # the benchmark of every core at the sheet's values
                 run({"co": sheet, "mode": "each", "workload": {"kind": "bench"}, "power_plan": "balanced"})
             elif to == "check_curve_shaper":  # the Curve Shaper check, run to its verdict (`--curve-shaper`)
@@ -2513,7 +2928,9 @@ class Sim:
                 raise ApiError(400, f"unknown jump target {to!r}; the check targets are checks_none, check_running, check_crashed, "
                                     "check_failed, check_passed, check_together, check_error, recheck_running, recheck_control, "
                                     "recheck_failed, recheck_crashed, recheck_passed, recheck_error, recheck_error_alone, recheck_together, "
-                                    "recheck_pair, check_bench, check_curve_shaper")
+                                    "recheck_pair, check_bench, check_curve_shaper, check_contradicted, check_contradicted_many, "
+                                    "check_full_pass_running, check_full_pass, check_full_pass_capped, recheck_full_pass, "
+                                    "recheck_full_pass_running, validate_again_running, validated_again")
             self.state_now = None
             self.bump()
             return {"jumped": to}
@@ -2565,6 +2982,7 @@ class Sim:
                 "complete_nobench": lambda: False,
                 "complete_oneoff": lambda: False,
                 "complete_nostretch": lambda: False,
+                "complete_owner_crashes": lambda: False,
                 "clock_check": lambda: self.act["kind"] == "test" and self.act["req"]["label"].startswith("Clock check")
                 and len(self.s["perf"][self.act["req"]["stressed"][0]]["clock_check"]) == 2,
                 "search": lambda: sum(r["phase"] == "hardened" for r in rows()) >= min(2, self.n - 1)
@@ -2599,10 +3017,12 @@ class Sim:
                 cfg["auto_validate"] = False
             if to == "complete_nobench":
                 cfg["benchmark"] = False
-            self.stretch_mode = {"complete_oneoff": "oneoff", "complete_nostretch": "none"}.get(to, "real")
+            self.stretch_mode = {"complete_oneoff": "oneoff", "complete_nostretch": "none", "complete_owner_crashes": "none"}.get(to, "real")
             if to in ("preflight", "bench_stock", "paused"):  # these show the stock check itself: it has to run
                 self.stock_check = None
+            cfg["hardening_tiers"] = copy.deepcopy(SESSION1_TIERS)  # the owner's session 1, from before round L
             self.new_session(cfg)
+            self.s["full_pass"] = False
             ff(preds[to])
             if to == "paused_owner":
                 self.pause()
@@ -2617,6 +3037,20 @@ class Sim:
                 pump = self.fans.find("nct6799-pwm2")
                 pump.update(_stuck=True, _rpm=0, _spun=True, _target=pump["_target"] or 72)
                 self.fans.stall(pump)
+            elif to == "complete_owner_crashes" and self.n == 8:
+                # the owner's session 1 as the real tuner stored it: cores 1 and 2 each crashed once in a single-core test
+                # (tests 42 and 53, at −41 and −35), charged to nobody (`blamed` and `per_core` null), among their failures
+                tests = self.s["tests"]
+                for t in tests:
+                    if t["verdict"] == "crash":
+                        t.update(verdict="fail", per_core={str(c): "fail" for c in t["cores"]}, blamed=None)
+                for r in rows():
+                    r["crash_count"] = 0
+                for c, off in ((1, -41), (2, -35)):
+                    t = next(t for t in tests if t["cores"] == [c] and t["verdict"] == "fail")
+                    t.update(verdict="crash", co={str(c): off}, per_core=None, blamed=None, ended_at=None,
+                             message="system reset during the test", coverage=None)
+                    self.s["rows"][c]["crash_count"] = 1
             elif to == "grace":
                 self.s["poweroff_when_done"] = True
                 self.act["poweroff_at"] = time.time() + self.a.grace
@@ -2837,22 +3271,25 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/checks":
                 return SIM.check_rows(qint("limit", 20, 1, 100))
             if path == "/api/sessions":
-                keys = ("id", "machine", "created_at", "updated_at", "status", "status_reason", "cpu_model", "bios_version", "cores_done", "cores_total")
+                keys = ("id", "machine", "created_at", "updated_at", "status", "status_reason", "cpu_model", "bios_version", "cores_done", "cores_total",
+                        "validated_from")
                 machine = qint("machine", None, 0, 2**31)
                 for s in SIM.sessions:
                     if s is SIM.s and s["status"] != "stopped":
                         s["cores_done"] = sum(r["phase"] == "hardened" for r in s["rows"])
-                return {"sessions": [{k: s[k] for k in keys} for s in reversed(SIM.sessions)
+                return {"sessions": [{k: s.get(k) for k in keys} for s in reversed(SIM.sessions)
                                      if machine is None or s.get("machine") == machine]}
             if path.startswith("/api/sessions/"):
                 sid = path.rsplit("/", 1)[1]
                 core = qint("core", None, 0, 4096)
+                limit = qint("limit", 200, 0, 1 << 31)  # the newest `limit` tests; 0: every test of the session
                 for s in SIM.sessions:
                     if str(s["id"]) == sid:
-                        keys = ("id", "machine", "created_at", "updated_at", "status", "status_reason", "cpu_model", "bios_version", "cores_done", "cores_total")
+                        keys = ("id", "machine", "created_at", "updated_at", "status", "status_reason", "cpu_model", "bios_version", "cores_done", "cores_total",
+                                "validated_from")
                         tests = s["tests"] if core is None else [t for t in s["tests"] if core in t["cores"]]
-                        return {**{k: s[k] for k in keys}, "cores": [dict(r) for r in s.get("rows", [])],
-                                "bench": copy.deepcopy(s.get("bench")), "tests": list(reversed(tests[-200:]))}
+                        return {**{k: s.get(k) for k in keys}, "cores": [dict(r) for r in s.get("rows", [])],
+                                "bench": copy.deepcopy(s.get("bench")), "tests": list(reversed(tests[-limit:] if limit else tests))}
                 raise ApiError(404, f"session {sid} not found")
         if method == "POST" and path == "/api/machine":
             self.signed(method)
@@ -2953,6 +3390,8 @@ class Handler(BaseHTTPRequestHandler):
                 return getattr(SIM, action)(WHO)
             if action == "check-performance":
                 return SIM.check_performance(WHO)
+            if action == "validate-again":
+                return SIM.validate_again(WHO)
         if path == "/dev/jump" and method in ("GET", "POST"):
             return SIM.jump(q.get("to", [""])[0])
         if path == "/dev/devices" and method == "POST":  # fake devices for a populated list
@@ -3046,26 +3485,25 @@ class Handler(BaseHTTPRequestHandler):
         if margin is None:
             margin = min(10, (s.get("bench") or {}).get("margin", 2))
         complete = s["status"] == "completed" and not any(r["provisional"] for r in s["rows"] if r["core"] in s["order"])
+        # round L: against the values in this response, at its margin
+        contra = SIM.contradictions(s, SIM.sheet_values(s, margin))
         rows, lines = [], []
         for r in s["rows"]:
             if r["core"] not in s["order"]:
                 continue
             v = r["best"] if r["phase"] == "hardened" else None
-            rec = None if v is None else recommended_bios(v, margin, r["baseline"])
+            rec = SIM.sheet_value(s, r, margin)
             perf = (s.get("perf") or {}).get(r["core"])
-            if perf and perf["recommended"] is not None and rec is not None:
-                # the clock check's offset is the sheet value; a larger margin than the benchmark's still moves it toward 0
-                rec = max(rec, perf["recommended"]) if perf["recommended"] <= 0 else min(rec, perf["recommended"])
             rows.append({"core": r["core"], "phase": r["phase"], "validated": v, "provisional": r["provisional"],
                          "recommended_bios": rec,
                          "perf": None if not perf else {k: x for k, x in perf.items() if not k.startswith("_")},
-                         "note": r.get("note")})
+                         "note": r.get("note"), "contradicted": contra.get(r["core"])})
             shown = "(excluded)" if r["phase"] == "excluded" else "(not finished)" if rec is None else \
-                f"{signed(rec)}{' (provisional)' if r['provisional'] else ''}"  # as zencurved writes it
+                f"{signed(rec)}{' (provisional)' if r['provisional'] else ' (not final: a later test failed it)' if r['core'] in contra else ''}"
             line = f"Core {r['core']}: {shown}"
             lines.append(f"{line} – {r['note']}" if r.get("note") else line)
         return {"session_id": s["id"], "machine": s.get("machine"), "complete": complete, "margin": margin, "cores": rows,
-                "text": "\n".join(lines)}
+                "contradicted_cores": sorted(contra), "text": "\n".join(lines)}
 
     def stream(self):
         raw = self.headers.get("Last-Event-ID")

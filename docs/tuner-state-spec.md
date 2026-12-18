@@ -61,6 +61,75 @@ persisted and cleared whenever the core moves to the next tier or leaves hardeni
   (`tier_failed_near_stock`, persisted). Resuming accepts stock for the core; the owner can
   instead remove the tier in Settings for the next session.
 
+## Full passes (not upstream)
+
+A Prime95 test cycles through the FFT sizes of its preset, and y-cruncher through its
+component tests. A fixed slot can end before the size that fails is reached: the owner's
+core 7 failed Prime95 AVX2 large at 5600K at a value that had passed every test of its
+session. So these tests run one full pass of their test set (`Coverage::FullPass`): at least
+their duration, at most a cap. The runner stops a test at the first moment both hold: the
+duration is over and every torture thread (every lane of a parallel test) has run its whole
+list.
+
+- **Which tests.** The confirmation of a searched value runs a full pass, capped by
+  `confirm_pass_cap_seconds` (default 30 min). So does each sustained mprime or y-cruncher
+  hardening tier, capped by `tier_pass_cap_seconds` (default 45 min); the minimum for both is
+  `confirm_duration_seconds`. The coarse and fine search, the spectrum and curve tiers, the
+  validation stages and the crash hunt stay timed. A cap of 0 makes that test timed again.
+- **Default tiers, in order.** Prime95 AVX2 large (the load that failed core 7), SSE huge
+  (CoreCycler's default, the highest single-core boost), SSE small, SSE large, y-cruncher,
+  SSE small with varying load, SSE small curve.
+- **Minutes per FFT size.** mprime runs every FFT size of a preset for `TortureTime`
+  minutes before the next one. With its default (more than 5 minutes, measured), a
+  300 s test never left the first size of its preset. zencurve uses 1 minute, so each size
+  gets one test of 20 to 60 s on a 7700X. A tier's `torture_minutes` (1 to 60, default 1)
+  stays longer on every size, and its cap grows by the same factor. A test request can
+  also pin one size (`fft_pin_k`), which mprime then runs continuously.
+- **Hitting the cap.** A pass that stopped at the cap is still a pass, but the test does not
+  count as covered:
+  1. it runs once more at the same offset with twice the cap (`pass_retry`, persisted);
+  2. if it falls short again, the tier goes on as passed, and the core keeps a plain reason
+     ("Prime95 AVX2 large could not finish one full pass in 90 min.",
+     `coverage_short`).
+
+  Such a core's value is provisional (`provisional`, `note`) even after the session
+  completes. The reasons are dropped only when the core is confirmed again from scratch (a
+  new confirmation, or validating again).
+- **No report counts as none.** A workload with a pass notion (`Workload::has_full_pass`: a
+  sustained or parallel mprime / y-cruncher test) that reports no coverage is treated like
+  a test that hit the cap. A workload without one runs its duration.
+- **Interrupted tests.** A full-pass test that was cancelled or interrupted (pause and
+  power-off, a daemon restart) earns no pass, and its partial coverage counts for nothing.
+  The same step runs again from the start, with the same cap; a retry keeps its doubled cap.
+  Every finished tier and core stays done.
+- **Measured pass times** (`pass_times`, persisted) feed the time estimates. Each one is the
+  elapsed time of the latest single-core test of that spec that finished a full pass.
+
+## Validating again (not upstream)
+
+`Tuner::validate_again(current)` reopens a session that has a value for every core that is
+not excluded: a completed session, or one stopped during validation, the benchmark or a
+performance check. A quarantined session is refused, and so is a session where a core still
+has no value.
+
+- **What runs.** Every core that is not excluded starts the hardening tiers of `current`
+  (the owner's settings now, with their full-pass caps) at its final value. Then a fresh
+  validation pass runs from stage 1, then the tuned benchmark.
+- **Failures** back the core off as in the first run, so a value only stays the same or
+  becomes less aggressive.
+- **Final values.** Values are provisional until that fresh pass is clean (I9).
+- **Kept:** values, baselines (positive floors too), crash and machine-check evidence, the
+  stock check and stock benchmark, the excluded cores.
+- **Dropped:** completion, validation progress, the tuned benchmark and its performance
+  check, pauses, waits, the outstanding test, and each core's full-pass shortfalls.
+
+`validate_again_estimate(current)` and `remaining_estimate()` add up the time needed:
+- each core's hardening tiers, at this machine's measured pass time where known, else a
+  nominal one, kept between the tier's minimum and its cap;
+- the rest of any search and confirmation;
+- the validation stages not yet passed;
+- the benchmark.
+
 ## Hard-crash transitions (`Rules::apply_crash_penalty`)
 
 Every search, confirm and terminal phase is forced into backoff_preconfirm (a crash

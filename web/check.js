@@ -2,7 +2,7 @@
 // he chooses, without a BIOS change. The tuner calls it a check (POST/DELETE /api/check,
 // GET /api/checks, `check` in /api/status); here it is a test run. The machine may crash
 // during one: that is a result, recorded on the next boot, and the page says so.
-import { $, $$, h, isObj, obj, arr, num, str, setText, setAttr, show, store, typo, fmtOff, parseOff, fmtDur, fmtClock, fmtDateTime, coreRanges } from './util.js';
+import { $, $$, h, isObj, obj, arr, num, str, setText, setAttr, show, store, typo, fmtOff, parseOff, fmtDur, fmtClock, fmtDateTime, coreRanges, unitName } from './util.js';
 import { S, getJSON, command, generalGate, setWhy, daemonState, session, sessionLive, machineInfo, announce } from './state.js';
 import { fmtScore } from './perf.js';
 
@@ -40,6 +40,54 @@ const sameSpec = (a, b) => isObj(a) && isObj(b) && a.backend === b.backend && (a
 const testOf = (w) => (obj(w).kind === 'memory' ? TESTS.find((t) => t.memory) : obj(w).kind === 'bench' ? TESTS.find((t) => t.bench)
   : TESTS.find((t) => t.spec && sameSpec(t.spec, obj(w).spec)));
 const isBench = (w) => obj(w).kind === 'bench';
+/** Prime95 and y-cruncher go through a set of units (FFT sizes, component tests): they can run "one full pass" of it. */
+const hasPass = (w) => obj(w).kind === 'stress' && ['mprime', 'y_cruncher'].includes(str(obj(obj(w).spec).backend));
+
+/**
+ * How far a test got through its load's set (round L, `coverage {units_done, full_pass, last_unit}` of a step or a
+ * session's test), in words: { at, words, tone } or null. `at`: where it failed ("at FFT 5600K"); `words`: "one full
+ * pass (26 FFT sizes)", "stopped after 17 FFT sizes, before one full pass", "3 FFT sizes, not a full pass", "9 FFT
+ * sizes done". `state` as a step's (passed, failed, crashed, stopped, error); `goal` its `coverage_goal`.
+ */
+export function coverageWords(cov, state, goal, pin = null) {
+  // one pinned FFT size runs that size the whole time: no pass to speak of
+  if (pin != null) return state === 'failed' || state === 'crashed' ? { at: `at FFT ${pin}K`, words: '', tone: null } : state === 'passed' ? { at: '', words: `FFT ${pin}K only`, tone: null } : null;
+  if (!isObj(cov)) {
+    return goal === 'full_pass' && ['passed', 'failed', 'crashed', 'stopped', 'error'].includes(state) ? { at: '', words: 'coverage unknown', tone: null } : null;
+  }
+  const done = arr(cov.units_done).filter((u) => typeof u === 'string'), last = str(cov.last_unit), n = done.length;
+  const fft = [...done, last].filter(Boolean).every((u) => /^\d+K$/.test(u));
+  const units = `${n} ${fft ? 'FFT size' : 'test'}${n === 1 ? '' : 's'}`;
+  if ((state === 'failed' || state === 'crashed') && last) return { at: `at ${unitName(last)}`, words: n ? `${units} done before it` : '', tone: null };
+  if (cov.full_pass === true) return { at: '', words: `one full pass (${units})`, tone: 'ok' };
+  if (state === 'passed') {
+    // a session's tests carry no goal: a timed test covers part of the set by design, said without alarm
+    return goal === 'full_pass' ? { at: '', words: `stopped after ${units}, before one full pass`, tone: 'warn' }
+      : { at: '', words: goal === 'timed' ? `${units}, not a full pass` : `${units} covered`, tone: null };
+  }
+  return n ? { at: '', words: `${units} done`, tone: null } : null;
+}
+const covSpan = (c) => (c?.words ? h('span', { class: 'tstep__cov', 'data-tone': c.tone }, c.words) : '');
+/** GET /api/checks `limits.pass_minutes` of a load's spec ("avx2/large", "y_cruncher/avx2"): { nominal_minutes, cap_minutes } at 1 min per FFT size. */
+function passMinutes(w) {
+  const sp = obj(obj(w).spec);
+  return obj(obj(obj(C.limits).pass_minutes)[sp.backend === 'y_cruncher' ? `y_cruncher/${str(sp.mode)}` : `${str(sp.mode)}/${str(sp.fft)}`]);
+}
+/**
+ * The cap of a full pass, minutes: max(the step's minutes, the cap of its load × Prime95's minutes on each FFT size).
+ * The cap is the tuner's for that load (`limits.pass_minutes`), else its general one; null when unknown.
+ */
+function passCap(minutes, w, fallback = null) {
+  const cap = num(passMinutes(w).cap_minutes) ?? fallback ?? num(obj(C.limits).full_pass_cap_minutes);
+  return cap == null ? null : Math.max(cap * tortureOf(w), minutes ?? 0);
+}
+/** How long one pass of a load takes on one core, minutes, when the tuner knows it. */
+function passNominal(w) {
+  const n = num(passMinutes(w).nominal_minutes);
+  return n == null ? null : n * tortureOf(w);
+}
+/** The load of a recheck's first stage. */
+const RECHECK_FULL_PASS = { kind: 'stress', spec: { backend: 'mprime', mode: 'avx2', fft: 'large' } };
 /** A step's length in seconds: its own `seconds` (a benchmark, the Curve Shaper check), else its minutes. */
 const stepSeconds = (s, k) => num(obj(s).seconds) ?? (num(obj(s).minutes) ?? num(k.minutes) ?? 0) * 60;
 /** How long a run loads each core (or all of them), in words: "5 min", "20 s". */
@@ -50,27 +98,38 @@ function runLength(k) {
 
 /** "zencurve bursts", "Prime95 AVX2, small FFT, on/off": a run's load in the words of the form. */
 function workloadName(w) {
-  const t = testOf(w), shape = str(obj(w).shape);
+  const t = testOf(w), shape = str(obj(w).shape), pin = pinOf(w);
+  // one pinned size says which, not the range it lies in
+  if (pin != null) return `Prime95 ${str(obj(obj(w).spec).mode).toUpperCase()}, FFT ${pin}K only${shape && shape !== 'sustained' && Object.hasOwn(SHAPES, shape) ? `, ${SHAPES[shape][0].toLowerCase()}` : ''}`;
   if (!t) {
     const sp = obj(obj(w).spec);
-    return [str(sp.backend).replace(/_/g, '-') || 'unknown test', str(sp.mode).toUpperCase(), sp.fft ? `${str(sp.fft).replace(/_/g, ' ')} FFT` : ''].filter(Boolean).join(' ');
+    return [str(sp.backend).replace(/_/g, '-') || 'unknown test', str(sp.mode).toUpperCase(), sp.fft ? `${str(sp.fft).replace(/_/g, ' ')} FFT` : ''].filter(Boolean).join(' ') + knobsName(w);
   }
-  if (!shape || shape === 'sustained' || !Object.hasOwn(SHAPES, shape)) return t.name;
+  if (!shape || shape === 'sustained' || !Object.hasOwn(SHAPES, shape)) return t.name + knobsName(w);
   // "zencurve bursts with idle watch", not "zencurve bursts, bursts"
-  return shape === 'spectrum' && /bursts$/.test(t.name) ? `${t.name} with idle watch` : `${t.name}, ${SHAPES[shape][0].toLowerCase()}`;
+  return (shape === 'spectrum' && /bursts$/.test(t.name) ? `${t.name} with idle watch` : `${t.name}, ${SHAPES[shape][0].toLowerCase()}`) + knobsName(w);
 }
+/** Prime95's knobs of a load (`torture_minutes`, `fft_pin_k` in its spec): ", 3 min per FFT size"; a pinned size names the load. */
+const pinOf = (w) => num(obj(obj(w).spec).fft_pin_k);
+const tortureOf = (w) => num(obj(obj(w).spec).torture_minutes) ?? 1;
+function knobsName(w) {
+  const tm = tortureOf(w);
+  return tm !== 1 ? `, ${tm} min per FFT size` : '';
+}
+/** "5600K" → 5600, "9M" → 9216: an FFT size as Prime95 reports it, in K. */
+const sizeK = (u) => { const m = /^(\d+)([KM])$/.exec(str(u)); return m ? Number(m[1]) * (m[2] === 'M' ? 1024 : 1) : null; };
 
 // The form. `co`: core -> offset, or null for "as now" (the tuner keeps what the core holds).
 // `touched`: the owner changed something, so nothing is filled in by itself any more.
 const F = { ready: false, touched: false, cores: new Set(), co: new Map(), source: '', mode: 'each', keep: false, test: 'zencurve', shape: 'sustained',
-  custom: null, minutes: 5, plan: 'high_performance', note: '', busy: false };
+  custom: null, minutes: 5, cover: 'timed', torture: 1, pinOn: false, pin: null, plan: 'high_performance', note: '', busy: false };
 
 // Windows' power plans a test can run under (`power_plan`); a run stored before the choice existed ran balanced.
 const PLANS = { high_performance: 'High performance', balanced: 'Balanced' };
 const planName = (p) => PLANS[str(p)] ?? PLANS.balanced;
 /** A step's plan in words, its own when it has one, else its run's. */
 const stepPlan = (s, k) => planName(s?.power_plan ?? k.power_plan);
-const C = { list: [], current: {}, presets: {}, loaded: false, loading: false, err: '', key: '', sheet: null, open: false, wantCore: null,
+const C = { list: [], current: {}, presets: {}, limits: {}, loaded: false, loading: false, err: '', key: '', sheet: null, open: false, wantCore: null,
   listKey: '', runKey: '', coresKey: '', recheckCtx: null };
 
 // "Recheck these values" (the tuner's preset `recheck`): every core alone at its sheet value under zencurve's
@@ -79,7 +138,11 @@ const isRecheck = (k) => str(obj(k).preset) === 'recheck';
 /** The preset's minutes as the tuner reports them (GET /api/checks `presets.recheck`), each null until known. */
 function recheckMinutes() {
   const p = obj(C.presets.recheck);
-  return { alone: num(p.alone_minutes), pair: num(p.pair_minutes), together: num(p.together_minutes), control: num(p.control_minutes) };
+  // round L: Prime95 AVX2 large first, each core until one full pass, at least and at most these (the load's own cap
+  // where the tuner gives one); null where the tuner has no full-pass stage
+  const fullPass = num(p.full_pass_minutes), presetCap = num(p.full_pass_cap_minutes);
+  return { alone: num(p.alone_minutes), pair: num(p.pair_minutes), together: num(p.together_minutes), control: num(p.control_minutes),
+    fullPass, fullPassCap: presetCap == null ? null : passCap(fullPass, RECHECK_FULL_PASS, presetCap) };
 }
 // "Check Curve Shaper" (preset `curve_shaper`): does this CPU act on it? Three short steps on the best-rated core.
 const isShaper = (k) => str(obj(k).preset) === 'curve_shaper';
@@ -177,6 +240,11 @@ function again(k) {
   F.plan = Object.hasOwn(PLANS, str(k.power_plan)) ? k.power_plan : 'balanced';
   const m = num(k.minutes);
   F.minutes = m != null && m >= 1 && m <= 120 ? Math.round(m) : 5;
+  F.cover = str(k.coverage) === 'full_pass' ? 'full_pass' : 'timed';
+  F.torture = tortureOf(k.workload);
+  F.pin = pinOf(k.workload);
+  F.pinOn = F.pin != null;
+  if (F.torture !== 1 || F.pinOn) $('#t-p95').open = true;
   // a test or load shape this form does not offer runs again exactly as it was
   let t = testOf(k.workload);
   const shape = str(obj(k.workload).shape) || 'sustained';
@@ -196,13 +264,34 @@ const theTest = () => TESTS.find((t) => t.id === F.test) ?? TESTS[0];
 function workload() {
   if (F.custom) return F.custom;
   const t = theTest();
-  return t.memory ? { kind: 'memory' } : t.bench ? { kind: 'bench' } : { kind: 'stress', spec: t.spec, shape: t.shapes.includes(F.shape) ? F.shape : 'sustained' };
+  if (t.memory) return { kind: 'memory' };
+  if (t.bench) return { kind: 'bench' };
+  // Prime95's knobs, where the tuner offers them and they differ from its defaults
+  const knobs = t.spec.backend === 'mprime' && p95Limits() ? {
+    ...(F.torture !== 1 ? { torture_minutes: F.torture } : {}),
+    ...(F.pinOn && F.pin != null ? { fft_pin_k: F.pin } : {}),
+  } : {};
+  return { kind: 'stress', spec: { ...t.spec, ...knobs }, shape: t.shapes.includes(F.shape) ? F.shape : 'sustained' };
+}
+/** GET /api/checks `limits` for Prime95's knobs: { torture: {min, max}, range: [lo, hi] K of the test's FFT range, seen }; null without them. */
+function p95Limits() {
+  const l = obj(C.limits), tm = obj(l.torture_minutes);
+  if (num(tm.min) == null || num(tm.max) == null) return null;
+  const t = theTest(), fft = str(t.spec?.fft), mode = str(t.spec?.mode);
+  const r = arr(obj(l.fft_range_k)[fft]).map(num);
+  const seen = arr(obj(l.fft_sizes_seen)[`${mode}/${fft}`]).map((u) => [str(u), sizeK(u)]).filter(([, k]) => k != null);
+  return { torture: [num(tm.min), num(tm.max)], range: r.length === 2 && r[0] != null && r[1] != null ? r : null, seen };
 }
 
 /** What stops the start, in words, or ''. */
 function problem() {
   const [lo, hi] = range();
   if (!F.cores.size) return 'Choose at least one core.';
+  const sp = obj(workload().spec), lim = sp.backend === 'mprime' ? p95Limits() : null;
+  if (lim && F.pinOn) {
+    const [a, b] = lim.range ?? [null, null];
+    if (F.pin == null || (a != null && (F.pin < a || F.pin > b))) return `Type one FFT size${a != null ? ` from ${a}K to ${b}K` : ''}, or switch “One FFT size only” off.`;
+  }
   for (const [c, v] of F.co) {
     if (v != null && (!Number.isInteger(v) || v < lo || v > hi)) return `Core ${c}: an offset is a whole number from ${fmtOff(lo)} to ${fmtOff(hi)}.`;
   }
@@ -338,9 +427,60 @@ function renderForm() {
     : plan === 'high_performance'
       ? 'Like Windows’ High performance plan: every awake core is asked for its highest clock at once, so light work after idle starts straight at full clock.'
       : 'The tuner’s usual setting: a core ramps its clock up when work arrives.');
+  // Prime95's own knobs: minutes on each FFT size, one FFT size only (where the tuner offers them)
+  const lim = t?.spec?.backend === 'mprime' ? p95Limits() : null;
+  show($('#t-p95'), !!lim);
+  const pinned = !!lim && F.pinOn;
+  if (lim) {
+    const [tmin, tmax] = lim.torture;
+    if (F.torture < tmin || F.torture > tmax) F.torture = 1;
+    for (const b of $$('#t-torture .segmented__item')) {
+      const m = Number(b.dataset.torture);
+      show(b, m >= tmin && m <= tmax);
+      setAttr(b, 'aria-checked', m === F.torture ? 'true' : 'false');
+    }
+    setText($('#t-torture-desc'), pinned ? `With one FFT size only, Prime95 starts that size again every ${F.torture} min.`
+      : F.torture === 1 ? 'Prime95’s default: one minute on each FFT size, then the next.'
+        : `${F.torture} min on each FFT size before the next: a size that fails only after a few minutes there is reached. A full pass takes about ${F.torture} times as long.`);
+    $('#t-pin').checked = F.pinOn;
+    setText($('#t-pin-desc'), pinned && F.pin != null ? `Prime95 runs FFT ${F.pin}K for the whole time, for example the size a test failed at. Not with one full pass.`
+      : 'Prime95 runs one FFT size for the whole time instead of going through its range, for example the size a test failed at.');
+    show($('#t-pin-row'), pinned);
+    show($('#t-pin-range'), pinned);
+    const pick = $('#t-pin-seen');
+    const key = JSON.stringify(lim.seen);
+    if (pick.dataset.key !== key) {
+      pick.dataset.key = key;
+      pick.replaceChildren(h('option', { value: '' }, 'Sizes Prime95 ran here'), ...lim.seen.map(([u, k]) => h('option', { value: String(k) }, u)));
+    }
+    // a fresh machine has none on record: the typed size is all there is
+    show(pick, lim.seen.length > 0);
+    pick.value = lim.seen.some(([, k]) => k === F.pin) ? String(F.pin) : '';
+    const pinIn = $('#t-pin-k');
+    if (document.activeElement !== pinIn) pinIn.value = F.pin == null ? '' : String(F.pin);
+    const [a, b] = lim.range ?? [null, null];
+    setAttr(pinIn, 'aria-invalid', pinned && (F.pin == null ? pinIn.value.trim() !== '' : a != null && (F.pin < a || F.pin > b)) ? 'true' : null);
+    setText($('#t-pin-range'), a != null ? `From ${a}K to ${b}K in Prime95’s ${str(t.spec.fft)} range.${lim.seen.length ? ' The list holds the sizes Prime95 ran on this machine.' : ''}` : '');
+    setText($('#t-p95-now'), pinned ? `· FFT ${F.pin ?? '?'}K only${F.torture !== 1 ? `, ${F.torture} min` : ''}` : F.torture !== 1 ? `· ${F.torture} min per FFT size` : '');
+  }
+  // "one full pass" for Prime95 and y-cruncher: every FFT size (every test) once, at least the minutes, at most the cap.
+  // Only a sustained load has a pass (the tuner refuses it with bursts or on/off), and one pinned size runs for its
+  // minutes: either puts the choice back to minutes.
+  const passable = hasPass(workload()) && str(workload().shape) === 'sustained';
+  if (!passable || pinned) F.cover = 'timed';
+  const full = F.cover === 'full_pass';
+  show($('#t-cover-row'), passable && !bench);
+  for (const b of $$('#t-cover .segmented__item')) {
+    setAttr(b, 'aria-checked', b.dataset.cover === F.cover ? 'true' : 'false');
+    b.disabled = b.dataset.cover === 'full_pass' && pinned;
+  }
+  const sizes = str(obj(workload().spec).backend) === 'y_cruncher' ? 'every one of y-cruncher’s tests' : 'every FFT size of Prime95’s range';
+  setText($('#t-cover-desc'), pinned ? 'One FFT size runs for the minutes below: one full pass does not apply to it.'
+    : full ? `Runs until it has gone through ${sizes} once, so a size that fails is reached. The minutes below are the least.`
+      : `A fixed time. Prime95 and y-cruncher go through their sizes in turn: a short run covers only some of them.`);
   show($('#t-minutes-row'), !bench);
   setText($('#t-minutes'), String(F.minutes));
-  setText($('#t-minutes-label'), together ? 'Minutes in all' : 'Minutes per core');
+  setText($('#t-minutes-label'), `${together ? 'Minutes in all' : 'Minutes per core'}${full ? ', at least' : ''}`);
   $('#t-min-dec').disabled = F.minutes <= MINUTES[0];
   $('#t-min-inc').disabled = F.minutes >= MINUTES[MINUTES.length - 1];
 
@@ -350,8 +490,11 @@ function renderForm() {
   setText($('#t-bench-total'), !bench || !n ? '' : total == null ? `${n === 1 ? 'One core' : `${n} cores, one at a time`}, each as long as the tuner’s benchmark runs it.`
     : n === 1 ? `One core for ${dur(total)}.` : `${n} cores, one at a time, ${benchSecs} s each: ${dur(total)} in all.`);
   show($('#t-bench-row'), bench && n > 0);
-  setText($('#t-total'), !n || bench ? '' : together ? `${n === 1 ? 'One core' : `${n} cores together`} for ${dur(total)}.`
-    : n === 1 ? `One core for ${dur(total)}.` : `${n} cores, one at a time, ${F.minutes} min each: ${dur(total)} in all.`);
+  const cap = full ? passCap(F.minutes, workload()) : null, pass = full ? passNominal(workload()) : null;
+  setText($('#t-total'), !n || bench ? '' : full
+    ? `${together ? `${n === 1 ? 'One core' : `${n} cores together`} until each has done one full pass` : n === 1 ? 'One core until one full pass' : `${n} cores, one at a time, each until one full pass`}${pass != null ? ` (a pass takes about ${dur(Math.round(pass) * 60)})` : ''}: at least ${F.minutes} min${cap ? `, at most ${cap} min${together || n === 1 ? '' : ` each, up to ${dur((together ? 1 : n) * cap * 60)} in all`}` : ''}.`
+    : together ? `${n === 1 ? 'One core' : `${n} cores together`} for ${dur(total)}.`
+      : n === 1 ? `One core for ${dur(total)}.` : `${n} cores, one at a time, ${F.minutes} min each: ${dur(total)} in all.`);
   const gate = startGate();
   const start = $('#t-start');
   start.disabled = !!gate || F.busy;
@@ -369,7 +512,8 @@ async function start() {
   for (const [c, v] of F.co) if (v != null && (together || F.keep || F.cores.has(c))) co[String(c)] = v;
   // a benchmark has no minutes (as long as the tuner's own) and always runs under Balanced
   const body = { cores: [...F.cores].sort((a, b) => a - b), co, mode: together ? 'together' : 'each', keep_others: !together && F.keep, workload: w,
-    ...(bench ? {} : { minutes: F.minutes }), power_plan: bench ? 'balanced' : F.plan };
+    ...(bench ? {} : { minutes: F.minutes }), power_plan: bench ? 'balanced' : F.plan,
+    ...(hasPass(w) && F.cover === 'full_pass' && str(w.shape) === 'sustained' ? { coverage: 'full_pass' } : {}) };
   F.busy = true;
   F.note = '';
   renderForm();
@@ -401,19 +545,29 @@ export async function stopCheck() {
  */
 function timeLeft(k) {
   const t = isObj(S.status?.test) ? S.status.test : null;
-  const dur = num(t?.duration_s), base = num(t?.elapsed_s);
+  // a full-pass step runs at least `duration_s`, at most `full_pass_cap_s`: it ends once the pass is done
+  const cap = num(t?.full_pass_cap_s), dur = cap ?? num(t?.duration_s), base = num(t?.elapsed_s);
   if (dur == null || base == null) return null;
   const el = Math.min(dur, base + (S.stale ? 0 : (performance.now() - S.statusPerf) / 1000));
   const steps = arr(k.steps).filter(isObj);
-  let rest = steps.filter((s) => str(s.state) === 'pending').reduce((sum, s) => sum + stepSeconds(s, k), 0);
-  if (isRecheck(k) && steps.every((s) => str(s.role) === 'alone')) {
+  // what is left of the run: each pending step's length, a full-pass step's cap (so the total is the most it takes)
+  let upTo = cap != null;
+  let rest = steps.filter((s) => str(s.state) === 'pending').reduce((sum, s) => {
+    if (s.coverage_goal !== 'full_pass') return sum + stepSeconds(s, k);
+    const most = passCap(num(s.minutes) ?? num(k.minutes), s.workload ?? k.workload, s.role === 'full_pass' ? recheckMinutes().fullPassCap : null);
+    upTo = true;
+    return sum + (most ?? num(s.minutes) ?? 0) * 60;
+  }, 0);
+  if (isRecheck(k) && steps.every((s) => ['alone', 'full_pass'].includes(str(s.role)))) {
     const m = recheckMinutes();
     rest += ((m.pair ?? 0) + (m.together ?? 0)) * 60;
   }
-  return { step: dur - el, all: dur - el + rest, p: dur > 0 ? el / dur : 0 };
+  return { step: dur - el, all: dur - el + rest, p: dur > 0 ? el / dur : 0, el, full: cap != null, upTo };
 }
+/** "3:12 left", or for a full pass "12:03 so far, at most 32:57 left". */
+const leftWords = (left) => (left.full ? `${fmtClock(Math.floor(left.el))} so far, at most ${fmtClock(Math.ceil(left.step))} left` : `${fmtClock(Math.ceil(left.step))} left`);
 /** The countdown inside a running step's words; tickRun() keeps it current. */
-const liveLeft = (left) => h('span', { class: 'tstep__left' }, left ? `${fmtClock(Math.ceil(left.step))} left` : '');
+const liveLeft = (left) => h('span', { class: 'tstep__left' }, left ? leftWords(left) : '');
 
 const STEP_TONE = { passed: 'ok', failed: 'bad', crashed: 'bad', error: 'warn', running: 'live' };
 /** +179, −3.1, 0.0: a change with its sign. */
@@ -437,16 +591,18 @@ function stepText(s, k, left) {
   const ran = num(s.ran_s), after = ran == null || ran < 1 ? '' : ` after ${dur(ran)}`;
   const blamed = arr(s.failed_cores).map(num).filter((c) => c != null);
   const who = num(s.core) == null && blamed.length ? `: core${blamed.length > 1 ? 's' : ''} ${coreRanges(blamed)}` : '';
-  switch (str(s.state)) {
+  const state = str(s.state), cov = coverageWords(s.coverage, state, s.coverage_goal, pinOf(s.workload ?? k.workload));
+  const at = cov?.at ? ` ${cov.at}` : '', tail = covSpan(cov) ? [', ', covSpan(cov)] : [];
+  switch (state) {
     case 'passed': {
       const text = `passed${ran == null ? '' : `, ${dur(ran)}`}`, m = measured(s);
-      return m ? [text, m] : text;
+      return [text, ...tail, m];
     }
-    case 'failed': return `failed${who}${after}`;
+    case 'failed': return [`failed${who}${at}${after}`, ...tail];
     // the tuner knows a crash only to its last sign of life, written every 30 s
-    case 'crashed': return ran == null ? 'the machine crashed' : ran < 30 ? 'the machine crashed within 30 s' : `the machine crashed after about ${dur(ran)}`;
-    case 'stopped': return `stopped${after}`;
-    case 'error': return `could not be tested${after}`;
+    case 'crashed': return [ran == null ? 'the machine crashed' : ran < 30 ? 'the machine crashed within 30 s' : `the machine crashed after about ${dur(ran)}`, at && `,${at}`, ...tail];
+    case 'stopped': return [`stopped${after}`, ...tail];
+    case 'error': return [`could not be tested${after}`, ...tail];
     case 'running': return left ? ['running, ', liveLeft(left)] : 'running';
     case 'pending': return 'waiting';
     case 'not_run': return 'not run';
@@ -465,10 +621,13 @@ function recheckList(k, left) {
   const ran = (s) => num(s.ran_s);
   const how = (s, tool) => {
     const r = ran(s), after = r == null || r < 1 ? '' : ` after ${dur(r)}`;
+    const cov = coverageWords(s.coverage, str(s.state), s.coverage_goal, pinOf(s.workload ?? k.workload)), at = cov?.at ? ` ${cov.at}` : '';
+    // a full pass says so; a timed step's part of a pass would only add noise to the line
+    const tail = cov?.words && (s.coverage_goal === 'full_pass' || cov.tone) ? `, ${cov.words}` : '';
     switch (str(s.state)) {
-      case 'passed': return `${tool} passed${r == null ? '' : ` ${dur(r)}`}`;
-      case 'failed': return `${tool} failed${after}`;
-      case 'crashed': return `the machine crashed under ${tool}${r == null ? '' : r < 30 ? ' within 30 s' : ` after about ${dur(r)}`}`;
+      case 'passed': return `${tool} passed${r == null ? '' : ` ${dur(r)}`}${tail}`;
+      case 'failed': return `${tool} failed${at}${after}`;
+      case 'crashed': return `the machine crashed under ${tool}${r == null ? '' : r < 30 ? ' within 30 s' : ` after about ${dur(r)}`}${at && `,${at}`}`;
       case 'stopped': return `${tool} stopped${after}`;
       case 'error': return `${tool} gave no result${after}`;
       case 'running': return [`${tool} running, `, liveLeft(left)];
@@ -479,15 +638,20 @@ function recheckList(k, left) {
   };
   // each load's outcome in its own colour: zencurve may fail where Prime95 at the same value passes
   const part = (s, ...kids) => h('span', { class: 'tstep__part', 'data-tone': STEP_TONE[str(s.state)] ?? null }, ...kids);
+  // round L: Prime95 AVX2 large until one full pass comes first, on every core
+  const full = new Map(steps.filter((s) => s.role === 'full_pass').map((s) => [num(s.core), s]));
   const lines = steps.filter((s) => s.role === 'alone').map((s) => {
-    const core = num(s.core), c = control.get(core);
+    const core = num(s.core), c = control.get(core), f = full.get(core);
     let text = how(s, 'zencurve'), state = str(s.state);
-    if (c) {
-      const tail = str(c.state) === 'pending' ? 'Prime95 at the same value next' : how(c, 'Prime95');
-      text = [part(s, text), '; ', part(c, tail, str(c.state) === 'pending' || str(c.state) === 'running' ? '' : ' at the same value')];
-      state = str(c.state) === 'running' ? 'running' : '';
+    if (c || f) {
+      const ctl = c && (str(c.state) === 'pending' ? 'Prime95 at the same value next' : how(c, 'Prime95'));
+      text = [
+        f ? [part(f, how(f, 'Prime95 AVX2 large')), '; '] : '',
+        part(s, text),
+        c ? ['; ', part(c, ctl, str(c.state) === 'pending' || str(c.state) === 'running' ? '' : ' at the same value')] : ''].flat();
+      state = [f, s, c].some((x) => x && str(x.state) === 'running') ? 'running' : '';
     }
-    const msg = [stepPlan(s, k), s.message, c?.message].filter(Boolean).map(typo).join(' · ');
+    const msg = [stepPlan(s, k), f?.message, s.message, c?.message].filter(Boolean).map(typo).join(' · ');
     return h('li', { class: 'tstep', 'data-tone': STEP_TONE[state] ?? null },
       h('span', { class: 'tstep__what' }, 'Core ', h('b', {}, String(core))),
       h('span', { class: 'tstep__off num' }, fmtOff(num(co[String(core)]))),
@@ -505,7 +669,7 @@ function recheckList(k, left) {
   const pair = steps.find((s) => s.role === 'pair');
   if (pair) lines.push(group('Best cores together', pair, [how(pair, 'zencurve'), blamedOf(pair)], [`cores ${coreRanges(arr(pair.cores))}`, stepPlan(pair, k), pair.message]));
   const together = steps.find((s) => s.role === 'together');
-  const done = steps.filter((s) => s.role === 'alone').every((s) => !['pending', 'running'].includes(str(s.state)));
+  const done = steps.filter((s) => ['alone', 'full_pass'].includes(s.role)).every((s) => !['pending', 'running'].includes(str(s.state)));
   // all together: once no core failed alone; before that it is what comes next if none does
   if (together || (!done && str(k.state) === 'running')) {
     const text = together ? [how(together, 'zencurve'), blamedOf(together)]
@@ -548,14 +712,17 @@ function what(k) {
     const steps = arr(k.steps).filter(isObj), m = recheckMinutes();
     const mins = (role, known) => num(steps.find((s) => s.role === role)?.minutes) ?? known;
     const alone = mins('alone', m.alone), pair = mins('pair', m.pair), together = mins('together', m.together);
-    return `Recheck of the sheet values · zencurve’s own load, each core alone${alone ? ` ${alone} min` : ''}, then${pair ? ` the best-rated cores together ${pair} min and` : ''} all together${together ? ` ${together} min` : ''} or Prime95 on a core that failed · ${planName(k.power_plan)}`;
+    const full = steps.some((s) => s.role === 'full_pass') ? `Prime95 AVX2 large on each core alone until one full pass${m.fullPassCap ? ` (at most ${m.fullPassCap} min)` : ''}, then ` : '';
+    return `Recheck of the sheet values · ${full}zencurve’s own load, each core alone${alone ? ` ${alone} min` : ''}, then${pair ? ` the best-rated cores together ${pair} min and` : ''} all together${together ? ` ${together} min` : ''} or Prime95 on a core that failed · ${planName(k.power_plan)}`;
   }
   if (isShaper(k)) {
     const s = arr(k.steps).find(isObj);
     return `Curve Shaper check · core ${num(s?.core) ?? '?'} alone under Prime95 SSE at a capped clock, three steps of ${runLength(k)} · ${planName(k.power_plan)}`;
   }
-  return `${workloadName(k.workload)} · ${k.mode === 'together' ? 'together' : 'each alone'}${k.keep_others === true ? ', others keep their offsets' : ''} · ${runLength(k)}${k.mode === 'together' ? '' : ' per core'} · ${planName(k.power_plan)}`;
+  return `${workloadName(k.workload)} · ${k.mode === 'together' ? 'together' : 'each alone'}${k.keep_others === true ? ', others keep their offsets' : ''} · ${lengthWords(k)}${k.mode === 'together' ? '' : ' per core'} · ${planName(k.power_plan)}`;
 }
+/** A run's length per core (or in all): "5 min", "one full pass, at least 5 min". */
+const lengthWords = (k) => (str(k.coverage) === 'full_pass' ? `one full pass, at least ${runLength(k)}` : runLength(k));
 
 const HEADS = {
   passed: ['ok', 'Passed', 'Every chosen core ran without an error. A pass covers this load for this long: it is not a validation.'],
@@ -707,13 +874,13 @@ function tickRun(k) {
   const left = timeLeft(k);
   const el = $('#trun-left');
   if (!el) return;
-  setText(el, left ? `${fmtClock(Math.ceil(left.step))} left${arr(k.steps).length > 1 || isRecheck(k) ? ` · ${dur(Math.ceil(left.all / 60) * 60)} in all` : ''}` : '');
+  setText(el, left ? `${leftWords(left)}${arr(k.steps).length > 1 || isRecheck(k) ? ` · ${left.upTo ? 'at most ' : ''}${dur(Math.ceil(left.all / 60) * 60)} in all` : ''}` : '');
   const bar = $('#trun-bar');
   if (left) {
     bar.firstElementChild.style.setProperty('--p', left.p.toFixed(4));
     setAttr(bar, 'aria-valuenow', Math.round(left.p * 100));
   }
-  if (left) for (const s of $$('.tstep__left', $('#trun'))) setText(s, `${fmtClock(Math.ceil(left.step))} left`);
+  if (left) for (const s of $$('.tstep__left', $('#trun'))) setText(s, leftWords(left));
 }
 
 const BADGE = { passed: ['badge--accent', 'passed'], failed: ['badge--danger', 'failed'], crashed: ['badge--danger', 'crashed'], stopped: ['', 'stopped'],
@@ -738,7 +905,7 @@ function renderHist() {
             h('span', { class: 'trow__text' }, h('span', { class: 'trow__title' }, runName(k)),
               h('span', { class: 'trow__sub' }, isRecheck(k) ? `${fmtDateTime(num(k.started_at))} · ${arr(k.cores).length} cores at their sheet values · ${planName(k.power_plan)}`
                 : isShaper(k) ? `${fmtDateTime(num(k.started_at))} · core ${arr(k.cores)[0] ?? '?'} · three steps of ${runLength(k)}`
-                  : `${fmtDateTime(num(k.started_at))} · ${arr(k.cores).length === 1 ? `core ${k.cores[0]}` : `${arr(k.cores).length} cores`} ${k.mode === 'together' ? 'together' : 'each alone'} · ${runLength(k)} · ${planName(k.power_plan)}`)),
+                  : `${fmtDateTime(num(k.started_at))} · ${arr(k.cores).length === 1 ? `core ${k.cores[0]}` : `${arr(k.cores).length} cores`} ${k.mode === 'together' ? 'together' : 'each alone'} · ${lengthWords(k)} · ${planName(k.power_plan)}`)),
             h('span', { class: `badge ${cls}` }, bad.length && (state === 'failed' || state === 'crashed') ? `${word}: ${coresWord(bad)}` : who ? `${word}: ${who}` : word)),
           h('div', { class: 'trow__body' },
             k.reason ? h('p', { class: 'trow__reason' }, typo(k.reason)) : '',
@@ -776,8 +943,10 @@ export function renderRecheck(ctx) {
   if (!c?.show) return;
   if (!C.loaded && !C.loading) { C.loading = true; loadChecks().finally(() => { C.loading = false; }); }
   const n = Object.keys(c.co).length, m = recheckMinutes();
-  const total = m.alone != null && m.together != null ? (n * m.alone + (m.pair ?? 0) + m.together) * 60 : null;
-  setText($('#recheck-desc'), `zencurve’s own load on each core alone at its sheet value${m.alone ? `, ${m.alone} min each` : ''}; if no core fails, the two best-rated cores together${m.pair ? ` for ${m.pair} min` : ''} (where Windows puts light work first), then all cores together${m.together ? ` for ${m.together} min` : ''}; a core that fails alone is tried with Prime95${m.control ? ` for ${m.control} min` : ''} at the same value instead. All under the High performance plan.${total ? ` About ${dur(total)} for ${n} cores.` : ''}`);
+  // round L: Prime95 AVX2 large until one full pass first, so the total is the most it can take
+  const fullPass = m.fullPassCap != null;
+  const total = m.alone != null && m.together != null ? (n * ((fullPass ? m.fullPassCap : 0) + m.alone) + (m.pair ?? 0) + m.together) * 60 : null;
+  setText($('#recheck-desc'), `${fullPass ? `First Prime95 AVX2 large on each core alone at its sheet value until one full pass of its FFT sizes (at most ${m.fullPassCap} min each). Then ` : ''}zencurve’s own load on each core alone${fullPass ? '' : ' at its sheet value'}${m.alone ? `, ${m.alone} min each` : ''}; if no core fails, the two best-rated cores together${m.pair ? ` for ${m.pair} min` : ''} (where Windows puts light work first), then all cores together${m.together ? ` for ${m.together} min` : ''}; a core that fails zencurve’s load alone is tried with Prime95${m.control ? ` for ${m.control} min` : ''} at the same value instead. All under the High performance plan.${total ? ` ${fullPass ? 'At most about' : 'About'} ${dur(total)} for ${n} cores.` : ''}`);
   const gate = runGate() || (!n ? 'This sheet has no values to recheck.' : '');
   $('#recheck-start').disabled = !!gate || F.busy;
   setWhy($('#recheck-why'), gate);
@@ -808,6 +977,7 @@ async function loadChecks() {
     C.list = arr(obj(d).checks).filter(isObj);
     C.current = obj(obj(d).current);
     C.presets = obj(obj(d).presets);
+    C.limits = obj(obj(d).limits);
     C.err = '';
   } catch (e) {
     if (seq !== loadSeq) return;
@@ -865,7 +1035,7 @@ export function checkLine() {
   const steps = arr(k.steps).filter(isObj), at = steps.findIndex((s) => str(s.state) === 'running');
   const left = timeLeft(k);
   return [isRecheck(k) ? 'Your recheck' : isShaper(k) ? 'Curve Shaper check' : 'Your test', steps.length > 1 && at >= 0 ? `step ${at + 1} of ${steps.length}` : runName(k),
-    left && steps.length > 1 ? `about ${dur(Math.ceil(left.all / 60) * 60)} left` : ''].filter(Boolean).join(' · ');
+    left && steps.length > 1 ? `${left.upTo ? 'at most' : 'about'} ${dur(Math.ceil(left.all / 60) * 60)} left` : ''].filter(Boolean).join(' · ');
 }
 
 /** A run that ended while nobody looked at this screen says so on Status, once (a crash above all). */
@@ -913,6 +1083,24 @@ export function initCheck() {
     F.minutes = MINUTES[Math.min(MINUTES.length - 1, Math.max(0, at))];
     renderForm();
   };
+  $('#t-cover').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-cover]');
+    if (b && !b.disabled) { F.cover = b.dataset.cover; F.touched = true; renderForm(); }
+  });
+  $('#t-torture').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-torture]');
+    if (b) { F.torture = Number(b.dataset.torture); F.touched = true; renderForm(); }
+  });
+  $('#t-pin').addEventListener('change', (e) => { F.pinOn = e.target.checked; F.touched = true; renderForm(); });
+  $('#t-pin-seen').addEventListener('change', (e) => {
+    if (e.target.value) { F.pin = Number(e.target.value); F.touched = true; renderForm(); }
+  });
+  $('#t-pin-k').addEventListener('input', (e) => {
+    const v = e.target.value.trim().replace(/k$/i, '');
+    F.pin = /^\d{1,5}$/.test(v) ? Number(v) : sizeK(e.target.value.trim().toUpperCase());
+    F.touched = true;
+    renderForm();
+  });
   $('#t-min-dec').addEventListener('click', () => minutes(-1));
   $('#t-min-inc').addEventListener('click', () => minutes(1));
   $('#t-start').addEventListener('hold', start);

@@ -13,10 +13,12 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Cell, Paragraph, Row, Sparkline, Table};
 use serde_json::Value;
 
-use crate::app::{App, BACKENDS, CheckForm, FFTS, Field, MODES, Preset, SHAPES, Tab, Tone};
+use crate::app::{
+    App, BACKENDS, CheckForm, FFTS, Field, MODES, Preset, SHAPES, TORTURE_MINUTES, Tab, Tone,
+};
 use crate::client::Fail;
 use crate::glyph::clean;
-use crate::model::{Check, Core, Status, workload_text};
+use crate::model::{Check, Contradiction, Core, Status, load_name, workload_text};
 use crate::qr;
 
 #[derive(Debug, Clone)]
@@ -194,7 +196,9 @@ fn session_phase(s: &crate::model::Session) -> String {
     };
     match p.kind.as_str() {
         "preflight" => "stock check".into(),
+        // Stage 0: a validate-again session hardens every core again before stage 1.
         "validating" => match (p.index.or(p.stage), p.of) {
+            (Some(0), _) => "hardening again".into(),
             (Some(i), Some(of)) => format!("validating {i}/{of}"),
             _ => "validating".into(),
         },
@@ -203,12 +207,17 @@ fn session_phase(s: &crate::model::Session) -> String {
     }
 }
 
-/// `searching`, `completed`, `validating 4/7 (paused)`.
+/// `searching`, `completed`, `validating 4/7 (paused)`, `hardening again (validates #1's
+/// values again)`.
 fn session_text(s: &crate::model::Session) -> String {
-    match s.status.as_str() {
+    let text = match s.status.as_str() {
         "completed" => "completed".into(),
         "running" => session_phase(s),
         st => format!("{} ({st})", session_phase(s)),
+    };
+    match s.validated_from {
+        Some(id) => format!("{text} (validates #{id}'s values again)"),
+        None => text,
     }
 }
 
@@ -358,7 +367,11 @@ fn draw_help(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
             ("X", "stop run"),
             ("Tab", "screens"),
         ],
-        Tab::Results => &[("V", "recheck these values"), ("1-5", "screens")],
+        Tab::Results => &[
+            ("V", "recheck these values"),
+            ("A", "validate again"),
+            ("1-5", "screens"),
+        ],
         Tab::Log => &[("\u{2191}\u{2193} PgUp PgDn", "scroll"), ("End", "newest")],
     };
     let quit: &[(&str, &str)] = if app.linux {
@@ -422,6 +435,21 @@ fn status_lines(app: &App, s: &Status, th: &Theme, width: usize) -> Vec<Line<'st
             if let Some(r) = reason.filter(|r| Some(*r) != s.daemon.reason.as_ref()) {
                 out.extend(row(th, "", r, th.fg(th.dim), width));
             }
+            if !sess.contradicted_cores.is_empty() {
+                let k = &sess.contradicted_cores;
+                out.extend(row(
+                    th,
+                    "",
+                    &format!(
+                        "Not final: a later test failed core{} {} at {} value. 4 Results: A validates again.",
+                        if k.len() > 1 { "s" } else { "" },
+                        cores_text(k),
+                        if k.len() > 1 { "their" } else { "its" }
+                    ),
+                    th.fg(th.warn),
+                    width,
+                ));
+            }
         }
         None => out.extend(row(
             th,
@@ -446,16 +474,29 @@ fn status_lines(app: &App, s: &Status, th: &Theme, width: usize) -> Vec<Line<'st
     if let Some(t) = &s.test {
         out.extend(row(th, "Test", &t.label, th.fg(th.text), width));
         let left = (t.duration_s - t.elapsed_s).max(0.0);
-        let done = if t.duration_s > 0.0 {
-            t.elapsed_s / t.duration_s
+        // Until one full pass: the bar runs to the most it may take.
+        let total = t.full_pass_cap_s.unwrap_or(t.duration_s);
+        let done = if total > 0.0 {
+            t.elapsed_s / total
         } else {
             0.0
         };
-        let bar_w = width.saturating_sub(LABEL + 14).min(40);
+        let text = match t.full_pass_cap_s {
+            None => format!("  {} left", duration(left)),
+            Some(cap) => {
+                let most = duration((cap - t.elapsed_s).max(0.0));
+                if left > 0.0 {
+                    format!("  {} to {most} left, until one full pass", duration(left))
+                } else {
+                    format!("  until one full pass, at most {most} left")
+                }
+            }
+        };
+        let bar_w = width.saturating_sub(LABEL + text.chars().count()).min(40);
         out.push(Line::from(vec![
             span(" ".repeat(LABEL), th.fg(th.faint)),
             span(bar_text(done, bar_w), th.fg(th.accent)),
-            span(format!("  {} left", duration(left)), th.fg(th.dim)),
+            span(text, th.fg(th.dim)),
         ]));
     }
     if let Some(c) = s.check.as_ref().filter(|c| c.running()) {
@@ -563,7 +604,7 @@ fn shaper_text(cs: &crate::model::CurveShaper) -> String {
     format!("{verdict} (checked {} UTC).", date_time(c.at))
 }
 
-/// The cores best first, those of equal rank together: `best first: 0, 1 (#1) · 2 (#3)`.
+/// The cores best first, those of equal rank together: `best first: 0, 1 (#1) · 2 (#2)`.
 /// `None` when no core has a rank.
 fn best_cores_text(ranks: &BTreeMap<u32, u32>) -> Option<String> {
     let mut by_rank: BTreeMap<u32, Vec<String>> = BTreeMap::new();
@@ -817,9 +858,14 @@ fn cores_grid(s: &Status, th: &Theme, width: usize, rows: usize) -> Vec<Line<'st
 }
 
 /// The cores with their rank by factory rating (`#1` = the CPU's best core, in the accent
-/// colour); the rank column only when `/api/system` knows the ranks.
+/// colour; `#1=` shared with another core); the rank column only when `/api/system` knows
+/// the ranks.
 fn cores_table<'a>(s: &'a Status, ranks: &BTreeMap<u32, u32>, th: &Theme) -> Table<'a> {
     let ranked = !ranks.is_empty();
+    let mut shared: BTreeMap<u32, usize> = BTreeMap::new();
+    for r in ranks.values() {
+        *shared.entry(*r).or_default() += 1;
+    }
     let rows = s.cores.iter().map(move |c| {
         let style = if c.in_test {
             th.fg(th.accent)
@@ -840,6 +886,9 @@ fn cores_table<'a>(s: &'a Status, ranks: &BTreeMap<u32, u32>, th: &Theme) -> Tab
                 if c.crash_count == 1 { "" } else { "es" }
             ));
         }
+        if c.contradicted.is_some() {
+            note.push("not final: a later test failed it".into());
+        }
         if let Some(n) = &c.note {
             note.push(clean(n));
         }
@@ -847,7 +896,17 @@ fn cores_table<'a>(s: &'a Status, ranks: &BTreeMap<u32, u32>, th: &Theme) -> Tab
         if ranked {
             cells.push(match ranks.get(&c.core) {
                 Some(&r) => Cell::from(span(
-                    format!("{:>4}", format!("#{r}")),
+                    format!(
+                        "{:<4}",
+                        format!(
+                            "#{r}{}",
+                            if shared.get(&r).is_some_and(|n| *n > 1) {
+                                "="
+                            } else {
+                                ""
+                            }
+                        )
+                    ),
                     if r == 1 {
                         th.fg(th.accent)
                     } else {
@@ -1422,15 +1481,86 @@ fn form_lines(app: &App, th: &Theme, width: usize) -> Vec<Line<'static>> {
                     th.fg(th.text)
                 };
                 spans.push(span(format!(" {v} "), style));
-                let n = f.selected.len().max(1) as f64;
-                let total = if f.together {
-                    f64::from(f.minutes)
+                let n = if f.together {
+                    1.0
                 } else {
-                    f64::from(f.minutes) * n
+                    f.selected.len().max(1) as f64
                 };
                 let per = if f.together { "in all" } else { "per core" };
+                let total = |m: u32| duration(f64::from(m) * n * 60.0);
+                if f.until_pass() {
+                    // Two parts, so a narrow screen wraps between them.
+                    let (cap, exact) = app.pass_cap_minutes();
+                    let about = if exact { "" } else { "about " };
+                    spans.push(span(
+                        format!(" at least, at most {about}{cap} min {per};"),
+                        th.fg(th.faint),
+                    ));
+                    spans.push(span(
+                        format!(" {} to {} in all", total(f.minutes), total(cap)),
+                        th.fg(th.faint),
+                    ));
+                } else {
+                    spans.push(span(
+                        format!(" {per}, {} in all", total(f.minutes)),
+                        th.fg(th.faint),
+                    ));
+                }
+            }
+            Field::PerSize if applies => {
+                let items: Vec<String> =
+                    TORTURE_MINUTES.iter().map(|m| format!("{m} min")).collect();
+                spans.extend(choice(th, &items, f.torture, focus));
+                spans.push(span("  on each FFT size before the next", th.fg(th.faint)));
+            }
+            Field::Pin if applies => {
+                let v = match (&f.edit, focus) {
+                    (Some(e), true) => format!("{e}_K"),
+                    _ => f
+                        .pin_k
+                        .map_or_else(|| "every size".to_owned(), |k| format!("{k}K")),
+                };
+                let style = if focus {
+                    Style::new().fg(th.text).bg(th.sel)
+                } else {
+                    th.fg(th.text)
+                };
+                spans.push(span(format!(" {v} "), style));
+                let seen = app.fft_sizes_seen();
+                let range = app
+                    .fft_range()
+                    .map_or_else(String::new, |(lo, hi)| format!(" ({lo}K to {hi}K)"));
                 spans.push(span(
-                    format!(" {per}, {} in all", duration(total * 60.0)),
+                    if f.pin_k.is_some() {
+                        "  only this size, the whole time".to_owned()
+                    } else if seen.is_empty() {
+                        format!("  of the range; digits type one size in K{range}")
+                    } else {
+                        format!(
+                            "  of the range; \u{2190}\u{2192} sizes seen here, digits any{range}"
+                        )
+                    },
+                    th.fg(th.faint),
+                ));
+            }
+            Field::Length if applies => {
+                spans.extend(choice(
+                    th,
+                    &strs(&["the minutes", "one full pass"]),
+                    usize::from(f.full_pass),
+                    focus,
+                ));
+                let pass = app
+                    .pass_nominal_minutes()
+                    .map_or_else(String::new, |m| format!(" (about {m:.0} min)"));
+                spans.push(span(
+                    if !f.full_pass {
+                        "  exactly the minutes below".to_owned()
+                    } else if f.mprime() {
+                        format!("  until every FFT size of the range ran once{pass}")
+                    } else {
+                        format!("  until every y-cruncher test ran once{pass}")
+                    },
                     th.fg(th.faint),
                 ));
             }
@@ -1461,7 +1591,17 @@ fn form_lines(app: &App, th: &Theme, width: usize) -> Vec<Line<'static>> {
                 spans.push(span(" Run the test ", style));
                 spans.push(span("  Enter twice; X stops a run", th.fg(th.faint)));
             }
-            Field::Instructions | Field::Fft => spans.push(span("mprime only", th.fg(th.faint))),
+            Field::Instructions | Field::Fft | Field::Pin => {
+                spans.push(span("mprime only", th.fg(th.faint)));
+            }
+            Field::PerSize => spans.push(span(
+                if f.mprime() {
+                    "one FFT size: it runs the whole time"
+                } else {
+                    "mprime only"
+                },
+                th.fg(th.faint),
+            )),
             Field::Shape => spans.push(span(
                 if f.bench() {
                     "not for the benchmark"
@@ -1477,6 +1617,14 @@ fn form_lines(app: &App, th: &Theme, width: usize) -> Vec<Line<'static>> {
                 th.fg(th.faint),
             )),
             Field::Others => spans.push(span("at their offsets (together)", th.fg(th.faint))),
+            Field::Length => spans.push(span(
+                if f.mprime() && f.pin_k.is_some() {
+                    "the minutes (one FFT size has no full pass)"
+                } else {
+                    "the minutes (one full pass: Prime95, y-cruncher; sustained)"
+                },
+                th.fg(th.faint),
+            )),
         }
         // Long rows (16 cores) wrap under the label.
         let mut line_w = 0;
@@ -1598,7 +1746,12 @@ fn run_lines(c: &Check, s: Option<&Status>, th: &Theme, width: usize) -> Vec<Lin
         "Test run"
     };
     let head = if c.running() {
-        let at_least = if c.recheck() && c.steps.iter().all(|s| s.role.as_deref() == Some("alone"))
+        // A recheck adds its last steps later; a full pass takes as long as it takes.
+        let at_least = if (c.recheck()
+            && c.steps
+                .iter()
+                .all(|s| matches!(s.role.as_deref(), Some("alone" | "full_pass"))))
+            || c.until_pass()
         {
             "at least "
         } else {
@@ -1618,9 +1771,21 @@ fn run_lines(c: &Check, s: Option<&Status>, th: &Theme, width: usize) -> Vec<Lin
         format!("{name} #{}{sep} {}", c.id, outcome_text(c))
     };
     out.push(Line::from(span(head, head_style)));
+    let first = c
+        .steps
+        .iter()
+        .find(|st| st.role.as_deref() == Some("full_pass"));
     let what = if c.recheck() {
+        let pass = first.map_or_else(String::new, |st| {
+            format!(
+                "{} until one full pass, then ",
+                st.workload
+                    .as_ref()
+                    .map_or_else(|| "Prime95".to_owned(), load_name)
+            )
+        });
         format!(
-            "The session's values on cores {}: each alone under zencurve's load for {} min, then the best cores together and all together, or Prime95 on a core that fails",
+            "The session's values on cores {}: each alone under {pass}zencurve's load for {} min, then the best cores together and all together, or Prime95 on a core that fails",
             cores_text(&c.cores),
             c.minutes
         )
@@ -1636,7 +1801,7 @@ fn run_lines(c: &Check, s: Option<&Status>, th: &Theme, width: usize) -> Vec<Lin
         )
     } else {
         format!(
-            "Cores {} {}, {}, {} min{}",
+            "Cores {} {}, {}, {}{}",
             cores_text(&c.cores),
             if c.mode == "together" {
                 "together"
@@ -1644,7 +1809,11 @@ fn run_lines(c: &Check, s: Option<&Status>, th: &Theme, width: usize) -> Vec<Lin
                 "each alone"
             },
             workload_text(&c.workload),
-            c.minutes,
+            if c.until_pass() {
+                format!("one full pass, at least {} min", c.minutes)
+            } else {
+                format!("{} min", c.minutes)
+            },
             if c.mode == "together" { "" } else { " each" }
         )
     };
@@ -1680,10 +1849,12 @@ fn run_lines(c: &Check, s: Option<&Status>, th: &Theme, width: usize) -> Vec<Lin
         let value =
             c.co.get(&core.to_string())
                 .map_or_else(String::new, |v| format!(" at {}", co_text(*v)));
-        let style = match c.alone(core).map(|st| st.state.as_str()) {
-            Some(st @ ("failed" | "crashed" | "error")) => run_style(st, th),
-            _ => th.fg(th.dim),
-        };
+        let bad = [c.full_pass(core), c.alone(core)]
+            .into_iter()
+            .flatten()
+            .map(|st| st.state.as_str())
+            .find(|st| matches!(*st, "failed" | "crashed" | "error"));
+        let style = bad.map_or_else(|| th.fg(th.dim), |st| run_style(st, th));
         out.extend(row(
             th,
             "",
@@ -1880,8 +2051,41 @@ fn draw_test(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
 // ---------------------------------------------------------------------------------------
 // 4 Results
 
+/// A length in words: `about 3 h 20 min`, `about 45 min`.
+fn about(s: f64) -> String {
+    let m = (s.max(0.0) / 60.0).round() as u64;
+    match (m / 60, m % 60) {
+        (0, m) => format!("about {m} min"),
+        (h, 0) => format!("about {h} h"),
+        (h, m) => format!("about {h} h {m} min"),
+    }
+}
+
+/// Why a sheet value is not final: `Not final: a later test failed core 7 at -30
+/// (Prime95 AVX2 large, Dec 18 07:45, at FFT 5600K).`
+fn contradiction_text(core: u32, c: &Contradiction) -> String {
+    let mut what = vec![clean(&c.workload_label), format!("{} UTC", date_time(c.at))];
+    if let Some(u) = &c.unit {
+        let label = c.workload_label.to_lowercase();
+        what.push(if label.contains("prime95") || label.contains("mprime") {
+            format!("at FFT {u}")
+        } else {
+            format!("in the {u} test")
+        });
+    }
+    what.retain(|s| !s.is_empty());
+    format!(
+        "Not final: a later test failed core {core} at {} ({}).",
+        co_text(c.offset),
+        what.join(", ")
+    )
+}
+
 fn perf_note(c: &crate::model::ResultCore) -> String {
     let mut note = Vec::new();
+    if let Some(x) = &c.contradicted {
+        note.push(format!("not final: failed test run #{}", x.run_id));
+    }
     if c.phase == "excluded" {
         note.push("excluded".to_owned());
     } else if c.provisional {
@@ -1931,29 +2135,95 @@ fn draw_results(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
         r.margin.map_or_else(|| "?".into(), |m| m.to_string())
     );
     lines.push(Line::from(span(title, th.fg(th.text))));
-    lines.extend(
-        wrap(
-            if r.complete {
-                "Final: every value passed validation. Enter the BIOS value per core in the BIOS's per-core Curve Optimizer menu."
-            } else {
-                "Provisional: the session has not passed validation yet. Do not enter these values in the BIOS."
-            },
-            w,
-            0,
-        )
-        .into_iter()
-        .map(|l| Line::from(span(l, th.fg(if r.complete { th.accent } else { th.warn })))),
-    );
+    // A value a later test run failed is never called final, whatever validation said.
+    let contradicted = r.contradicted();
+    let final_ = r.complete && contradicted.is_empty();
+    // Validated but contradicted: the cores' "Not final" sentences are the headline.
+    let headline = if final_ {
+        "Final: every value passed validation. Enter the BIOS value per core in the BIOS's per-core Curve Optimizer menu."
+    } else if r.complete {
+        ""
+    } else {
+        "Provisional: the session has not passed validation yet. Do not enter these values in the BIOS."
+    };
+    if !headline.is_empty() {
+        lines.extend(
+            wrap(headline, w, 0)
+                .into_iter()
+                .map(|l| Line::from(span(l, th.fg(if final_ { th.accent } else { th.warn })))),
+        );
+    }
+    for core in &contradicted {
+        let text = r
+            .cores
+            .iter()
+            .find(|c| c.core == *core)
+            .and_then(|c| c.contradicted.as_ref())
+            .map_or_else(
+                || format!("Not final: a later test failed core {core} at its value."),
+                |x| contradiction_text(*core, x),
+            );
+        lines.extend(
+            wrap(&text, w, 0)
+                .into_iter()
+                .map(|l| Line::from(span(l, th.fg(th.warn)))),
+        );
+    }
+    // The daemon offers validating again exactly where it names the time it takes.
+    let estimate = app
+        .status
+        .as_ref()
+        .and_then(|s| s.session.as_ref())
+        .and_then(|s| s.validate_again_s);
+    let them = if contradicted.len() == 1 {
+        "it"
+    } else {
+        "them"
+    };
+    let again = match estimate {
+        Some(s) if contradicted.is_empty() => Some(format!(
+            "A (twice) validates these values again in a new session: every validation stage from each core's value, {}.",
+            about(s)
+        )),
+        Some(s) => Some(format!(
+            "Validate again before entering {them} in the BIOS: A (twice) runs every validation stage again from each core's value in a new session, {}.",
+            about(s)
+        )),
+        None if !contradicted.is_empty() => Some(format!(
+            "Validate again before entering {them} in the BIOS (A on this screen, once no session or test run is under way)."
+        )),
+        None => None,
+    };
+    if let Some(again) = again {
+        let style = th.fg(if contradicted.is_empty() {
+            th.faint
+        } else {
+            th.warn
+        });
+        lines.extend(
+            wrap(&again, w, 0)
+                .into_iter()
+                .map(|l| Line::from(span(l, style))),
+        );
+    }
     let preset = app
         .checks
         .as_ref()
         .and_then(|c| c.as_ref().ok())
         .and_then(|c| c.presets.recheck.clone());
     let recheck = match preset {
-        Some(p) => format!(
-            "V (twice) rechecks the newest completed session's values as a test run: each core alone for {} min under zencurve's load, then all cores together for {} min, or Prime95 for {} min on a core that fails.",
-            p.alone_minutes, p.together_minutes, p.control_minutes
-        ),
+        Some(p) => {
+            let pass = match (p.full_pass_minutes, p.full_pass_cap_minutes) {
+                (Some(lo), Some(hi)) => format!(
+                    "Prime95 AVX2 large until one full pass ({lo} to {hi} min), then "
+                ),
+                _ => String::new(),
+            };
+            format!(
+                "V (twice) rechecks the newest completed session's values as a test run: each core alone under {pass}zencurve's load for {} min, then all cores together for {} min, or Prime95 for {} min on a core that fails.",
+                p.alone_minutes, p.together_minutes, p.control_minutes
+            )
+        }
         None => "V (twice) rechecks the newest completed session's values as a test run: each core alone under zencurve's load, then all cores together, or Prime95 on a core that fails.".to_owned(),
     };
     lines.extend(
@@ -1977,7 +2247,7 @@ fn draw_results(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
             .as_ref()
             .and_then(|p| p.expected_mhz)
             .map_or_else(String::new, |g| format!("{g:.0}"));
-        let style = if c.perf.as_ref().is_some_and(|p| p.suspect) {
+        let style = if c.contradicted.is_some() || c.perf.as_ref().is_some_and(|p| p.suspect) {
             th.fg(th.warn)
         } else {
             th.fg(th.text)
@@ -2028,9 +2298,21 @@ fn draw_results(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
     if y >= area.y + area.height {
         return;
     }
-    // Each core's note (the daemon's sentence) under the table, then the performance.
+    // Each core's note (the daemon's sentence) under the table, then the performance;
+    // a contradicted core first with the failing tool's own words.
     let mut below: Vec<Line<'static>> = Vec::new();
     for c in &r.cores {
+        if let Some(x) = &c.contradicted
+            && let Some(m) = &x.message
+        {
+            below.extend(row(
+                th,
+                "",
+                &format!("Core {}, test run #{}: {m}", c.core, x.run_id),
+                th.fg(th.warn),
+                w,
+            ));
+        }
         if let Some(n) = &c.note {
             below.extend(row(
                 th,
@@ -2241,7 +2523,8 @@ mod tests {
                 "at": 1_765_750_100_000_u64,
                 "daemon": { "state": "checking", "reason": long, "version": "0.1.0", "simulate": true },
                 "session": { "id": 12, "status": "paused", "status_reason": format!("{long} (session)"), "phase": { "kind": "validating", "stage": 4, "of": 7, "index": 4 }, "poweroff_when_done": true,
-                    "bench": { "stock": { "all_core": { "score": 18250.4, "effective_mhz": 5120.0 } }, "tuned": { "all_core": { "score": 18990.0, "effective_mhz": 5300.0 } } } },
+                    "bench": { "stock": { "all_core": { "score": 18250.4, "effective_mhz": 5120.0 } }, "tuned": { "all_core": { "score": 18990.0, "effective_mhz": 5300.0 } } },
+                    "contradicted_cores": [7], "validate_again_s": 12_000.0 },
                 "test": { "label": "Check: core 3 alone at -22, the others idle", "duration_s": 300.0, "elapsed_s": 42.5 },
                 "wait": { "reason": long, "until_at": 1_765_750_160_000_u64 },
                 "cores": cores,
@@ -2276,7 +2559,10 @@ mod tests {
             "session_id": 12, "complete": false, "margin": 2,
             "cores": (0..16).map(|i| json!({ "core": i, "phase": "hardened", "validated": -30, "provisional": true, "recommended_bios": -28,
                 "perf": { "offset": -30, "gain_mhz": 46.2, "expected_mhz": 195.6, "suspect": i == 7, "checked": true, "recommended": if i == 7 { json!(-15) } else { json!(null) },
-                    "clock_check": [ { "offset": -30, "score": 1.0, "effective_mhz": 5548.0 }, { "offset": -15, "score": 1.1, "effective_mhz": null } ] } })).collect::<Vec<_>>()
+                    "clock_check": [ { "offset": -30, "score": 1.0, "effective_mhz": 5548.0 }, { "offset": -15, "score": 1.1, "effective_mhz": null } ] },
+                "contradicted": if i == 7 { json!({ "run_id": 11, "at": 1_766_043_900_000_u64, "offset": -30, "workload_label": "Prime95 AVX2 large", "unit": "5600K",
+                    "message": "FATAL ERROR: Rounding was 0.4999999695, expected less than 0.4" }) } else { json!(null) } })).collect::<Vec<_>>(),
+            "contradicted_cores": [7]
         })).unwrap()));
         app.events = serde_json::from_value::<Events>(json!({
             "events": (0..300_u64).map(|i| {
@@ -2352,7 +2638,17 @@ mod tests {
         app.tab = Tab::Status;
         let rows = screen(&app, 200, 60).join("\n");
         assert!(rows.contains("Rank"), "{rows}");
-        assert!(rows.contains("#16"), "{rows}");
+        assert!(rows.contains("#16 "), "{rows}");
+        // Equal ratings share a rank: marked as tied.
+        app.system = Some(
+            serde_json::from_value::<System>(json!({
+                "cpu": { "cores": (0..16).map(|i| json!({ "core": i, "rating": 196, "rank": if i < 2 { 1 } else { i } })).collect::<Vec<_>>() }
+            }))
+            .unwrap(),
+        );
+        let rows = screen(&app, 200, 60).join("\n");
+        assert!(rows.contains("#1= "), "{rows}");
+        assert!(rows.contains("#2  "), "{rows}");
         app.system = Some(
             serde_json::from_value::<System>(json!({
                 "cpu": { "cores": (0..16).map(|i| json!({ "core": i, "rating": null, "rank": null })).collect::<Vec<_>>() }
@@ -2373,7 +2669,8 @@ mod tests {
         status.session = None;
         status.cores.clear();
         let ratings = [196, 196, 191, 166, 176, 171, 186, 181];
-        let ranks = [1, 1, 3, 8, 6, 7, 4, 5];
+        // Dense ranking, as the daemon has it: equal ratings share a rank, no gap after.
+        let ranks = [1, 1, 2, 7, 5, 6, 3, 4];
         app.system = Some(
             serde_json::from_value::<System>(json!({
                 "cpu": { "cores": (0..8).map(|i| json!({ "core": i, "rating": ratings[i], "rank": ranks[i] })).collect::<Vec<_>>() }
@@ -2383,7 +2680,7 @@ mod tests {
         let rows = screen(&app, 200, 60).join("\n");
         assert!(
             rows.contains(
-                "best first: 0, 1 (#1) \u{00B7} 2 (#3) \u{00B7} 6 (#4) \u{00B7} 7 (#5) \u{00B7} 4 (#6) \u{00B7} 5 (#7) \u{00B7} 3 (#8)"
+                "best first: 0, 1 (#1) \u{00B7} 2 (#2) \u{00B7} 6 (#3) \u{00B7} 7 (#4) \u{00B7} 4 (#5) \u{00B7} 5 (#6) \u{00B7} 3 (#7)"
             ),
             "{rows}"
         );
@@ -2489,6 +2786,93 @@ mod tests {
         check.reason = None;
         let plain = text(&check);
         assert!(!plain.contains("refused"), "{plain}");
+    }
+
+    /// A sheet value a later test run failed is never called final: the headline, the
+    /// core's sentence, and validate again with its estimate.
+    #[test]
+    fn a_contradicted_value_is_not_final_and_validate_again_says_how_long() {
+        let mut app = busy_app();
+        app.tab = Tab::Results;
+        if let Some(Ok(r)) = app.results.as_mut() {
+            r.complete = true;
+        }
+        // The session that made the sheet has ended.
+        app.status
+            .as_mut()
+            .unwrap()
+            .session
+            .as_mut()
+            .unwrap()
+            .status = "completed".into();
+        let rows = screen(&app, 200, 60).join("\n");
+        assert!(!rows.contains("Final: every value"), "{rows}");
+        assert!(
+            rows.contains("Not final: a later test failed core 7 at -30 (Prime95 AVX2 large, Dec 18 07:45 UTC, at FFT 5600K)."),
+            "{rows}"
+        );
+        assert!(
+            rows.contains("Validate again before entering it in the BIOS"),
+            "{rows}"
+        );
+        assert!(rows.contains("about 3 h 20 min"), "{rows}");
+        assert!(rows.contains("Core 7, test run #11: FATAL ERROR"), "{rows}");
+        // Without the contradiction the same sheet is final.
+        if let Some(Ok(r)) = app.results.as_mut() {
+            r.contradicted_cores.clear();
+            for c in &mut r.cores {
+                c.contradicted = None;
+            }
+        }
+        let rows = screen(&app, 200, 60).join("\n");
+        assert!(
+            rows.contains("Final: every value passed validation."),
+            "{rows}"
+        );
+    }
+
+    /// A validate-again session names the session it validates, and its stage 0 is the
+    /// hardening again before validation.
+    #[test]
+    fn a_validate_again_session_says_whose_values_it_hardens_again() {
+        let mut app = busy_app();
+        app.tab = Tab::Status;
+        let sess = app.status.as_mut().unwrap().session.as_mut().unwrap();
+        sess.status = "running".into();
+        sess.validated_from = Some(1);
+        sess.phase = Some(
+            serde_json::from_value(
+                json!({ "kind": "validating", "stage": 0, "of": 7, "index": 0 }),
+            )
+            .unwrap(),
+        );
+        let rows = screen(&app, 200, 60).join("\n");
+        assert!(
+            rows.contains("#12  hardening again (validates #1's values again)"),
+            "{rows}"
+        );
+    }
+
+    /// A step until one full pass shows the least and the most it still takes.
+    #[test]
+    fn a_full_pass_step_shows_its_least_and_most_time_left() {
+        let mut app = busy_app();
+        app.tab = Tab::Status;
+        app.qr_override = Some(false);
+        app.status
+            .as_mut()
+            .unwrap()
+            .test
+            .as_mut()
+            .unwrap()
+            .full_pass_cap_s = Some(2700.0);
+        for (w, h) in [(80, 25), (200, 60)] {
+            let rows = screen(&app, w, h).join("\n");
+            assert!(
+                rows.contains("4:18 to 44:18 left, until one full pass"),
+                "{rows}"
+            );
+        }
     }
 
     /// Positive offsets carry their `+`; the daemon's per-core note shows on Status and

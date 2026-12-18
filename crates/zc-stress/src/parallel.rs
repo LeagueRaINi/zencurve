@@ -6,7 +6,7 @@
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use zc_core::{CoreId, CoreInfo, FftPreset, StressMode};
+use zc_core::{CoreId, CoreInfo, StressSpec};
 
 use crate::backend::{StressBackend, StressConfig};
 use crate::execution::{Batch, Lane, LaneVerdict, TestCtx, supervise};
@@ -17,14 +17,16 @@ pub(crate) fn lane_dir(work_root: &Path, core: CoreId) -> PathBuf {
     work_root.join(format!("core{}", core.0))
 }
 
+/// `(duration, cover)`: run `duration`, or with `cover` (the cap of a full pass) until every
+/// lane finished one pass of its test set.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn run(
     ctx: &mut TestCtx<'_>,
     backend: &dyn StressBackend,
     cores: &[&CoreInfo],
-    (mode, fft): (StressMode, FftPreset),
+    spec: &StressSpec,
     memory_mb: Option<u32>,
-    duration: Duration,
+    (duration, cover): (Duration, Option<Duration>),
     work_root: &Path,
     phase: &str,
 ) -> Outcome {
@@ -37,23 +39,22 @@ pub(crate) fn run(
         })
         .collect();
     let power_plan = ctx.power_plan;
-    let config = |lane: &Lane| StressConfig {
-        mode,
-        fft,
-        threads: lane.cpus.len(),
-        memory_mb,
-        power_plan,
-    };
+    let config = |lane: &Lane| StressConfig::of(spec, lane.cpus.len(), memory_mb, power_plan);
     let batch = Batch {
         backend,
         lanes: &lanes,
         config: &config,
         duration,
+        cover,
         phase,
     };
-    let mut out = Outcome::default();
+    let end = supervise(ctx, &batch);
+    let mut out = Outcome {
+        coverage: end.coverage,
+        ..Outcome::default()
+    };
     out.per_core.extend(
-        supervise(ctx, &batch)
+        end.verdicts
             .into_iter()
             .filter_map(|(core, v)| Some((core, v?))),
     );

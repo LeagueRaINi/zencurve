@@ -26,9 +26,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ops::RangeInclusive;
 use std::time::Duration;
 use zc_core::{
-    Backend, BenchResult, BenchSummary, CoOffset, CoreId, CrashEvidence, FailClass, FftPreset,
-    MceEvent, PowerPlan, StressMode, StressSpec, TestReport, TestRequest, ThermalLimits, Topology,
-    Verdict, Workload,
+    Backend, BenchResult, BenchSummary, CoOffset, CoreId, Coverage, CoverageReport, CrashEvidence,
+    FailClass, FftPreset, MceEvent, PowerPlan, StressMode, StressSpec, TestReport, TestRequest,
+    ThermalLimits, Topology, Verdict, Workload,
 };
 
 /// Bump on any incompatible change of [`TunerSnapshot`]'s shape.
@@ -300,6 +300,17 @@ pub(crate) struct State {
     /// The CPU's boost override (MHz) as the daemon read it ([`Tuner::set_boost_override`]).
     #[serde(default)]
     pub(crate) boost_override_mhz: Option<i32>,
+    /// How long one full pass of a test took on this machine (the latest single-core test
+    /// that finished one), for time estimates.
+    #[serde(default)]
+    pub(crate) pass_times: Vec<PassTime>,
+}
+
+/// A measured full pass: the test ran `secs` (its minimum duration included).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct PassTime {
+    pub(crate) spec: StressSpec,
+    pub(crate) secs: u64,
 }
 
 impl State {
@@ -365,8 +376,9 @@ fn perf_view(st: &State) -> Cow<'_, BTreeMap<CoreId, CorePerf>> {
 
 /// Why a core's result needs a word: a positive value is more voltage than stock (`boost`:
 /// the CPU's boost override is why), or the core is unstable even at the most voltage
-/// positive offsets may give. Positive values mean more voltage only when the search goes
-/// negative (`direction`).
+/// positive offsets may give (positive values mean more voltage only when the search goes
+/// negative, `direction`); and the full-pass tests that could not finish their pass
+/// (`short`).
 fn core_note(
     phase: Phase,
     best: Option<CoOffset>,
@@ -374,22 +386,29 @@ fn core_note(
     exhausted: bool,
     boost: bool,
     direction: i32,
+    short: &[String],
 ) -> Option<String> {
-    if phase == Phase::Excluded || direction > 0 {
+    if phase == Phase::Excluded {
         return None;
     }
-    if exhausted {
-        return Some(format!(
+    let positive = if direction > 0 {
+        None
+    } else if exhausted {
+        Some(format!(
             "Unstable even with {}, the most voltage positive offsets may give.",
             Co(floor)
-        ));
-    }
-    best.filter(|&b| b > 0)?;
-    Some(if boost {
-        "Needs more voltage than stock with your boost override.".into()
+        ))
+    } else if best.is_some_and(|b| b > 0) {
+        Some(if boost {
+            "Needs more voltage than stock with your boost override.".into()
+        } else {
+            "Needs more voltage than stock: unstable at 0.".into()
+        })
     } else {
-        "Needs more voltage than stock: unstable at 0.".into()
-    })
+        None
+    };
+    let parts: Vec<String> = positive.into_iter().chain(short.iter().cloned()).collect();
+    (!parts.is_empty()).then(|| parts.join(" "))
 }
 
 fn state_note(st: &State, cs: &CoreState) -> Option<String> {
@@ -400,11 +419,35 @@ fn state_note(st: &State, cs: &CoreState) -> Option<String> {
         cs.positive_exhausted,
         st.boost_raises_clock(),
         st.cfg.direction,
+        &cs.coverage_short,
     )
 }
 
-/// One core's result: (core, phase, best, note).
-type CoreRow = (CoreId, Phase, Option<CoOffset>, Option<String>);
+/// A core's value is not final (I9): the session's values were never validated together,
+/// or a full-pass test of the core could not finish its pass.
+fn core_provisional(validated: bool, phase: Phase, short: bool) -> bool {
+    phase != Phase::Excluded && (!validated || short)
+}
+
+/// One core's result.
+struct CoreRow {
+    core: CoreId,
+    phase: Phase,
+    best: Option<CoOffset>,
+    note: Option<String>,
+    /// A full-pass test of it could not finish its pass.
+    short: bool,
+}
+
+fn state_row(st: &State, cs: &CoreState) -> CoreRow {
+    CoreRow {
+        core: cs.core,
+        phase: cs.phase,
+        best: cs.best_offset,
+        note: state_note(st, cs),
+        short: !cs.coverage_short.is_empty(),
+    }
+}
 
 fn result_summary(
     cores: impl Iterator<Item = CoreRow>,
@@ -418,13 +461,13 @@ fn result_summary(
         completed,
         reason,
         cores: cores
-            .map(|(core, phase, best, note)| CoreResult {
-                core,
-                phase,
-                best,
-                provisional: !validated && phase != Phase::Excluded,
-                perf: perf.get(&core).cloned(),
-                note,
+            .map(|row| CoreResult {
+                core: row.core,
+                phase: row.phase,
+                best: row.best,
+                provisional: core_provisional(validated, row.phase, row.short),
+                perf: perf.get(&row.core).cloned(),
+                note: row.note,
             })
             .collect(),
         bench,
@@ -463,6 +506,8 @@ struct LooseCore {
     baseline_offset: CoOffset,
     #[serde(default)]
     positive_exhausted: bool,
+    #[serde(default)]
+    coverage_short: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -509,16 +554,20 @@ impl ResultSummary {
         let boost = st.boost_override_mhz.is_some_and(|mhz| mhz > 0);
         let direction = st.cfg.direction;
         Some(result_summary(
-            st.cores.into_iter().map(|(core, c)| {
-                let note = core_note(
+            st.cores.into_iter().map(|(core, c)| CoreRow {
+                core,
+                phase: c.phase,
+                best: c.best_offset,
+                note: core_note(
                     c.phase,
                     c.best_offset,
                     c.baseline_offset,
                     c.positive_exhausted,
                     boost,
                     direction,
-                );
-                (core, c.phase, c.best_offset, note)
+                    &c.coverage_short,
+                ),
+                short: !c.coverage_short.is_empty(),
             }),
             st.completed.is_some(),
             st.validated,
@@ -545,9 +594,7 @@ impl TunerSnapshot {
     pub fn results(&self) -> ResultSummary {
         let st = &self.state;
         result_summary(
-            st.cores
-                .values()
-                .map(|cs| (cs.core, cs.phase, cs.best_offset, state_note(st, cs))),
+            st.cores.values().map(|cs| state_row(st, cs)),
             st.completed.is_some(),
             st.validated,
             st.provisional_reason.clone(),
@@ -902,17 +949,31 @@ fn spec_label(spec: &StressSpec) -> String {
         FftPreset::Heavy => "heavy",
         FftPreset::HeavyShort => "heavy-short",
     };
-    match (spec.backend, spec.fft) {
-        (Backend::Mprime, FftPreset::All) => format!("{mode} all FFT sizes"),
-        (Backend::Mprime, _) => format!("{mode} {fft} FFT"),
+    let per_size = match spec.torture_minutes {
+        0 | 1 => String::new(),
+        n => format!(", {n} min per FFT size"),
+    };
+    match (spec.backend, spec.fft, spec.fft_pin_k) {
+        (Backend::Mprime, _, Some(k)) => format!("{mode} FFT size {}{per_size}", fft_words(k)),
+        (Backend::Mprime, FftPreset::All, None) => format!("{mode} all FFT sizes{per_size}"),
+        (Backend::Mprime, _, None) => format!("{mode} {fft} FFT{per_size}"),
         // y-cruncher has no FFT sizes; the mode picks its component tests (zc-stress).
-        (Backend::YCruncher, _) => match spec.mode {
+        (Backend::YCruncher, _, _) => match spec.mode {
             StressMode::Sse => "y-cruncher BKT".to_owned(),
             StressMode::Avx => "y-cruncher five tests".to_owned(),
             StressMode::Avx2 | StressMode::Avx512 => "y-cruncher all tests".to_owned(),
         },
-        (Backend::Stressapptest, _) => format!("stressapptest {mode} {fft}"),
-        (Backend::Zencurve, _) => "zencurve load transitions".to_owned(),
+        (Backend::Stressapptest, _, _) => format!("stressapptest {mode} {fft}"),
+        (Backend::Zencurve, _, _) => "zencurve load transitions".to_owned(),
+    }
+}
+
+/// An FFT size in K as mprime prints it: `5600K`, `9M` for whole multiples of 1024K.
+fn fft_words(k: u32) -> String {
+    if k >= 1024 && k.is_multiple_of(1024) {
+        format!("{}M", k / 1024)
+    } else {
+        format!("{k}K")
     }
 }
 
@@ -1195,6 +1256,7 @@ impl Tuner {
             tier_failed_near_stock: BTreeMap::new(),
             stock_refuted: false,
             boost_override_mhz: None,
+            pass_times: Vec::new(),
         };
         let mut t = Tuner {
             st,
@@ -1839,6 +1901,19 @@ impl Tuner {
             secs,
             freq_cap_mhz,
         } = plan;
+        let coverage = match ctx {
+            TestCtx::Search { core } => self
+                .st
+                .cores
+                .get(&core)
+                .map_or(Coverage::Timed, |cs| self.search_coverage(cs)),
+            TestCtx::Preflight { .. }
+            | TestCtx::Validation { .. }
+            | TestCtx::Soak
+            | TestCtx::Hunt { .. }
+            | TestCtx::Bench { .. }
+            | TestCtx::ClockCheck { .. } => Coverage::Timed,
+        };
         let id = self.st.next_id;
         self.st.next_id += 1;
         let cfg = &self.st.cfg;
@@ -1858,8 +1933,104 @@ impl Tuner {
             duration: Duration::from_secs(secs),
             thermal,
             freq_cap_mhz,
+            coverage,
         };
         Step::Issue(req, ctx)
+    }
+
+    /// How long a search-flow test of `cs` runs: one full pass of its test set for the
+    /// confirmation of a value and a sustained mprime / y-cruncher hardening tier (twice the
+    /// cap for the retry of one that hit it); the fixed duration otherwise.
+    fn search_coverage(&self, cs: &CoreState) -> Coverage {
+        let cfg = &self.st.cfg;
+        let (cap, spec) = match self.tier_of(cs) {
+            Some(tier) if tier.full_pass() => (cfg.tier_pass_cap_seconds, tier.spec()),
+            Some(_) => return Coverage::Timed,
+            None if matches!(cs.phase, Phase::Confirming | Phase::BackoffConfirming) => {
+                (cfg.confirm_pass_cap_seconds, cfg.base_spec())
+            }
+            None => return Coverage::Timed,
+        };
+        let workload = Workload::Single {
+            spec,
+            spectrum: false,
+        };
+        if cap == 0 || !workload.has_full_pass() {
+            return Coverage::Timed;
+        }
+        let cap = scaled_cap(cap, &spec) * if cs.pass_retry { 2 } else { 1 };
+        // These tests run `confirm_duration_seconds` at least, a cap below that included.
+        Coverage::FullPass {
+            cap: Duration::from_secs(cap.max(u64::from(cfg.confirm_duration_seconds))),
+        }
+    }
+
+    /// A full-pass test of `core` passed without finishing its pass: the first time it runs
+    /// again with twice the cap; the second time the pass stands, but the value stays
+    /// provisional with the reason. True when it runs again.
+    fn pass_fell_short(&mut self, core: CoreId, req: &TestRequest, report: &TestReport) -> bool {
+        let Coverage::FullPass { cap } = req.coverage else {
+            return false;
+        };
+        let what = match &req.workload {
+            Workload::Single { spec, .. } | Workload::Parallel { spec } => pass_words(spec),
+            Workload::Transitions { .. }
+            | Workload::Memory { .. }
+            | Workload::Soak
+            | Workload::Bench => "the test".to_string(),
+        };
+        let (one, many) = unit_words(&req.workload);
+        let done = report.coverage.as_ref().map_or_else(String::new, |c| {
+            format!(" ({} done)", count(c.units_done.len(), one, many))
+        });
+        let elapsed = report.elapsed.as_secs_f64();
+        let retry = self
+            .with_core(core, |_, cs| {
+                let retry = cs.pass_retry;
+                if !retry {
+                    // It runs again: the verdict's own path, which counts the time, does not.
+                    Rules::accumulate_test_time(cs, elapsed);
+                }
+                cs.pass_retry = !retry;
+                retry
+            })
+            .unwrap_or(true);
+        if !retry {
+            self.warn(
+                Some(core),
+                format!(
+                    "{core}: {what} could not finish one full pass in {}{done}. It runs again with up to {}.",
+                    minutes(cap),
+                    minutes(cap.saturating_mul(2))
+                ),
+            );
+            self.st.cont = Cont::SearchNext;
+            return true;
+        }
+        let why = format!("{what} could not finish one full pass in {}.", minutes(cap));
+        self.with_core(core, |_, cs| cs.coverage_short.push(why.clone()));
+        self.warn(
+            Some(core),
+            format!("{core}: {why}{done} The test passed, but its value stays provisional."),
+        );
+        false
+    }
+
+    /// A single-core full-pass test finished its pass: how long that took here.
+    fn note_pass_time(&mut self, req: &TestRequest, report: &TestReport) {
+        let Workload::Single { spec, .. } = req.workload else {
+            return;
+        };
+        let full = matches!(req.coverage, Coverage::FullPass { .. })
+            && report.coverage.as_ref().is_some_and(|c| c.full_pass);
+        if !full {
+            return;
+        }
+        let secs = report.elapsed.as_secs();
+        match self.st.pass_times.iter_mut().find(|p| p.spec == spec) {
+            Some(p) => p.secs = secs,
+            None => self.st.pass_times.push(PassTime { spec, secs }),
+        }
     }
 
     /// Search isolation: every other core at baseline, the tested core at `offset`.
@@ -2028,6 +2199,10 @@ impl Tuner {
             | Phase::Hardened
             | Phase::Excluded => u64::from(cfg.search_duration_seconds),
         };
+        let full_pass = match self.search_coverage(&cs) {
+            Coverage::FullPass { cap } => format!(", one full pass (at most {})", minutes(cap)),
+            Coverage::Timed => String::new(),
+        };
         let offset = cs.current_offset;
         let shown = Co(offset);
         let backing_off = if self.rules().is_more_aggressive(0, offset) {
@@ -2086,7 +2261,7 @@ impl Tuner {
                 }
             },
         };
-        let test = format!("{core}: {what}");
+        let test = format!("{core}: {what}{full_pass}");
         self.info(Some(core), format!("Testing {test}."));
         let label = sentence(test);
         let co = self.isolation_co(core, offset);
@@ -2127,11 +2302,7 @@ impl Tuner {
                 "memory stress".to_string(),
             )
         } else {
-            let spec = StressSpec {
-                backend: Backend::Mprime,
-                mode: StressMode::Sse,
-                fft: FftPreset::Large,
-            };
+            let spec = StressSpec::new(Backend::Mprime, StressMode::Sse, FftPreset::Large);
             let what = format!("all-core CPU stress, {}", spec_label(&spec));
             (
                 Workload::Parallel { spec },
@@ -2818,6 +2989,277 @@ impl Tuner {
              before the check.",
         );
         true
+    }
+
+    // ----------------------------------------------------------------------------------
+    // Validate again (not upstream)
+    // ----------------------------------------------------------------------------------
+
+    /// Why [`Self::validate_again`] would refuse, for the owner.
+    fn validate_again_refusal(&self) -> Result<(), String> {
+        if self.st.quarantined.is_some() {
+            return Err(
+                "The session stopped after repeated crashes. Resume it first (that pulls back the values \
+                 this machine never survived), then validate again."
+                    .into(),
+            );
+        }
+        let live: Vec<&CoreState> = self
+            .st
+            .cores
+            .values()
+            .filter(|cs| cs.phase != Phase::Excluded)
+            .collect();
+        let missing: Vec<CoreId> = live
+            .iter()
+            .filter(|cs| cs.best_offset.is_none())
+            .map(|cs| cs.core)
+            .collect();
+        if !missing.is_empty() {
+            return Err(sentence(format!(
+                "{} {} no value yet: resume the session to finish the search first.",
+                core_list(&missing),
+                if missing.len() == 1 { "has" } else { "have" }
+            )));
+        }
+        if live.is_empty() {
+            return Err("Every core is excluded: there is no value to validate.".into());
+        }
+        Ok(())
+    }
+
+    /// The session's settings with `current`'s hardening tiers and full-pass caps: what
+    /// [`Self::validate_again`] runs.
+    fn again_cfg(&self, current: &TunerConfig) -> TunerConfig {
+        TunerConfig {
+            hardening_tiers: current.hardening_tiers.clone(),
+            tier_pass_cap_seconds: current.tier_pass_cap_seconds,
+            confirm_pass_cap_seconds: current.confirm_pass_cap_seconds,
+            ..self.st.cfg.clone()
+        }
+    }
+
+    /// Validate a session with results again: every core that is not excluded runs the
+    /// hardening tiers of `current` (the owner's settings now; they replace the session's tier
+    /// list and full-pass caps) at its final value, then a fresh validation pass from stage 1
+    /// (I9) and the tuned benchmark; the session completes again when everything passed. A
+    /// failure backs the core off as usual, so a value only stays or becomes less aggressive.
+    /// Kept: the values, baselines (positive floors too), crash and machine-check evidence,
+    /// the stock check and stock benchmark, the excluded cores. Dropped: completion,
+    /// validation progress, the tuned benchmark and its performance check, any pause, wait or
+    /// outstanding test (the caller cancels that one; its report is ignored), the cores'
+    /// full-pass shortfalls and used time budgets, the streak of crashes on resume, and which
+    /// tiers (by position in the old list) settled cores near stock. Refused with the reason
+    /// for the owner, nothing changed, for a quarantined session or one where a core has no
+    /// value yet.
+    pub fn validate_again(&mut self, current: &TunerConfig) -> Result<(), String> {
+        self.validate_again_refusal()?;
+        let cfg = self.again_cfg(current);
+        if let Some(issue) = cfg.validate().first() {
+            return Err(format!(
+                "The current hardening settings cannot be used ({issue})."
+            ));
+        }
+        self.st.cfg = cfg;
+        self.st.outstanding = None;
+        self.st.wait = None;
+        self.st.paused = None;
+        self.st.completed = None;
+        self.st.provisional_reason = None;
+        self.st.memory_skipped = None;
+        self.st.interrupted_streak = 0;
+        self.st.unattributed_crashes = 0;
+        self.st.resume_crash_streak = 0;
+        self.st.tier_failed_near_stock.clear();
+        self.st.hunting = false;
+        self.st.hunt_queue.clear();
+        self.st.hunting_core = None;
+        self.st.val = ValState::default();
+        self.st.saved = SavedCursor::default();
+        self.values_changed();
+        let tiers = self.st.cfg.hardening_tiers.len();
+        let mut n = 0usize;
+        for cs in self.st.cores.values_mut() {
+            cs.in_test = false;
+            cs.cumulative_test_secs = 0.0;
+            let Some(best) = cs.best_offset.filter(|_| cs.phase != Phase::Excluded) else {
+                continue;
+            };
+            n += 1;
+            cs.current_offset = best;
+            cs.phase = if tiers > 0 {
+                Phase::HardeningT1
+            } else {
+                Phase::Confirmed
+            };
+            cs.hardening_tier_index = 0;
+            cs.curve_point = 0;
+            Rules::clear_tier_bounds(cs);
+            cs.confirm_attempts = 0;
+            cs.backoff_mode = false;
+            cs.crash_cooldown = 0;
+            cs.pass_retry = false;
+            cs.coverage_short.clear();
+        }
+        self.st.flow = Flow::Running;
+        self.st.cont = Cont::SearchNext;
+        let steps = if tiers > 0 {
+            format!(
+                "{} runs the {} at its final value, then",
+                if n == 1 { "the core" } else { "every core" },
+                count(tiers, "hardening step", "hardening steps")
+            )
+        } else {
+            "no hardening steps are set:".into()
+        };
+        self.info(
+            None,
+            format!(
+                "Validating again ({}): {steps} the validation stages run from the start. A failure backs the \
+                 core off as usual; the session completes again when everything passes.",
+                core_count(n)
+            ),
+        );
+        Ok(())
+    }
+
+    /// How long [`Self::validate_again`] with `current` would take; None when it would
+    /// refuse.
+    pub fn validate_again_estimate(&self, current: &TunerConfig) -> Option<Duration> {
+        self.validate_again_refusal().ok()?;
+        let cfg = self.again_cfg(current);
+        let n = self.live_values();
+        let tiers: u64 = cfg
+            .hardening_tiers
+            .iter()
+            .map(|t| self.tier_secs(&cfg, t))
+            .sum();
+        let secs = tiers * n + validation_secs(&cfg, n, 1) + bench_secs(&cfg, n);
+        Some(Duration::from_secs(secs))
+    }
+
+    /// The time the session as it stands still needs: the rest of each core's search, its
+    /// confirmation and hardening tiers, the validation stages not yet passed and the tuned
+    /// benchmark (each full-pass test at this machine's measured pass time where known, else
+    /// a nominal one). None when the session is complete or quarantined.
+    pub fn remaining_estimate(&self) -> Option<Duration> {
+        if self.st.completed.is_some() || self.st.quarantined.is_some() {
+            return None;
+        }
+        let cfg = &self.st.cfg;
+        let search = u64::from(cfg.search_duration_seconds);
+        let all_tiers = |from: usize| -> u64 {
+            cfg.hardening_tiers
+                .iter()
+                .skip(from)
+                .map(|t| self.tier_secs(cfg, t))
+                .sum()
+        };
+        let confirm = self.confirm_secs();
+        let mut secs = 0u64;
+        for cs in self.st.cores.values() {
+            secs += match cs.phase {
+                Phase::Excluded | Phase::Confirmed | Phase::Hardened => 0,
+                Phase::HardeningT1 | Phase::HardeningT2 => all_tiers(cs.hardening_tier_index),
+                Phase::NotStarted | Phase::CoarseSearch => {
+                    let left = u64::from((cs.current_offset - cfg.max_offset).unsigned_abs());
+                    let coarse = u64::from(cfg.coarse_step.unsigned_abs().max(1));
+                    (left / coarse + 3) * search + confirm + all_tiers(0)
+                }
+                Phase::FineSearch | Phase::Settled => 3 * search + confirm + all_tiers(0),
+                Phase::Confirming | Phase::FailedConfirm | Phase::BackoffConfirming => {
+                    confirm + all_tiers(0)
+                }
+                Phase::BackoffPreconfirm => {
+                    let check = (search as f64 * cfg.backoff_preconfirm_multiplier) as u64;
+                    check + confirm + all_tiers(0)
+                }
+            };
+        }
+        let n = self.live_values().max(
+            self.st
+                .cores
+                .values()
+                .filter(|cs| cs.phase != Phase::Excluded)
+                .count() as u64,
+        );
+        if cfg.auto_validate {
+            let from = match self.st.flow {
+                Flow::Validating => self.st.val.stage.clamp(1, 8),
+                Flow::Preflight | Flow::Running | Flow::Hunting | Flow::Idle => 1,
+            };
+            secs += validation_secs(cfg, n, from);
+            if self.st.bench.tuned.is_none() {
+                secs += bench_secs(cfg, n);
+            }
+        }
+        if let Some(step) = self.st.preflight_step {
+            if step == 0 {
+                secs += u64::from(cfg.preflight_memory_seconds);
+            }
+            secs += u64::from(cfg.preflight_cpu_seconds);
+        }
+        if cfg.benchmark && self.st.bench.stock.is_none() {
+            secs += bench_secs(cfg, n);
+        }
+        Some(Duration::from_secs(secs))
+    }
+
+    /// Cores that are not excluded and have a value.
+    fn live_values(&self) -> u64 {
+        self.st
+            .cores
+            .values()
+            .filter(|cs| cs.phase != Phase::Excluded && cs.best_offset.is_some())
+            .count() as u64
+    }
+
+    /// One test of `tier` on one core: a full pass at this machine's measured (else nominal)
+    /// pass time, between the tier's minimum and its cap.
+    fn tier_secs(&self, cfg: &TunerConfig, tier: &HardeningTier) -> u64 {
+        let slot = u64::from(cfg.confirm_duration_seconds);
+        match tier.profile {
+            TierProfile::Sustained if tier.full_pass() && cfg.tier_pass_cap_seconds > 0 => {
+                let spec = tier.spec();
+                self.pass_secs(&spec)
+                    .clamp(slot, scaled_cap(cfg.tier_pass_cap_seconds, &spec).max(slot))
+            }
+            TierProfile::Sustained => slot,
+            TierProfile::Spectrum => spectrum_total_secs(slot),
+            TierProfile::Curve => {
+                tier.points_pct.len() as u64 * u64::from(tier.curve_point_seconds)
+            }
+        }
+    }
+
+    /// The confirmation of a searched value.
+    fn confirm_secs(&self) -> u64 {
+        let cfg = &self.st.cfg;
+        let slot = u64::from(cfg.confirm_duration_seconds);
+        let workload = Workload::Single {
+            spec: cfg.base_spec(),
+            spectrum: false,
+        };
+        if cfg.confirm_pass_cap_seconds == 0 || !workload.has_full_pass() {
+            return slot;
+        }
+        let spec = cfg.base_spec();
+        self.pass_secs(&spec).clamp(
+            slot,
+            scaled_cap(cfg.confirm_pass_cap_seconds, &spec).max(slot),
+        )
+    }
+
+    /// One full pass of `spec` on one core: measured on this machine, else nominal.
+    fn pass_secs(&self, spec: &StressSpec) -> u64 {
+        self.st
+            .pass_times
+            .iter()
+            .find(|p| p.spec == *spec)
+            .map_or_else(
+                || nominal_pass(spec).map_or(u64::MAX, |d| d.as_secs()),
+                |p| p.secs,
+            )
     }
 
     /// A tuned benchmark step failed: a validation failure of that core. Validation's back-off
@@ -4485,6 +4927,16 @@ impl Tuner {
             return;
         }
 
+        if passed && !covered(&req.workload, req.coverage, report.coverage.as_ref()) {
+            if self.pass_fell_short(core, &req, report) {
+                return;
+            }
+        } else {
+            self.with_core(core, |_, cs| cs.pass_retry = false);
+            if passed {
+                self.note_pass_time(&req, report);
+            }
+        }
         if !passed {
             self.charge_own(core);
         }
@@ -5517,7 +5969,11 @@ impl Tuner {
                 best: cs.best_offset,
                 baseline: cs.baseline_offset,
                 // An excluded core has no value to be provisional about.
-                provisional: !st.validated && cs.phase != Phase::Excluded,
+                provisional: core_provisional(
+                    st.validated,
+                    cs.phase,
+                    !cs.coverage_short.is_empty(),
+                ),
                 in_test: cs.in_test,
                 crash_count: cs.crash_count,
                 thermal_aborts: cs.thermal_aborts,
@@ -5536,6 +5992,139 @@ impl Tuner {
             bench: session_bench(st),
         }
     }
+}
+
+/// The validation stages from `from` (1-7; 8 = all passed) on, with `n` cores.
+fn validation_secs(cfg: &TunerConfig, n: u64, from: u8) -> u64 {
+    let v = u64::from(cfg.validate_duration_seconds);
+    let spectrum = spectrum_total_secs(u64::from(cfg.spectrum_slot_seconds));
+    [
+        (1, true, n * v),
+        (2, true, v),
+        (3, true, 2 * v),
+        (4, cfg.validate_transitions, v),
+        (5, cfg.validate_spectrum, n * spectrum),
+        (6, cfg.validate_memory, v),
+        (7, cfg.validate_soak, u64::from(cfg.soak_duration_seconds)),
+    ]
+    .iter()
+    .filter(|(stage, on, _)| *on && *stage >= from)
+    .map(|(_, _, secs)| secs)
+    .sum()
+}
+
+/// The benchmark at the tuned values with `n` cores (all together, then each alone).
+fn bench_secs(cfg: &TunerConfig, n: u64) -> u64 {
+    if !cfg.benchmark {
+        return 0;
+    }
+    u64::from(cfg.bench_all_core_seconds) + n * u64::from(cfg.bench_single_core_seconds)
+}
+
+/// About how long one full pass of `spec` takes on one core (both SMT threads), for a
+/// machine that has not measured it yet; `None` when unknown. mprime at one minute per FFT
+/// size, measured on the owner's 7700X (WSL, mprime 30.19b20, to the minute): AVX2 small
+/// 13 min (21 sizes), AVX2 large 18 min (50), SSE small 5 min (15), SSE large 9 min (55),
+/// SSE huge 6 min (30). More minutes per size take about as many times longer, and a pinned
+/// size takes its minutes. y-cruncher: 30 s per component test (all eight: 247 s measured).
+pub fn nominal_pass(spec: &StressSpec) -> Option<Duration> {
+    let minutes: u64 = match (spec.backend, spec.mode, spec.fft) {
+        (Backend::YCruncher, mode, _) => {
+            let tests: u64 = match mode {
+                StressMode::Sse => 1,
+                StressMode::Avx => 5,
+                StressMode::Avx2 | StressMode::Avx512 => 8,
+            };
+            return Some(Duration::from_secs(tests * 30));
+        }
+        (Backend::Mprime, _, _) if spec.fft_pin_k.is_some() => 1,
+        (Backend::Mprime, StressMode::Avx2, FftPreset::Small) => 13,
+        (Backend::Mprime, StressMode::Avx2, FftPreset::Large) => 18,
+        (Backend::Mprime, StressMode::Sse, FftPreset::Small) => 5,
+        (Backend::Mprime, StressMode::Sse, FftPreset::Large) => 9,
+        (Backend::Mprime, StressMode::Sse, FftPreset::Huge) => 6,
+        (Backend::Mprime | Backend::Stressapptest | Backend::Zencurve, _, _) => return None,
+    };
+    Some(Duration::from_secs(minutes * 60 * pass_scale(spec)))
+}
+
+/// How many times longer a full pass of `spec` takes than at one minute per FFT size.
+fn pass_scale(spec: &StressSpec) -> u64 {
+    match spec.backend {
+        Backend::Mprime => u64::from(spec.torture_minutes.max(1)),
+        Backend::YCruncher | Backend::Stressapptest | Backend::Zencurve => 1,
+    }
+}
+
+/// A configured full-pass cap (seconds, at one minute per FFT size) for `spec`.
+fn scaled_cap(cap_secs: u32, spec: &StressSpec) -> u64 {
+    u64::from(cap_secs) * pass_scale(spec)
+}
+
+/// The test covered its test set: a full-pass request whose workload has a pass notion
+/// needs a report of one full pass (no report counts as none: the runner always reports
+/// one for such a workload, so a missing one means it could not be read).
+fn covered(workload: &Workload, coverage: Coverage, report: Option<&CoverageReport>) -> bool {
+    match coverage {
+        Coverage::Timed => true,
+        Coverage::FullPass { .. } => {
+            !workload.has_full_pass() || report.is_some_and(|c| c.full_pass)
+        }
+    }
+}
+
+/// `Prime95 AVX2 large`, `y-cruncher`: a test set in the owner's words.
+fn pass_words(spec: &StressSpec) -> String {
+    match spec.backend {
+        Backend::Mprime => {
+            let mode = match spec.mode {
+                StressMode::Sse => "SSE",
+                StressMode::Avx => "AVX",
+                StressMode::Avx2 => "AVX2",
+                StressMode::Avx512 => "AVX-512",
+            };
+            let fft = match spec.fft {
+                FftPreset::Smallest => "smallest",
+                FftPreset::Small => "small",
+                FftPreset::Large => "large",
+                FftPreset::Huge => "huge",
+                FftPreset::All => "all",
+                FftPreset::Moderate => "moderate",
+                FftPreset::Heavy => "heavy",
+                FftPreset::HeavyShort => "heavy short",
+            };
+            let per_size = match spec.torture_minutes {
+                0 | 1 => String::new(),
+                n => format!(" at {n} min per FFT size"),
+            };
+            format!("Prime95 {mode} {fft}{per_size}")
+        }
+        Backend::YCruncher => "y-cruncher".into(),
+        Backend::Stressapptest => "stressapptest".into(),
+        Backend::Zencurve => "zencurve".into(),
+    }
+}
+
+/// What a pass of `workload` is made of, one and many.
+fn unit_words(workload: &Workload) -> (&'static str, &'static str) {
+    match workload {
+        Workload::Single { spec, .. } | Workload::Parallel { spec }
+            if spec.backend == Backend::YCruncher =>
+        {
+            ("component test", "component tests")
+        }
+        Workload::Single { .. }
+        | Workload::Parallel { .. }
+        | Workload::Transitions { .. }
+        | Workload::Memory { .. }
+        | Workload::Soak
+        | Workload::Bench => ("FFT size", "FFT sizes"),
+    }
+}
+
+/// `45 min`, `90 min`.
+fn minutes(d: Duration) -> String {
+    format!("{} min", d.as_secs().div_ceil(60))
 }
 
 /// The continuation that repeats a benchmark or clock-check step.

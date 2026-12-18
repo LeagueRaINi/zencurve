@@ -694,8 +694,14 @@ fn bench_line(stock: Option<&BenchResult>, tuned: Option<&BenchResult>) -> Strin
 }
 
 /// `results/<machine>/session-<id>.txt`: the BIOS entry sheet at the session's default
-/// margin, why each core has its value, and the benchmark stock vs tuned.
-pub fn session_text(s: &SessionResults, machine: &str) -> String {
+/// margin, why each core has its value, and the benchmark stock vs tuned. `failures`: its
+/// machine's test-run failures (a value one of them failed after the session started is
+/// not final).
+pub fn session_text(
+    s: &SessionResults,
+    machine: &str,
+    failures: &[(zc_core::CoreId, crate::check::Contradiction)],
+) -> String {
     let sum = &s.summary;
     let mut out = String::new();
     let _ = writeln!(out, "zencurve, session {}", sum.id.0);
@@ -719,20 +725,67 @@ pub fn session_text(s: &SessionResults, machine: &str) -> String {
         return out;
     };
     let margin = s.default_margin;
-    let sheet =
-        crate::api::stored_results(sum.id.0, sum.machine, results.clone(), &s.baselines, margin);
-    let verdict = if sheet.complete {
+    let against = crate::api::Against {
+        failures,
+        since: sum.created_at,
+        direction: s.direction,
+    };
+    let sheet = crate::api::stored_results(
+        sum.id.0,
+        sum.machine,
+        results.clone(),
+        &s.baselines,
+        margin,
+        Some(against),
+    );
+    let failed: Vec<String> = sheet
+        .cores
+        .iter()
+        .filter_map(|c| {
+            let f = c.contradicted.as_ref()?;
+            Some(format!(
+                "a later test failed core {} at {} ({}, test run {}, {})",
+                c.core.0,
+                offset(f.offset),
+                f.workload_label,
+                f.run_id,
+                utc(f.at)
+            ))
+        })
+        .collect();
+    let verdict = if !failed.is_empty() {
+        format!(
+            "NOT FINAL: {}. Validate again before entering these values in the BIOS.",
+            failed.join("; ")
+        )
+    } else if sheet.complete {
         "Validated: every validation stage passed. Enter each value in the BIOS Curve Optimizer menu, per core.".to_owned()
     } else if results.completed {
-        format!(
-            "NOT VALIDATED: {} Do not enter these values in the BIOS as final.",
-            sentence(
-                results
-                    .reason
-                    .clone()
-                    .unwrap_or_else(|| "the session finished without a complete validation".into())
-            )
-        )
+        // The session's own reason (validation switched off, a stage that could not run),
+        // else each provisional core's: a full-pass test of it never finished its pass.
+        let why = results.reason.clone().map(sentence).unwrap_or_else(|| {
+            let cores: Vec<String> = sheet
+                .cores
+                .iter()
+                .filter(|c| c.provisional)
+                .map(|c| match &c.note {
+                    Some(note) => {
+                        format!(
+                            "Core {} stayed provisional: {}",
+                            c.core.0,
+                            sentence(note.clone())
+                        )
+                    }
+                    None => format!("Core {} stayed provisional.", c.core.0),
+                })
+                .collect();
+            if cores.is_empty() {
+                "The session finished without a complete validation.".to_owned()
+            } else {
+                cores.join(" ")
+            }
+        });
+        format!("NOT VALIDATED: {why} Do not enter these values in the BIOS as final.")
     } else {
         "PROVISIONAL: validation is not finished. Do not enter these values in the BIOS as final."
             .to_owned()
@@ -798,7 +851,29 @@ pub fn session_text(s: &SessionResults, machine: &str) -> String {
                     line.push_str(&sentence(note.clone()));
                 }
                 if c.provisional {
-                    line.push_str(" Provisional: not every validation stage passed with it.");
+                    // (A completed session without a reason of its own: the core's note
+                    // says why.)
+                    line.push_str(
+                        if results.completed && results.reason.is_none() && c.note.is_some() {
+                            " Provisional: not final for that reason."
+                        } else {
+                            " Provisional: not every validation stage passed with it."
+                        },
+                    );
+                }
+                if let Some(f) = &c.contradicted {
+                    let _ = write!(
+                        line,
+                        " Not final: a later test failed it at {} ({}, test run {}{}): {}",
+                        offset(f.offset),
+                        f.workload_label,
+                        f.run_id,
+                        f.unit
+                            .as_deref()
+                            .map(|u| format!(", at {u}"))
+                            .unwrap_or_default(),
+                        sentence(f.message.clone())
+                    );
                 }
                 line
             }
@@ -946,11 +1021,24 @@ fn pages(shared: &Shared, ex: &Exchange) -> Result<Vec<Page>, String> {
         };
         // Newest first.
         let sessions = store.sessions(None).map_err(|e| store_error(&e))?;
+        // Each machine's test-run failures, read once.
+        let mut failures = std::collections::BTreeMap::new();
         for (i, s) in sessions.iter().enumerate() {
             let Some(results) = store.session_results(s.id).map_err(|e| store_error(&e))? else {
                 continue;
             };
-            let text = session_text(&results, &name(s.machine));
+            let machine_failures = match failures.entry(s.machine) {
+                std::collections::btree_map::Entry::Occupied(e) => e.into_mut(),
+                std::collections::btree_map::Entry::Vacant(e) => e.insert(
+                    store
+                        .checks(s.machine, usize::MAX)
+                        .map_err(|e| store_error(&e))?
+                        .iter()
+                        .flat_map(crate::check::failures)
+                        .collect::<Vec<_>>(),
+                ),
+            };
+            let text = session_text(&results, &name(s.machine), machine_failures);
             if i == 0 {
                 out.push(Page::new("results", "latest.txt", text.clone()));
             }
@@ -1270,6 +1358,7 @@ mod tests {
                 kernel: "6.12".into(),
                 machine: MachineId(2),
                 poweroff_when_done: false,
+                validated_from: None,
             },
             results: Some(ResultSummary {
                 completed: true,
@@ -1287,8 +1376,9 @@ mod tests {
             }),
             default_margin: 3,
             baselines: BTreeMap::new(),
+            direction: -1,
         };
-        let text = session_text(&fixture, "Desk PC (machine profile 2)");
+        let text = session_text(&fixture, "Desk PC (machine profile 2)", &[]);
         let expect = [
             "zencurve, session 7",
             "Machine: Desk PC (machine profile 2)",
@@ -1319,7 +1409,7 @@ mod tests {
                 c.provisional = c.phase != Phase::Excluded;
             }
         }
-        let text = session_text(&stopped, "Desk PC (machine profile 2)");
+        let text = session_text(&stopped, "Desk PC (machine profile 2)", &[]);
         assert!(
             text.contains("Status: stopped: Stopped by the owner."),
             "{text}"
@@ -1333,5 +1423,62 @@ mod tests {
             text.contains("Provisional: not every validation stage passed with it."),
             "{text}"
         );
+
+        // Completed and validated, but a full pass of core 1 never finished: the sheet
+        // says so, not that validation was incomplete.
+        let mut short = fixture.clone();
+        if let Some(r) = short.results.as_mut() {
+            r.cores[1].provisional = true;
+            r.cores[1].note =
+                Some("Prime95 AVX2 large could not finish one full pass in 90 min.".into());
+        }
+        let text = session_text(&short, "Desk PC (machine profile 2)", &[]);
+        for e in [
+            "NOT VALIDATED: Core 1 stayed provisional: Prime95 AVX2 large could not finish one full pass in 90 min. Do not enter",
+            "Prime95 AVX2 large could not finish one full pass in 90 min. Provisional: not final for that reason.",
+        ] {
+            assert!(text.contains(e), "missing {e:?} in:\n{text}");
+        }
+
+        // The owner's case: after the session, a test run failed core 0 at its sheet
+        // value. Its copy must not call the values validated any more. A failure before
+        // the session, or one deeper than the sheet value, says nothing about the value.
+        let failure = |run_id, at, offset| {
+            (
+                CoreId(0),
+                crate::check::Contradiction {
+                    run_id,
+                    at: UnixMillis(at),
+                    offset,
+                    workload_label: "Prime95 AVX2 large".into(),
+                    message: "FATAL ERROR: Rounding was 0.4999999695, expected less than 0.4"
+                        .into(),
+                    unit: Some("5600K".into()),
+                    loaded: Vec::new(),
+                },
+            )
+        };
+        let before = failure(9, 1_765_700_000_000, -27);
+        let deeper = failure(10, 1_765_900_000_000, -29);
+        let text = session_text(
+            &fixture,
+            "Desk PC (machine profile 2)",
+            &[before.clone(), deeper.clone()],
+        );
+        assert!(text.contains("Validated:"), "{text}");
+        let later = failure(11, 1_765_900_000_000, -27);
+        let text = session_text(
+            &fixture,
+            "Desk PC (machine profile 2)",
+            &[before, deeper, later],
+        );
+        assert!(!text.contains("Validated:"), "{text}");
+        for e in [
+            "NOT FINAL: a later test failed core 0 at -27 (Prime95 AVX2 large, test run 11,",
+            "  Core 0: -27 (not final: a later test failed it)",
+            "Not final: a later test failed it at -27 (Prime95 AVX2 large, test run 11, at 5600K): FATAL ERROR",
+        ] {
+            assert!(text.contains(e), "missing {e:?} in:\n{text}");
+        }
     }
 }

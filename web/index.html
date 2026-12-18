@@ -222,6 +222,7 @@
             <strong class="notice__head" id="results-head"></strong>
             <p class="notice__text" id="results-why"></p>
             <div class="actions" id="results-back" hidden><a class="btn btn--sm" href="#/results">Show the current session</a></div>
+            <div class="actions" id="results-act" hidden><button type="button" class="btn btn--sm" id="results-vagain">Validate again…</button></div>
           </div>
           <p class="keep" id="results-keep" hidden>Before you reboot into the BIOS: copy this sheet or keep this page open. The tuner is off while you are in the BIOS, and a reloaded page cannot reach it. The sheet and your ticks stay in this open page.</p>
           <div class="margin" id="margin-row">
@@ -239,6 +240,14 @@
           <ol class="sheet-rows" id="results-rows"></ol>
           <p class="hint" id="results-entered" role="status" hidden></p>
           <section class="perf" id="results-perf" aria-label="Performance" hidden></section>
+          <div class="rowline rowline--stack" id="vagain-row" hidden>
+            <div class="switch__text">
+              <span class="switch__label">Validate again</span>
+              <span class="switch__desc" id="vagain-desc"></span>
+            </div>
+            <div class="rowline__ctl"><button type="button" class="btn" id="vagain-start" data-hold disabled><span class="hold-fill"></span><span class="btn__label">Hold to validate again</span></button></div>
+            <p class="why" id="vagain-why"></p>
+          </div>
           <div class="rowline rowline--stack" id="recheck-row" hidden>
             <div class="switch__text">
               <span class="switch__label">Recheck these values</span>
@@ -306,6 +315,33 @@
                   </div>
                   <span class="switch__desc" id="t-shape-desc"></span>
                 </div>
+                <details class="tp95 disc" id="t-p95" hidden>
+                  <summary>Prime95 options <span class="tp95__now" id="t-p95-now"></span></summary>
+                  <div class="tp95__body">
+                    <div class="tmode">
+                      <span class="switch__label">Minutes per FFT size</span>
+                      <div class="segmented" role="radiogroup" aria-label="Minutes per FFT size" id="t-torture">
+                        <button type="button" class="segmented__item" role="radio" data-torture="1" aria-checked="true">1 min</button>
+                        <button type="button" class="segmented__item" role="radio" data-torture="3" aria-checked="false">3 min</button>
+                        <button type="button" class="segmented__item" role="radio" data-torture="6" aria-checked="false">6 min</button>
+                      </div>
+                    </div>
+                    <span class="switch__desc" id="t-torture-desc"></span>
+                    <label class="switch">
+                      <span class="switch__text">
+                        <span class="switch__label">One FFT size only</span>
+                        <span class="switch__desc" id="t-pin-desc"></span>
+                      </span>
+                      <input type="checkbox" class="switch__input" id="t-pin">
+                      <span class="switch__track"><span class="switch__thumb"></span></span>
+                    </label>
+                    <div class="tpin" id="t-pin-row" hidden>
+                      <select class="select" id="t-pin-seen" aria-label="FFT sizes Prime95 ran on this machine"></select>
+                      <span class="field__unit"><input class="input num" id="t-pin-k" type="text" inputmode="numeric" autocomplete="off" spellcheck="false" aria-label="FFT size in K" aria-describedby="t-pin-range"><span>K</span></span>
+                    </div>
+                    <p class="hint" id="t-pin-range" hidden></p>
+                  </div>
+                </details>
               </div>
               <div class="rowline rowline--stack">
                 <div class="tmode">
@@ -334,6 +370,16 @@
                   </div>
                 </div>
                 <span class="switch__desc" id="t-plan-desc"></span>
+              </div>
+              <div class="rowline rowline--stack" id="t-cover-row" hidden>
+                <div class="tmode">
+                  <span class="switch__label">Length</span>
+                  <div class="segmented" role="radiogroup" aria-label="Length" id="t-cover">
+                    <button type="button" class="segmented__item" role="radio" data-cover="timed" aria-checked="true">Minutes</button>
+                    <button type="button" class="segmented__item" role="radio" data-cover="full_pass" aria-checked="false">One full pass</button>
+                  </div>
+                </div>
+                <span class="switch__desc" id="t-cover-desc"></span>
               </div>
               <div class="rowline" id="t-bench-row" hidden>
                 <div class="switch__text">
@@ -711,6 +757,12 @@
       <div class="stat"><span class="stat__label">Baseline</span><span class="stat__num num" id="cs-base">—</span><span class="stat__sub" id="cs-base-sub">stock</span></div>
     </div>
     <p class="cs-note" id="cs-note" hidden></p>
+    <div class="notice cs-contra" data-tone="warn" id="cs-contra" hidden>
+      <strong class="notice__head">Not final</strong>
+      <p class="notice__text" id="cs-contra-text"></p>
+      <p class="notice__text cs-contra__tool" id="cs-contra-tool"></p>
+      <div class="actions"><a class="btn btn--sm" href="#/results">Open the BIOS entry sheet</a></div>
+    </div>
     <p class="cs-rank" id="cs-rank" hidden><span class="cs-rank__num num" id="cs-rank-num"></span><span class="cs-rank__desc">Windows and Linux give light work to the highest-rated cores first.</span></p>
     <div class="bigtrack" id="cs-track" role="slider" tabindex="0" aria-label="Offset to retest from">
       <div class="track track--big" id="cs-track-inner"></div>

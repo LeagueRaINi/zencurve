@@ -633,7 +633,7 @@ impl StressBackend for Zencurve {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use zc_core::{FftPreset, StressMode};
+    use zc_core::{Backend, FftPreset, StressMode, StressSpec};
 
     /// The records as `zc-torture` prints them.
     fn printed(records: &[Record]) -> String {
@@ -677,13 +677,8 @@ mod tests {
         rc: ReturnCode,
     ) -> (Parsed, Option<f64>) {
         let dir = tempfile::tempdir().expect("tempdir");
-        let cfg = StressConfig {
-            mode: StressMode::Sse,
-            fft: FftPreset::Small,
-            threads,
-            memory_mb: None,
-            power_plan: plan,
-        };
+        let spec = StressSpec::new(Backend::Zencurve, StressMode::Sse, FftPreset::Small);
+        let cfg = StressConfig::of(&spec, threads, None, plan);
         backend.prepare(dir.path(), &cfg).expect("prepare");
         let parsed = backend.parse_output(dir.path(), stdout, "", rc);
         (parsed, backend.rate(dir.path()))

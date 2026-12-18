@@ -50,10 +50,10 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use zc_core::{
-    Backend, BenchResult, BootId, CancelFlag, CoControl, CoOffset, CoreId, CoreInfo, CpuId,
-    CrashEvidence, FailClass, Generation, HwError, KernelEvents, MceEvent, StressMode, Telemetry,
-    TelemetrySource, TestReport, TestRequest, Topology, UnixMillis, Verdict, Workload,
-    WorkloadRunner,
+    Backend, BenchResult, BootId, CancelFlag, CoControl, CoOffset, CoreId, CoreInfo, Coverage,
+    CoverageReport, CpuId, CrashEvidence, FailClass, FftPreset, Generation, HwError, KernelEvents,
+    MceEvent, StressMode, StressSpec, Telemetry, TelemetrySource, TestReport, TestRequest,
+    Topology, UnixMillis, Verdict, Workload, WorkloadRunner,
 };
 
 /// Process exit code of a simulated crash in `--simulate` mode.
@@ -139,6 +139,111 @@ pub struct SimConfig {
     /// desktop in light use does not. (Absent in a machine saved before: none.)
     #[serde(default)]
     pub bursty: BTreeMap<CoreId, CoOffset>,
+    /// Per core, how long one full pass of an mprime / y-cruncher test set takes there (absent:
+    /// [`NOMINAL_PASS_SECONDS`]); longer than a test's cap, the cap cuts the pass short.
+    #[serde(default)]
+    pub pass_seconds: BTreeMap<CoreId, u64>,
+}
+
+/// One full pass of an mprime / y-cruncher test set on the simulated machine.
+pub const NOMINAL_PASS_SECONDS: u64 = 600;
+
+/// The test set of an mprime preset (FFT sizes in K, smallest first) or of y-cruncher (its
+/// component tests), as the simulated tools run it.
+fn test_set(spec: &StressSpec) -> Vec<String> {
+    match spec.backend {
+        Backend::YCruncher => {
+            let tests = ["BKT", "BBP", "SFTv4", "SNT", "SVT", "FFTv4", "N63", "VT3"];
+            let n = match spec.mode {
+                StressMode::Sse => 1,
+                StressMode::Avx => 5,
+                StressMode::Avx2 | StressMode::Avx512 => tests.len(),
+            };
+            tests.iter().take(n).map(|t| (*t).to_string()).collect()
+        }
+        Backend::Mprime if spec.fft_pin_k.is_some() => spec
+            .fft_pin_k
+            .map(|k| format!("{k}K"))
+            .into_iter()
+            .collect(),
+        Backend::Mprime | Backend::Stressapptest | Backend::Zencurve => {
+            let (lo, hi): (u64, u64) = match spec.fft {
+                FftPreset::Smallest => (4, 21),
+                FftPreset::Small => (36, 248),
+                FftPreset::Large => (426, 8192),
+                FftPreset::Huge => (8960, 65536),
+                FftPreset::All => (4, 65536),
+                FftPreset::Moderate => (1344, 4096),
+                FftPreset::Heavy => (4, 1344),
+                FftPreset::HeavyShort => (4, 160),
+            };
+            let mut sizes = Vec::new();
+            let mut k = lo.div_ceil(4) * 4;
+            while k <= hi {
+                sizes.push(format!("{k}K"));
+                k = (k + k / 6).div_ceil(4) * 4;
+            }
+            sizes
+        }
+    }
+}
+
+/// What a simulated test of `req` ran: how long, and its coverage (mprime / y-cruncher
+/// single-core and parallel tests). A full-pass test runs until the pass is done, at least
+/// its duration, at most its cap; mprime's pass takes as many times longer as it spends
+/// minutes on each FFT size.
+fn simulated_run(req: &TestRequest, pass_secs: u64) -> (u64, Option<(Vec<String>, f64)>) {
+    let duration_ms = u64::try_from(req.duration.as_millis()).unwrap_or(u64::MAX);
+    let spec = match &req.workload {
+        Workload::Single { spec, .. } | Workload::Parallel { spec }
+            if matches!(spec.backend, Backend::Mprime | Backend::YCruncher) =>
+        {
+            spec
+        }
+        Workload::Single { .. }
+        | Workload::Parallel { .. }
+        | Workload::Transitions { .. }
+        | Workload::Memory { .. }
+        | Workload::Soak
+        | Workload::Bench => return (duration_ms, None),
+    };
+    let per_size = match spec.backend {
+        Backend::Mprime => u64::from(spec.torture_minutes.max(1)),
+        Backend::YCruncher | Backend::Stressapptest | Backend::Zencurve => 1,
+    };
+    let pass_ms = pass_secs.saturating_mul(1000 * per_size).max(1);
+    let run_ms = match req.coverage {
+        Coverage::FullPass { cap } if req.workload.has_full_pass() => {
+            let cap_ms = u64::try_from(cap.as_millis()).unwrap_or(u64::MAX);
+            pass_ms.clamp(duration_ms, cap_ms.max(duration_ms))
+        }
+        Coverage::FullPass { .. } | Coverage::Timed => duration_ms,
+    };
+    (
+        run_ms,
+        Some((test_set(spec), run_ms as f64 / pass_ms as f64)),
+    )
+}
+
+/// The coverage of a run that got `fraction` of a pass far (1 or more: a full pass).
+fn coverage_at(units: &[String], fraction: f64) -> CoverageReport {
+    let n = units.len();
+    let done = ((n as f64 * fraction.clamp(0.0, 1.0)).floor() as usize).min(n);
+    let full_pass = fraction >= 1.0;
+    let last = if full_pass {
+        0
+    } else {
+        done.min(n.saturating_sub(1))
+    };
+    CoverageReport {
+        units_done: units
+            .iter()
+            .take(if full_pass { n } else { done })
+            .cloned()
+            .collect(),
+        full_pass,
+        last_unit: units.get(last).cloned(),
+    }
 }
 
 impl SimConfig {
@@ -189,6 +294,7 @@ impl SimConfig {
             thermal_trip_prob: 0.0,
             stretch,
             bursty,
+            pass_seconds: BTreeMap::new(),
         }
     }
 
@@ -513,11 +619,29 @@ impl SimMachine {
         }
         let boot = st.boot_id();
         let start = wall();
-        let duration_ms = u64::try_from(req.duration.as_millis()).unwrap_or(u64::MAX);
-        let minutes = req.duration.as_secs_f64() / 60.0;
         let stressed: BTreeSet<CoreId> = req.stressed.iter().copied().collect();
+        let pass_secs = stressed
+            .iter()
+            .map(|c| {
+                self.cfg
+                    .pass_seconds
+                    .get(c)
+                    .copied()
+                    .unwrap_or(NOMINAL_PASS_SECONDS)
+            })
+            .max()
+            .unwrap_or(NOMINAL_PASS_SECONDS);
+        let (duration_ms, passes) = simulated_run(req, pass_secs);
+        let minutes = duration_ms as f64 / 60_000.0;
         let n = stressed.len();
         let heat = 45.0 + 4.0 * n as f32;
+        // How far through its test set the run got after `elapsed_ms`.
+        let coverage = |elapsed_ms: u64| {
+            passes.as_ref().map(|(units, fraction)| {
+                let got = *fraction * elapsed_ms as f64 / duration_ms.max(1) as f64;
+                coverage_at(units, got)
+            })
+        };
 
         let report = |verdict: Verdict,
                       per_core: BTreeMap<CoreId, Verdict>,
@@ -532,6 +656,7 @@ impl SimMachine {
                 max_temp_c: Some(heat),
                 unattributed_mce: false,
                 bench: None,
+                coverage: coverage(elapsed_ms),
             }
         };
 
@@ -846,6 +971,7 @@ impl SimRunner {
                 max_temp_c: None,
                 unattributed_mce: false,
                 bench: None,
+                coverage: None,
             });
         }
         let outcome = self.machine.step(req);
@@ -908,6 +1034,7 @@ mod tests {
             },
             freq_cap_mhz: None,
             power_plan: zc_core::PowerPlan::Balanced,
+            coverage: zc_core::Coverage::Timed,
         };
         let measured = |stressed: &[CoreId], offset| {
             let SimOutcome::Report(report) = sim.step(&request(stressed, offset)) else {

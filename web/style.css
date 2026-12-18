@@ -600,7 +600,15 @@ textarea.input { height: auto; padding: var(--s-12); resize: vertical; }
 .lane__id { font-family: var(--mono); font-size: var(--m-12); color: var(--text-3); }
 .lane.is-load .lane__id { color: var(--text); }
 .lane__mid { min-width: 0; }
-.lane__meta { display: flex; gap: 0 var(--s-8); flex-wrap: wrap; height: calc(var(--t-small) * var(--lh)); color: var(--text-3); font-size: var(--t-small); white-space: nowrap; overflow: hidden; }
+/* One line. A crash or thermal stop outranks everything else on it: those never shrink; the clock, the rank, the
+   offset under test and the phase give way in that order, cut short with an ellipsis (they used to wrap onto a
+   clipped second line and take the crash with them). */
+.lane__meta { display: flex; gap: 0 var(--s-8); height: calc(var(--t-small) * var(--lh)); color: var(--text-3); font-size: var(--t-small); white-space: nowrap; overflow: hidden; }
+.lane__meta > * { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.lane__meta > .lane__clock { flex-shrink: 8; }
+.lane__meta > .lane__rank { flex-shrink: 4; }
+.lane__meta > b { flex-shrink: 2; }
+.lane__meta > :is(.is-bad, .is-warn) { flex: none; }
 .lane__meta b { font-weight: 400; color: var(--text-2); }
 .lane__meta .num { font-size: var(--m-12); }
 .lane__meta .is-bad { color: var(--danger); }
@@ -631,7 +639,7 @@ textarea.input { height: auto; padding: var(--s-12); resize: vertical; }
 .track.has-mark .track__mark { opacity: 1; }
 .track__ticks { position: absolute; inset: 0; pointer-events: none; }
 .track__tick { position: absolute; top: calc(50% - 4px); width: 2px; height: 8px; border-radius: var(--r-control); background: var(--danger); transform: translateX(-1px); }
-.track__tick[data-v='crash'] { top: calc(50% - 7px); height: 14px; }
+.track__tick[data-v='crash'] { top: calc(50% - 7px); height: 14px; z-index: 1; } /* above a failure at the same offset */
 .track__tick[data-v='crash']::after { content: ''; position: absolute; top: -3px; left: -2px; width: 6px; height: 2px; border-radius: var(--r-control); background: var(--danger); }
 .track__tick[data-v='thermal'] { top: calc(50% - 3px); height: 6px; background: var(--warning); }
 .track__tick[data-v='pass'] { top: calc(50% - 13px); width: 4px; height: 4px; border-radius: 50%; background: var(--accent); transform: translateX(-2px); opacity: 0.8; }
@@ -732,7 +740,11 @@ textarea.input { height: auto; padding: var(--s-12); resize: vertical; }
 .hist .v[data-v='other'] { color: var(--text-3); } /* a failure another core was charged with: this core passed */
 .hist .what { color: var(--text-2); min-width: 0; overflow-wrap: anywhere; }
 .hist .what small { display: block; color: var(--text-3); font-size: var(--t-small); }
+.hist .what small.cov[data-tone='ok'] { color: var(--accent); }
+.cs-contra { margin-top: var(--s-12); }
+.cs-contra__tool { color: var(--text-2); font-size: var(--t-small); overflow-wrap: anywhere; }
 .hist li.empty { display: block; }
+.hist li.hist__from { display: block; padding-top: var(--s-16); color: var(--text-3); font-size: var(--t-caps); font-weight: 500; letter-spacing: 0.06em; text-transform: uppercase; }
 
 /* ───────────────────────── Pages (results, log, settings) ───────────────────────── */
 .page { width: min(100%, 880px); margin-inline: auto; display: flex; flex-direction: column; gap: var(--s-16); padding: var(--s-20) var(--s-16) var(--s-32); }
@@ -765,7 +777,7 @@ button.sr { width: calc(100% + var(--s-16)); }
 .sr__tag { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-4) var(--s-8); }
 .sr__side { font-family: var(--mono); color: var(--text-3); font-size: var(--m-12); text-align: right; white-space: nowrap; }
 /* Provisional values are amber and say so on every row; only final values are white (I9). */
-.sr[data-kind='prov'] .sr__num { color: var(--warning); }
+.sr[data-kind='prov'] .sr__num, .sr[data-kind='contra'] .sr__num { color: var(--warning); }
 .sr[data-kind='final'] .sr__num { color: var(--text); }
 .sr[data-kind='none'] .sr__num, .sr[data-kind='excluded'] .sr__num { color: var(--text-3); font-weight: 400; }
 /* History is never the bright "enter this" white; another machine's values are dimmer still. */
@@ -774,6 +786,9 @@ button.sr { width: calc(100% + var(--s-16)); }
 .sr__note { color: var(--text-3); font-size: var(--t-small); }
 /* the tuner's sentence on a value, under the whole row */
 .sr__say { grid-column: 1 / -1; padding-top: var(--s-4); color: var(--text-2); font-size: var(--t-small); }
+/* a value a later test failed: why it is not final, in amber, with the tool's own words under it */
+.sr__say--warn { color: var(--warning); }
+.sr__say small { display: block; color: var(--text-3); overflow-wrap: anywhere; }
 .sr[data-kind='final'] { cursor: pointer; }
 .sr[data-kind='final']:hover { background: var(--hover); }
 .sr[data-kind='final'][aria-pressed='true'] :is(.sr__num, .sr__core, .sr__side) { opacity: 0.35; }
@@ -833,6 +848,14 @@ button.sr { width: calc(100% + var(--s-16)); }
 .tcore__in:disabled { opacity: 0.4; }
 .tshape { display: flex; flex-direction: column; align-items: flex-start; gap: var(--s-8); }
 .tmode { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--s-8) var(--s-12); }
+/* Prime95's own knobs, folded away: minutes on each FFT size, one FFT size only */
+.tp95 { align-self: stretch; }
+.tp95 > summary { color: var(--text-2); font-weight: 500; }
+.tp95__now { color: var(--text-3); font-weight: 400; }
+.tp95__body { display: flex; flex-direction: column; gap: var(--s-12); padding-top: var(--s-12); }
+.tpin { display: flex; flex-wrap: wrap; align-items: center; gap: var(--s-8) var(--s-12); }
+.tpin .select { flex: 1 1 160px; min-width: 0; }
+.tpin .field__unit .input { width: 96px; }
 .trun { padding-bottom: var(--s-20); border-bottom: 1px solid var(--line); }
 .trun__now { display: flex; flex-wrap: wrap; align-items: baseline; justify-content: space-between; gap: var(--s-4) var(--s-12); }
 .trun__head { font-size: var(--t-lead); font-weight: 600; }
@@ -857,6 +880,9 @@ button.sr { width: calc(100% + var(--s-16)); }
 .tstep__part[data-tone='ok'] { color: var(--accent); }
 .tstep__part[data-tone='bad'] { color: var(--danger); }
 .tstep__part[data-tone='warn'] { color: var(--warning); }
+/* how far a step got through its load's sizes: one full pass is quiet green, short of one where it was the goal amber */
+.tstep__cov[data-tone='ok'] { color: var(--accent); }
+.tstep__cov[data-tone='warn'] { color: var(--warning); }
 .tstep__part[data-tone='live'] { color: var(--text); }
 .tfold > summary { color: var(--text-2); font-weight: 500; }
 .thist { display: flex; flex-direction: column; }
@@ -1236,7 +1262,7 @@ body[data-stale='true'] .track__pulse { display: none !important; }
   .set-link[aria-current='page'] { background-color: var(--press); color: var(--text); }
   .cfg-groups { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .cfg-group--wide, .cfg-advanced { grid-column: 1 / -1; }
-  .tier { grid-template-columns: 48px repeat(4, minmax(0, 1fr)) auto; }
+  .tier { grid-template-columns: 48px repeat(5, minmax(0, 1fr)) auto; }
   .tier__n, .tier__btns { grid-column: auto; grid-row: auto; }
 }
 @media (min-width: 1024px) and (min-height: 1060px) {

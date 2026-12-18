@@ -61,7 +61,14 @@ fn machine(store: &mut Store, id: &MachineIdentity) -> MachineId {
 
 fn session_on(store: &mut Store, t: &Tuner, m: MachineId) -> SessionId {
     store
-        .create_session(t.config(), &t.snapshot(), m, &info(), UnixMillis(1_000))
+        .create_session(
+            t.config(),
+            &t.snapshot(),
+            m,
+            &info(),
+            None,
+            UnixMillis(1_000),
+        )
         .unwrap()
 }
 
@@ -186,6 +193,7 @@ fn finish_test_is_atomic() {
         max_temp_c: Some(81.0),
         unattributed_mce: false,
         bench: None,
+        coverage: None,
     };
     let outcome = t.record(&report);
     let (story, charged) = (outcome.narrative, outcome.charged);
@@ -408,7 +416,7 @@ fn migrations_are_idempotent() {
         let mut store = open(&dir);
         assert_eq!(
             store.schema_versions().unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
         );
         assert_eq!(store.latest_session().unwrap().unwrap().id, sid);
         store

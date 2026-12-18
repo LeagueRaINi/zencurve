@@ -11,6 +11,7 @@ mod attribution;
 mod bench;
 mod features;
 mod flow;
+mod full_pass;
 mod performance;
 mod positive;
 mod props;
@@ -89,6 +90,8 @@ pub(super) fn c(i: u16) -> CoreId {
     CoreId(i)
 }
 
+/// A report of test `id`; a full-pass test finished its pass (as the runner would report an
+/// mprime or y-cruncher test; ignored for the others).
 pub(super) fn report(id: u64, verdict: Verdict) -> TestReport {
     TestReport {
         test_id: id,
@@ -99,6 +102,11 @@ pub(super) fn report(id: u64, verdict: Verdict) -> TestReport {
         max_temp_c: Some(70.0),
         unattributed_mce: false,
         bench: None,
+        coverage: Some(zc_core::CoverageReport {
+            units_done: vec!["36K".into(), "40K".into()],
+            full_pass: true,
+            last_unit: Some("36K".into()),
+        }),
     }
 }
 

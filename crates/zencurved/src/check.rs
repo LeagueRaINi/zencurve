@@ -5,15 +5,15 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::Duration;
 
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use zc_core::{
     Backend, CoOffset, CoreId, MceEvent, PowerPlan, TestReport, TestRequest, ThermalLimits,
     Topology, UnixMillis, Verdict, Workload,
 };
 use zc_core::{FftPreset, StressMode, StressSpec};
 use zc_store::{
-    CheckMode, CheckRecord, CheckRequest, CheckState, CheckStep, CheckWorkload, CurveShaperCheck,
-    LoadShape, Preset, ShaperVerdict, StepRole, StepState,
+    CheckCoverage, CheckMode, CheckRecord, CheckRequest, CheckState, CheckStep, CheckWorkload,
+    CurveShaperCheck, LoadShape, Preset, ShaperVerdict, StepRole, StepState,
 };
 use zc_tuner::TunerConfig;
 
@@ -31,32 +31,36 @@ pub const RECHECK_ALONE_MINUTES: u32 = 5;
 pub const RECHECK_PAIR_MINUTES: u32 = 10;
 pub const RECHECK_TOGETHER_MINUTES: u32 = 20;
 pub const RECHECK_CONTROL_MINUTES: u32 = 5;
+/// The recheck's first stage: Prime95 AVX2 large on each core alone until one full pass
+/// of its FFT sizes (about 30 minutes on one core), at least this long and at most
+/// `recheck_full_pass_cap_minutes`.
+pub const RECHECK_FULL_PASS_MINUTES: u32 = 5;
+/// The longest a step that runs until one full pass may take per minute Prime95 gives each
+/// FFT size, unless its minutes are more (or half again its nominal pass: `full_pass_cap`).
+pub const FULL_PASS_CAP_MINUTES: u32 = 45;
+/// The most minutes per FFT size a test run gives Prime95.
+pub const MAX_TORTURE_MINUTES: u8 = 10;
+
+/// The load that failed the owner's core 7 at its sheet value, and that the tuning had
+/// never run: Prime95 AVX2, large FFT (426K-8192K), sustained.
+const PRIME95_LARGE: CheckWorkload = CheckWorkload::Stress {
+    spec: StressSpec::new(Backend::Mprime, StressMode::Avx2, FftPreset::Large),
+    shape: LoadShape::Sustained,
+};
 
 /// zencurve's own load (zc-torture: every pattern; `mode` and `fft` do not apply).
 const ZENCURVE: CheckWorkload = CheckWorkload::Stress {
-    spec: StressSpec {
-        backend: Backend::Zencurve,
-        mode: StressMode::Avx2,
-        fft: FftPreset::Small,
-    },
+    spec: StressSpec::new(Backend::Zencurve, StressMode::Avx2, FftPreset::Small),
     shape: LoadShape::Sustained,
 };
 /// What the tuner searches with: Prime95 AVX2, small FFT, sustained.
 const PRIME95: CheckWorkload = CheckWorkload::Stress {
-    spec: StressSpec {
-        backend: Backend::Mprime,
-        mode: StressMode::Avx2,
-        fft: FftPreset::Small,
-    },
+    spec: StressSpec::new(Backend::Mprime, StressMode::Avx2, FftPreset::Small),
     shape: LoadShape::Sustained,
 };
 /// The Curve Shaper check's steady load: Prime95 SSE, small FFT, sustained.
 const STEADY: CheckWorkload = CheckWorkload::Stress {
-    spec: StressSpec {
-        backend: Backend::Mprime,
-        mode: StressMode::Sse,
-        fft: FftPreset::Small,
-    },
+    spec: StressSpec::new(Backend::Mprime, StressMode::Sse, FftPreset::Small),
     shape: LoadShape::Sustained,
 };
 
@@ -111,6 +115,7 @@ pub fn curve_shaper(core: CoreId) -> CheckRequest {
         minutes: 0,
         power_plan: PowerPlan::Balanced,
         preset: Some(Preset::CurveShaper),
+        coverage: CheckCoverage::Timed,
     }
 }
 
@@ -125,6 +130,7 @@ pub fn recheck(values: BTreeMap<CoreId, CoOffset>, power_plan: PowerPlan) -> Che
         minutes: RECHECK_ALONE_MINUTES,
         power_plan,
         preset: Some(Preset::Recheck),
+        coverage: CheckCoverage::Timed,
     }
 }
 
@@ -167,7 +173,17 @@ pub fn follow_up(check: &CheckRecord, pair: &[CoreId]) -> Vec<CheckStep> {
         .iter()
         .filter(|s| s.role == Some(StepRole::Alone))
         .collect();
-    let failed = alone.iter().any(|s| s.state == StepState::Failed);
+    let full_pass_failed: Vec<&CheckStep> = check
+        .steps
+        .iter()
+        .filter(|s| s.role == Some(StepRole::FullPass) && s.state == StepState::Failed)
+        .collect();
+    // (Prime95 caught these already, loaded or idle at their values: no control of them.)
+    let caught: Vec<CoreId> = full_pass_failed
+        .iter()
+        .flat_map(|s| s.failed_cores.iter().copied())
+        .collect();
+    let failed = !full_pass_failed.is_empty() || alone.iter().any(|s| s.state == StepState::Failed);
     let passed = alone.iter().any(|s| s.state == StepState::Passed);
     if !failed && passed {
         let together = CheckStep::pending(
@@ -194,6 +210,7 @@ pub fn follow_up(check: &CheckRecord, pair: &[CoreId]) -> Vec<CheckStep> {
         .iter()
         .filter(|s| s.state == StepState::Failed)
         .filter_map(|s| s.core)
+        .filter(|core| !caught.contains(core))
         .map(|core| {
             CheckStep::pending(
                 Some(core),
@@ -224,6 +241,9 @@ struct Body {
     minutes: Option<u32>,
     #[serde(default)]
     power_plan: PowerPlan,
+    /// Prime95 and y-cruncher: `full_pass` runs each step until one full pass.
+    #[serde(default)]
+    coverage: CheckCoverage,
 }
 
 fn each() -> CheckMode {
@@ -307,6 +327,38 @@ pub fn parse(
                 "Bursts run on one core at a time: choose each instead of together".into(),
             ));
         }
+        if spec.backend != Backend::Mprime {
+            if spec.torture_minutes != 1 || spec.fft_pin_k.is_some() {
+                return Err(bad(
+                    "The time per FFT size and one FFT size only are Prime95's: leave them out for this load".into(),
+                ));
+            }
+        } else if !(1..=MAX_TORTURE_MINUTES).contains(&spec.torture_minutes) {
+            return Err(bad(format!(
+                "The time per FFT size is 1 to {MAX_TORTURE_MINUTES} minutes, not {}",
+                spec.torture_minutes
+            )));
+        } else if let Some(k) = spec.fft_pin_k {
+            let (lo, hi) = zc_stress::backend::mprime::fft_range(spec.fft);
+            if !(lo..=hi).contains(&k) {
+                return Err(bad(format!(
+                    "FFT size {k}K is outside the {} FFT range ({lo}K to {hi}K)",
+                    fft_word(spec.fft)
+                )));
+            }
+            if body.coverage == CheckCoverage::FullPass {
+                return Err(bad(
+                    "One FFT size only runs for the minutes chosen, not until one full pass: choose minutes for this test".into(),
+                ));
+            }
+        }
+    }
+    if body.coverage == CheckCoverage::FullPass
+        && !test_workload(body.workload, body.mode == CheckMode::Each).has_full_pass()
+    {
+        return Err(bad(
+            "Only Prime95 and y-cruncher under a steady load go through a set of tests one full pass can cover: choose minutes for this test".into(),
+        ));
     }
     Ok(Ask::Run(CheckRequest {
         cores,
@@ -322,7 +374,77 @@ pub fn parse(
             body.power_plan
         },
         preset: None,
+        coverage: body.coverage,
     }))
+}
+
+/// The test a step runs: `alone`, one core at a time (else its cores at once).
+fn test_workload(load: CheckWorkload, alone: bool) -> Workload {
+    match load {
+        CheckWorkload::Stress { spec, shape } => match (shape, alone) {
+            (LoadShape::Sustained, true) => Workload::Single {
+                spec,
+                spectrum: false,
+            },
+            (LoadShape::Sustained | LoadShape::Spectrum, false) => Workload::Parallel { spec },
+            (LoadShape::Spectrum, true) => Workload::Single {
+                spec,
+                spectrum: true,
+            },
+            (LoadShape::Transitions, _) => Workload::Transitions { spec },
+        },
+        CheckWorkload::Memory => Workload::Memory { mb_per_core: None },
+        CheckWorkload::Bench => Workload::Bench,
+    }
+}
+
+/// "large", "heavy short": an FFT preset in words.
+fn fft_word(fft: FftPreset) -> String {
+    serde_json::to_value(fft)
+        .ok()
+        .and_then(|v| v.as_str().map(|s| s.replace('_', " ")))
+        .unwrap_or_default()
+}
+
+/// "AVX2": an instruction set in words.
+fn mode_word(mode: StressMode) -> String {
+    serde_json::to_value(mode)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_uppercase))
+        .unwrap_or_default()
+}
+
+/// "Prime95 AVX2 large", "Prime95 AVX2 large (3 min per FFT size)", "Prime95 AVX2 FFT
+/// 5600K", "Prime95 SSE small in bursts", "y-cruncher", "zencurve's own load": a step's
+/// load in a few words.
+pub fn workload_label(w: &CheckWorkload) -> String {
+    match w {
+        CheckWorkload::Memory => "the memory test (stressapptest)".to_owned(),
+        CheckWorkload::Bench => "the single-core benchmark".to_owned(),
+        CheckWorkload::Stress { spec, shape } => {
+            let name = match spec.backend {
+                Backend::Mprime => match (spec.fft_pin_k, spec.torture_minutes) {
+                    (Some(k), _) => format!("Prime95 {} FFT {k}K", mode_word(spec.mode)),
+                    (None, 0 | 1) => {
+                        format!("Prime95 {} {}", mode_word(spec.mode), fft_word(spec.fft))
+                    }
+                    (None, t) => format!(
+                        "Prime95 {} {} ({t} min per FFT size)",
+                        mode_word(spec.mode),
+                        fft_word(spec.fft)
+                    ),
+                },
+                Backend::YCruncher => "y-cruncher".to_owned(),
+                Backend::Zencurve => "zencurve's own load".to_owned(),
+                Backend::Stressapptest => "stressapptest".to_owned(),
+            };
+            match shape {
+                LoadShape::Sustained => name,
+                LoadShape::Spectrum => format!("{name} in bursts"),
+                LoadShape::Transitions => format!("{name} switching on and off"),
+            }
+        }
+    }
 }
 
 /// Every offset of `co` on a core of this CPU and within its Curve Optimizer range.
@@ -363,8 +485,9 @@ fn describe_load(req: &CheckRequest) -> String {
     match req.preset {
         Some(Preset::Recheck) => {
             return format!(
-                "a recheck of the session's values on {}: zencurve's own load on each core alone for {RECHECK_ALONE_MINUTES} minutes; if none failed and at least one passed, the best-rated cores together for {RECHECK_PAIR_MINUTES} minutes under the high performance power plan, then all together for {RECHECK_TOGETHER_MINUTES} minutes; else Prime95 on each core that failed, at the same value",
-                cores_words(&req.cores)
+                "a recheck of the session's values on {}: Prime95 AVX2 large on each core alone until one full pass (at most {} minutes each), then zencurve's own load on each core alone for {RECHECK_ALONE_MINUTES} minutes; if none failed and at least one passed, the best-rated cores together for {RECHECK_PAIR_MINUTES} minutes under the high performance power plan, then all together for {RECHECK_TOGETHER_MINUTES} minutes; else Prime95 on each core that failed under zencurve's load only, at the same value",
+                cores_words(&req.cores),
+                recheck_full_pass_cap_minutes()
             );
         }
         Some(Preset::CurveShaper) => {
@@ -390,15 +513,23 @@ fn describe_load(req: &CheckRequest) -> String {
         }
         CheckWorkload::Stress { spec, shape } => {
             let name = match spec.backend {
-                Backend::Mprime => {
-                    let mode = serde_json::to_value(spec.mode).unwrap_or_default();
-                    let fft = serde_json::to_value(spec.fft).unwrap_or_default();
-                    format!(
-                        "Prime95 {}, {} FFT",
-                        mode.as_str().unwrap_or_default().to_uppercase(),
-                        fft.as_str().unwrap_or_default().replace('_', " ")
-                    )
-                }
+                Backend::Mprime => match (spec.fft_pin_k, spec.torture_minutes) {
+                    (Some(k), _) => {
+                        format!("Prime95 {}, FFT size {k}K only", mode_word(spec.mode))
+                    }
+                    (None, 0 | 1) => {
+                        format!(
+                            "Prime95 {}, {} FFT",
+                            mode_word(spec.mode),
+                            fft_word(spec.fft)
+                        )
+                    }
+                    (None, t) => format!(
+                        "Prime95 {}, {} FFT, {t} minutes per FFT size",
+                        mode_word(spec.mode),
+                        fft_word(spec.fft)
+                    ),
+                },
                 Backend::YCruncher => "y-cruncher".to_owned(),
                 Backend::Zencurve => "zencurve's own load".to_owned(),
                 Backend::Stressapptest => "stressapptest".to_owned(),
@@ -411,10 +542,13 @@ fn describe_load(req: &CheckRequest) -> String {
         }
     };
     let cores = cores_words(&req.cores);
-    let minutes = if req.minutes == 1 {
-        "1 minute".to_owned()
-    } else {
-        format!("{} minutes", req.minutes)
+    let minutes = match (req.coverage, req.minutes) {
+        (CheckCoverage::FullPass, m) => format!(
+            "one full pass (at least {m} and at most {} minutes)",
+            cap_minutes(&req.workload, m)
+        ),
+        (CheckCoverage::Timed, 1) => "1 minute".to_owned(),
+        (CheckCoverage::Timed, m) => format!("{m} minutes"),
     };
     match req.mode {
         CheckMode::Each if req.cores.len() > 1 => {
@@ -445,16 +579,183 @@ pub fn steps(req: &CheckRequest, cfg: &TunerConfig) -> Vec<CheckStep> {
     let role = req.preset.map(|_| StepRole::Alone);
     let step = |core| {
         let step = pending(core, role);
-        if req.workload == CheckWorkload::Bench {
-            step.lasting_seconds(cfg.bench_single_core_seconds)
-        } else {
-            step
+        match (req.workload, req.coverage) {
+            (CheckWorkload::Bench, _) => step.lasting_seconds(cfg.bench_single_core_seconds),
+            (_, CheckCoverage::FullPass) => step.until_full_pass(),
+            (_, CheckCoverage::Timed) => step,
         }
     };
-    match req.mode {
+    let run: Vec<CheckStep> = match req.mode {
         CheckMode::Each => req.cores.iter().map(|c| step(Some(*c))).collect(),
         CheckMode::Together => vec![step(None)],
+    };
+    if req.preset != Some(Preset::Recheck) {
+        return run;
     }
+    // The recheck's first stage: the load the tuning never ran, one full pass per core,
+    // the other cores idle at their values (as when the owner's core 7 failed it).
+    let full_pass = req.cores.iter().map(|c| {
+        let mut step = CheckStep::pending(
+            Some(*c),
+            PRIME95_LARGE,
+            RECHECK_FULL_PASS_MINUTES,
+            Some(StepRole::FullPass),
+            req.power_plan,
+        )
+        .until_full_pass();
+        step.keep_others = Some(true);
+        step
+    });
+    full_pass.chain(run).collect()
+}
+
+/// How long `step` (under `load`) runs: `minimum`, or for one that runs until one full
+/// pass, until then, at most `full_pass_cap`.
+fn coverage_of(
+    step: Option<&CheckStep>,
+    load: &CheckWorkload,
+    minimum: Duration,
+) -> zc_core::Coverage {
+    match step.map(|s| s.coverage_goal) {
+        Some(CheckCoverage::FullPass) => zc_core::Coverage::FullPass {
+            cap: full_pass_cap(load, minimum),
+        },
+        Some(CheckCoverage::Timed) | None => zc_core::Coverage::Timed,
+    }
+}
+
+/// The longest a step under `load` that runs until one full pass may take: at least
+/// `minimum`, `FULL_PASS_CAP_MINUTES` for every minute Prime95 gives an FFT size, and half
+/// again the pass's nominal length where that is known (a slow pass is not cut short).
+pub fn full_pass_cap(load: &CheckWorkload, minimum: Duration) -> Duration {
+    let (per_size, nominal) = match load {
+        CheckWorkload::Stress { spec, .. } => (
+            u64::from(spec.torture_minutes.max(1)),
+            zc_tuner::nominal_pass(spec),
+        ),
+        CheckWorkload::Memory | CheckWorkload::Bench => (1, None),
+    };
+    let base = Duration::from_secs(u64::from(FULL_PASS_CAP_MINUTES) * 60 * per_size);
+    minimum
+        .max(base)
+        .max(nominal.map(|n| n.mul_f64(1.5)).unwrap_or_default())
+}
+
+/// The longest a recheck's full-pass step may take, in minutes.
+pub fn recheck_full_pass_cap_minutes() -> u64 {
+    cap_minutes(&PRIME95_LARGE, RECHECK_FULL_PASS_MINUTES)
+}
+
+/// `full_pass_cap` in whole minutes (rounded up), for `minutes` at least.
+fn cap_minutes(load: &CheckWorkload, minutes: u32) -> u64 {
+    full_pass_cap(load, Duration::from_secs(u64::from(minutes) * 60))
+        .as_secs()
+        .div_ceil(60)
+}
+
+/// Every Prime95 FFT preset.
+pub const FFT_PRESETS: [FftPreset; 8] = [
+    FftPreset::Smallest,
+    FftPreset::Small,
+    FftPreset::Large,
+    FftPreset::Huge,
+    FftPreset::All,
+    FftPreset::Moderate,
+    FftPreset::Heavy,
+    FftPreset::HeavyShort,
+];
+
+const MODES: [StressMode; 4] = [
+    StressMode::Sse,
+    StressMode::Avx,
+    StressMode::Avx2,
+    StressMode::Avx512,
+];
+
+/// `"avx2/large"` for Prime95, `"y_cruncher/avx2"`: a load with a full pass, as
+/// `GET /api/checks` `limits` names it.
+fn load_key(spec: &StressSpec) -> String {
+    let name = |v: serde_json::Result<serde_json::Value>| {
+        v.ok()
+            .and_then(|v| v.as_str().map(str::to_owned))
+            .unwrap_or_default()
+    };
+    match spec.backend {
+        Backend::YCruncher => format!("y_cruncher/{}", name(serde_json::to_value(spec.mode))),
+        Backend::Mprime | Backend::Stressapptest | Backend::Zencurve => format!(
+            "{}/{}",
+            name(serde_json::to_value(spec.mode)),
+            name(serde_json::to_value(spec.fft))
+        ),
+    }
+}
+
+/// How long one full pass of a load takes and may take, at one minute per FFT size (both
+/// grow with Prime95's minutes per FFT size: times `torture_minutes`).
+#[derive(Debug, Serialize)]
+pub struct PassLength {
+    /// One pass on one core, as measured on a 7700X; null when unknown.
+    pub nominal_minutes: Option<f64>,
+    /// A full-pass step's cap (`full_pass_cap`), unless its minutes are more.
+    pub cap_minutes: u64,
+}
+
+/// `PassLength` of every Prime95 preset and instruction set and of y-cruncher per
+/// instruction set, by `load_key`.
+pub fn pass_lengths() -> BTreeMap<String, PassLength> {
+    let mprime = MODES.into_iter().flat_map(|mode| {
+        FFT_PRESETS
+            .into_iter()
+            .map(move |fft| StressSpec::new(Backend::Mprime, mode, fft))
+    });
+    let ycruncher = MODES
+        .into_iter()
+        .map(|mode| StressSpec::new(Backend::YCruncher, mode, FftPreset::Small));
+    mprime
+        .chain(ycruncher)
+        .map(|spec| {
+            let load = CheckWorkload::Stress {
+                spec,
+                shape: LoadShape::Sustained,
+            };
+            (
+                load_key(&spec),
+                PassLength {
+                    nominal_minutes: zc_tuner::nominal_pass(&spec).map(|d| d.as_secs_f64() / 60.0),
+                    cap_minutes: cap_minutes(&load, 0),
+                },
+            )
+        })
+        .collect()
+}
+
+/// The FFT sizes Prime95 went through on this machine, per `"<mode>/<preset>"` (`"avx2/large"`),
+/// from the test runs' coverage reports (`checks`, newest first): the newest full pass,
+/// else the most sizes any step reached. The sizes depend on the CPU's FFT code: this is
+/// the list to choose one size from.
+pub fn fft_sizes_seen(checks: &[CheckRecord]) -> BTreeMap<String, Vec<String>> {
+    let mut seen: BTreeMap<String, (bool, Vec<String>)> = BTreeMap::new();
+    for check in checks {
+        for step in &check.steps {
+            let (Some(c), CheckWorkload::Stress { spec, .. }) = (
+                &step.coverage,
+                step.workload.unwrap_or(check.request.workload),
+            ) else {
+                continue;
+            };
+            if spec.backend != Backend::Mprime || spec.fft_pin_k.is_some() {
+                continue;
+            }
+            let key = load_key(&spec);
+            let better = seen.get(&key).is_none_or(|(full, units)| {
+                !*full && (c.full_pass || c.units_done.len() > units.len())
+            });
+            if better {
+                seen.insert(key, (c.full_pass, c.units_done.clone()));
+            }
+        }
+    }
+    seen.into_iter().map(|(k, (_, units))| (k, units)).collect()
 }
 
 /// The Curve Shaper check's clock limit on a core whose highest clock is `max_mhz`.
@@ -494,6 +795,183 @@ pub fn cores_words(cores: &[CoreId]) -> String {
     }
 }
 
+/// What every core carries during step `index`: asked for, or kept from the start (the
+/// Curve Shaper check: stock, the reference +10).
+pub fn step_offsets(check: &CheckRecord, index: usize) -> BTreeMap<CoreId, CoOffset> {
+    let req = &check.request;
+    let asked = |c: &CoreId| {
+        req.co
+            .get(c)
+            .or_else(|| check.restore.get(c))
+            .copied()
+            .unwrap_or(0)
+    };
+    let kept = |c: &CoreId| check.restore.get(c).copied().unwrap_or(0);
+    let step = check.steps.get(index);
+    let core = step.and_then(|s| s.core);
+    let keep_others = step.and_then(|s| s.keep_others).unwrap_or(req.keep_others);
+    let role = step.and_then(|s| s.role);
+    let shaper_check = matches!(
+        role,
+        Some(StepRole::Baseline | StepRole::Reference | StepRole::Shaper)
+    );
+    check
+        .restore
+        .keys()
+        .map(|c| {
+            let v = match core {
+                // The Curve Shaper check: every core at stock, the reference +10.
+                Some(loaded) if shaper_check => {
+                    if *c == loaded && role == Some(StepRole::Reference) {
+                        CoOffset::from(SHAPER_OFFSET)
+                    } else {
+                        0
+                    }
+                }
+                Some(under_test) if *c != under_test && !keep_others => kept(c),
+                Some(_) | None => asked(c),
+            };
+            (*c, v)
+        })
+        .collect()
+}
+
+/// A test run that failed a core at an offset as or less aggressive than the value the
+/// session's sheet gives it: that value is not final.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Contradiction {
+    pub run_id: i64,
+    /// When it failed (a crash: as far as known).
+    pub at: UnixMillis,
+    /// The offset the core held then.
+    pub offset: CoOffset,
+    /// "Prime95 AVX2 large".
+    pub workload_label: String,
+    /// The tool's own words (a crash: that the machine crashed).
+    pub message: String,
+    /// The FFT size or test the tool was at, when it said.
+    pub unit: Option<String>,
+    /// A failure or crash that named no core: every core loaded then, at its offset. It
+    /// says something about the sheet only when each of them was at its sheet value or
+    /// less aggressive (`contradictions`). Empty when the tool named the core.
+    #[serde(skip)]
+    pub loaded: Vec<(CoreId, CoOffset)>,
+}
+
+/// The cores step `index` of `check` loads.
+fn step_stressed(check: &CheckRecord, index: usize) -> Vec<CoreId> {
+    let step = check.steps.get(index);
+    match (
+        step.and_then(|s| s.core),
+        step.and_then(|s| s.cores.as_ref()),
+    ) {
+        (Some(c), _) => vec![c],
+        (None, Some(cores)) => cores.clone(),
+        (None, None) => check.request.cores.clone(),
+    }
+}
+
+/// Every core the steps of `check` failed or crashed with, at the offset it held then.
+pub fn failures(check: &CheckRecord) -> Vec<(CoreId, Contradiction)> {
+    let mut out = Vec::new();
+    for (index, step) in check.steps.iter().enumerate() {
+        if !matches!(step.state, StepState::Failed | StepState::Crashed) {
+            continue;
+        }
+        let offsets = step_offsets(check, index);
+        let at = step
+            .ended_at
+            .or_else(|| {
+                let (start, ran) = (step.started_at?, step.ran_s?);
+                Some(UnixMillis(start.0.saturating_add((ran * 1000.0) as u64)))
+            })
+            .unwrap_or(check.started_at);
+        let offset_of = |core: &CoreId| {
+            offsets
+                .get(core)
+                .or_else(|| check.restore.get(core))
+                .copied()
+                .unwrap_or(0)
+        };
+        // No core named (a crash of several cores loaded at once, a machine check naming
+        // none): each loaded core, together with the others.
+        let unnamed = step.failed_cores.is_empty();
+        let (blamed, loaded) = if unnamed {
+            let loaded = step_stressed(check, index);
+            let at_values: Vec<(CoreId, CoOffset)> =
+                loaded.iter().map(|c| (*c, offset_of(c))).collect();
+            (loaded, at_values)
+        } else {
+            (step.failed_cores.clone(), Vec::new())
+        };
+        let message = match (step.state, &step.message) {
+            (StepState::Crashed, _) if unnamed => format!(
+                "The machine crashed while {} ran at {} values; no single core was named.",
+                cores_words(&blamed),
+                if blamed.len() == 1 { "its" } else { "their" }
+            ),
+            (_, Some(m)) if unnamed => format!(
+                "{} It came while {} ran at {} values; no single core was named.",
+                sentence(m.clone()),
+                cores_words(&blamed),
+                if blamed.len() == 1 { "its" } else { "their" }
+            ),
+            (StepState::Crashed, _) => "The machine crashed during it.".to_owned(),
+            (_, Some(m)) => m.clone(),
+            (_, None) => "It failed.".to_owned(),
+        };
+        for core in &blamed {
+            out.push((
+                *core,
+                Contradiction {
+                    run_id: check.id,
+                    at,
+                    offset: offset_of(core),
+                    workload_label: workload_label(
+                        &step.workload.unwrap_or(check.request.workload),
+                    ),
+                    message: message.clone(),
+                    unit: step.coverage.as_ref().and_then(|c| c.last_unit.clone()),
+                    loaded: loaded.clone(),
+                },
+            ));
+        }
+    }
+    out
+}
+
+/// The latest failure after `since` of each core at an offset as or less aggressive than
+/// its `sheet` value, in a search toward `direction` (−1: negative offsets).
+pub fn contradictions(
+    failures: &[(CoreId, Contradiction)],
+    since: UnixMillis,
+    direction: i32,
+    sheet: &BTreeMap<CoreId, CoOffset>,
+) -> BTreeMap<CoreId, Contradiction> {
+    let toward = if direction > 0 { 1 } else { -1 };
+    // (As aggressive as the sheet value, or nearer to stock; a core without one on the
+    // sheet says nothing either way.)
+    let at_or_less = |core: &CoreId, offset: CoOffset| {
+        sheet
+            .get(core)
+            .is_none_or(|value| (offset - value) * toward <= 0)
+    };
+    let mut out: BTreeMap<CoreId, Contradiction> = BTreeMap::new();
+    for (core, f) in failures {
+        if !sheet.contains_key(core)
+            || f.at <= since
+            || !at_or_less(core, f.offset)
+            || !f.loaded.iter().all(|(c, o)| at_or_less(c, *o))
+        {
+            continue;
+        }
+        if out.get(core).is_none_or(|kept| kept.at < f.at) {
+            out.insert(*core, f.clone());
+        }
+    }
+    out
+}
+
 /// The test of step `index`: what every core carries (asked for, or kept from the start),
 /// which cores are loaded, and how.
 pub fn step_request(
@@ -510,9 +988,9 @@ pub fn step_request(
             .copied()
             .unwrap_or(0)
     };
-    let kept = |c: &CoreId| check.restore.get(c).copied().unwrap_or(0);
     let step = check.steps.get(index);
     let core = step.and_then(|s| s.core);
+    let keep_others = step.and_then(|s| s.keep_others).unwrap_or(req.keep_others);
     // (A preset's steps differ in load and length; a run's are all the request's.)
     let load = step.and_then(|s| s.workload).unwrap_or(req.workload);
     let seconds = step
@@ -524,46 +1002,10 @@ pub fn step_request(
         role,
         Some(StepRole::Baseline | StepRole::Reference | StepRole::Shaper)
     );
-    let co: BTreeMap<CoreId, CoOffset> = check
-        .restore
-        .keys()
-        .map(|c| {
-            let v = match core {
-                // The Curve Shaper check: every core at stock, the reference +10.
-                Some(loaded) if shaper_check => {
-                    if *c == loaded && role == Some(StepRole::Reference) {
-                        CoOffset::from(SHAPER_OFFSET)
-                    } else {
-                        0
-                    }
-                }
-                Some(under_test) if *c != under_test && !req.keep_others => kept(c),
-                Some(_) | None => asked(c),
-            };
-            (*c, v)
-        })
-        .collect();
-    let stressed = match (core, step.and_then(|s| s.cores.as_ref())) {
-        (Some(c), _) => vec![c],
-        (None, Some(cores)) => cores.clone(),
-        (None, None) => req.cores.clone(),
-    };
-    let workload = match load {
-        CheckWorkload::Stress { spec, shape } => match (shape, core) {
-            (LoadShape::Sustained, Some(_)) => Workload::Single {
-                spec,
-                spectrum: false,
-            },
-            (LoadShape::Sustained | LoadShape::Spectrum, None) => Workload::Parallel { spec },
-            (LoadShape::Spectrum, Some(_)) => Workload::Single {
-                spec,
-                spectrum: true,
-            },
-            (LoadShape::Transitions, _) => Workload::Transitions { spec },
-        },
-        CheckWorkload::Memory => Workload::Memory { mb_per_core: None },
-        CheckWorkload::Bench => Workload::Bench,
-    };
+    let co = step_offsets(check, index);
+    let full_pass = step.is_some_and(|s| s.coverage_goal == CheckCoverage::FullPass);
+    let stressed = step_stressed(check, index);
+    let workload = test_workload(load, core.is_some());
     let label = match core {
         Some(c) if shaper_check => format!(
             "Curve Shaper check: core {} under a steady load, {}",
@@ -576,7 +1018,8 @@ pub fn step_request(
                     | StepRole::Alone
                     | StepRole::Pair
                     | StepRole::Together
-                    | StepRole::Control,
+                    | StepRole::Control
+                    | StepRole::FullPass,
                 )
                 | None => "every core at stock".to_owned(),
             }
@@ -593,7 +1036,19 @@ pub fn step_request(
             c.0,
             asked(&c)
         ),
-        Some(c) if req.keep_others => {
+        Some(c) if role == Some(StepRole::FullPass) => format!(
+            "Check: core {} alone at {} under {}, one full pass, the others idle at their offsets",
+            c.0,
+            asked(&c),
+            workload_label(&load)
+        ),
+        Some(c) if full_pass => format!(
+            "Check: core {} alone at {}, one full pass, the others idle{}",
+            c.0,
+            asked(&c),
+            if keep_others { " at their offsets" } else { "" }
+        ),
+        Some(c) if keep_others => {
             format!(
                 "Check: core {} alone at {}, the others idle at their offsets",
                 c.0,
@@ -611,9 +1066,11 @@ pub fn step_request(
         ),
         None => match req.cores.as_slice() {
             [c] => format!("Check: core {} at {}, the others idle", c.0, asked(c)),
+            cores if full_pass => format!("Check: {} together, one full pass", cores_words(cores)),
             cores => format!("Check: {} together", cores_words(cores)),
         },
     };
+    let duration = Duration::from_secs(seconds);
     TestRequest {
         id: u64::try_from(check.id)
             .unwrap_or(0)
@@ -623,7 +1080,7 @@ pub fn step_request(
         co,
         stressed,
         workload,
-        duration: Duration::from_secs(seconds),
+        duration,
         thermal: ThermalLimits {
             max_c: cfg.max_temperature_c as f32,
             grace: Duration::try_from_secs_f64(cfg.over_temp_grace_seconds).unwrap_or_default(),
@@ -634,6 +1091,7 @@ pub fn step_request(
             .filter(|_| shaper_check)
             .map(|c| shaper_cap(topo.core(c).and_then(|info| info.max_mhz))),
         power_plan: step.map_or(req.power_plan, |s| s.power_plan),
+        coverage: coverage_of(step, &load, duration),
     }
 }
 
@@ -793,6 +1251,49 @@ pub fn final_state(steps: &[CheckStep]) -> CheckState {
 pub fn outcome_words(check: &CheckRecord) -> Option<String> {
     let steps = &check.steps;
     let mut words = Vec::new();
+    // Prime95 or y-cruncher until one full pass: how far each failure got, and each pass
+    // that did not cover the whole set.
+    for s in steps
+        .iter()
+        .filter(|s| s.coverage_goal == CheckCoverage::FullPass)
+    {
+        let who = match s.core {
+            Some(c) => format!("Core {}", c.0),
+            None => "The cores".to_owned(),
+        };
+        let load = workload_label(&s.workload.unwrap_or(check.request.workload));
+        let ran = s.ran_s.map(duration_words).unwrap_or_default();
+        let at = s
+            .coverage
+            .as_ref()
+            .and_then(|c| c.last_unit.as_deref())
+            .map(|u| format!(" at {}", unit_words(&load, u)))
+            .unwrap_or_default();
+        match (s.state, &s.coverage) {
+            (StepState::Failed, _) if s.role == Some(StepRole::FullPass) => {
+                // (A core idle at its value may be the one that failed.)
+                let tested = s.core.filter(|c| !s.failed_cores.contains(c));
+                words.push(match tested {
+                    Some(c) if !s.failed_cores.is_empty() => crate::shared::capitalized(
+                        &format!(
+                            "{} failed while core {} ran {load}, after {ran}{at}.",
+                            cores_words(&s.failed_cores),
+                            c.0
+                        ),
+                    ),
+                    _ => format!("{who} failed under {load} after {ran}{at}."),
+                });
+            }
+            (StepState::Passed, None) => words.push(format!(
+                "{who} passed {load}, but the tool did not say how much of its tests it ran: coverage unknown."
+            )),
+            (StepState::Passed, Some(c)) if !c.full_pass => words.push(format!(
+                "{who} passed {load} for {ran} without finishing one full pass ({}): not every test of it ran.",
+                units_words(&load, c.units_done.len())
+            )),
+            _ => {}
+        }
+    }
     // A recheck: each core that failed alone, with what its Prime95 control did.
     let controlled: Vec<CoreId> = steps
         .iter()
@@ -828,7 +1329,10 @@ pub fn outcome_words(check: &CheckRecord) -> Option<String> {
     }
     let failed: Vec<CoreId> = steps
         .iter()
-        .filter(|s| s.state == StepState::Failed && s.role != Some(StepRole::Control))
+        .filter(|s| {
+            s.state == StepState::Failed
+                && !matches!(s.role, Some(StepRole::Control | StepRole::FullPass))
+        })
         .flat_map(|s| s.failed_cores.iter().copied())
         .filter(|c| !controlled.contains(c))
         .collect();
@@ -851,6 +1355,25 @@ pub fn outcome_words(check: &CheckRecord) -> Option<String> {
         });
     }
     (!words.is_empty()).then(|| words.join(" "))
+}
+
+/// "FFT 5600K" for Prime95, the test's own name for y-cruncher.
+fn unit_words(load: &str, unit: &str) -> String {
+    if load.starts_with("Prime95") {
+        format!("FFT {unit}")
+    } else {
+        unit.to_owned()
+    }
+}
+
+/// "9 FFT sizes", "1 test".
+fn units_words(load: &str, n: usize) -> String {
+    let (one, many) = if load.starts_with("Prime95") {
+        ("FFT size", "FFT sizes")
+    } else {
+        ("test", "tests")
+    };
+    format!("{n} {}", if n == 1 { one } else { many })
 }
 
 /// "2 min 10 s", "5 min", "40 s".
@@ -905,10 +1428,12 @@ pub fn crash_reason(
 mod tests {
     use super::*;
 
-    /// The recheck's second part follows from the first: the preferred pair, then all
-    /// cores together, only when every core passed alone; else Prime95 on exactly the
-    /// cores that failed (an error is no failure to compare); and it is added once, never
-    /// again.
+    /// The recheck's first stage is the load that failed the owner's core 7 and that the
+    /// tuning never ran: Prime95 AVX2 large, one full pass per core, the others at their
+    /// values. Its second part follows from the first two: the preferred pair, then all
+    /// cores together, only when no core failed either stage; else Prime95 on exactly the
+    /// cores that failed alone and not already under Prime95 (an error is no failure to
+    /// compare); and it is added once, never again.
     #[test]
     fn a_recheck_goes_on_with_all_cores_or_with_a_control_of_each_failure() {
         let values = BTreeMap::from([(CoreId(0), -22), (CoreId(1), -30), (CoreId(2), -29)]);
@@ -918,7 +1443,7 @@ mod tests {
             machine: zc_store::MachineId(1),
             steps: steps(&req, &TunerConfig::default()),
             request: req,
-            restore: BTreeMap::new(),
+            restore: (0..8).map(|c| (CoreId(c), 0)).collect(),
             state: CheckState::Running,
             reason: None,
             started_at: UnixMillis(0),
@@ -926,11 +1451,51 @@ mod tests {
             curve_shaper: None,
             boot: zc_core::BootId("b".into()),
         };
+        // First: each core alone at its value under Prime95 AVX2 large until one full
+        // pass, at least 5 and at most 45 minutes, the other cores at their values.
+        let topo = zc_sim::ryzen_7700x();
+        let first = step_request(&check, 0, &TunerConfig::default(), &topo);
+        assert_eq!(check.steps[0].role, Some(StepRole::FullPass));
+        assert_eq!(
+            (
+                first.stressed.as_slice(),
+                &first.workload,
+                first.duration,
+                first.coverage
+            ),
+            (
+                [CoreId(0)].as_slice(),
+                &Workload::Single {
+                    spec: StressSpec::new(Backend::Mprime, StressMode::Avx2, FftPreset::Large),
+                    spectrum: false
+                },
+                Duration::from_secs(5 * 60),
+                zc_core::Coverage::FullPass {
+                    cap: Duration::from_secs(45 * 60)
+                }
+            )
+        );
+        assert_eq!(
+            (
+                first.co[&CoreId(1)],
+                first.co[&CoreId(2)],
+                first.co[&CoreId(3)]
+            ),
+            (-30, -29, 0),
+            "the others at their values, a core without one at its start value"
+        );
+        let alone: Vec<usize> = (0..check.steps.len())
+            .filter(|i| check.steps[*i].role == Some(StepRole::Alone))
+            .collect();
+        assert_eq!(alone, [3, 4, 5], "both stages up front, Prime95 first");
         let ended = |check: &mut CheckRecord, states: [StepState; 3]| {
-            for (step, state) in check.steps.iter_mut().zip(states) {
-                step.state = state;
+            for (i, state) in alone.iter().zip(states) {
+                check.steps[*i].state = state;
             }
         };
+        for step in &mut check.steps[..3] {
+            step.state = StepState::Passed;
+        }
 
         ended(&mut check, [StepState::Passed; 3]);
         let pair = [CoreId(0), CoreId(2)];
@@ -961,7 +1526,7 @@ mod tests {
         let mut paired = check.clone();
         paired.steps.extend(next.clone());
         assert_eq!(
-            step_request(&paired, 3, &TunerConfig::default(), &zc_sim::ryzen_7700x()).stressed,
+            step_request(&paired, 6, &TunerConfig::default(), &topo).stressed,
             pair,
             "the pair alone is loaded"
         );
@@ -1015,6 +1580,26 @@ mod tests {
                 Some(RECHECK_CONTROL_MINUTES)
             )
         );
+        // Core 1 failed Prime95 AVX2 large: no pair and no all-together, and no control
+        // of core 1 (Prime95 caught it already), only of core 0.
+        check.steps[1].state = StepState::Failed;
+        check.steps[1].failed_cores = vec![CoreId(1)];
+        ended(
+            &mut check,
+            [StepState::Failed, StepState::Failed, StepState::Passed],
+        );
+        let controls = follow_up(&check, &pair);
+        let controlled: Vec<_> = controls.iter().map(|s| (s.core, s.role)).collect();
+        assert_eq!(controlled, [(Some(CoreId(0)), Some(StepRole::Control))]);
+        ended(&mut check, [StepState::Passed; 3]);
+        assert!(
+            follow_up(&check, &pair).is_empty(),
+            "{:?}",
+            follow_up(&check, &pair)
+        );
+        check.steps[1].state = StepState::Passed;
+        check.steps[1].failed_cores.clear();
+
         check.steps.extend(controls);
         assert!(follow_up(&check, &pair).is_empty(), "added twice");
     }
@@ -1115,5 +1700,120 @@ mod tests {
         );
         let together = br#"{ "mode": "together", "workload": { "kind": "bench" } }"#;
         assert!(matches!(parse(together, &topo, range), Err(e) if e.status == 400));
+    }
+
+    /// "One full pass": Prime95 or y-cruncher run until their whole set ran once, at least
+    /// the minutes asked and at most 45 minutes (or the minutes, when more), longer when
+    /// Prime95 gives each FFT size more time. A load without such a set, or Prime95 held
+    /// on one FFT size, would only ever stop at the cap: refused, as are Prime95's own
+    /// settings on another load and a size outside the chosen FFT range.
+    #[test]
+    fn a_full_pass_run_is_capped_and_only_for_loads_with_a_set_of_tests() {
+        let topo = zc_sim::ryzen_7700x();
+        let range = Some((-50, 30));
+        let run = |workload: &str, minutes: u32| {
+            let body = format!(
+                r#"{{ "cores": [0], "workload": {workload}, "minutes": {minutes}, "coverage": "full_pass" }}"#
+            );
+            parse(body.as_bytes(), &topo, range)
+        };
+        let prime95 = r#"{ "kind": "stress", "spec": { "backend": "mprime", "mode": "avx2", "fft": "large" } }"#;
+        let slow = r#"{ "kind": "stress", "spec": { "backend": "mprime", "mode": "avx2", "fft": "large", "torture_minutes": 3 } }"#;
+        for (workload, minutes, cap) in [(prime95, 5, 45), (prime95, 60, 60), (slow, 5, 135)] {
+            let Ok(Ask::Run(req)) = run(workload, minutes) else {
+                panic!("Prime95 until one full pass: {workload}");
+            };
+            let check = CheckRecord {
+                id: 1,
+                machine: zc_store::MachineId(1),
+                steps: steps(&req, &TunerConfig::default()),
+                request: req,
+                restore: BTreeMap::new(),
+                state: CheckState::Running,
+                reason: None,
+                started_at: UnixMillis(0),
+                ended_at: None,
+                curve_shaper: None,
+                boot: zc_core::BootId("b".into()),
+            };
+            let test = step_request(&check, 0, &TunerConfig::default(), &topo);
+            let zc_core::Coverage::FullPass { cap: got } = test.coverage else {
+                panic!("{workload}: {:?}", test.coverage);
+            };
+            assert_eq!(
+                test.duration,
+                Duration::from_secs(u64::from(minutes) * 60),
+                "{workload}"
+            );
+            // (At least: half again a nominal pass longer than that raises it.)
+            assert!(got >= Duration::from_secs(cap * 60), "{workload}: {got:?}");
+        }
+        let pinned = r#"{ "kind": "stress", "spec": { "backend": "mprime", "mode": "avx2", "fft": "large", "fft_pin_k": 5600 } }"#;
+        let body = format!(r#"{{ "cores": [7], "workload": {pinned}, "minutes": 10 }}"#);
+        assert!(
+            matches!(parse(body.as_bytes(), &topo, range), Ok(Ask::Run(_))),
+            "one FFT size for 10 minutes"
+        );
+        for workload in [
+            r#"{ "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" } }"#,
+            r#"{ "kind": "stress", "shape": "spectrum", "spec": { "backend": "mprime", "mode": "sse", "fft": "small" } }"#,
+            r#"{ "kind": "memory" }"#,
+            pinned,
+            r#"{ "kind": "stress", "spec": { "backend": "mprime", "mode": "avx2", "fft": "small", "fft_pin_k": 5600 } }"#,
+            r#"{ "kind": "stress", "spec": { "backend": "mprime", "mode": "avx2", "fft": "large", "torture_minutes": 11 } }"#,
+            r#"{ "kind": "stress", "spec": { "backend": "y_cruncher", "mode": "avx2", "fft": "small", "torture_minutes": 3 } }"#,
+        ] {
+            assert!(
+                matches!(run(workload, 5), Err(e) if e.status == 400),
+                "{workload}"
+            );
+        }
+    }
+
+    /// The machine crashed while cores 0-2 ran together at their sheet values, and no
+    /// core was named: none of those values may stay "validated". If one of them ran
+    /// deeper than its sheet value, that core may be the one, and nothing is said.
+    #[test]
+    fn a_crash_naming_no_core_contradicts_every_core_loaded_at_its_value() {
+        let topo = zc_sim::ryzen_7700x();
+        let body = br#"{ "cores": [0, 1, 2], "co": { "0": -20, "1": -25, "2": -30 }, "mode": "together", "workload": { "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" } }, "minutes": 5 }"#;
+        let Ok(Ask::Run(req)) = parse(body, &topo, Some((-50, 30))) else {
+            panic!("all three together");
+        };
+        let mut check = CheckRecord {
+            id: 4,
+            machine: zc_store::MachineId(1),
+            steps: steps(&req, &TunerConfig::default()),
+            request: req,
+            restore: (0..8).map(|c| (CoreId(c), 0)).collect(),
+            state: CheckState::Crashed,
+            reason: None,
+            started_at: UnixMillis(1_000),
+            ended_at: Some(UnixMillis(9_000)),
+            curve_shaper: None,
+            boot: zc_core::BootId("b".into()),
+        };
+        check.steps[0].state = StepState::Crashed;
+        check.steps[0].started_at = Some(UnixMillis(1_000));
+        check.steps[0].ran_s = Some(60.0);
+        let failed = failures(&check);
+        let sheet = |deepest: CoOffset| {
+            BTreeMap::from([(CoreId(0), -20), (CoreId(1), -25), (CoreId(2), deepest)])
+        };
+
+        let found = contradictions(&failed, UnixMillis(500), -1, &sheet(-30));
+        assert_eq!(
+            found.keys().copied().collect::<Vec<_>>(),
+            [CoreId(0), CoreId(1), CoreId(2)]
+        );
+        assert_eq!(
+            found[&CoreId(1)].message,
+            "The machine crashed while cores 0-2 ran at their values; no single core was named."
+        );
+        assert_eq!(found[&CoreId(1)].offset, -25);
+        assert!(
+            contradictions(&failed, UnixMillis(500), -1, &sheet(-28)).is_empty(),
+            "core 2 ran 2 counts deeper than its sheet value"
+        );
     }
 }

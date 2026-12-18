@@ -88,6 +88,14 @@ pub struct SessionView {
     /// when it passes, the result is kept for the machine.
     pub stock_check_owed: bool,
     pub poweroff_when_done: bool,
+    /// Its machine's test-run failures (each core and the offset it failed at): a sheet
+    /// value one of them failed after the session started is not final.
+    pub failures: Vec<(zc_core::CoreId, crate::check::Contradiction)>,
+    /// How long validating its values again would take (seconds); `None` when it ended
+    /// without a value for every core, or has not ended.
+    pub validate_again_s: Option<f64>,
+    /// The session whose values this one validates again.
+    pub validated_from: Option<SessionId>,
 }
 
 #[derive(Debug, Clone)]
@@ -421,6 +429,8 @@ pub enum Owner {
     Resume,
     /// `POST /api/session/check-performance`.
     CheckPerformance,
+    /// `POST /api/session/validate-again`.
+    ValidateAgain,
     /// `POST /api/check`: the owner's own test run.
     Check(crate::check::Ask),
     /// `DELETE /api/check` (the reason is in `CheckView::stop`).

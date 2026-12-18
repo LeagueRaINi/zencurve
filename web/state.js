@@ -1,6 +1,6 @@
 // State shared by the UI modules, plus the few helpers every module needs: server time,
 // GET, signed commands with their error wording, toasts.
-import { $, h, isObj, obj, arr, num, str, setText, sentence } from './util.js';
+import { $, h, isObj, obj, arr, num, str, setText, sentence, fmtOff, fmtDateTime, unitName, coreRanges } from './util.js';
 import { signed, isPaired, isRefused } from './auth.js';
 
 export const S = {
@@ -72,6 +72,31 @@ export function valuesFinal() {
   const complete = r ? r.complete === true : daemonState() === 'complete' && str(obj(session()?.phase).kind) === 'complete';
   return complete && !sessionStopped() && rows.length > 0 && rows.every((c) => c.provisional === false);
 }
+
+/**
+ * Sheet values a later test run failed (docs/api.md `contradicted`): core -> { run_id, at, offset, workload_label,
+ * message, unit }. `rows`: a sheet's rows (/api/results, against the values it shows), else the status rows (the sheet
+ * at its default margin). Such a value is not final whatever its validation said: final = complete and none of these.
+ */
+export function contradicted(rows = S.status?.cores) {
+  const m = new Map();
+  for (const r of arr(rows)) if (isObj(r) && num(r.core) != null && isObj(r.contradicted)) m.set(r.core, r.contradicted);
+  return m;
+}
+
+/**
+ * One contradicted value in plain words: "Not final: a later test failed core 7 at −30 (Prime95 AVX2 large, 18 Dec
+ * 2026 07:45, wrong result at FFT 5600K). Validate again before entering it in the BIOS." A crash has no unit; the
+ * tool's own words (`message`) go under it, where the caller shows them.
+ */
+export function contradictionText(core, c) {
+  const at = num(c.at), unit = str(c.unit);
+  const what = [str(c.workload_label), at != null ? fmtDateTime(at) : '', unit ? `wrong result at ${unitName(unit)}` : ''].filter(Boolean);
+  return `Not final: a later test failed core ${core} at ${fmtOff(c.offset)}${what.length ? ` (${what.join(', ')})` : ''}. Validate again before entering it in the BIOS.`;
+}
+
+/** The head for one or more contradicted cores: "a later test failed core 7", "later tests failed cores 3, 6, 7". */
+export const contradictedHead = (cores) => (cores.length === 1 ? `a later test failed core ${cores[0]}` : `later tests failed cores ${coreRanges(cores)}`);
 
 /**
  * The far end of the offset track: the session's own search limit (status carries it).

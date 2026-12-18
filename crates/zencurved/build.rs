@@ -15,6 +15,7 @@ const SERVED: &[&str] = &[
     "woff2",
     "webmanifest",
     "txt",
+    "wasm",
 ];
 
 fn collect(dir: &Path, rel: &str, out: &mut Vec<(String, PathBuf)>) {

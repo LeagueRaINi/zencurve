@@ -7,10 +7,13 @@ Design and invariants: [DESIGN.md §6](../DESIGN.md#6-image-mkosi).
 
 ## Building
 
-Run as root in the WSL builder (`co-builder`, Ubuntu):
+Run as root on a Debian or Ubuntu host (native, or a WSL 2 distribution on Windows), from a
+clone of this repository, with a Rust toolchain (rustup) installed for root:
 
 ```sh
-wsl.exe -d co-builder -u root -e bash /mnt/c/Users/RaINi/zencurve/image/build.sh
+sudo bash image/build.sh
+# on Windows, from the clone's directory:
+wsl.exe -d <distro> -u root -e bash image/build.sh
 ```
 
 `build.sh`:
@@ -34,7 +37,7 @@ Package downloads are cached in `/root/zc-image-build/cache`; a rebuild takes ab
 ### Boot test
 
 ```sh
-wsl.exe -d co-builder -u root -e bash /mnt/c/Users/RaINi/zencurve/image/boot-test.sh
+sudo bash image/boot-test.sh
 ```
 
 Boots the image in QEMU + OVMF (Secure Boot off, software emulation, no KVM needed),

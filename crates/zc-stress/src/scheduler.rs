@@ -6,7 +6,7 @@ use std::path::Path;
 use std::slice;
 use std::time::{Duration, Instant};
 
-use zc_core::{CoreId, CoreInfo, StressSpec};
+use zc_core::{CoreId, CoreInfo, CoverageReport, StressSpec};
 
 use crate::backend::{StressBackend, StressConfig};
 use crate::execution::{Batch, Lane, LaneVerdict, TestCtx, Timings, WatchEnd, supervise, watch};
@@ -23,23 +23,26 @@ pub(crate) fn spectrum_split(total: Duration, t: &Timings) -> (Duration, Duratio
     (rest.saturating_sub(bursts), bursts, idle)
 }
 
+/// One launch on one lane: its verdict, and how much of the tool's test set it ran.
 fn one_lane(
     ctx: &mut TestCtx<'_>,
     backend: &dyn StressBackend,
     lane: &Lane,
     cfg: StressConfig,
-    duration: Duration,
+    (duration, cover): (Duration, Option<Duration>),
     phase: &str,
-) -> Option<LaneVerdict> {
+) -> (Option<LaneVerdict>, Option<CoverageReport>) {
     let config = move |_: &Lane| cfg;
     let batch = Batch {
         backend,
         lanes: slice::from_ref(lane),
         config: &config,
         duration,
+        cover,
         phase,
     };
-    supervise(ctx, &batch).remove(&lane.core).flatten()
+    let mut end = supervise(ctx, &batch);
+    (end.verdicts.remove(&lane.core).flatten(), end.coverage)
 }
 
 /// The verdict an unloaded watch charges to `core`.
@@ -53,7 +56,9 @@ fn watch_verdict(end: WatchEnd, core: CoreId) -> Option<LaneVerdict> {
 }
 
 /// One core, one process on all of its SMT siblings; `spectrum` adds load bursts and the
-/// idle stability watch after a sustained pass.
+/// idle stability watch after a sustained pass. `cover`: the cap of a full pass (sustained
+/// only). The coverage is the sustained launch's.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn single(
     ctx: &mut TestCtx<'_>,
     backend: &dyn StressBackend,
@@ -61,6 +66,7 @@ pub(crate) fn single(
     spec: &StressSpec,
     spectrum: bool,
     duration: Duration,
+    cover: Option<Duration>,
     work_root: &Path,
 ) -> Outcome {
     let env = ctx.env;
@@ -70,19 +76,14 @@ pub(crate) fn single(
         cpus: core.cpus.clone(),
         work_dir: work_root.join(format!("core{}", core.id.0)),
     };
-    let cfg = StressConfig {
-        mode: spec.mode,
-        fft: spec.fft,
-        threads: lane.cpus.len(),
-        memory_mb: None,
-        power_plan: ctx.power_plan,
-    };
+    let cfg = StressConfig::of(spec, lane.cpus.len(), None, ctx.power_plan);
     let (sustained, bursts, idle) = if spectrum {
         spectrum_split(duration, timings)
     } else {
         (duration, Duration::ZERO, Duration::ZERO)
     };
-    let mut verdict = one_lane(ctx, backend, &lane, cfg, sustained, "stress");
+    let cover = cover.filter(|_| !spectrum);
+    let (mut verdict, coverage) = one_lane(ctx, backend, &lane, cfg, (sustained, cover), "stress");
     if spectrum && verdict == Some(LaneVerdict::Pass) {
         verdict = if ctx.halted() {
             None
@@ -106,7 +107,10 @@ pub(crate) fn single(
         &lane.work_dir,
         verdict.as_ref().is_some_and(|v| *v != LaneVerdict::Pass),
     );
-    let mut out = Outcome::default();
+    let mut out = Outcome {
+        coverage,
+        ..Outcome::default()
+    };
     if let Some(verdict) = verdict {
         out.per_core.insert(core.id, verdict);
     }
@@ -135,7 +139,7 @@ fn variable_load(
         // A remainder too short for the tool to start is watched idle instead.
         if load_on && (!loaded || segment >= timings.min_load) {
             loaded = true;
-            let verdict = one_lane(ctx, backend, lane, cfg, segment, "variable load")?;
+            let verdict = one_lane(ctx, backend, lane, cfg, (segment, None), "variable load").0?;
             if verdict != LaneVerdict::Pass {
                 return Some(verdict);
             }
@@ -177,13 +181,7 @@ pub(crate) fn transitions(
         })
         .collect();
     let power_plan = ctx.power_plan;
-    let config = |_: &Lane| StressConfig {
-        mode: spec.mode,
-        fft: spec.fft,
-        threads: 1,
-        memory_mb: None,
-        power_plan,
-    };
+    let config = |_: &Lane| StressConfig::of(spec, 1, None, power_plan);
     let start = Instant::now();
     let mut out = Outcome::default();
     let mut cycle = 0u32;
@@ -202,9 +200,10 @@ pub(crate) fn transitions(
                 lanes: &lanes,
                 config: &config,
                 duration: load,
+                cover: None,
                 phase: &phase,
             };
-            for (core, verdict) in supervise(ctx, &batch) {
+            for (core, verdict) in supervise(ctx, &batch).verdicts {
                 if let Some(failed) = verdict.filter(|v| *v != LaneVerdict::Pass) {
                     out.per_core.insert(core, failed.context(&phase));
                 }

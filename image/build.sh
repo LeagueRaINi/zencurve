@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Builds image/out/zencurve-<version>.img, a raw GPT disk image for Rufus/dd/Etcher.
-# Run as root in the WSL builder:
-#   wsl.exe -d co-builder -u root -e bash /mnt/c/Users/RaINi/zencurve/image/build.sh
+# Run as root on a Debian/Ubuntu host (native or WSL 2), from the repository clone:
+#   sudo bash image/build.sh
 #
 # Steps: install pinned mkosi and its host tools if missing, build the zencurved release
 # binary, copy the mkosi config to a Linux filesystem (mkosi needs real modes, ownership

@@ -184,6 +184,34 @@ pub struct StressSpec {
     pub backend: Backend,
     pub mode: StressMode,
     pub fft: FftPreset,
+    /// mprime: minutes on each FFT size before the next (its `TortureTime`). 1 runs one full
+    /// pass of a preset in minutes (every size once); more stays longer on every size, and a
+    /// full pass takes about that many times as long. Ignored by the other backends.
+    /// (Absent in rows stored before it existed: 1, although those ran mprime's own default
+    /// of more than 5 minutes.)
+    #[serde(default = "one")]
+    pub torture_minutes: u8,
+    /// mprime: test this one FFT size (K) instead of the preset's range, continuously (as
+    /// mprime's default did with the first size of a preset). None: the preset.
+    #[serde(default)]
+    pub fft_pin_k: Option<u32>,
+}
+
+fn one() -> u8 {
+    1
+}
+
+impl StressSpec {
+    /// A preset at one minute per FFT size.
+    pub const fn new(backend: Backend, mode: StressMode, fft: FftPreset) -> Self {
+        Self {
+            backend,
+            mode,
+            fft,
+            torture_minutes: 1,
+            fft_pin_k: None,
+        }
+    }
 }
 
 /// What load a test puts on the cores in [`TestRequest::stressed`].
@@ -205,6 +233,30 @@ pub enum Workload {
     /// benchmark mode), one worker per CPU of the stressed cores; measures throughput. A
     /// wrong result is a Fail like any other workload.
     Bench,
+}
+
+impl Workload {
+    /// The workload has a pass notion: one full pass of its test set (every FFT size of an
+    /// mprime preset, every component test of y-cruncher). Sustained single-core and
+    /// parallel mprime / y-cruncher tests; [`Coverage::FullPass`] applies to these only,
+    /// and their reports always carry a [`CoverageReport`]. (A spectrum test restarts the
+    /// tool for every burst, transitions restart it every cycle: no pass to finish.)
+    pub fn has_full_pass(&self) -> bool {
+        match self {
+            Workload::Single {
+                spec,
+                spectrum: false,
+            }
+            | Workload::Parallel { spec } => {
+                matches!(spec.backend, Backend::Mprime | Backend::YCruncher)
+            }
+            Workload::Single { spectrum: true, .. }
+            | Workload::Transitions { .. }
+            | Workload::Memory { .. }
+            | Workload::Soak
+            | Workload::Bench => false,
+        }
+    }
 }
 
 /// What a [`Workload::Bench`] test measured.
@@ -252,6 +304,32 @@ pub enum PowerPlan {
     Balanced,
 }
 
+/// How long a test runs.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Coverage {
+    /// Exactly `duration`.
+    #[default]
+    Timed,
+    /// Until the workload has completed one full pass of its test set (every FFT size of the
+    /// mprime preset; every component test of y-cruncher), at least `duration`, at most
+    /// `cap`. Workloads without a pass notion (zencurve, memory, soak, bench, transitions)
+    /// run `duration`.
+    FullPass { cap: Duration },
+}
+
+/// How much of its test set a test ran (mprime and y-cruncher tests, also `Timed` ones).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CoverageReport {
+    /// FFT sizes (mprime, e.g. "5600K") or component tests (y-cruncher) completed at least
+    /// once, in order.
+    pub units_done: Vec<String>,
+    /// True when one full pass finished before the test ended.
+    pub full_pass: bool,
+    /// The unit running when the test ended (for a failure: the unit that failed).
+    pub last_unit: Option<String>,
+}
+
 /// One test the tuner wants run. The executor applies `co` to EVERY core (cores absent from
 /// the map stay at their baseline), reads it back, then runs `workload` on `stressed`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -274,6 +352,9 @@ pub struct TestRequest {
     /// Missing in rows stored before it existed: `balanced`, which is how they ran.
     #[serde(default)]
     pub power_plan: PowerPlan,
+    /// Missing in rows stored before it existed: `timed`, which is how they ran.
+    #[serde(default)]
+    pub coverage: Coverage,
 }
 
 // ---------------------------------------------------------------------------------------
@@ -354,6 +435,10 @@ pub struct TestReport {
     /// Some only for a [`Workload::Bench`] test that passed.
     #[serde(default)]
     pub bench: Option<BenchResult>,
+    /// How much of its test set the test ran: mprime and y-cruncher tests (`Timed` ones
+    /// too); None for workloads without a pass notion and for rows stored before it existed.
+    #[serde(default)]
+    pub coverage: Option<CoverageReport>,
 }
 
 /// Collected at startup when the store holds a test that began but never finished: the box
@@ -522,6 +607,36 @@ mod tests {
             vec![CpuId(1), CpuId(3), CpuId(9), CpuId(11)]
         );
         assert_eq!(t.core_of_cpu(CpuId(16)), None);
+    }
+
+    /// Rows stored before coverage existed (the owner's 7700X, test 381) load as `Timed`
+    /// tests without a coverage report; a full-pass request round-trips.
+    #[test]
+    fn stored_rows_without_coverage_load() {
+        let request: TestRequest = serde_json::from_str(
+            r#"{"id":381,"label":"Validation stage 5: core 7 at -32, varying load","co":{"0":-25,"1":-33,"2":-32,"3":-25,"4":-30,"5":-29,"6":-5,"7":-32},"stressed":[7],"workload":{"kind":"single","spec":{"backend":"mprime","mode":"avx2","fft":"small"},"spectrum":true},"duration":{"secs":95,"nanos":0},"thermal":{"max_c":100.0,"grace":{"secs":3,"nanos":0},"hard_margin_c":8.0,"require_sensor":true},"freq_cap_mhz":null}"#,
+        )
+        .expect("old request loads");
+        assert_eq!(request.coverage, Coverage::Timed);
+        let report: TestReport = serde_json::from_str(
+            r#"{"test_id":381,"verdict":{"kind":"pass"},"per_core":{"7":{"kind":"pass"}},"foreign_mce":[],"elapsed":{"secs":95,"nanos":91952245},"max_temp_c":76.375,"clock_stretch_pct":0.0,"unattributed_mce":false,"bench":null}"#,
+        )
+        .expect("old report loads");
+        assert_eq!(report.coverage, None);
+
+        let full = TestRequest {
+            coverage: Coverage::FullPass {
+                cap: Duration::from_secs(2700),
+            },
+            ..request
+        };
+        let json = serde_json::to_string(&full).expect("serializes");
+        assert!(
+            json.ends_with(r#""coverage":{"kind":"full_pass","cap":{"secs":2700,"nanos":0}}}"#),
+            "{json}"
+        );
+        let back: TestRequest = serde_json::from_str(&json).expect("round-trips");
+        assert_eq!(back, full);
     }
 
     #[test]

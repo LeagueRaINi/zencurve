@@ -585,7 +585,7 @@ fn specific_transitions() {
             )
         },
         Row {
-            tier: 4,
+            tier: 6,
             ..row(
                 "passing the last tier hardens the core",
                 (P::HardeningT1, 0, -20, Some(-20)),

@@ -44,6 +44,9 @@ fn default_curve_point_seconds() -> u32 {
 /// `TunerConfig::bench_margin_steps` default (also for results stored before it existed).
 pub(crate) const DEFAULT_BENCH_MARGIN_STEPS: u32 = 2;
 
+/// The longest a full pass may be capped at (4 h; a retry runs twice as long).
+const MAX_PASS_CAP_SECONDS: u32 = 4 * 3600;
+
 /// Settings earlier builds had and stored with every config. `stretch_threshold_pct`: an
 /// absolute clock-stretch limit that could not see stretching on a boosting CPU (MPERF
 /// counts at the base clock); replaced by the benchmark's relative clock check.
@@ -62,7 +65,18 @@ pub struct HardeningTier {
     /// `curve` profile: duration of each point's test.
     #[serde(default = "default_curve_point_seconds")]
     pub curve_point_seconds: u32,
+    /// mprime: minutes on each FFT size (its `TortureTime`); the tier's full-pass cap grows
+    /// by the same factor.
+    #[serde(default = "default_torture_minutes")]
+    pub torture_minutes: u8,
 }
+
+fn default_torture_minutes() -> u8 {
+    1
+}
+
+/// The most minutes per FFT size a tier may ask for.
+pub const MAX_TORTURE_MINUTES: u8 = 60;
 
 impl HardeningTier {
     pub fn new(
@@ -78,15 +92,22 @@ impl HardeningTier {
             profile,
             points_pct: default_points_pct(),
             curve_point_seconds: default_curve_point_seconds(),
+            torture_minutes: default_torture_minutes(),
         }
     }
 
     pub fn spec(&self) -> StressSpec {
         StressSpec {
-            backend: self.backend,
-            mode: self.stress_mode,
-            fft: self.fft_preset,
+            torture_minutes: self.torture_minutes,
+            ..StressSpec::new(self.backend, self.stress_mode, self.fft_preset)
         }
+    }
+
+    /// The tier runs one full pass of its test set (`tier_pass_cap_seconds`): a sustained
+    /// mprime or y-cruncher tier.
+    pub fn full_pass(&self) -> bool {
+        self.profile == TierProfile::Sustained
+            && matches!(self.backend, Backend::Mprime | Backend::YCruncher)
     }
 }
 
@@ -109,6 +130,14 @@ pub struct TunerConfig {
     // Limits
     pub max_offset: CoOffset,
     pub max_confirm_retries: u32,
+    /// A sustained mprime / y-cruncher hardening tier runs until one full pass of its test
+    /// set is done (every FFT size of the preset), at least `confirm_duration_seconds`, at
+    /// most this long (or `confirm_duration_seconds`, if that is longer). A test that hits
+    /// it runs once more with twice as long; short again, the core's value stays
+    /// provisional. 0: the tier runs `confirm_duration_seconds`.
+    pub tier_pass_cap_seconds: u32,
+    /// The same for the confirmation of a searched value (AVX2 small FFT by default).
+    pub confirm_pass_cap_seconds: u32,
     /// A core that fails at offset 0 gets more voltage than stock: +2, +4, ... up to
     /// `max_positive_offset`, tested like any value. Also without this, when the CPU runs a
     /// boost override ([`crate::Tuner::set_boost_override`]).
@@ -181,7 +210,16 @@ pub struct TunerConfig {
     /// fine steps toward its baseline (never past it): the values the results page
     /// recommends by default.
     pub bench_margin_steps: u32,
+
+    /// The settings format ([`CONFIG_VERSION`]); [`TunerConfig::from_json`] brings settings
+    /// saved by an older one up to date.
+    pub config_version: u32,
 }
+
+/// The settings format of this build:
+/// - 1: AVX2 large and SSE huge lead the default hardening tiers. A tier list saved before
+///   lacks them; they are put in front of it on load.
+pub const CONFIG_VERSION: u32 = 1;
 
 impl Default for TunerConfig {
     fn default() -> Self {
@@ -195,6 +233,8 @@ impl Default for TunerConfig {
             validate_duration_seconds: 300,
             max_offset: -50,
             max_confirm_retries: 2,
+            tier_pass_cap_seconds: 45 * 60,
+            confirm_pass_cap_seconds: 30 * 60,
             allow_positive: true,
             max_positive_offset: 10,
             cores_to_test: None,
@@ -222,6 +262,21 @@ impl Default for TunerConfig {
             auto_validate: true,
             backoff_preconfirm_multiplier: 2.0,
             hardening_tiers: vec![
+                // The load that failed the owner's core 7 at its validated value (wrong
+                // result at 5600K), which no test of the session had run.
+                HardeningTier::new(
+                    Backend::Mprime,
+                    StressMode::Avx2,
+                    FftPreset::Large,
+                    TierProfile::Sustained,
+                ),
+                // CoreCycler's default: the highest single-core boost.
+                HardeningTier::new(
+                    Backend::Mprime,
+                    StressMode::Sse,
+                    FftPreset::Huge,
+                    TierProfile::Sustained,
+                ),
                 // SSE small FFTs hold the top boost clocks.
                 HardeningTier::new(
                     Backend::Mprime,
@@ -270,6 +325,7 @@ impl Default for TunerConfig {
             bench_all_core_seconds: 60,
             bench_single_core_seconds: 20,
             bench_margin_steps: DEFAULT_BENCH_MARGIN_STEPS,
+            config_version: CONFIG_VERSION,
         }
     }
 }
@@ -320,11 +376,7 @@ fn not_at_least(v: f64, lo: f64) -> bool {
 impl TunerConfig {
     /// The search's base stress spec (hardening tiers carry their own).
     pub fn base_spec(&self) -> StressSpec {
-        StressSpec {
-            backend: self.backend,
-            mode: self.stress_mode,
-            fft: self.fft_preset,
-        }
+        StressSpec::new(self.backend, self.stress_mode, self.fft_preset)
     }
 
     /// Every validation error, each with the key it concerns; empty when valid.
@@ -342,6 +394,12 @@ impl TunerConfig {
             err("preflight_cpu_seconds", AT_LEAST_1.into());
         }
         for (i, tier) in self.hardening_tiers.iter().enumerate() {
+            if !(1..=MAX_TORTURE_MINUTES).contains(&tier.torture_minutes) {
+                err(
+                    &format!("hardening_tiers.{i}.torture_minutes"),
+                    between(1, u32::from(MAX_TORTURE_MINUTES)),
+                );
+            }
             if tier.profile != TierProfile::Curve {
                 continue;
             }
@@ -403,6 +461,21 @@ impl TunerConfig {
         }
         if !(0..=30).contains(&self.max_positive_offset) {
             err("max_positive_offset", between(0, 30));
+        }
+        // No lower bound tied to the test's duration: a cap below it means the duration
+        // (settings saved before the caps carry their defaults, whatever their durations).
+        for (field, cap) in [
+            ("tier_pass_cap_seconds", self.tier_pass_cap_seconds),
+            ("confirm_pass_cap_seconds", self.confirm_pass_cap_seconds),
+        ] {
+            if cap > MAX_PASS_CAP_SECONDS {
+                err(
+                    field,
+                    format!(
+                        "Must be 0 (a fixed duration) or between 1 and {MAX_PASS_CAP_SECONDS}."
+                    ),
+                );
+            }
         }
         if !(1..=20).contains(&self.resume_crash_quarantine_threshold) {
             err("resume_crash_quarantine_threshold", between(1, 20));
@@ -536,6 +609,11 @@ impl TunerConfig {
         let Ok(Value::Object(mut merged)) = serde_json::to_value(TunerConfig::default()) else {
             return not_an_object();
         };
+        let saved_version = input
+            .get("config_version")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let saved_tiers = input.contains_key("hardening_tiers");
         let mut dropped = Vec::new();
         for (key, value) in input {
             let Some(previous) = merged.get(&key).cloned() else {
@@ -555,8 +633,56 @@ impl TunerConfig {
                 ));
             }
         }
+        let mut cfg: TunerConfig =
+            serde_json::from_value(Value::Object(merged)).unwrap_or_default();
+        if saved_version < 1 && saved_tiers {
+            dropped.extend(cfg.lead_with_new_tiers());
+        }
+        cfg.config_version = CONFIG_VERSION;
         dropped.sort_by(|a, b| a.field.cmp(&b.field));
-        let cfg = serde_json::from_value(Value::Object(merged)).unwrap_or_default();
         (cfg, dropped)
+    }
+
+    /// Version 1: puts the leading default tiers this list lacks (Prime95 AVX2 large and SSE
+    /// huge, sustained) in front of it, the list's own tiers after them in their order. The
+    /// note says what was added.
+    fn lead_with_new_tiers(&mut self) -> Option<ConfigIssue> {
+        let lead: Vec<HardeningTier> = TunerConfig::default()
+            .hardening_tiers
+            .into_iter()
+            .take(2)
+            .filter(|new| {
+                !self.hardening_tiers.iter().any(|have| {
+                    (
+                        have.backend,
+                        have.stress_mode,
+                        have.fft_preset,
+                        have.profile,
+                    ) == (new.backend, new.stress_mode, new.fft_preset, new.profile)
+                })
+            })
+            .collect();
+        if lead.is_empty() {
+            return None;
+        }
+        let names: Vec<&str> = lead
+            .iter()
+            .map(|t| {
+                if t.fft_preset == FftPreset::Large {
+                    "Prime95 AVX2 large FFT"
+                } else {
+                    "Prime95 SSE huge FFT"
+                }
+            })
+            .collect();
+        self.hardening_tiers.splice(0..0, lead);
+        Some(ConfigIssue::new(
+            "hardening_tiers",
+            format!(
+                "These settings were saved before {} became the first hardening steps; they now \
+                 run first, then your own steps in their order.",
+                names.join(" and ")
+            ),
+        ))
     }
 }

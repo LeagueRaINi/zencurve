@@ -31,9 +31,14 @@ The web UI embeds Geist Mono (web/fonts/GeistMono.woff2, the Latin subset of the
 font), Copyright 2024 The Geist Project Authors (https://github.com/vercel/geist-font),
 under the SIL Open Font License 1.1 (web/fonts/GeistMono-OFL.txt).
 
-The pairing screen decodes photos of the console's QR code with jsQR 1.4.0
-(web/vendor/jsqr.js, https://github.com/cozmo/jsQR) by Cosmo Wolfe and the jsQR
-contributors, under the Apache License 2.0 (web/vendor/jsQR-LICENSE.txt).
+The pairing screen decodes photos of the console's QR code with zxing-wasm 3.1.9
+(web/vendor/zxing-wasm/, https://github.com/Sec-ant/zxing-wasm), Copyright (c) 2023
+Ze-Zheng Wu, under the MIT License (web/vendor/zxing-wasm-LICENSE.txt), which runs zxing-cpp
+(https://github.com/zxing-cpp/zxing-cpp) by the ZXing authors compiled to WebAssembly, under
+the Apache License 2.0 (web/vendor/zxing-cpp-LICENSE.txt), and stb_image by Sean Barrett
+(https://github.com/nothings/stb, public domain); where the browser runs no
+WebAssembly, with jsQR 1.4.0 (web/vendor/jsqr.js, https://github.com/cozmo/jsQR) by Cosmo
+Wolfe and the jsQR contributors, under the Apache License 2.0 (web/vendor/jsQR-LICENSE.txt).
 
 The web UI hashes and signs with @noble/hashes 2.5.0 (web/vendor/noble-hashes/,
 https://github.com/paulmillr/noble-hashes), Copyright (c) 2022 Paul Miller, under the MIT

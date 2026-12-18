@@ -9,7 +9,7 @@ import {
 } from './util.js';
 import {
   S, serverNow, getJSON, command, toast, announce, daemonState, session, sessionStopped, sessionLive, coreRows,
-  powerOffGrace, valuesFinal, generalGate, setWhy, machineInfo,
+  powerOffGrace, valuesFinal, generalGate, setWhy, machineInfo, contradicted, contradictionText, contradictedHead,
 } from './state.js';
 import { isPaired, isRefused, onAuthChange, setClock } from './auth.js';
 import { initScope, scopeKick, scopeWindow, scopeSample } from './scope.js';
@@ -67,6 +67,7 @@ function stateInfo() {
   if (st === 'fetching_tools' && waitingForNetwork()) return ['Waiting for network', 'wait'];
   if (powerOffGrace()) return ['Powering off', 'warn'];
   if (st === 'complete' && !valuesFinal()) return ['Finished, not validated', 'warn'];
+  if (st === 'complete' && contradicted().size) return ['Complete, not final', 'warn']; // a later test failed a value on the sheet
   return STATES[st] ?? [st.replace(/_/g, ' ') || 'Unknown', ''];
 }
 
@@ -78,7 +79,9 @@ function waitingForNetwork() {
 
 const STEPS = { preflight: 'Preflight', searching: 'Search', validating: 'Validation', hunting: 'Crash hunt',
   paused: 'Paused', quarantined: 'Quarantined', complete: 'Complete' };
-const stepName = (p) => (Object.hasOwn(STEPS, str(obj(p).kind)) ? STEPS[str(p.kind)] : str(obj(p).kind).replace(/_/g, ' '));
+// a validate-again session hardens its cores again as validation stage 0, before stage 1
+const stepName = (p) => (str(obj(p).kind) === 'validating' && num(p.stage) === 0 ? 'Hardening again'
+  : Object.hasOwn(STEPS, str(obj(p).kind)) ? STEPS[str(p.kind)] : str(obj(p).kind).replace(/_/g, ' '));
 
 /**
  * Where the whole session is, in one line: the countdown beside it is only the running
@@ -104,8 +107,14 @@ function sessionLine() {
     return `Step 2 of 3: search${rows.length ? `, ${done} of ${rows.length} cores finished` : ''}`;
   }
   if (kind === 'validating') {
-    const st = num(p.stage), of = num(p.of), index = num(p.index);
-    return `Step 3 of 3: validation${st == null ? '' : `, stage ${st}`}${index != null && of != null ? ` (${index} of ${of})` : ''}`;
+    const st = num(p.stage), of = num(p.of), index = num(p.index), from = num(sess.validated_from);
+    // "Validate again": its cores harden again first (stage 0), then the stages run as in any session
+    if (st === 0) {
+      const rows = coreRows().filter((r) => str(r.phase) !== 'excluded');
+      const done = rows.filter((r) => str(r.phase) === 'hardened').length;
+      return `Validating again: hardening every core again${rows.length ? `, ${done} of ${rows.length} cores finished` : ''}, then ${of != null ? `${of} validation stages` : 'the validation'}`;
+    }
+    return `${from != null ? 'Validating again' : 'Step 3 of 3'}: validation${st == null ? '' : `, stage ${st}`}${index != null && of != null ? ` (${index} of ${of})` : ''}`;
   }
   if (kind === 'hunting') return 'Crash hunt: finding the core that failed validation';
   return '';
@@ -544,7 +553,7 @@ function scheduleRender() {
   renderQueued = true;
   requestAnimationFrame(() => {
     renderQueued = false;
-    for (const fn of [renderTop, renderNotices, renderHero, renderControls, renderLanes, renderTelemetry, renderFanReadouts, renderTools, renderSystem, renderCoreFilter, renderPower, renderStockCheck, renderCooling, renderMachines, renderDiagnostics, renderCheck]) {
+    for (const fn of [renderTop, renderNotices, renderHero, renderControls, renderLanes, renderTelemetry, renderFanReadouts, renderTools, renderSystem, renderCoreFilter, renderPower, renderStockCheck, renderCooling, renderMachines, renderDiagnostics, renderCheck, renderValidateAgain]) {
       try { fn(); } catch (e) { console.warn(`zencurve: ${fn.name} skipped`, e); }
     }
   });
@@ -555,13 +564,15 @@ function remaining() {
   const s = S.status ?? {};
   const t = isObj(s.test) ? s.test : null;
   if (t) {
-    const dur = num(t.duration_s), base = num(t.elapsed_s);
+    // a full-pass test runs at least `duration_s` and at most `full_pass_cap_s`: it ends once the pass is done
+    const least = num(t.duration_s), cap = num(t.full_pass_cap_s), base = num(t.elapsed_s);
+    const dur = cap ?? least;
     if (dur == null || base == null) return null;
     const ticking = testing() && !S.stale;
     // without a signal the countdown stops where it stood when the signal was lost
     const upTo = S.stale && testing() ? Math.max(S.statusPerf, S.stalePerf) : performance.now();
     const el = Math.min(dur, base + (ticking || S.stale ? (upTo - S.statusPerf) / 1000 : 0));
-    return { left: dur - el, el, dur };
+    return { left: dur - el, el, dur, full: cap != null };
   }
   if (isObj(s.wait)) {
     const until = num(s.wait.until_at);
@@ -606,7 +617,8 @@ function renderClock() {
   setText(numEl, r?.left == null ? (w ? '∞' : '—') : left);
   setAttr(numEl, 'data-long', left.length > 5 ? 'true' : null);
   if (t) {
-    setText($('#stat-b-sub'), r ? `${fmtClock(r.el)} of ${fmtClock(r.dur)}` : `of ${fmtClock(num(t.duration_s))}`);
+    setText($('#stat-b-sub'), r?.full ? `${fmtClock(r.el)} so far, until one full pass`
+      : r ? `${fmtClock(r.el)} of ${fmtClock(r.dur)}` : `of ${fmtClock(num(t.duration_s))}`);
     const bar = $('#test-progress'), fill = bar.firstElementChild;
     const p = r && r.dur > 0 ? r.el / r.dur : null;
     setAttr(bar, 'data-indeterminate', p == null ? 'true' : null);
@@ -761,9 +773,17 @@ function renderHero() {
       [title, sub] = ['Waiting for the network', 'The tuner PC has no network connection yet, so the stress tools cannot be downloaded. Check its network cable; the download starts by itself.'];
     }
     heroTone = tone === 'wait' || tone === 'ok' ? '' : tone;
+    const contra = contradicted();
     if (st === 'complete' && !valuesFinal()) {
       title = 'Finished, not validated';
       sub = `${typo(sess?.reason) || 'Not every core passed every validation stage.'} The values stay provisional: do not enter them in the BIOS as final.`;
+      heroTone = 'warn';
+    } else if (st === 'complete' && contra.size) {
+      // validation passed, but a test run since failed a value on the sheet: that value is not final (round L)
+      const cores = [...contra.keys()].sort((a, b) => a - b);
+      title = 'Complete, but not final';
+      sub = cores.length === 1 ? contradictionText(cores[0], contra.get(cores[0]))
+        : `Not final: ${contradictedHead(cores)} at their values on the BIOS entry sheet. Validate again before entering them in the BIOS.`;
       heroTone = 'warn';
     } else if (st === 'idle' && sess && sessionStopped()) {
       sub = 'The last session was stopped. Start begins a new one with the saved tuner config.';
@@ -808,7 +828,7 @@ function renderHero() {
     setText($('#stat-a-label'), !single ? 'Cores under load' : str(obj(t.workload).kind) === 'bench' ? 'Offset of this core' : 'Offset under test');
     setText($('#stat-a-num'), single ? fmtOff(co[String(stressed[0])]) : String(stressed.length || '—'));
     setText($('#stat-a-sub'), single ? `Core ${stressed[0]}` : stressed.length ? `Cores ${coreRanges(stressed)}` : '');
-    setText($('#stat-b-label'), 'This test ends in');
+    setText($('#stat-b-label'), num(t.full_pass_cap_s) != null ? 'Ends at the latest in' : 'This test ends in');
     // The tuner's own words for the test (docs/api.md: `test.label` is written for people).
     setText($('#test-label'), typo(t.label) || 'A test runs');
     setText($('#test-sub'), workloadText(t.workload));
@@ -823,7 +843,7 @@ function renderHero() {
     }
   } else if (w) {
     setText($('#stat-b-label'), grace ? 'Powering off in' : 'Next test in');
-    setText($('#test-label'), grace ? (valuesFinal() ? 'The session is complete and validated' : 'The session is finished') : st === 'waiting' ? 'Cooling down between tests' : 'Waiting');
+    setText($('#test-label'), grace ? (valuesFinal() && !contradicted().size ? 'The session is complete and validated' : 'The session is finished') : st === 'waiting' ? 'Cooling down between tests' : 'Waiting');
     setText($('#test-sub'), grace ? 'Its results stay saved on the stick.' : typo(w.reason));
   }
   show($('#test-co-box'), showMap);
@@ -992,6 +1012,47 @@ async function runPower(action) {
   busy = false;
   renderPower();
   refreshStatus();
+}
+
+// ---- "Validate again": a finished session's values tested again from the hardening tiers with the current list,
+// one full pass each, then every validation stage; a new session, the old sheet stays in the history (round L)
+
+let vaBusy = false;
+const VA = { show: false, n: 0, notFinal: false }; // from the sheet: whether the row belongs there, how many values it tests
+
+// `validate_again_s` is null wherever the tuner refuses for good; through passing states (a test run, the power-off
+// countdown, a power action, the tools still downloading) it keeps its number and the button waits here
+function validateAgainGate() {
+  const st = daemonState();
+  return generalGate() || (st === 'checking' ? 'A test run is under way: stop it first.' : '')
+    || (powerOffGrace() ? 'The machine is about to power off.' : '')
+    || (st === 'starting' ? 'The tuner is still starting.' : st === 'fetching_tools' ? 'The stress tools are still being downloaded and checked.' : '')
+    || (machineUndecided() ? 'Answer “Is this still the same CPU?” on Status first.' : '') || (vaBusy || busy ? true : '');
+}
+
+/** The sheet's "Validate again" row: what it does, and how long the tuner expects it to take. */
+function renderValidateAgain() {
+  // `validate_again_s` is null wherever the tuner would refuse (a session open, stopped mid-search, …): no row then
+  const est = num(session()?.validate_again_s), on = VA.show && est != null;
+  show($('#vagain-row'), on);
+  show($('#results-act'), on && VA.notFinal);
+  if (!on) return;
+  setText($('#vagain-desc'), `Tests the ${VA.n === 1 ? 'value' : `${VA.n} values`} on this sheet again as a new session with the current list of tests: each core goes through hardening again from its value (Prime95 and y-cruncher until one full pass each), then the whole validation and the tuned benchmark run. A core that fails is backed off, as in any session: a value can only stay or become less aggressive. The values are final only after one clean pass; this sheet stays in the history. About ${fmtDur(est)}.`);
+  const gate = validateAgainGate();
+  $('#vagain-start').disabled = !!gate;
+  setWhy($('#vagain-why'), gate === true ? '' : gate);
+}
+
+async function validateAgain() {
+  if (validateAgainGate() || !VA.show || num(session()?.validate_again_s) == null) return;
+  vaBusy = true;
+  renderValidateAgain();
+  await command('POST', '/api/session/validate-again', {},
+    (d) => `Validation runs again as session ${num(d.session_id) ?? ''}. Its progress is on Status; this sheet stays in the history.`);
+  vaBusy = false;
+  await refreshStatus();
+  queueResults(0);
+  renderValidateAgain();
 }
 
 // ---- "Check performance again": the tuned benchmark and the clock check on a completed session
@@ -1279,8 +1340,10 @@ function renderResults() {
     body.replaceChildren();
     R.text = '';
     $('#copy-results').disabled = true;
-    for (const id of ['#results-entered', '#results-keep', '#results-text-box', '#results-perf']) show($(id), false);
+    for (const id of ['#results-entered', '#results-keep', '#results-text-box', '#results-perf', '#results-act']) show($(id), false);
     renderRecheck({ show: false, co: {} });
+    VA.show = VA.notFinal = false;
+    renderValidateAgain();
     return;
   }
   // History and the kept copy: `complete` of that sheet decides; another machine's values are never "for this BIOS".
@@ -1292,6 +1355,16 @@ function renderResults() {
   // A completed session whose values are measured again: every row is validated, but the session runs.
   const rechecking = !hist && !copy && !final && sessionLive() && str(obj(sess?.phase).kind) === 'validating'
     && rows.some((c) => num(c.recommended_bios) != null) && rows.every((c) => str(c.phase) === 'excluded' || c.provisional === false);
+  // Values a test run failed since validation (docs/api.md `contradicted`, against the values this sheet shows): not
+  // final whatever validation said, and the head never calls the sheet final while one is (round L).
+  const contra = foreign ? new Map() : contradicted(rows), contraCores = [...contra.keys()].sort((a, b) => a - b);
+  const notFinal = final && contraCores.length > 0;
+  const withValues = rows.filter((c) => str(c.phase) !== 'excluded' && num(c.recommended_bios) != null);
+  // "Validate again": the current session's sheet once it finished (completed, or stopped with values)
+  VA.show = !hist && !copy && withValues.length > 0 && !sessionLive() && (finished || stopped);
+  VA.n = withValues.length;
+  VA.notFinal = notFinal;
+  renderValidateAgain();
   if (foreign) {
     setAttr(state, 'data-tone', 'bad');
     setText($('#results-head'), 'History of another machine: not for this BIOS');
@@ -1302,6 +1375,12 @@ function renderResults() {
     setText($('#results-why'), `${final
       ? 'It completed validation then. A BIOS update or any hardware change since makes these values untested again.'
       : 'It did not complete validation: these values are provisional. Do not enter them in the BIOS.'} This is not the current session’s sheet.`);
+  } else if (notFinal) {
+    // validated, but a later test failed a value: that row is not final, and neither is the sheet
+    const one = contraCores.length === 1;
+    setAttr(state, 'data-tone', 'warn');
+    setText($('#results-head'), `Not final: ${contradictedHead(contraCores)}`);
+    setText($('#results-why'), `${copy ? `Stored copy from ${fmtDateTime(copy.at)}. ` : ''}Every validation stage passed, but ${contradictedHead(contraCores)} at ${one ? 'its value' : 'their values'} on this sheet. Validate again before entering ${one ? 'it' : 'them'} in the BIOS. The other values passed every validation stage.`);
   } else if (copy && final) {
     // from this browser's storage, with the tuner away: it says what it is and from when, in the quiet tone
     setAttr(state, 'data-tone', 'quiet');
@@ -1361,8 +1440,10 @@ function renderResults() {
   const hw = copy ? { cpu: str(copy.cpu), bios: str(copy.bios) } : sheetMachine();
   const on = [hw.cpu, hw.bios && `BIOS ${hw.bios}`].filter(Boolean).join(', ');
   const mine = `zencurve, session ${sid}${on ? `, ${on}` : ''}`;
+  const notFinalText = contraCores.map((c) => contradictionText(c, contra.get(c)).replace(/^Not final: a/, 'A')).join(' ');
   const head = foreign ? `zencurve, session ${sid}: HISTORY OF ANOTHER MACHINE (${machineName(machineById(mid))}). Do not enter these values in this machine’s BIOS.`
-    : hist ? `zencurve, session ${sid}: HISTORY of this machine, not its current session.${final ? '' : ' Not validated.'}`
+    : hist ? `zencurve, session ${sid}: HISTORY of this machine, not its current session.${final ? '' : ' Not validated.'}${notFinal ? ` ${notFinalText}` : ''}`
+      : notFinal ? `${mine}: Curve Optimizer offsets per core, margin ${num(r.margin) ?? R.margin} toward 0. NOT FINAL. ${notFinalText}`
       : final ? `${mine}: Curve Optimizer offsets per core, margin ${num(r.margin) ?? R.margin} toward 0. Validated.`
         : stopped ? `${mine}: PROVISIONAL, the session was stopped before validation completed. Do not enter these values in the BIOS.`
           // a session that finished without validation says why in the tuner's words (e.g. validation switched off)
@@ -1390,7 +1471,9 @@ function renderResults() {
     const phase = str(c.phase), rec = num(c.recommended_bios), validated = num(c.validated);
     // the clock check put this core on a shallower offset than its validated one: the row says why in a few words
     const p = checked.get(num(c.core)), moved = p && p.recommended != null && rec === p.recommended && !foreign;
-    const kind = phase === 'excluded' ? 'excluded' : rec == null ? 'none' : foreign ? 'foreign' : final && c.provisional === false ? (hist ? 'past' : 'final') : 'prov';
+    const ct = contra.get(num(c.core)); // a later test run failed this value
+    const kind = phase === 'excluded' ? 'excluded' : rec == null ? 'none' : foreign ? 'foreign' : final && c.provisional === false
+      ? (ct ? 'contra' : hist ? 'past' : 'final') : 'prov';
     const core = str(c.core);
     const value = kind === 'excluded' || kind === 'none' ? '—' : fmtOff(rec);
     const done = ticking && R.entered.has(core);
@@ -1400,7 +1483,7 @@ function renderResults() {
       h('span', { class: 'sr__core' }, 'Core', h('b', {}, core)),
       h('span', { class: 'sr__num' }, value),
       h('span', { class: 'sr__tag' },
-        kind === 'prov' ? h('span', { class: 'badge badge--warning' }, rechecking && c.provisional === false ? 'not final yet' : 'provisional')
+        kind === 'prov' || kind === 'contra' ? h('span', { class: 'badge badge--warning' }, kind === 'contra' ? 'not final' : rechecking && c.provisional === false ? 'not final yet' : 'provisional')
           : kind === 'foreign' ? h('span', { class: 'badge badge--danger' }, 'other machine')
             : kind === 'past' ? h('span', { class: 'badge' }, 'validated then')
               : kind === 'final' ? h('span', { class: `badge${done ? '' : ' badge--accent'}` }, done ? 'entered' : 'final')
@@ -1408,6 +1491,8 @@ function renderResults() {
         moved ? h('span', { class: 'sr__note sr__why' }, `faster here than at ${fmtOff(p.offset)}`) : ''),
       h('span', { class: 'sr__side' }, validated == null ? '' : fmtOff(validated)),
       note ? h('span', { class: 'sr__say' }, note) : '',
+      // why it is not final, and the tool's own words under it
+      ct ? h('span', { class: 'sr__say sr__say--warn' }, contradictionText(core, ct), ct.message ? h('small', {}, typo(str(ct.message))) : '') : '',
     ];
     if (kind !== 'final') return h('li', {}, h('div', { class: 'sr', 'data-kind': kind }, cells));
     return h('li', {}, h('button', {
@@ -1421,7 +1506,9 @@ function renderResults() {
       },
     }, cells));
   }) : [h('li', { class: 'empty' }, 'This session has no cores on its sheet.')]));
-  const n = R.entered.size, total = rows.filter((c) => num(c.recommended_bios) != null).length;
+  // a contradicted value is not tickable: neither its old tick nor its row counts
+  const n = [...R.entered].filter((c) => !contra.has(Number(c))).length;
+  const total = rows.filter((c) => num(c.recommended_bios) != null && !contra.has(num(c.core))).length;
   show($('#results-entered'), ticking && (n > 0 || !!R.tickNote));
   setText($('#results-entered'), R.tickNote || `${n} of ${total} ticked off as entered. The ticks are kept in this browser.`);
 }
@@ -1654,6 +1741,11 @@ function init() {
   initDiagnostics();
   initCheck();
   window.addEventListener('resize', () => { if (S.view === 'settings' && S.sub === 'system') renderDevice(); });
+  $('#vagain-start').addEventListener('hold', validateAgain);
+  $('#results-vagain').addEventListener('click', () => { // the notice of a contradicted sheet points to the row
+    $('#vagain-row').scrollIntoView({ block: 'center', behavior: 'smooth' });
+    $('#vagain-start').focus({ preventScroll: true });
+  });
   $('#copy-results').addEventListener('click', () => {
     const text = str(R.text);
     if (!text) return;

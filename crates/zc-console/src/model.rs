@@ -47,6 +47,12 @@ pub struct Session {
     pub poweroff_when_done: bool,
     pub max_offset: Option<i32>,
     pub bench: Option<Bench>,
+    /// Cores a later test run failed at their sheet value.
+    pub contradicted_cores: Vec<u32>,
+    /// How long validating again would take, in seconds (null: unknown or not offered).
+    pub validate_again_s: Option<f64>,
+    /// The session whose values this one validates again.
+    pub validated_from: Option<i64>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -88,6 +94,8 @@ pub struct Test {
     pub label: String,
     pub stressed: Vec<u32>,
     pub started_at: u64,
+    /// A step that runs until one full pass: `duration_s` is its minimum, this its most.
+    pub full_pass_cap_s: Option<f64>,
     pub duration_s: f64,
     pub elapsed_s: f64,
 }
@@ -113,6 +121,8 @@ pub struct Core {
     pub perf: Option<Perf>,
     /// The daemon's sentence about this core (e.g. why it holds a positive offset).
     pub note: Option<String>,
+    /// A later test run failed this core at its sheet value.
+    pub contradicted: Option<Contradiction>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -201,6 +211,38 @@ pub struct Results {
     pub complete: bool,
     pub margin: Option<i32>,
     pub cores: Vec<ResultCore>,
+    /// Cores a later test run failed at their sheet value (or a less aggressive one).
+    pub contradicted_cores: Vec<u32>,
+}
+
+impl Results {
+    /// The cores a later test contradicts, in order.
+    pub fn contradicted(&self) -> Vec<u32> {
+        let mut out: Vec<u32> = self
+            .cores
+            .iter()
+            .filter(|c| c.contradicted.is_some())
+            .map(|c| c.core)
+            .chain(self.contradicted_cores.iter().copied())
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
+    }
+}
+
+/// The latest test run that failed a core at (or above) its sheet value.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Contradiction {
+    pub run_id: i64,
+    pub at: u64,
+    pub offset: i32,
+    pub workload_label: String,
+    /// The tool's own words (a crash: the daemon's sentence).
+    pub message: Option<String>,
+    /// The FFT size (or y-cruncher test) that failed, when known.
+    pub unit: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -214,6 +256,8 @@ pub struct ResultCore {
     pub perf: Option<Perf>,
     /// The daemon's sentence about this core's result.
     pub note: Option<String>,
+    /// A later test run failed this core at its sheet value: the value is not final.
+    pub contradicted: Option<Contradiction>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -304,12 +348,51 @@ pub struct Checks {
     pub current: Option<CoMap>,
     pub checks: Vec<Check>,
     pub presets: Presets,
+    pub limits: Limits,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 #[serde(default)]
 pub struct Presets {
     pub recheck: Option<RecheckPreset>,
+}
+
+/// `GET /api/checks` `limits`.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Limits {
+    /// A full-pass step runs at least this long at most (more for longer passes).
+    pub full_pass_cap_minutes: Option<u32>,
+    /// Prime95's FFT size range of each preset, in K (`fft_pin_k` must lie inside).
+    pub fft_range_k: BTreeMap<String, (u32, u32)>,
+    /// The FFT sizes Prime95 reported on this machine, per `<mode>/<preset>`
+    /// (`["448K", …, "9M"]`).
+    pub fft_sizes_seen: BTreeMap<String, Vec<String>>,
+    /// One full pass at 1 min per FFT size, per `<mode>/<preset>` (Prime95) and
+    /// `y_cruncher/<mode>`.
+    pub pass_minutes: BTreeMap<String, PassMinutes>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct PassMinutes {
+    /// How long one pass takes (null: not known).
+    pub nominal_minutes: Option<f64>,
+    /// The most a full-pass step runs, times the minutes per FFT size.
+    pub cap_minutes: u32,
+}
+
+/// An FFT size as Prime95 names it (`448K`, `9M`) in K.
+pub fn fft_k(size: &str) -> Option<u32> {
+    let size = size.trim();
+    if let Some(k) = size.strip_suffix('K') {
+        k.parse().ok()
+    } else {
+        size.strip_suffix('M')?
+            .parse::<u32>()
+            .ok()?
+            .checked_mul(1024)
+    }
 }
 
 /// How long each part of a recheck runs.
@@ -319,6 +402,9 @@ pub struct RecheckPreset {
     pub alone_minutes: u32,
     pub together_minutes: u32,
     pub control_minutes: u32,
+    /// The first stage, Prime95 AVX2 large until one full pass: at least / at most.
+    pub full_pass_minutes: Option<u32>,
+    pub full_pass_cap_minutes: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -343,6 +429,8 @@ pub struct Check {
     pub power_plan: Option<String>,
     /// A Curve Shaper check that reached a verdict: the verdict, as the daemon derived it.
     pub curve_shaper: Option<ShaperCheck>,
+    /// `full_pass` | `timed` (absent: timed).
+    pub coverage: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -370,9 +458,63 @@ pub struct Step {
     pub delta_pct: Option<f64>,
     /// A Curve Shaper check's step that passed: its mean Vcore.
     pub vcore_v: Option<f64>,
+    /// `timed` | `full_pass` (`minutes` is then the least it runs).
+    pub coverage_goal: Option<String>,
+    /// How much of its test set a Prime95 or y-cruncher step went through (null until it
+    /// ended, and when the tool did not say).
+    pub coverage: Option<Coverage>,
+}
+
+/// A step's coverage: the FFT sizes (Prime95) or tests (y-cruncher) it completed.
+#[derive(Debug, Clone, Default, Deserialize)]
+#[serde(default)]
+pub struct Coverage {
+    pub units_done: Vec<String>,
+    pub full_pass: bool,
+    /// The unit running when the step ended (for a failure: the one that failed).
+    pub last_unit: Option<String>,
+}
+
+impl Coverage {
+    /// In words: `one full pass (26 FFT sizes)`, `at FFT 5600K (9 FFT sizes done)`,
+    /// `stopped after 9 FFT sizes`. `mprime`: the units are FFT sizes, else tests.
+    pub fn text(&self, mprime: bool, state: &str) -> String {
+        let n = self.units_done.len();
+        let (one, many) = if mprime {
+            ("FFT size", "FFT sizes")
+        } else {
+            ("test", "tests")
+        };
+        let count = format!("{n} {}", if n == 1 { one } else { many });
+        match (state, &self.last_unit) {
+            ("failed" | "crashed", Some(u)) if mprime => format!("at FFT {u} ({count} done)"),
+            ("failed" | "crashed", Some(u)) => format!("in the {u} test ({count} done)"),
+            _ if self.full_pass => format!("one full pass ({count})"),
+            ("running", _) => format!("{count} so far"),
+            ("passed", _) => format!("{count}, not one full pass"),
+            _ => format!("stopped after {count}"),
+        }
+    }
 }
 
 impl Step {
+    /// The step's coverage in words (Prime95 and y-cruncher steps only); `run` is the
+    /// run's workload, for steps without their own.
+    pub fn coverage_text(&self, run: &Value) -> Option<String> {
+        let w = self.workload.as_ref().unwrap_or(run);
+        let backend = w
+            .get("spec")
+            .and_then(|s| s.get("backend"))
+            .and_then(Value::as_str);
+        let goal = self.coverage_goal.as_deref() == Some("full_pass");
+        match (&self.coverage, self.state.as_str()) {
+            (Some(c), state) => Some(c.text(backend == Some("mprime"), state)),
+            (None, "running") if goal => Some("until one full pass".to_owned()),
+            (None, "passed" | "failed") if goal => Some("coverage unknown".to_owned()),
+            (None, _) => None,
+        }
+    }
+
     fn length_s(&self, run_minutes: u32) -> f64 {
         self.seconds
             .unwrap_or_else(|| f64::from(self.minutes.unwrap_or(run_minutes)) * 60.0)
@@ -408,6 +550,45 @@ impl Check {
     }
 }
 
+/// A Prime95 load by its name and FFT range (`Prime95 AVX2 large`), else the workload in
+/// a few words.
+pub fn load_name(w: &Value) -> String {
+    let spec = w.get("spec");
+    let s = |k: &str| {
+        spec.and_then(|s| s.get(k))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+    };
+    if s("backend") == "mprime" {
+        let mode = s("mode").to_uppercase().replace("AVX512", "AVX-512");
+        let (pin, per) = mprime_extras(spec);
+        match pin {
+            Some(k) => format!("Prime95 {mode} FFT size {k}K"),
+            None => format!("Prime95 {mode} {}{per}", s("fft").replace('_', " ")),
+        }
+    } else {
+        workload_text(w)
+    }
+}
+
+/// Prime95's pinned FFT size (`fft_pin_k`), and `, 3 min per FFT size` when it stays
+/// longer than a minute on each.
+fn mprime_extras(spec: Option<&Value>) -> (Option<u64>, String) {
+    let pin = spec
+        .and_then(|s| s.get("fft_pin_k"))
+        .and_then(Value::as_u64);
+    let minutes = spec
+        .and_then(|s| s.get("torture_minutes"))
+        .and_then(Value::as_u64)
+        .unwrap_or(1);
+    let per = if minutes > 1 && pin.is_none() {
+        format!(", {minutes} min per FFT size")
+    } else {
+        String::new()
+    };
+    (pin, per)
+}
+
 /// A check's workload in a few words: `mprime AVX2 small, sustained`.
 pub fn workload_text(w: &Value) -> String {
     let kind = w.get("kind").and_then(Value::as_str).unwrap_or("?");
@@ -431,11 +612,9 @@ pub fn workload_text(w: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or("sustained");
     if backend == "mprime" {
-        format!(
-            "mprime {} {}, {shape}",
-            s("mode").to_uppercase(),
-            s("fft").replace('_', " ")
-        )
+        let (pin, per) = mprime_extras(spec);
+        let size = pin.map_or_else(|| s("fft").replace('_', " "), |k| format!("{k}K"));
+        format!("mprime {} {size}{per}, {shape}", s("mode").to_uppercase())
     } else {
         format!("{backend}, {shape}")
     }
@@ -488,6 +667,11 @@ impl Check {
         self.workload.get("kind").and_then(Value::as_str) == Some("bench")
     }
 
+    /// Each step runs until one full pass of its test set (at least the minutes).
+    pub fn until_pass(&self) -> bool {
+        self.coverage.as_deref() == Some("full_pass")
+    }
+
     /// A recheck's step with the best-rated cores together.
     pub fn pair(&self) -> Option<&Step> {
         self.steps
@@ -495,11 +679,43 @@ impl Check {
             .find(|s| s.role.as_deref() == Some("pair"))
     }
 
-    /// The step that loaded `core` alone (not its Prime95 control).
+    /// The step that loaded `core` alone (not its Prime95 control, nor a recheck's full
+    /// pass).
     pub fn alone(&self, core: u32) -> Option<&Step> {
         self.steps.iter().find(|s| {
-            s.core == Some(core) && !matches!(s.role.as_deref(), Some("control" | "pair"))
+            s.core == Some(core)
+                && !matches!(s.role.as_deref(), Some("control" | "pair" | "full_pass"))
         })
+    }
+
+    /// A recheck's first stage on `core`: Prime95 until one full pass.
+    pub fn full_pass(&self, core: u32) -> Option<&Step> {
+        self.steps
+            .iter()
+            .find(|s| s.core == Some(core) && s.role.as_deref() == Some("full_pass"))
+    }
+
+    /// How a recheck's full-pass step on `core` went, in words.
+    fn full_pass_words(&self, s: &Step, ran: &str) -> String {
+        let load = s
+            .workload
+            .as_ref()
+            .map_or_else(|| "Prime95".to_owned(), load_name);
+        let cov = s
+            .coverage_text(&self.workload)
+            .map_or_else(String::new, |c| format!(", {c}"));
+        match s.state.as_str() {
+            "passed" => format!("passed {load}{cov}"),
+            "failed" => format!("failed under {load}{ran}{cov}"),
+            "crashed" => format!("the machine crashed under {load}{cov}"),
+            "running" => format!("under {load} now{cov}"),
+            "pending" => "waiting for its turn".to_owned(),
+            "error" => format!(
+                "no result under {load}: {}",
+                s.message.as_deref().unwrap_or("")
+            ),
+            other => format!("{load} {}", other.replace('_', " ")),
+        }
     }
 
     /// Per core, how it did, in plain words (a recheck: alone, together, its Prime95
@@ -523,6 +739,7 @@ impl Check {
             .iter()
             .map(|&core| {
                 let alone = self.alone(core);
+                let first = self.full_pass(core);
                 // After an alone step without a pass, a pass together is no "and".
                 let passed_alone = alone.is_some_and(|s| s.state == "passed");
                 let control = self
@@ -530,6 +747,7 @@ impl Check {
                     .iter()
                     .find(|s| s.core == Some(core) && s.role.as_deref() == Some("control"));
                 let mut words = match alone.map(|s| s.state.as_str()) {
+                    Some("passed") if first.is_some() => "passed zencurve's load alone".to_owned(),
                     Some("passed") if self.recheck() => "passed alone".to_owned(),
                     Some("passed") => match alone.and_then(Step::bench_text) {
                         Some(b) => format!("passed: {b}"),
@@ -562,6 +780,24 @@ impl Check {
                         None => String::new(),
                     },
                 };
+                // How far through its FFT sizes (tests) the step got.
+                if let Some(cov) = alone
+                    .or(together)
+                    .and_then(|s| s.coverage_text(&self.workload))
+                {
+                    words.push_str(&format!(", {cov}"));
+                }
+                // A recheck's Prime95 full pass comes first; zencurve's load after it.
+                if let Some(fp) = first {
+                    let head = self.full_pass_words(fp, &ran(fp));
+                    words = match alone.map(|s| s.state.as_str()) {
+                        Some("pending") if fp.state == "passed" => {
+                            format!("{head}; zencurve's load next")
+                        }
+                        None | Some("pending" | "not_run") => head,
+                        Some(_) => format!("{head}; {words}"),
+                    };
+                }
                 if alone.is_some()
                     && let Some(c) = control
                 {

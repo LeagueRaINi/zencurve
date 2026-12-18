@@ -16,6 +16,8 @@ const ENUMS = {
   fft_preset: [['smallest', 'Smallest'], ['small', 'Small'], ['large', 'Large'], ['huge', 'Huge'], ['all', 'All'],
     ['moderate', 'Moderate'], ['heavy', 'Heavy'], ['heavy_short', 'Heavy, short']],
   profile: [['sustained', 'Sustained'], ['spectrum', 'Spectrum'], ['curve', 'Curve']],
+  // Prime95's minutes on each FFT size (1 to 60); a tier's full-pass cap grows with it
+  torture_minutes: [1, 2, 3, 4, 5, 6, 8, 10, 15, 20, 30, 45, 60].map((m) => [m, `${m} min per size`]),
 };
 
 // [key, label, type, help, unit]: a unit stands behind its field, as everywhere else.
@@ -65,12 +67,17 @@ const ADVANCED = [
   ]],
 ];
 const LABELS = Object.fromEntries([...GROUPS, ...ADVANCED].flatMap(([, fields]) => fields.map(([key, label]) => [key, label])));
-const TIER_FIELDS = [['backend', 'backend'], ['stress_mode', 'instruction set'], ['fft_preset', 'FFT preset'], ['profile', 'profile']];
+const TIER_FIELDS = [['backend', 'backend'], ['stress_mode', 'instruction set'], ['fft_preset', 'FFT preset'], ['profile', 'profile'],
+  ['torture_minutes', 'minutes per FFT size']];
 
-const NEW_TIER = { backend: 'mprime', stress_mode: 'sse', fft_preset: 'small', profile: 'sustained' };
+const NEW_TIER = { backend: 'mprime', stress_mode: 'sse', fft_preset: 'small', profile: 'sustained', torture_minutes: 1 };
 const ICONS = { up: 'm6 14 6-6 6 6', down: 'm6 10 6 6 6-6', remove: ICON_CLOSE };
 const icon = (name) => pathIcon(ICONS[name]);
 const clone = (v) => JSON.parse(JSON.stringify(v ?? null));
+// The tuner's own bookkeeping: the settings format (`config_version`) goes back on save exactly as it came, and is
+// neither a form field nor part of the JSON the owner edits.
+const HIDDEN = new Set(['config_version']);
+const rawText = (m) => JSON.stringify(m, (k, v) => (HIDDEN.has(k) ? undefined : v), 2);
 
 function parseCores(text) {
   const t = text.trim();
@@ -144,7 +151,7 @@ export function initConfig() {
   }
 
   function changed() {
-    if (rawBox.open && model) raw.value = JSON.stringify(model, null, 2);
+    if (rawBox.open && model) raw.value = rawText(model);
     const dirty = model && JSON.stringify(model) !== saved;
     setText($('#config-dirty'), dirty ? 'Unsaved changes' : '');
   }
@@ -204,10 +211,19 @@ export function initConfig() {
       const n = i + 1;
       const err = h('span', { class: 'field__err', role: 'alert' });
       const picks = TIER_FIELDS.map(([key, label]) => {
-        const el = select(ENUMS[key], tier[key], (v) => { tier[key] = v; mark(`hardening_tiers.${i}.${key}`, ''); mark(`hardening_tiers.${i}`, ''); changed(); }, { 'aria-label': `Tier ${n}: ${label}` });
+        const el = select(ENUMS[key], tier[key], (v) => {
+          tier[key] = v;
+          mark(`hardening_tiers.${i}.${key}`, '');
+          mark(`hardening_tiers.${i}`, '');
+          if (key === 'backend') minutes.disabled = v !== 'mprime';
+          changed();
+        }, { 'aria-label': `Tier ${n}: ${label}` });
         marks.set(`hardening_tiers.${i}.${key}`, { input: el, err });
         return el;
       });
+      // the minutes per FFT size are Prime95's: another backend ignores them
+      const minutes = picks[TIER_FIELDS.findIndex(([key]) => key === 'torture_minutes')];
+      minutes.disabled = tier.backend !== 'mprime';
       marks.set(`hardening_tiers.${i}`, { input: picks[0], err });
       box.append(h('li', { class: 'tier' },
         h('span', { class: 'tier__n' }, `Tier ${n}`),
@@ -244,7 +260,7 @@ export function initConfig() {
     const advanced = h('details', { class: 'cfg-advanced disc', open: advancedOpen, ontoggle: (e) => { advancedOpen = e.currentTarget.open; } },
       h('summary', {}, 'Advanced'), h('div', { class: 'cfg-groups' }, ADVANCED.map(group)));
     groups.push(h('fieldset', { class: 'cfg-group cfg-group--wide' }, h('legend', {}, 'Hardening tiers'),
-      h('p', { class: 'hint' }, 'Run in order on every confirmed core. Each tier names a backend, an instruction set, an FFT preset and a profile. Spectrum is light load (bursts, idle watch); curve runs frequency-capped tests below the top of the voltage/frequency curve.'),
+      h('p', { class: 'hint' }, 'Run in order on every confirmed core. Each tier names a backend, an instruction set, an FFT preset, a profile and, for Prime95, the minutes on each FFT size (Prime95’s default is 1; more reaches sizes that fail only after a while, and the tier takes that much longer). Spectrum is light load (bursts, idle watch); curve runs frequency-capped tests below the top of the voltage/frequency curve.'),
       tiers()));
     form.replaceChildren(h('div', { class: 'cfg-groups' }, groups, advanced),
       h('div', { class: 'cfg-bar' },
@@ -269,7 +285,7 @@ export function initConfig() {
     model = isObj(cfg) ? clone(cfg) : null;
     saved = JSON.stringify(model);
     render();
-    raw.value = model ? JSON.stringify(model, null, 2) : '';
+    raw.value = model ? rawText(model) : '';
   }
 
   async function load() {
@@ -362,6 +378,11 @@ export function initConfig() {
     let v;
     try { v = JSON.parse(raw.value); } catch (e) { sayRaw('bad', `The JSON does not parse: ${e.message}`); return null; }
     if (!isObj(v)) { sayRaw('bad', 'The config must be a JSON object.'); return null; }
+    // the hidden keys come from the config as loaded, whatever the text says
+    for (const k of HIDDEN) {
+      delete v[k];
+      if (model && Object.hasOwn(model, k)) v[k] = model[k];
+    }
     return v;
   }
 
@@ -376,7 +397,7 @@ export function initConfig() {
     clearMarks();
     save(model, false);
   });
-  rawBox.addEventListener('toggle', () => { if (rawBox.open && model) raw.value = JSON.stringify(model, null, 2); });
+  rawBox.addEventListener('toggle', () => { if (rawBox.open && model) raw.value = rawText(model); });
   $('#config-raw-to-form').addEventListener('click', () => {
     const v = parseRaw();
     if (!v) return;

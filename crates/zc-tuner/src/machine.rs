@@ -132,6 +132,13 @@ impl<'a> Rules<'a> {
             .filter(|&pb| self.is_more_aggressive(pb, new_offset))
     }
 
+    /// The core's value is proven again from its confirmation on: earlier full-pass
+    /// shortfalls no longer describe it.
+    fn confirm_afresh(cs: &mut CoreState) {
+        cs.coverage_short.clear();
+        cs.pass_retry = false;
+    }
+
     fn settle_confirmed(cs: &mut CoreState, value: CoOffset) {
         cs.phase = Phase::Confirmed;
         cs.best_offset = Some(value);
@@ -399,6 +406,7 @@ impl<'a> Rules<'a> {
                 Some(best) => {
                     cs.phase = Phase::Confirming;
                     cs.current_offset = best;
+                    Self::confirm_afresh(cs);
                 }
                 // Never below a positive floor (a core that failed at 0 searched again).
                 None if !self.at_or_past_baseline(cfg.start_offset, cs) => {
@@ -462,6 +470,7 @@ impl<'a> Rules<'a> {
                             cs.phase = Phase::BackoffConfirming;
                             cs.current_offset = pass_bound;
                             cs.confirm_attempts = 0;
+                            Self::confirm_afresh(cs);
                         }
                     }
                 } else if cs.current_offset == cs.baseline_offset && self.raise_floor(cs) {
@@ -552,6 +561,7 @@ impl<'a> Rules<'a> {
     pub fn apply_crash_penalty(&self, cs: &mut CoreState, steps: Option<u32>, count_crash: bool) {
         let crashed = cs.current_offset;
         cs.curve_point = 0;
+        cs.pass_retry = false;
         // Hardening is left (below), and the bounds of its tier search with it.
         Self::clear_tier_bounds(cs);
         // fail_bound tracks the LEAST aggressive offset known to fail.

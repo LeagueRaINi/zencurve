@@ -49,11 +49,7 @@ fn preflight_gates_a_new_session_once() {
     );
     t.record(&pass(mem.id));
     let cpu = run(&mut t);
-    let large = StressSpec {
-        backend: Backend::Mprime,
-        mode: StressMode::Sse,
-        fft: FftPreset::Large,
-    };
+    let large = StressSpec::new(Backend::Mprime, StressMode::Sse, FftPreset::Large);
     assert_eq!(cpu.workload, Workload::Parallel { spec: large });
     assert_eq!(
         (cpu.stressed.len(), cpu.duration),
@@ -491,7 +487,16 @@ fn a_tier_failing_near_stock_on_two_cores_pauses_once() {
             &topo_dual_ccd(),
             cfg_with(|cfg| {
                 cfg.cores_to_test = Some(vec![c(0), c(1), c(2)]);
-                cfg.hardening_tiers.truncate(2);
+                cfg.hardening_tiers = [FftPreset::Small, FftPreset::Large]
+                    .map(|fft| {
+                        HardeningTier::new(
+                            Backend::Mprime,
+                            StressMode::Sse,
+                            fft,
+                            TierProfile::Sustained,
+                        )
+                    })
+                    .to_vec();
                 cfg.apparatus_failure_streak = 3;
                 cfg.auto_validate = false;
             }),

@@ -467,7 +467,14 @@ fn interrupted_session(
     };
     let id = sim_machine(&mut store, sim.topology());
     let session = store
-        .create_session(&cfg, &tuner.snapshot(), id, &machine, UnixMillis::now())
+        .create_session(
+            &cfg,
+            &tuner.snapshot(),
+            id,
+            &machine,
+            None,
+            UnixMillis::now(),
+        )
         .unwrap();
     let TunerCommand::Run(req) = tuner.next() else {
         panic!("a new session starts with a test");
@@ -492,7 +499,7 @@ fn started(d: &Daemon) -> Value {
 }
 
 /// Every control endpoint, with what an attacker on the LAN can send.
-const CONTROL: [(&str, &str); 22] = [
+const CONTROL: [(&str, &str); 23] = [
     ("PATCH", "/api/machines/1"),
     ("POST", "/api/machine"),
     ("DELETE", "/api/machine/stock-check"),
@@ -504,6 +511,7 @@ const CONTROL: [(&str, &str); 22] = [
     ("POST", "/api/session/pause"),
     ("POST", "/api/session/resume"),
     ("POST", "/api/session/check-performance"),
+    ("POST", "/api/session/validate-again"),
     ("POST", "/api/check"),
     ("DELETE", "/api/check"),
     ("POST", "/api/session/stop"),
@@ -1842,8 +1850,147 @@ fn a_test_run_gives_every_core_its_value_back_and_a_crash_is_recorded_on_the_nex
     all_back("after a failure");
 }
 
-/// "Recheck these values": the session's sheet values each core alone under zencurve's
-/// own load, then all cores together, or Prime95 on a core that failed, at its value.
+/// The owner's case: a test run after the session failed a core at its sheet value (here
+/// zencurve's own load crashes the machine at it). That value is not final any more,
+/// wherever it is shown, until "validate again" starts a new session from the values:
+/// that one starts without the failure, and the old session stays in the history as it
+/// was.
+#[test]
+fn a_later_failure_makes_a_value_not_final_until_it_is_validated_again() {
+    let (_t, dir) = tmp();
+    let sim = SimConfig::seeded(SEED);
+    let (&core, &bursty) = sim.bursty.iter().next().unwrap();
+    let d = Daemon::start(&dir);
+    let phone = d.pair("Pixel 8");
+    let again = || phone.call(&d, "POST", "/api/session/validate-again", "{}");
+    let status = || d.call("GET", "/api/status", None, "").1;
+    let completed = |what: &str| {
+        eventually(what, 60, || {
+            let s = status();
+            (s["daemon"]["state"] == json!("complete"), s)
+        })
+    };
+    let row = |results: &Value| {
+        results["cores"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| r["core"] == json!(core.0))
+            .unwrap()
+            .clone()
+    };
+
+    let (code, body) = again();
+    assert_eq!(code, 412, "no session yet: {body}");
+    let cfg = json!({ "config": { "cores_to_test": [core.0] } });
+    let (code, body) = phone.call(&d, "POST", "/api/session/start", &cfg.to_string());
+    assert_eq!(code, 200, "{body}");
+    let first = body["session_id"].clone();
+    let (code, body) = again();
+    assert_eq!(code, 409, "the session is open: {body}");
+    let s = completed("the session did not complete");
+    assert!(
+        s["session"]["validate_again_s"]
+            .as_f64()
+            .is_some_and(|t| t > 0.0),
+        "{s}"
+    );
+    assert_eq!(s["session"]["contradicted_cores"], json!([]), "{s}");
+    let (_, results) = d.call("GET", "/api/results", None, "");
+    let value = row(&results)["recommended_bios"].as_i64().unwrap();
+    assert!(
+        value <= i64::from(bursty),
+        "the sheet value is not one zencurve's load crashes: {results}"
+    );
+
+    let zencurve = json!({ "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" } });
+    let run = test_run(&[core.0], &json!({ core.0.to_string(): value }), &zencurve);
+    let (code, body) = phone.call(&d, "POST", "/api/check", &run);
+    assert_eq!(code, 200, "{body}");
+    let run_id = body["id"].clone();
+    eventually("the crash was not recorded", 30, || {
+        let s = status();
+        (
+            s["check"]["id"] == run_id && s["check"]["state"] == json!("crashed"),
+            s,
+        )
+    });
+    let (_, results) = d.call("GET", "/api/results", None, "");
+    let failed = &row(&results)["contradicted"];
+    assert_eq!(
+        (
+            &results["contradicted_cores"],
+            &failed["run_id"],
+            &failed["offset"]
+        ),
+        (&json!([core.0]), &run_id, &json!(value)),
+        "{results}"
+    );
+    assert!(
+        results["text"]
+            .as_str()
+            .unwrap()
+            .contains("(not final: a later test failed it)"),
+        "{results}"
+    );
+    let s = status();
+    assert_eq!(s["session"]["contradicted_cores"], json!([core.0]), "{s}");
+
+    let (code, body) = again();
+    assert_eq!(code, 200, "{body}");
+    let second = body["session_id"].clone();
+    assert_ne!(second, first, "{body}");
+    // Every core hardens at its value again first: that is validation, never a search.
+    let s = eventually("validating again did not complete", 60, || {
+        let s = status();
+        assert_ne!(s["session"]["phase"]["kind"], json!("searching"), "{s}");
+        (s["daemon"]["state"] == json!("complete"), s)
+    });
+    assert_eq!(
+        (
+            &s["session"]["id"],
+            &s["session"]["contradicted_cores"],
+            &s["session"]["validated_from"]
+        ),
+        (&second, &json!([]), &first),
+        "{s}"
+    );
+    assert!(s["session"]["validate_again_s"].is_f64(), "{s}");
+    let (_, history) = d.call("GET", &format!("/api/results?session={first}"), None, "");
+    assert_eq!(history["contradicted_cores"], json!([core.0]), "{history}");
+    let (_, sessions) = d.call("GET", "/api/sessions", None, "");
+    let old = sessions["sessions"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["id"] == first)
+        .unwrap()
+        .clone();
+    assert_eq!(
+        (&old["status"], &old["validated_from"]),
+        (&json!("completed"), &Value::Null),
+        "{sessions}"
+    );
+    let (_, detail) = d.call("GET", &format!("/api/sessions/{second}"), None, "");
+    assert_eq!(detail["validated_from"], first, "{detail}");
+
+    // A BIOS update since: these values are another firmware's. No estimate is offered
+    // for a request that would be refused.
+    drop(d);
+    let d = Daemon::start_with(&dir, &["--sim-bios", "2.0"]);
+    let s = eventually("the session was not loaded again", 10, || {
+        let s = d.call("GET", "/api/status", None, "").1;
+        (s["session"]["id"] == second, s)
+    });
+    assert_eq!(s["session"]["validate_again_s"], Value::Null, "{s}");
+    let (code, body) = phone.call(&d, "POST", "/api/session/validate-again", "{}");
+    assert_eq!(code, 409, "{body}");
+    assert!(body.to_string().contains("BIOS changed"), "{body}");
+}
+
+/// "Recheck these values": the session's sheet values each core alone under Prime95 AVX2
+/// large until one full pass, then each core alone under zencurve's own load, then all
+/// cores together, or Prime95 on a core that failed zencurve's load, at its value.
 #[test]
 fn a_recheck_tries_the_sessions_values_and_compares_a_failure_with_prime95() {
     let (_t, dir) = tmp();
@@ -1899,30 +2046,59 @@ fn a_recheck_tries_the_sessions_values_and_compares_a_failure_with_prime95() {
         .collect();
     assert_eq!(
         roles,
-        [&json!("alone"), &json!("alone"), &json!("together")],
+        [
+            &json!("full_pass"),
+            &json!("full_pass"),
+            &json!("alone"),
+            &json!("alone"),
+            &json!("together")
+        ],
+        "{passed}"
+    );
+    // Each full-pass step ran until Prime95 had gone through every FFT size once.
+    assert_eq!(
+        (
+            &passed["steps"][0]["coverage"]["full_pass"],
+            &passed["steps"][1]["coverage"]["full_pass"],
+            &passed["reason"]
+        ),
+        (&json!(true), &json!(true), &Value::Null),
         "{passed}"
     );
 
-    // Core 0 two counts past its limit: it fails alone, and so does Prime95.
+    // Core 0 two counts past its limit: Prime95 fails it (and may fail it while core 1
+    // runs Prime95 with core 0 idle at that value; the reason then says so). It fails
+    // alone too, but Prime95 caught it already: no control, and nothing runs together.
     let past = sim.limits[&CoreId(0)].sustained - 1;
     let (_, failed) = recheck(json!({ "preset": "recheck", "co": { "0": past } }));
     assert_eq!(failed["state"], json!("failed"), "{failed}");
-    let steps = failed["steps"].as_array().unwrap();
-    let control = &steps[2];
+    let steps: Vec<Value> = failed["steps"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| json!([s["role"], s["state"], s["failed_cores"]]))
+        .collect();
+    let idle_failed = steps[1][1] == json!("failed");
+    let second = if idle_failed {
+        json!(["full_pass", "failed", [0]])
+    } else {
+        json!(["full_pass", "passed", []])
+    };
     assert_eq!(
-        (steps.len(), &control["role"], &control["core"]),
-        (3, &json!("control"), &json!(0)),
-        "{failed}"
-    );
-    assert_eq!(
-        control["workload"]["spec"]["backend"],
-        json!("mprime"),
+        steps,
+        [
+            json!(["full_pass", "failed", [0]]),
+            second,
+            json!(["alone", "failed", [0]]),
+            json!(["alone", "passed", []]),
+        ],
         "{failed}"
     );
     let reason = failed["reason"].as_str().unwrap();
     assert!(
-        reason.starts_with("Core 0 failed under zencurve's load after")
-            && reason.contains(&format!("under Prime95 at the same value ({past})")),
+        reason.starts_with("Core 0 failed under Prime95 AVX2 large after")
+            && reason.contains("Core 0 failed while core 1 ran Prime95 AVX2 large, after")
+                == idle_failed,
         "{reason}"
     );
 }
