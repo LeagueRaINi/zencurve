@@ -9,12 +9,12 @@ BIOS. You watch and control it from the PC's own screen and keyboard, or from a 
 another PC on your LAN.
 
 > [!WARNING]
-> **Pre-release.** Developed on a Ryzen 7 7700X, where full tuning sessions have completed.
-> Values from an earlier version passed every test there and still crashed Windows; one of
-> them later failed Prime95 AVX2 at a large FFT size that the earlier validation never
-> reached. Validation now runs every Prime95 and y-cruncher stage for one full pass of its
-> test set, but how well results carry over to other operating systems is still being
-> confirmed. Treat the results as a starting point and test them in the system you use.
+> **Pre-release.** Developed and tested on a Ryzen 7 7700X. Values from an earlier version
+> passed every test there and still crashed Windows, because its Prime95 stages never got
+> past the first FFT size. With every Prime95 and y-cruncher stage now running one full pass
+> of its test set, a full session on that machine produced values that run stable in
+> Windows. Other CPUs and boards have not been tested yet: treat the results as a starting
+> point and keep an eye on them in the system you use.
 > Undervolting crashes a PC by design: do not run this on a machine with unsaved work.
 
 <p align="center">
