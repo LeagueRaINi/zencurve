@@ -17,6 +17,7 @@
 #   sizes   sticks of 1 GB to 2 GiB: the stress tool install and the space it leaves
 #   offline no network: the stress tool archives put into the exchange partition's tools/
 #           beforehand are installed from there; then a power cut while it is not mounted
+#   hires   the console on tty1 on a 2560x1440 display: screenshot, its QR decoded
 #   update  a 40 GiB NVMe disk on the previous image (ZC_UPDATE_FROM), updated in place by
 #           image/update.sh (ZC_UPDATE_SH) after its refusals: data, pairing, machine kept
 # Test-only additions come in through SMBIOS (io.systemd.stub.kernel-cmdline-extra,
@@ -591,7 +592,7 @@ boot() { # name [probe script [settle seconds [qemu disk arguments...]]]
         -drive if=pflash,format=raw,readonly=on,file=/usr/share/OVMF/OVMF_CODE_4M.fd \
         -drive if=pflash,format=raw,file="$work/vars.fd" \
         "${disks[@]}" \
-        "${vm_net[@]}" \
+        "${vm_net[@]}" "${vm_display[@]}" \
         -device i6300esb \
         -smbios "type=11,value=io.systemd.stub.kernel-cmdline-extra=console=ttyS0 systemd.debug_shell=ttyS1" \
         -display none -no-reboot \
@@ -614,6 +615,9 @@ vm_uuid=7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00
 vm_smbios=()
 # Its network: user-mode NAT with DHCP (the offline scenario has none).
 vm_net=(-netdev user,id=net0 -device virtio-net-pci,netdev=net0)
+# Its display: QEMU's default (standard VGA, the kernel picks 1280x800); the hires scenario
+# offers 2560x1440 through the display's EDID.
+vm_display=()
 
 part_named() { # disk device, GPT partition name -> its partition device
     sfdisk -d "$1" | awk -v n="name=\"$2\"" 'index($0, n) { print $1; exit }'
@@ -721,7 +725,7 @@ store_check() {
 }
 
 # ZC_SCENARIOS selects scenarios (default: all); checks of skipped ones print SKIP.
-scenarios=" ${ZC_SCENARIOS:-main stale min nvme big second machines sizes offline update} "
+scenarios=" ${ZC_SCENARIOS:-main stale min nvme big second machines sizes offline hires update} "
 want() { [[ $scenarios == *" $1 "* ]]; }
 
 if want main; then
@@ -1008,6 +1012,35 @@ vm_uuid=7a1e5d0c-3c2b-4f4e-9a51-2b6e0c1d9f00
 vm_smbios=()
 fi
 
+# A 2560x1440 monitor: the console fills it (the kernel takes the display's preferred mode
+# from its EDID); its screenshot and QR as at 1280x800.
+cat >"$work/hires.sh" <<'EOF'
+export SYSTEMD_PAGER= SYSTEMD_COLORS=0
+for i in $(seq 120); do [ -n "$(tty1_code)" ] && break; sleep 1; done
+sleep 6
+echo "console: $(systemctl is-active zencurve-console)"
+echo "framebuffer: $(cat /sys/class/graphics/fb0/virtual_size 2>&1) $(cat /sys/class/graphics/fb0/name 2>&1)"
+echo "tty1 size: $(stty -F /dev/tty1 size 2>&1)"
+echo "tty1 code: $(tty1_code)"
+host screendump qr
+echo "api-console: $(local_req GET /api/console | body)"
+EOF
+if want hires; then
+log "scenario: the console at 2560x1440"
+cp "$img" "$work/hires.img"
+truncate -s 4G "$work/hires.img"
+cat "$work/apifn.sh" "$work/hires.sh" "$work/end.sh" >"$work/probe-hires.sh"
+vm_display=(-vga none -device VGA,edid=on,xres=2560,yres=1440,vgamem_mb=64)
+boot hires "$work/probe-hires.sh" 5 $(usb_stick "$work/hires.img")
+vm_display=()
+zbarimg --raw -q "$evidence/tty1-hires-qr.png" >"$evidence/qr-hires.txt" 2>&1 || true
+python3 - "$evidence/tty1-hires-qr.png" >"$evidence/png-hires.txt" <<'PNG'
+import struct, sys
+h = open(sys.argv[1], "rb").read(24)
+print("screenshot: %dx%d" % struct.unpack(">II", h[16:24]))
+PNG
+fi
+
 # No network at all: the two pinned archives are put into the exchange partition's tools/
 # beforehand, as a user copies them there on another PC. zencurved must install them from
 # there without trying a download and must not leave the partition mounted; a pulled plug
@@ -1054,18 +1087,23 @@ fi
 # 40 GiB NVMe disk runs the previous image, gets a paired device, tools and a marker; the
 # disk file then goes through update.sh on a loop device (the image region rewritten, the
 # GPT rebuilt with the old data partition entry); the new image must boot with everything
-# kept and nothing recreated. Before the update the store also gets test runs written by
-# the previous image's daemon (seed_old_checks): the new daemon must migrate that store and
-# serve them. ZC_UPDATE_SH: the update script; ZC_UPDATE_FROM: the previous image.
+# kept and nothing recreated. Before the update the store also gets a tuning session and
+# test runs written by the previous image's daemon (seed_old_store): the new daemon must
+# migrate that store and serve them. ZC_UPDATE_SH: the update script; ZC_UPDATE_FROM: the
+# previous image.
 update_sh=${ZC_UPDATE_SH:-$image_dir/update.sh}
-update_from=${ZC_UPDATE_FROM:-$image_dir/out/zencurve-98bf568.img}
-# The previous image's own daemon, run with --simulate on this host, makes two test runs;
-# their rows go into the update disk's store as this machine's, as if it had run them
-# before the update (in QEMU the daemon refuses test runs: no Curve Optimizer). Without a
-# local socket in the previous daemon (older than the console), nothing is seeded and the
-# checks that need it SKIP. $1: the update disk file.
-seed_old_checks() {
-    local root=$work/seed-root sim=$work/seed-sim mnt=$work/seed-data dev pid i body state db
+update_from=${ZC_UPDATE_FROM:-$image_dir/out/zencurve-fcaaf20.img}
+# The previous image's own daemon, run with --simulate on this host (restarted after each
+# simulated crash, exit 86, as the machine would reboot), runs a tuning session to its end
+# and three test runs: two that pass, one at an offset the simulated core cannot hold (it
+# crashes the machine). Those rows (sessions, test_log, mce_events, checks) go into the
+# update disk's store as this machine's, as if it had made them before the update (in QEMU
+# the daemon refuses sessions and test runs: no Curve Optimizer). Without a local socket in
+# the previous daemon (older than the console), nothing is seeded and the checks that need
+# it SKIP. $1: the update disk file.
+seed_old_store() {
+    local root=$work/seed-root sim=$work/seed-sim mnt=$work/seed-data dev pid i body state db m
+    local slog=$evidence/update-seed-sim.log
     rm -rf "$sim" "$work/old-zencurved"
     mkdir -p "$root" "$sim" "$mnt"
     dev=$(losetup --find --show --partscan --read-only "$update_from")
@@ -1073,24 +1111,51 @@ seed_old_checks() {
     cp "$root/usr/bin/zencurved" "$work/old-zencurved"
     umount "$root"
     losetup -d "$dev"
-    "$work/old-zencurved" --simulate "$sim" --listen 127.0.0.1:0 >"$evidence/update-seed-sim.log" 2>&1 &
-    pid=$!
-    for i in $(seq 100); do [[ -S $sim/run/local.sock ]] && break; sleep 0.2; done
+    : >"$slog"
     sim_req() {
         curl -s --max-time 20 --unix-socket "$sim/run/local.sock" -X "$1" "http://localhost$2" \
             ${3:+-H 'Content-Type: application/json' --data "$3"}
     }
-    last_state() {
-        sim_req GET /api/checks | python3 -c 'import json, sys; c = json.load(sys.stdin)["checks"]; print(c[0]["state"] if c else "none")'
+    sim_start() {
+        "$work/old-zencurved" --simulate "$sim" --listen 127.0.0.1:0 >>"$slog" 2>&1 &
+        pid=$!
+        for i in $(seq 100); do sim_req GET /api/status >/dev/null && break; sleep 0.1; done
     }
-    if [[ -S $sim/run/local.sock ]]; then
+    # The daemon is up again after a simulated crash; another exit ends the seeding.
+    sim_alive() {
+        kill -0 "$pid" 2>/dev/null && return 0
+        local rc=0
+        wait "$pid" || rc=$?
+        echo "simulated daemon exit $rc" >>"$slog"
+        [[ $rc == 86 ]] || return 1
+        sim_start
+    }
+    daemon_state() { sim_req GET /api/status | python3 -c 'import json, sys; print(json.load(sys.stdin)["daemon"]["state"])' 2>/dev/null; }
+    last_state() { sim_req GET /api/checks | python3 -c 'import json, sys; c = json.load(sys.stdin)["checks"]; print(c[0]["state"] if c else "none")' 2>/dev/null; }
+    sim_start
+    if sim_req GET /api/status >/dev/null; then
+        for i in $(seq 100); do [[ $(daemon_state) == idle ]] && break; sleep 0.2; done
+        echo "simulated POST /api/session/start: $(sim_req POST /api/session/start '{}')" >>"$slog"
+        for i in $(seq 600); do
+            sim_alive || break
+            state=$(daemon_state)
+            [[ $state == complete || $state == quarantined || $state == error ]] && break
+            sleep 0.5
+        done
+        echo "simulated session: $state" >>"$slog"
+        echo "simulated /api/results: $(sim_req GET /api/results)" >>"$slog"
         for body in \
             '{"cores":[0,1],"co":{"0":-5},"mode":"each","workload":{"kind":"stress","spec":{"backend":"zencurve","mode":"avx2","fft":"small"},"shape":"sustained"},"minutes":1}' \
-            '{"cores":[0,1,2],"co":{"1":-10},"mode":"together","workload":{"kind":"memory"},"minutes":1}'; do
-            echo "simulated POST /api/check: $(sim_req POST /api/check "$body")"
-            for i in $(seq 120); do state=$(last_state) && [[ $state != running ]] && break; sleep 1; done
-            echo "simulated run: $state"
-        done >>"$evidence/update-seed-sim.log" 2>&1
+            '{"cores":[0,1,2],"co":{"1":-10},"mode":"together","workload":{"kind":"memory"},"minutes":1}' \
+            '{"cores":[0],"co":{"0":-50},"mode":"each","workload":{"kind":"stress","spec":{"backend":"zencurve","mode":"avx2","fft":"small"},"shape":"sustained"},"minutes":1}'; do
+            echo "simulated POST /api/check: $(sim_req POST /api/check "$body")" >>"$slog"
+            for i in $(seq 240); do
+                sim_alive || break
+                state=$(last_state) && [[ -n $state && $state != running ]] && break
+                sleep 0.5
+            done
+            echo "simulated run: $state" >>"$slog"
+        done
     fi
     kill -TERM "$pid" 2>/dev/null || true
     wait "$pid" || true
@@ -1102,14 +1167,25 @@ seed_old_checks() {
     mount "$(part_named "$dev" zencurve-data)" "$mnt"
     db=$mnt/zencurve.db
     local before
-    before=$(sqlite3 "$db" 'SELECT count(*) FROM checks')
-    sqlite3 "$db" "ATTACH '$sim/zencurve.db' AS sim;
-        INSERT INTO main.checks (machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at)
-            SELECT (SELECT id FROM main.machines ORDER BY id LIMIT 1), request_json, restore_json, state, reason,
-                   steps_json, boot_id, started_at, ended_at
-            FROM sim.checks WHERE state != 'running' ORDER BY id;"
+    before=$(sqlite3 "$db" 'SELECT (SELECT count(*) FROM checks) + (SELECT count(*) FROM sessions)')
+    m=$(sqlite3 "$db" 'SELECT id FROM machines ORDER BY id LIMIT 1')
+    # Both stores were made by the same daemon, so their tables have the same columns in the
+    # same order; ids are kept (this store has no sessions and no runs of its own).
+    if [[ $before == 0 ]]; then
+        sqlite3 "$db" "ATTACH '$sim/zencurve.db' AS sim;
+            BEGIN;
+            INSERT INTO main.sessions SELECT * FROM sim.sessions WHERE status != 'running';
+            UPDATE main.sessions SET machine = $m;
+            INSERT INTO main.test_log SELECT * FROM sim.test_log WHERE session IN (SELECT id FROM main.sessions);
+            INSERT INTO main.mce_events SELECT * FROM sim.mce_events;
+            INSERT INTO main.checks SELECT * FROM sim.checks WHERE state != 'running';
+            UPDATE main.checks SET machine = $m;
+            COMMIT;" 2>>"$slog"
+    fi
     {
         echo "seeded: $(sqlite3 "$db" 'SELECT count(*) FROM checks') test runs into a store with $before, ids $(sqlite3 "$db" "SELECT group_concat(id, ' ') FROM checks")"
+        echo "seeded runs: $(sqlite3 "$db" "SELECT group_concat(id || ':' || state, ' ') FROM checks")"
+        echo "seeded sessions: $(sqlite3 "$db" "SELECT group_concat(id || ':' || status, ' ') FROM sessions"), test_log rows $(sqlite3 "$db" 'SELECT count(*) FROM test_log')"
         echo "schema before: $(sqlite3 "$db" 'SELECT max(version) FROM schema_migrations')"
         echo "checks columns before: $(sqlite3 "$db" "SELECT group_concat(name, ' ') FROM pragma_table_info('checks')")"
         echo "integrity before: $(sqlite3 "$db" 'PRAGMA integrity_check')"
@@ -1132,6 +1208,7 @@ store_after_update() { # update disk file
         echo "schema after: $(sqlite3 "$db" 'SELECT max(version) FROM schema_migrations')"
         echo "checks columns after: $(sqlite3 "$db" "SELECT group_concat(name, ' ') FROM pragma_table_info('checks')")"
         echo "checks after: $(sqlite3 "$db" 'SELECT count(*) FROM checks'), curve_shaper_json null: $(sqlite3 "$db" 'SELECT count(*) FROM checks WHERE curve_shaper_json IS NULL' 2>&1)"
+        echo "sessions after: $(sqlite3 "$db" "SELECT group_concat(id || ':' || status, ' ') FROM sessions"), test_log rows $(sqlite3 "$db" 'SELECT count(*) FROM test_log')"
     } >"$evidence/update-store-after.txt" 2>&1
 }
 # update.sh refuses, before writing or saving anything: a wrong sha256, a partition instead
@@ -1183,6 +1260,9 @@ echo "root: $(grep -oE 'root=PARTUUID=[0-9a-f-]+' /proc/cmdline)"
 echo "ui_build: $(req GET /api/status | body | grep -oE '"ui_build":"[0-9a-f]+"' | cut -d'"' -f4)"
 echo "api-machines: $(req GET /api/machines | body)"
 echo "api-checks: $(req GET /api/checks | body)"
+# A stored session by id (without it: the session the orchestrator has loaded, none in QEMU).
+echo "api-results status: $(req GET "/api/results?session=${seed_session:-1}" | head -n 1)"
+echo "api-results: $(req GET "/api/results?session=${seed_session:-1}" | body)"
 echo "tools: $(stat -c '%n %i %Y' /var/lib/zencurve/tools/* | tr '\n' ';')"
 echo "tools verified: $(req GET /api/status | body | grep -o '"state":"verified"' | wc -l)"
 echo "first boot lines: $(journalctl -b -o cat | grep -c 'Detected first boot')"
@@ -1220,7 +1300,7 @@ else
     cat "$work/apifn.sh" "$work/api.sh" "$work/update-before.sh" "$work/end.sh" >"$work/probe-upd1.sh"
     boot upd1 "$work/probe-upd1.sh" 5 "${upd_nvme[@]}"
     gpt_audit upd-before "$upd"
-    seed_old_checks "$upd"
+    seed_old_store "$upd"
     dev=$(losetup --find --show --partscan "$upd")
     update_refusals "$dev" >"$evidence/update-refusals.txt" 2>&1
     {
@@ -1241,7 +1321,8 @@ print("new image root: root=PARTUUID=" + [x["uuid"] for x in p if x.get("name") 
     did=$(sed -n 's/^device: \([0-9a-f]*\) key .*/\1/p' "$evidence/probe-upd1.txt")
     K=$(sed -n 's/^device: [0-9a-f]* key \([0-9a-f]*\)$/\1/p' "$evidence/probe-upd1.txt")
     want_marker=$(sed -n 's/^marker: \([0-9a-f]*\)$/\1/p' "$evidence/probe-upd1.txt")
-    { echo "did=$did K=$K want_marker=$want_marker"; cat "$work/apifn.sh" "$work/api.sh" "$work/update-after.sh" "$work/end.sh"; } >"$work/probe-upd2.sh"
+    seed_session=$(sed -n 's/^seeded sessions: \([0-9]*\):.*/\1/p' "$evidence/update-seed.txt" 2>/dev/null)
+    { echo "did=$did K=$K want_marker=$want_marker seed_session=$seed_session"; cat "$work/apifn.sh" "$work/api.sh" "$work/update-after.sh" "$work/end.sh"; } >"$work/probe-upd2.sh"
     boot upd2 "$work/probe-upd2.sh" 5 "${upd_nvme[@]}"
     store_after_update "$upd"
 fi
@@ -1646,6 +1727,16 @@ print(b[:100])
 sys.exit(not (a == b and 'tools verified: 3' in open(d + '/probe-upd2.txt').read()))"
 check "update: no first boot detected after the update"   probe-upd2.txt '^first boot lines: 0$'
 check "update: console lists the device paired before"    probe-upd2.txt '^console: active, tty1: 1 of 16 devices paired$'
+check "hires: console active"                             probe-hires.txt '^console: active$'
+check "hires: kernel console at 2560x1440"                probe-hires.txt '^framebuffer: 2560,1440 '
+check "hires: screenshot 2560x1440"                       png-hires.txt '^screenshot: 2560x1440$'
+check_py "hires: tty1 QR decodes to the pairing URL" qr-hires.txt "
+import json, re, sys
+d = sys.argv[1]
+api = json.loads(re.search(r'^api-console: (.*)$', open(d + '/probe-hires.txt').read(), re.M).group(1))
+qr = [l for l in open(d + '/qr-hires.txt').read().splitlines() if l.startswith('http')]
+print(qr)
+sys.exit(qr != [api['url']])"
 check "update: the new image's exchange partition, READMEs" exchange-upd-after.txt '^::/tools/README\.txt$'
 check "update: the old daemon's test runs put in its store" update-seed.txt '^seeded: [1-9][0-9]* test runs into a store with 0, ids [0-9 ]+$'
 check_py "update: /api/checks serves the old runs, curve_shaper null" update-seed.txt "
@@ -1654,9 +1745,22 @@ d = sys.argv[1]
 ids = [int(x) for x in re.search(r'^seeded: \d+ test runs into a store with 0, ids ([0-9 ]+)$', open(d + '/update-seed.txt').read(), re.M).group(1).split()]
 line = [l for l in open(d + '/probe-upd2.txt') if l.startswith('api-checks: ')][0]
 rows = {r['id']: r for r in json.loads(line.split(': ', 1)[1])['checks']}
-got = [(i, rows[i]['mode'], rows[i]['state'], rows[i].get('curve_shaper', 'absent')) for i in ids if i in rows]
+want = dict(x.split(':') for x in re.search(r'^seeded runs: (.*)$', open(d + '/update-seed.txt').read(), re.M).group(1).split())
+got = [(i, rows[i]['mode'], rows[i]['state'], rows[i].get('curve_shaper', 'absent'), sorted({str(s.get('fail_class')) for s in rows[i]['steps']})) for i in ids if i in rows]
 print(got)
-sys.exit(not (len(got) == len(ids) and all(s == 'passed' and c is None for _, _, s, c in got)))"
+sys.exit(not (len(got) == len(ids) and all(s == want[str(i)] and c is None for i, _, s, c, _ in got) and 'crashed' in want.values()))"
+check_py "update: /api/results answers for the old session" update-seed.txt "
+import json, re, sys
+d = sys.argv[1]
+t = open(d + '/probe-upd2.txt').read()
+sid = int(re.search(r'^seeded sessions: (\d+):completed', open(d + '/update-seed.txt').read(), re.M).group(1))
+status = re.search(r'^api-results status: (.*)$', t, re.M).group(1)
+r = json.loads(re.search(r'^api-results: (.*)$', t, re.M).group(1))
+old = json.loads(re.search(r'^simulated /api/results: (.*)$', open(d + '/update-seed-sim.log').read(), re.M).group(1))
+was = {c['core']: c['validated'] for c in old['cores']}
+now = {c['core']: c['validated'] for c in r['cores']}
+print(status, 'session', r.get('session_id'), 'complete', r.get('complete'), 'validated', now, 'before', was)
+sys.exit(not (' 200 ' in status and r.get('session_id') == sid and r.get('complete') is True and set(now) == set(was) and all(v is not None for v in now.values())))"
 check_py "update: store migrated, intact, old runs kept" update-seed.txt "
 import re, sys
 d = sys.argv[1]

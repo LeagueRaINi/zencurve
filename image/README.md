@@ -75,7 +75,7 @@ PASS/FAIL per check (about 25 minutes). Scenarios:
   after it refused a wrong sha256, a partition, a disk with a mounted partition and a disk
   without a data partition; the new image must boot with the data partition, pairing and
   machine kept and nothing recreated, migrate the store and serve the old test runs
-  (`ZC_UPDATE_FROM`: the previous image, default `out/zencurve-98bf568.img`;
+  (`ZC_UPDATE_FROM`: the previous image, default `out/zencurve-fcaaf20.img`;
   `ZC_UPDATE_SH`).
 
 The serial console and the debug shell are enabled only through QEMU's SMBIOS
