@@ -385,7 +385,7 @@ fn load_config(data_dir: &Path) -> TunerConfig {
     let path = data_dir.join(CONFIG_FILE);
     match std::fs::read_to_string(&path) {
         Ok(text) => {
-            let (cfg, dropped) = TunerConfig::from_json(&text);
+            let (cfg, dropped) = TunerConfig::from_saved_settings(&text);
             for issue in &dropped {
                 tracing::warn!("{}: {issue}", path.display());
             }

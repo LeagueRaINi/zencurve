@@ -413,7 +413,7 @@ fn schema_3_databases_upgrade_to_machine_profiles() {
     let mut store = Store::open(&path).unwrap();
     assert_eq!(
         store.schema_versions().unwrap(),
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     );
     assert_eq!(
         dump(
@@ -519,7 +519,7 @@ fn a_stock_check_holds_for_one_machine_and_one_fingerprint() {
     let mut store = Store::open(&path).unwrap();
     assert_eq!(
         store.schema_versions().unwrap(),
-        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+        vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
     );
     let a = store
         .identify(&identity("uuid-a", "ppin:0xa"), UnixMillis(5))

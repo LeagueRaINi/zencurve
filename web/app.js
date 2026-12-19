@@ -27,7 +27,7 @@ import {
 
 const MARGIN_KEY = 'zencurve.margin';
 const SHEET_KEY = 'zencurve.sheet'; // the last final BIOS entry sheet, for when the tuner is unreachable
-const TICKS_KEY = 'zencurve.entered'; // the rows ticked off as entered, per session and margin
+const TICKS_KEY = 'zencurve.entered'; // the rows ticked off as entered, per session: { session, ticks: { core: value } }
 const STALE_MS = 6000; // no status for this long = connection lost
 const POLL_MS = 2000;
 const POLL_BUSY_MS = 5000; // while the daemon refuses the event stream: do not hammer it
@@ -44,7 +44,7 @@ const L = { // event log
   rows: LOG_PAGE, noOlder: false, coreOptsKey: null, flag: null,
 };
 const R = {
-  err: '', key: null, margin: 2, seq: 0, timer: 0, entered: new Set(), enteredKey: '', tickNote: '',
+  err: '', key: null, margin: 3, seq: 0, timer: 0, entered: new Map(), enteredKey: '', tickMargin: null, tickNote: '',
   marginOwn: false, // the owner chose a margin: until then the sheet has the margin the tuner's benchmark ran at
   session: null, hist: null, histBench: null, // history: the results of a past session, by route
   saved: null, // { at, results } from SHEET_KEY
@@ -1261,9 +1261,8 @@ function readStored(key) {
     return isObj(v) ? v : null;
   } catch { return null; }
 }
-const ticksKey = (r) => `${str(r.session_id)}|${R.margin}`;
 function saveTicks() {
-  store.set(TICKS_KEY, R.entered.size ? JSON.stringify({ key: R.enteredKey, cores: [...R.entered] }) : null);
+  store.set(TICKS_KEY, R.entered.size ? JSON.stringify({ session: R.enteredKey, ticks: Object.fromEntries(R.entered) }) : null);
 }
 
 async function refreshResults() {
@@ -1433,7 +1432,12 @@ function renderResults() {
   renderRecheck({ show: !hist && !copy && final && rows.length > 0,
     co: Object.fromEntries(rows.filter((x) => str(x.phase) !== 'excluded' && num(x.recommended_bios) != null).map((x) => [String(x.core), x.recommended_bios])) });
   const tunedAt = num(obj(bench).margin); // counts, as the stepper beside it
-  setText($('#margin-desc'), `Counts taken off each validated offset, toward 0.${isObj(obj(bench).tuned) && tunedAt != null ? ` The tuned benchmark ran at ${tunedAt}.` : ''}`);
+  // A value a test run capped past 0 (failed at 0 or above) moves on from there, further toward safety: its note says why
+  const pastZero = rows.some((x) => {
+    const v = num(x.validated), rec = num(x.recommended_bios);
+    return /\bCapped:/.test(str(x.note)) && v != null && rec != null && v !== 0 && Math.sign(rec) === Math.sign(v) && Math.abs(rec) > Math.abs(v);
+  });
+  setText($('#margin-desc'), `Counts each validated offset moves toward safety: toward 0, never past it.${pastZero ? ' A value a test run capped past 0 moves on from there; its note says why.' : ''}${isObj(obj(bench).tuned) && tunedAt != null ? ` The tuned benchmark ran at ${tunedAt}.` : ''}`);
   // The text that is copied says what it is in its first line; the tuner marks each provisional value in its own.
   const sid = str(r.session_id);
   // the current session's sheet names its CPU and BIOS (the stored copy: as they were stored with it)
@@ -1443,8 +1447,8 @@ function renderResults() {
   const notFinalText = contraCores.map((c) => contradictionText(c, contra.get(c)).replace(/^Not final: a/, 'A')).join(' ');
   const head = foreign ? `zencurve, session ${sid}: HISTORY OF ANOTHER MACHINE (${machineName(machineById(mid))}). Do not enter these values in this machine’s BIOS.`
     : hist ? `zencurve, session ${sid}: HISTORY of this machine, not its current session.${final ? '' : ' Not validated.'}${notFinal ? ` ${notFinalText}` : ''}`
-      : notFinal ? `${mine}: Curve Optimizer offsets per core, margin ${num(r.margin) ?? R.margin} toward 0. NOT FINAL. ${notFinalText}`
-      : final ? `${mine}: Curve Optimizer offsets per core, margin ${num(r.margin) ?? R.margin} toward 0. Validated.`
+      : notFinal ? `${mine}: Curve Optimizer offsets per core, safety margin ${num(r.margin) ?? R.margin}. NOT FINAL. ${notFinalText}`
+      : final ? `${mine}: Curve Optimizer offsets per core, safety margin ${num(r.margin) ?? R.margin}. Validated.`
         : stopped ? `${mine}: PROVISIONAL, the session was stopped before validation completed. Do not enter these values in the BIOS.`
           // a session that finished without validation says why in the tuner's words (e.g. validation switched off)
           : finished ? `${mine}: NOT VALIDATED. ${typo(sess?.reason) || 'The session finished without a complete validation.'} Do not enter these values in the BIOS as final.`
@@ -1455,15 +1459,34 @@ function renderResults() {
   $('#copy-results').disabled = !R.text;
   show($('#results-text-box'), !!R.text);
 
-  // Ticks belong to one session at one margin: another margin means other values to enter.
-  const ek = ticksKey(r);
-  if (ek !== R.enteredKey) {
-    const had = R.entered.size, sameSession = R.enteredKey.split('|')[0] === str(r.session_id);
+  // Ticks belong to one session, each to the value it was ticked at: a value that changed since (another margin, a test
+  // run that capped it) is to be entered again, so its tick goes and a line says so.
+  const shownMargin = num(r.margin) ?? R.margin;
+  const valueOf = (core) => num(rows.find((x) => str(x.core) === core)?.recommended_bios);
+  if (sid !== R.enteredKey) {
     const stored = readStored(TICKS_KEY);
-    R.enteredKey = ek;
-    R.entered = new Set(stored?.key === ek ? arr(stored.cores).map(str) : []);
-    R.tickNote = had && sameSession && !R.entered.size ? `The margin changed, so every value changed: the ${had} tick${had === 1 ? ' was' : 's were'} cleared.` : '';
-    if (had && sameSession) saveTicks();
+    R.enteredKey = sid;
+    R.tickNote = '';
+    R.tickMargin = shownMargin;
+    R.entered = new Map();
+    if (str(stored?.session) === sid) {
+      for (const [core, v] of Object.entries(obj(stored.ticks))) if (num(v) != null) R.entered.set(core, num(v));
+    } else if (Array.isArray(stored?.cores) && str(stored.key) === `${sid}|${shownMargin}`) {
+      // kept before ticks had their value: at the margin they were ticked at, the values shown now are taken as theirs
+      for (const core of stored.cores.map(str)) if (valueOf(core) != null) R.entered.set(core, valueOf(core));
+      saveTicks();
+    }
+  }
+  if (!hist) {
+    const cleared = [...R.entered].filter(([core, v]) => valueOf(core) != null && valueOf(core) !== v).map(([core]) => core);
+    if (cleared.length) {
+      for (const core of cleared) R.entered.delete(core);
+      R.tickNote = R.tickMargin !== shownMargin ? `The margin changed, so the values changed: ${cleared.length === 1 ? 'one tick was' : `${cleared.length} ticks were`} cleared.`
+        : cleared.length === 1 ? `Core ${cleared[0]}’s value changed, so its tick was cleared. Enter its new value in the BIOS.`
+          : `The values of cores ${coreRanges(cleared.map(Number))} changed, so their ticks were cleared. Enter the new values in the BIOS.`;
+      saveTicks();
+    }
+    R.tickMargin = shownMargin;
   }
   const ticking = final && !hist;
   const checked = new Map(perfRows(rows).map((p) => [p.core, p]));
@@ -1499,7 +1522,7 @@ function renderResults() {
       type: 'button', class: 'sr', 'data-kind': kind, 'aria-pressed': done ? 'true' : 'false',
       'aria-label': `Core ${core}: ${value}, final.${note ? ` ${note}` : ''} Mark as entered`,
       onclick: () => {
-        if (R.entered.has(core)) R.entered.delete(core); else R.entered.add(core);
+        if (R.entered.has(core)) R.entered.delete(core); else R.entered.set(core, rec);
         R.tickNote = '';
         saveTicks();
         renderResults();
@@ -1507,7 +1530,7 @@ function renderResults() {
     }, cells));
   }) : [h('li', { class: 'empty' }, 'This session has no cores on its sheet.')]));
   // a contradicted value is not tickable: neither its old tick nor its row counts
-  const n = [...R.entered].filter((c) => !contra.has(Number(c))).length;
+  const n = [...R.entered.keys()].filter((c) => !contra.has(Number(c))).length;
   const total = rows.filter((c) => num(c.recommended_bios) != null && !contra.has(num(c.core))).length;
   show($('#results-entered'), ticking && (n > 0 || !!R.tickNote));
   setText($('#results-entered'), R.tickNote || `${n} of ${total} ticked off as entered. The ticks are kept in this browser.`);
@@ -1728,10 +1751,10 @@ function init() {
   for (const b of $$('[data-power]')) b.addEventListener('hold', () => runPower(b.dataset.power));
 
   R.marginOwn = store.get(MARGIN_KEY) != null;
-  R.margin = clampMargin(store.get(MARGIN_KEY), 2);
+  R.margin = clampMargin(store.get(MARGIN_KEY), 3);
   const kept = readStored(SHEET_KEY);
   R.saved = isObj(kept?.results) && num(kept.at) != null ? kept : null;
-  if (!R.marginOwn && num(R.saved?.results.margin) != null) R.margin = clampMargin(R.saved.results.margin, 2); // the stored copy's
+  if (!R.marginOwn && num(R.saved?.results.margin) != null) R.margin = clampMargin(R.saved.results.margin, 3); // the stored copy's
   showMargin();
   $('#margin-dec').addEventListener('click', () => setMargin(R.margin - 1));
   $('#margin-inc').addEventListener('click', () => setMargin(R.margin + 1));

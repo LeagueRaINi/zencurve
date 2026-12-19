@@ -41,8 +41,12 @@ fn default_curve_point_seconds() -> u32 {
     60
 }
 
-/// `TunerConfig::bench_margin_steps` default (also for results stored before it existed).
-pub(crate) const DEFAULT_BENCH_MARGIN_STEPS: u32 = 2;
+/// `TunerConfig::bench_margin_steps` default.
+pub(crate) const DEFAULT_BENCH_MARGIN_STEPS: u32 = 3;
+
+/// The default before settings format 2: what a stored session that lacks
+/// `bench_margin_steps` ran its benchmark at.
+pub(crate) const LEGACY_BENCH_MARGIN_STEPS: u32 = 2;
 
 /// The longest a full pass may be capped at (4 h; a retry runs twice as long).
 const MAX_PASS_CAP_SECONDS: u32 = 4 * 3600;
@@ -219,7 +223,10 @@ pub struct TunerConfig {
 /// The settings format of this build:
 /// - 1: AVX2 large and SSE huge lead the default hardening tiers. A tier list saved before
 ///   lacks them; they are put in front of it on load.
-pub const CONFIG_VERSION: u32 = 1;
+/// - 2: the default margin is 3 steps. Saved settings ([`TunerConfig::from_saved_settings`])
+///   still at the old default of 2 get 3; a session's own stored config keeps the margin its
+///   benchmark ran at.
+pub const CONFIG_VERSION: u32 = 2;
 
 impl Default for TunerConfig {
     fn default() -> Self {
@@ -641,6 +648,40 @@ impl TunerConfig {
         cfg.config_version = CONFIG_VERSION;
         dropped.sort_by(|a, b| a.field.cmp(&b.field));
         (cfg, dropped)
+    }
+
+    /// [`TunerConfig::from_json`] for a stored session's own config: one stored before
+    /// `bench_margin_steps` existed ran its benchmark, and has its default margin, at the
+    /// old default of 2, not today's.
+    pub fn from_session_json(data: &str) -> (TunerConfig, Vec<ConfigIssue>) {
+        let has_margin = serde_json::from_str::<Value>(data)
+            .ok()
+            .is_some_and(|v| v.get("bench_margin_steps").is_some());
+        let (mut cfg, notes) = TunerConfig::from_json(data);
+        if !has_margin {
+            cfg.bench_margin_steps = LEGACY_BENCH_MARGIN_STEPS;
+        }
+        (cfg, notes)
+    }
+
+    /// [`TunerConfig::from_json`] for the saved settings of the next session (not a stored
+    /// session's config): settings saved before version 2 with the old default margin of 2
+    /// get the new default of 3, with a note saying so.
+    pub fn from_saved_settings(data: &str) -> (TunerConfig, Vec<ConfigIssue>) {
+        let saved_version = serde_json::from_str::<Value>(data)
+            .ok()
+            .and_then(|v| v.get("config_version").and_then(Value::as_u64))
+            .unwrap_or(0);
+        let (mut cfg, mut notes) = TunerConfig::from_json(data);
+        if saved_version < 2 && cfg.bench_margin_steps == LEGACY_BENCH_MARGIN_STEPS {
+            cfg.bench_margin_steps = DEFAULT_BENCH_MARGIN_STEPS;
+            notes.push(ConfigIssue::new(
+                "bench_margin_steps",
+                "The default safety margin is now 3 steps; the old default of 2 was raised to 3.",
+            ));
+            notes.sort_by(|a, b| a.field.cmp(&b.field));
+        }
+        (cfg, notes)
     }
 
     /// Version 1: puts the leading default tiers this list lacks (Prime95 AVX2 large and SSE

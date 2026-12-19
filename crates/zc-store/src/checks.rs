@@ -7,7 +7,9 @@ use super::{MachineId, Result, Store, StoreError, from_millis, millis};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use zc_core::{BootId, CoOffset, CoreId, CoverageReport, PowerPlan, StressSpec, UnixMillis};
+use zc_core::{
+    BootId, CoOffset, CoreId, CoverageReport, FailClass, PowerPlan, StressSpec, UnixMillis,
+};
 
 /// How long a step's load runs: its minutes, or until Prime95 or y-cruncher went once
 /// through every test of its set (at least its minutes, at most the daemon's cap).
@@ -190,6 +192,11 @@ pub struct CheckStep {
     pub failed_cores: Vec<CoreId>,
     /// The tool's words for a failure, the sentence for an error.
     pub message: Option<String>,
+    /// A failed step: what kind of failure (a wrong result, the tool's crash, a machine
+    /// check, ...); null otherwise, for a crash of the machine, and in steps stored before
+    /// it was kept.
+    #[serde(default)]
+    pub fail_class: Option<FailClass>,
     /// A benchmark step that passed: verified work per second, effective clock (MHz) and
     /// package power (W) as measured.
     #[serde(default)]
@@ -233,6 +240,7 @@ impl CheckStep {
             ran_s: None,
             failed_cores: Vec::new(),
             message: None,
+            fail_class: None,
             seconds: None,
             score: None,
             effective_mhz: None,
@@ -310,11 +318,16 @@ pub struct CheckRecord {
     /// The boot it runs (ran) in: a `running` check of another boot crashed with it.
     #[serde(skip)]
     pub boot: BootId,
+    /// The BIOS version it ran under; None when unknown (also every run from before the
+    /// store kept it).
+    #[serde(skip)]
+    pub bios: Option<String>,
 }
 
 impl Store {
-    /// A new check, `running` in `boot`, every step pending: durable before the first
-    /// offset of it is written.
+    /// A new check, `running` in `boot` under BIOS `bios` (None: unknown), every step
+    /// pending: durable before the first offset of it is written.
+    #[allow(clippy::too_many_arguments)]
     pub fn create_check(
         &mut self,
         machine: MachineId,
@@ -322,11 +335,12 @@ impl Store {
         restore: &BTreeMap<CoreId, CoOffset>,
         steps: Vec<CheckStep>,
         boot: &BootId,
+        bios: Option<&str>,
         at: UnixMillis,
     ) -> Result<CheckRecord> {
         self.conn.execute(
-            "INSERT INTO checks (machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at)
-             VALUES (?1, ?2, ?3, 'running', NULL, ?4, ?5, ?6, NULL)",
+            "INSERT INTO checks (machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at, bios_version)
+             VALUES (?1, ?2, ?3, 'running', NULL, ?4, ?5, ?6, NULL, ?7)",
             params![
                 machine.0,
                 serde_json::to_string(request)?,
@@ -334,6 +348,7 @@ impl Store {
                 serde_json::to_string(&steps)?,
                 boot.0,
                 millis(at),
+                bios,
             ],
         )?;
         Ok(CheckRecord {
@@ -348,6 +363,7 @@ impl Store {
             steps,
             curve_shaper: None,
             boot: boot.clone(),
+            bios: bios.map(str::to_owned),
         })
     }
 
@@ -380,7 +396,7 @@ impl Store {
     /// `machine`'s checks, newest first.
     pub fn checks(&self, machine: MachineId, limit: usize) -> Result<Vec<CheckRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at, curve_shaper_json
+            "SELECT id, machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at, curve_shaper_json, bios_version
              FROM checks WHERE machine = ?1 ORDER BY id DESC LIMIT ?2",
         )?;
         let limit = i64::try_from(limit).unwrap_or(i64::MAX);
@@ -394,7 +410,7 @@ impl Store {
     pub fn running_check(&self, machine: MachineId) -> Result<Option<CheckRecord>> {
         self.conn
             .query_row(
-                "SELECT id, machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at, curve_shaper_json
+                "SELECT id, machine, request_json, restore_json, state, reason, steps_json, boot_id, started_at, ended_at, curve_shaper_json, bios_version
                  FROM checks WHERE machine = ?1 AND state = 'running' ORDER BY id DESC LIMIT 1",
                 [machine.0],
                 check_row,
@@ -417,6 +433,7 @@ struct RawCheck {
     started_at: i64,
     ended_at: Option<i64>,
     curve_shaper: Option<String>,
+    bios: Option<String>,
 }
 
 fn check_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawCheck> {
@@ -432,6 +449,7 @@ fn check_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<RawCheck> {
         started_at: r.get(8)?,
         ended_at: r.get(9)?,
         curve_shaper: r.get(10)?,
+        bios: r.get(11)?,
     })
 }
 
@@ -453,6 +471,7 @@ impl RawCheck {
                 .map(serde_json::from_str)
                 .transpose()?,
             boot: BootId(self.boot),
+            bios: self.bios,
         })
     }
 }

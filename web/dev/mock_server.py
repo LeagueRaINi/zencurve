@@ -126,9 +126,9 @@ DEFAULT_CONFIG = {
     "validate_soak": True, "soak_duration_seconds": 1800,
     # the stock check (once per machine) and the benchmark stages, stock and tuned
     "preflight": True, "preflight_memory_seconds": 900, "preflight_cpu_seconds": 300,
-    "benchmark": True, "bench_all_core_seconds": 60, "bench_single_core_seconds": 20, "bench_margin_steps": 2,
+    "benchmark": True, "bench_all_core_seconds": 60, "bench_single_core_seconds": 20, "bench_margin_steps": 3,
     # the settings format (zc-tuner CONFIG_VERSION): a config read is brought up to date and saved with this one
-    "config_version": 1,
+    "config_version": 2,
 }
 # The tiers the owner's session 1 ran with (before round L): the scripted sessions of /dev/jump reproduce it, timed 300 s
 # slots included, so their Prime95 tests cover only part of a pass and Prime95 AVX2 large never ran.
@@ -309,6 +309,38 @@ def and_list(cores):
 def signed(v):
     """An offset as the BIOS shows it: "+4" for a positive one (zencurved's `signed`)."""
     return f"+{v}" if v > 0 else str(v)
+
+
+def cores_words(cores):
+    """"core 3", "cores 0-2", "cores 0-2, 5 and 7" (zencurved's `cores_words`)."""
+    runs = []
+    for c in sorted(set(cores)):
+        if runs and runs[-1][1] + 1 == c:
+            runs[-1][1] = c
+        else:
+            runs.append([c, c])
+    parts = [str(a) if a == b else f"{a}-{b}" for a, b in runs]
+    noun = "core" if len(set(cores)) == 1 else "cores"
+    return "no core" if not parts else f"{noun} {parts[0]}" if len(parts) == 1 else f"{noun} {', '.join(parts[:-1])} and {parts[-1]}"
+
+
+def day_month(ms):
+    """`18 Dec` (UTC), as zencurved writes the day in a capped value's note."""
+    t = time.gmtime(ms / 1000)
+    return f"{t.tm_mday} {('Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec')[t.tm_mon - 1]}"
+
+
+def cap(failures, core, best, toward):
+    """check.rs `cap`: `best`, a session's proven value of `core`, held against its machine's test-run failures that
+    `caps` (a stability failure of a stress load charged to that core alone) as if the session had found them: one count
+    short of the least aggressive such failure at or less aggressive than `best` (of equal ones the latest), with the note
+    saying why. None: nothing caps it."""
+    hits = [f for c, f in failures if c == core and f["caps"] and (best - f["offset"]) * toward >= 0]
+    if not hits:
+        return None
+    f = min(hits, key=lambda f: (f["offset"] * toward, -f["at"]))
+    return f["offset"] - toward, (f"Capped: failed at {signed(f['offset'])} in test run {f['run_id']} ({day_month(f['at'])}), "
+                                  f"although this session passed {signed(best)}.")
 
 
 def recommended_bios(validated, margin, baseline):
@@ -1160,17 +1192,8 @@ class Sim:
         s = self.s
         if not s or s["status"] != "completed" or s.get("unvalidated"):
             raise ApiError(409, "There is no completed session with values to recheck: complete a session first, or choose the values yourself.")
-        # the session's sheet values at the benchmark's margin; `co` overrides the cores it lists
-        margin, sheet = (s.get("bench") or {}).get("margin", 2), {}
-        for r in s["rows"]:
-            v = r["best"] if r["phase"] == "hardened" else None
-            if v is None:
-                continue
-            rec = min(v + margin, 0) if v < 0 else max(v - margin, 0)
-            perf = (s.get("perf") or {}).get(r["core"])
-            if perf and perf["recommended"] is not None:
-                rec = max(rec, perf["recommended"]) if perf["recommended"] <= 0 else min(rec, perf["recommended"])
-            sheet[str(r["core"])] = rec
+        # the session's sheet values at the benchmark's margin (capped by test runs); `co` overrides the cores it lists
+        sheet = {str(c): v for c, v in self.sheet_values(s).items()}
         co = body.get("co")
         if co is not None and not isinstance(co, dict):
             raise ApiError(400, "The offsets must be given per core.")
@@ -1414,9 +1437,13 @@ class Sim:
         return self._large_limit(c, sustained) if w["spec"].get("fft") == "large" and w["spec"].get("mode") == "avx2" and pin in (None, 5600) \
             else sustained + (0 if w["shape"] == "sustained" else 1)
 
-    def _large_limit(self, c, sustained):
-        """Prime95 AVX2 large: the owner's core 7 fails it at −30 (FFT 5600K), three counts short of its sustained limit."""
-        return -29 if self.n == 8 and c == 7 else sustained
+    def _large_limit(self, c, sustained, session=False):
+        """Prime95 AVX2 large on the owner's core 7: his session 2 passed −31 under it (hardening, one full pass), his run
+        11 (bursts, the other cores at their offsets, 30 min) failed it at −30, at FFT 5600K. A test run fails it from −30
+        on, a session's hardening from −32 on."""
+        if self.n == 8 and c == 7:
+            return -32 if session else -30
+        return sustained
 
     def _fail_unit(self, c, w):
         """The unit a failure of core `c` under `w` happens in, when the mock knows it (core 7, Prime95 AVX2 large)."""
@@ -1678,7 +1705,7 @@ class Sim:
                     "elapsed_s": round(el, 1), "full_pass_cap_s": None if c["cap"] is None else round(c["cap"], 1)}
         if s and a and a["kind"] == "wait":
             wait = {"reason": a["reason"], "until_at": int(a["end"] * 1000)}
-        contra = self.contradictions(s, self.sheet_values(s)) if s and "rows" in s and "order" in s else {}
+        cores = self.core_rows(s) if s else []
         if s and a and a["kind"] == "complete" and a.get("poweroff_at"):
             wait = {"reason": "Powering off.", "until_at": int(a["poweroff_at"] * 1000)}
         sup = {"present": False, "armed": False, "lost": False, "last": None}
@@ -1695,7 +1722,7 @@ class Sim:
             "session": None if not s else {"id": s["id"], "created_at": s["created_at"], "status": s["status"],
                                            # round L: sheet values a later test run failed (default margin), and how long
                                            # "validate again" would take
-                                           "contradicted_cores": sorted(contra),
+                                           "contradicted_cores": [r["core"] for r in cores if r["contradicted"]],
                                            "validate_again_s": self.validate_again_estimate(s),
                                            # the session a validate-again session took its values from, else null
                                            "validated_from": s.get("validated_from"),
@@ -1711,7 +1738,7 @@ class Sim:
             "wait": wait,
             # this machine's newest check, running or ended (target/round-h-api-draft.md)
             "check": copy.deepcopy(self.checks[0]) if self.checks else None,
-            "cores": [] if not s else [dict(r, contradicted=contra.get(r["core"])) for r in s["rows"]],
+            "cores": cores,
             "telemetry": self.tel,
             "tools": [{k: v for k, v in tl.items() if not k.startswith("_")} for tl in self.tools],
             "supervisor": sup,
@@ -1719,51 +1746,94 @@ class Sim:
             "machine": self.machine_part(),
         }
 
-    # ----------------------------------------------------------------- round L: contradicted values, validate again
-    def sheet_value(self, s, r, margin):
-        """A row's value on the sheet at `margin` (None without one), as /api/results gives it."""
-        v = r["best"] if r["phase"] == "hardened" else None
-        rec = None if v is None else recommended_bios(v, margin, r["baseline"])
-        perf = (s.get("perf") or {}).get(r["core"])
-        if perf and perf["recommended"] is not None and rec is not None:
-            # the clock check's offset is the sheet value; a larger margin than the benchmark's still moves it toward 0
-            rec = max(rec, perf["recommended"]) if perf["recommended"] <= 0 else min(rec, perf["recommended"])
-        return rec
-
-    def sheet_values(self, s, margin=None):
-        if margin is None:
-            margin = min(10, (s.get("bench") or {}).get("margin", 2))
-        out = {}
-        for r in s["rows"]:
-            if r["core"] in s["order"] and (v := self.sheet_value(s, r, margin)) is not None:
-                out[r["core"]] = v
-        return out
-
-    def contradictions(self, s, values):
-        """docs/api.md `contradicted`: the latest test run, after the session completed, that failed a core at its sheet
-        value or a value nearer stock (`offset >= value`), on this machine. A newer completed session clears it."""
-        since = s.get("completed_at")
-        if since is None or s["status"] != "completed" or s.get("machine") != self.machine_id:
-            return {}
-        out = {}
-        for rec in self.checks:  # newest first
-            if rec.get("machine") != s.get("machine"):
+    # ----------------------------------------------------------------- test-run failures: capped and contradicted values
+    def test_run_failures(self, machine):
+        """check.rs `failures`: every core a step of `machine`'s test runs failed or crashed with, at the offset it held
+        then. A failure that named no core (several loaded together, a crash nobody was charged with) stands for every core
+        loaded then, with their offsets (`loaded`). `caps`: a stability failure of a stress load charged to that core alone
+        (it alone loaded, or a machine check naming it alone), not the Curve Shaper check (`caps_core`)."""
+        out = []
+        for rec in self.checks:
+            if rec.get("machine") != machine:
                 continue
-            for st in reversed(rec["steps"]):
+            shaper = rec.get("preset") == "curve_shaper"
+            for st in rec["steps"]:
                 if st["state"] not in ("failed", "crashed"):
                     continue
-                at = st.get("ended_at") or rec.get("ended_at") or st.get("started_at")
-                if at is None or at < since:
-                    continue
-                for c in st["failed_cores"] or ([st["core"]] if st["core"] is not None else []):
-                    off = rec["co"].get(str(c), rec["restore"].get(str(c), 0))
-                    if c in out or c not in values or off < values[c]:
-                        continue  # deeper than the sheet: it says nothing about the sheet's value
-                    failed = st["state"] == "failed"
-                    out[c] = {"run_id": rec["id"], "at": at, "offset": off, "workload_label": workload_label(st.get("workload") or rec["workload"]),
-                              "message": st.get("message") if failed else "The machine crashed during it.",
-                              "unit": (st.get("coverage") or {}).get("last_unit") if failed else None}
+                offset = lambda c, rec=rec: rec["co"].get(str(c), rec["restore"].get(str(c)))
+                loaded = [st["core"]] if st["core"] is not None else sorted(st.get("cores") or rec["cores"])
+                named, crashed = list(st["failed_cores"]), st["state"] == "crashed"
+                if named:
+                    message = "The machine crashed during it." if crashed else st.get("message") or "It failed."
+                else:
+                    who = f"{cores_words(loaded)} ran at {'its' if len(loaded) == 1 else 'their'} values; no single core was named."
+                    m = st.get("message")
+                    message = (f"The machine crashed while {who}" if crashed
+                               else f"{m if m.endswith(('.', '!', '?')) else m + '.'} It came while {who}" if m else "It failed.")
+                started, ran = st.get("started_at"), st.get("ran_s")
+                at = st.get("ended_at") or (started + int(ran * 1000) if started is not None and ran is not None else rec["started_at"])
+                w = st.get("workload") or rec["workload"]
+                for c in named or loaded:
+                    mce = st.get("message") == f"The kernel reported a machine check on {cores_words([c])}."
+                    out.append((c, {
+                        "run_id": rec["id"], "at": at, "offset": offset(c) if offset(c) is not None else 0,
+                        "workload_label": workload_label(w), "message": message,
+                        # the FFT size or test the tool was at; a crash reports none
+                        "unit": None if crashed else (st.get("coverage") or {}).get("last_unit"),
+                        "loaded": [] if named else [(k, offset(k) if offset(k) is not None else 0) for k in loaded],
+                        "caps": offset(c) is not None and not shaper and st.get("role") not in ("baseline", "reference", "shaper")
+                        and w.get("kind") == "stress" and named == [c] and (loaded == [c] or mce)}))
         return out
+
+    def sheet_rows(self, s, margin=None):
+        """api.rs `result_cores`: each core of session `s` at `margin` (default: its benchmark's) held against this
+        machine's test runs. `best`/`validated` capped by a failure charged to that core alone, any time (one count short
+        of it; `note` says so), `recommended_bios` from there, `contradicted` by a failure after the session started at
+        that sheet value or nearer stock that caps nothing (several cores loaded, no single core named)."""
+        if margin is None:
+            margin = min(10, (s.get("bench") or {}).get("margin", 2))  # a stored session without one ran at the old 2
+        toward = 1 if (s.get("cfg") or {}).get("direction", -1) > 0 else -1  # a seeded history session keeps no config
+        failures = self.test_run_failures(s.get("machine"))
+        rows = {}
+        for r in s["rows"]:
+            if r["core"] not in s["order"]:
+                continue
+            capped = cap(failures, r["core"], r["best"], toward) if r["best"] is not None else None
+            best = capped[0] if capped else r["best"]
+            v = best if r["phase"] == "hardened" else None
+            if v is None:
+                rec = None
+            elif capped and (v - r["baseline"]) * toward < 0:  # capped past the baseline: the margin goes on from there
+                rec = v - toward * margin
+            else:
+                rec = recommended_bios(v, margin, r["baseline"])
+                perf = (s.get("perf") or {}).get(r["core"])
+                if perf and perf["recommended"] is not None:
+                    # the clock check's offset is the sheet value; a larger margin than the benchmark's still moves it toward 0
+                    rec = max(rec, perf["recommended"]) if perf["recommended"] <= 0 else min(rec, perf["recommended"])
+            note = " ".join(x for x in (r.get("note"), capped and capped[1]) if x) or None
+            rows[r["core"]] = {"best": best, "validated": v, "recommended_bios": rec, "note": note, "contradicted": None}
+        values = {c: x["recommended_bios"] for c, x in rows.items() if x["recommended_bios"] is not None}
+        at_or_less = lambda c, off: c not in values or (off - values[c]) * toward <= 0
+        for c, f in failures:  # check.rs `contradictions`: of each core the latest
+            if (c not in values or f["at"] <= s["created_at"] or not at_or_less(c, f["offset"])
+                    or not all(at_or_less(k, o) for k, o in f["loaded"])):
+                continue
+            kept = rows[c]["contradicted"]
+            if kept is None or kept["at"] < f["at"]:
+                rows[c]["contradicted"] = {k: f[k] for k in ("run_id", "at", "offset", "workload_label", "message", "unit")}
+        return rows
+
+    def sheet_values(self, s, margin=None):
+        """The sheet's value of each core that has one."""
+        return {c: x["recommended_bios"] for c, x in self.sheet_rows(s, margin).items() if x["recommended_bios"] is not None}
+
+    def core_rows(self, s):
+        """`cores` of /api/status and /api/sessions/{id}: each row with its sheet's `best` (capped), `note` and
+        `contradicted` at the session's own margin (api.rs `CoreJson::with_sheet`)."""
+        sheet = self.sheet_rows(s) if "order" in s else {}
+        return [dict(r, **({k: sheet[r["core"]][k] for k in ("best", "note", "contradicted")} if r["core"] in sheet else {"contradicted": None}))
+                for r in s.get("rows", [])]
 
     def validate_again_estimate(self, s):
         """`session.validate_again_s`: every hardening tier of the current list on every core (one full pass where it has
@@ -2301,9 +2371,9 @@ class Sim:
         while True:
             out = self.outcome(c, off, stage or phase)
             unit = None
-            # Prime95 AVX2 large fails core 7 three counts short of its sustained limit, at FFT 5600K (the owner's run 11)
+            # Prime95 AVX2 large fails core 7 a count short of its sustained limit, at FFT 5600K: session 2 passed -31 there
             if out == "pass" and spec.get("fft") == "large" and spec.get("mode") == "avx2" and self._fail_unit(c, {"spec": spec}) \
-                    and (off - self._large_limit(c, 0)) * s["cfg"]["direction"] >= 0:
+                    and (off - self._large_limit(c, 0, session=True)) * s["cfg"]["direction"] >= 0:
                 out, unit = "fail", "5600K"
             msg = {"fail": f"mprime: FATAL ERROR: Rounding was 0.4999999695, expected less than 0.4. Hardware failure detected running {unit} FFT size"
                    if unit else "mprime: FATAL ERROR: Rounding was 0.5, expected less than 0.4",
@@ -2896,22 +2966,26 @@ class Sim:
                     and self.chk["steps"][self.chk_act["i"]]["core"] >= min(2, self.n - 1))
             elif to == "recheck_full_pass":  # core 7 fails its full pass at FFT 5600K; cores 3 and 6 fail alone, their controls pass
                 run({"preset": "recheck", "co": {str(weak): 0}})
-            elif to in ("check_contradicted", "validate_again_running", "validated_again"):
+            elif to in ("check_contradicted", "check_contradicted_many", "validate_again_running", "validated_again"):
                 # the owner's run 11: Prime95 AVX2 large with bursts, 30 min per core, the others idle at their offsets,
-                # High performance: core 7 fails at its sheet value −30, at FFT 5600K
+                # High performance: core 7 fails at its sheet value −30, at FFT 5600K. Charged to core 7 alone, it caps its
+                # value: one count short of it (−29), the sheet 2 counts from there (−27), the session complete and final.
                 run({"cores": list(range(self.n)), "co": sheet, "mode": "each", "keep_others": True, "minutes": 30,
                      "workload": {**large, "shape": "spectrum"}, "power_plan": "high_performance"})
-                if to != "check_contradicted":
+                if to == "check_contradicted_many":
+                    # failures no single core is charged with cap nothing: they make the values they ran at not final.
+                    # zencurve bursts on every core but 6 together at the (capped) sheet: the tool names core 3; then cores
+                    # 5 and 6 together: the machine crashes and no core is named.
+                    sheet = {str(c): v for c, v in self.sheet_values(self.s).items()}
+                    run({**ask, "cores": [c for c in range(self.n) if c != weak], "co": sheet, "mode": "together"})
+                    run({**ask, "cores": [weak - 1, weak], "co": sheet, "mode": "together"})
+                elif to != "check_contradicted":
                     self.validate_again()
-                    if to == "validate_again_running":  # core 7 backing off under Prime95 AVX2 large
+                    if to == "validate_again_running":  # core 7 backing off under Prime95 AVX2 large, from session 1's −32
                         ff(lambda: self.act["kind"] == "test" and self.act["req"]["stressed"] == [7] and "AVX2 large" in self.act["req"]["label"]
-                           and self.act["req"]["co"].get("7") == -30)
+                           and self.act["req"]["co"].get("7") == -32)
                     else:
                         ff(lambda: False)
-            elif to == "check_contradicted_many":  # and a later zencurve run: core 3 fails at its value, core 6 crashes the machine
-                run({"cores": list(range(self.n)), "co": sheet, "mode": "each", "keep_others": True, "minutes": 30,
-                     "workload": {**large, "shape": "spectrum"}, "power_plan": "high_performance"})
-                run({**ask, "co": sheet})
             elif to == "check_full_pass_running":  # one full pass of Prime95 AVX2 large per core, core 1 under way
                 run({"cores": [0, 1, 2], "co": sheet, "mode": "each", "minutes": 5, "workload": large, "coverage": "full_pass",
                      "power_plan": "high_performance"}, lambda: self.chk_act["i"] >= 1)
@@ -3024,7 +3098,9 @@ class Sim:
             self.stretch_mode = {"complete_oneoff": "oneoff", "complete_nostretch": "none", "complete_owner_crashes": "none"}.get(to, "real")
             if to in ("preflight", "bench_stock", "paused"):  # these show the stock check itself: it has to run
                 self.stock_check = None
-            cfg["hardening_tiers"] = copy.deepcopy(SESSION1_TIERS)  # the owner's session 1, from before round L
+            # the owner's session 1, from before round L and before the default margin became 3: it ran at 2
+            cfg["hardening_tiers"] = copy.deepcopy(SESSION1_TIERS)
+            cfg["bench_margin_steps"] = 2
             self.new_session(cfg)
             self.s["full_pass"] = False
             ff(preds[to])
@@ -3292,7 +3368,7 @@ class Handler(BaseHTTPRequestHandler):
                         keys = ("id", "machine", "created_at", "updated_at", "status", "status_reason", "cpu_model", "bios_version", "cores_done", "cores_total",
                                 "validated_from")
                         tests = s["tests"] if core is None else [t for t in s["tests"] if core in t["cores"]]
-                        return {**{k: s.get(k) for k in keys}, "cores": [dict(r) for r in s.get("rows", [])],
+                        return {**{k: s.get(k) for k in keys}, "cores": SIM.core_rows(s),
                                 "bench": copy.deepcopy(s.get("bench")), "tests": list(reversed(tests[-limit:] if limit else tests))}
                 raise ApiError(404, f"session {sid} not found")
         if method == "POST" and path == "/api/machine":
@@ -3489,25 +3565,25 @@ class Handler(BaseHTTPRequestHandler):
         if margin is None:
             margin = min(10, (s.get("bench") or {}).get("margin", 2))
         complete = s["status"] == "completed" and not any(r["provisional"] for r in s["rows"] if r["core"] in s["order"])
-        # round L: against the values in this response, at its margin
-        contra = SIM.contradictions(s, SIM.sheet_values(s, margin))
+        # capped by this machine's test runs, and not final where a later one failed a value: at this response's margin
+        sheet = SIM.sheet_rows(s, margin)
         rows, lines = [], []
         for r in s["rows"]:
             if r["core"] not in s["order"]:
                 continue
-            v = r["best"] if r["phase"] == "hardened" else None
-            rec = SIM.sheet_value(s, r, margin)
+            x = sheet[r["core"]]
+            rec = x["recommended_bios"]
             perf = (s.get("perf") or {}).get(r["core"])
-            rows.append({"core": r["core"], "phase": r["phase"], "validated": v, "provisional": r["provisional"],
+            rows.append({"core": r["core"], "phase": r["phase"], "validated": x["validated"], "provisional": r["provisional"],
                          "recommended_bios": rec,
-                         "perf": None if not perf else {k: x for k, x in perf.items() if not k.startswith("_")},
-                         "note": r.get("note"), "contradicted": contra.get(r["core"])})
+                         "perf": None if not perf else {k: v for k, v in perf.items() if not k.startswith("_")},
+                         "note": x["note"], "contradicted": x["contradicted"]})
             shown = "(excluded)" if r["phase"] == "excluded" else "(not finished)" if rec is None else \
-                f"{signed(rec)}{' (provisional)' if r['provisional'] else ' (not final: a later test failed it)' if r['core'] in contra else ''}"
+                f"{signed(rec)}{' (not final: a later test failed it)' if x['contradicted'] else ' (provisional)' if r['provisional'] else ''}"
             line = f"Core {r['core']}: {shown}"
-            lines.append(f"{line} – {r['note']}" if r.get("note") else line)
+            lines.append(f"{line} – {x['note']}" if x["note"] else line)
         return {"session_id": s["id"], "machine": s.get("machine"), "complete": complete, "margin": margin, "cores": rows,
-                "contradicted_cores": sorted(contra), "text": "\n".join(lines)}
+                "contradicted_cores": [r["core"] for r in rows if r["contradicted"]], "text": "\n".join(lines)}
 
     def stream(self):
         raw = self.headers.get("Last-Event-ID")

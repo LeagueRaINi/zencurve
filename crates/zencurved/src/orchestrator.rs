@@ -1243,6 +1243,8 @@ impl Orchestrator {
             stock_check_owed: false,
             poweroff_when_done: s.poweroff_when_done,
             failures: Vec::new(),
+            bios_version: s.bios_version,
+            max_positive_offset: TunerConfig::default().max_positive_offset,
             validate_again_s: None,
             validated_from: s.validated_from,
         });
@@ -1490,6 +1492,8 @@ impl Orchestrator {
                     tuner: Some(tuner),
                     poweroff_when_done: s.poweroff_when_done,
                     failures: self.check_failures.clone(),
+                    bios_version: s.bios_version.clone(),
+                    max_positive_offset: cfg.max_positive_offset,
                 })
             }
             None => self.unloadable.clone(),
@@ -2727,8 +2731,9 @@ impl Orchestrator {
         self.shared.bump_events();
     }
 
-    /// The values `/api/results` shows (at the session's own margin) for this machine's
-    /// newest session, when it completed: what a recheck tries.
+    /// The values `/api/results` shows (at the session's own margin, capped by this
+    /// machine's test-run failures) for its newest session, when it completed: what a
+    /// recheck tries.
     fn sheet(&self) -> Result<BTreeMap<CoreId, CoOffset>, ApiError> {
         let none = || {
             ApiError::new(
@@ -2741,6 +2746,14 @@ impl Orchestrator {
                 crate::api::sheet(
                     &s.tuner.status(),
                     crate::api::bench_margin(s.tuner.config()),
+                    crate::api::Against {
+                        failures: &self.check_failures,
+                        since: s.created_at,
+                        direction: s.tuner.config().direction,
+                        machine: self.machine_id,
+                        bios: &s.bios_version,
+                        max_positive: s.tuner.config().max_positive_offset,
+                    },
                 )
             }
             (Some(_), _) | (None, None) => return Err(none()),
@@ -2754,7 +2767,14 @@ impl Orchestrator {
                     results,
                     &stored.baselines,
                     stored.default_margin,
-                    None,
+                    Some(crate::api::Against {
+                        failures: &self.check_failures,
+                        since: stored.summary.created_at,
+                        direction: stored.direction,
+                        machine: stored.summary.machine,
+                        bios: &stored.summary.bios_version,
+                        max_positive: stored.max_positive_offset,
+                    }),
                 )
                 .cores
                 .into_iter()
@@ -2866,6 +2886,11 @@ impl Orchestrator {
                 &restore,
                 crate::check::steps(&req, &cfg),
                 &boot,
+                self.shared
+                    .bios
+                    .version
+                    .as_deref()
+                    .filter(|v| !v.is_empty()),
                 UnixMillis::now(),
             )
             .map_err(internal)?;
@@ -3021,12 +3046,18 @@ impl Orchestrator {
             tracing::error!("restoring the controller cpuset: {e}");
         }
         drop(exchange_hold);
-        let (state, failed_cores, message) = if refused {
+        let outcome = if refused {
             // Not run: the SMU refused its Curve Shaper +10 (the check's answer).
-            (StepState::NotRun, Vec::new(), None)
+            crate::check::StepOutcome {
+                state: StepState::NotRun,
+                failed_cores: Vec::new(),
+                message: None,
+                fail_class: None,
+            }
         } else {
             crate::check::step_outcome(&report)
         };
+        let state = outcome.state;
         // The next core is loaded once the CPU has cooled down, as after a tuner test.
         self.check_cool_until = matches!(report.verdict, Verdict::Thermal { .. }).then(|| {
             Instant::now()
@@ -3037,8 +3068,9 @@ impl Orchestrator {
         step.state = state;
         step.ended_at = Some(UnixMillis::now());
         step.ran_s = Some(ran.elapsed().as_secs_f64());
-        step.failed_cores = failed_cores;
-        step.message = message;
+        step.failed_cores = outcome.failed_cores;
+        step.message = outcome.message;
+        step.fail_class = outcome.fail_class;
         step.coverage = report.coverage.clone();
         step.vcore_v = vcore_v.filter(|_| state == StepState::Passed);
         if let Some(bench) = report.bench.filter(|_| state == StepState::Passed) {

@@ -186,7 +186,11 @@ daemon (averages, the Tctl maximum of maxima, never two boots in one row).
 
 Mock only, unsigned. All answer JSON.
 
-`POST /dev/jump?to=<target>` resets the simulation and fast-forwards to a state:
+`POST /dev/jump?to=<target>` resets the simulation and fast-forwards to a state. Its sessions reproduce the owner's
+session 1, stored at the safety margin 2 it ran with; a session started from the UI uses the saved config (margin 3 by
+default). Test runs hold every session's values as the tuner does: a stability failure of a stress load charged to one
+core alone (it alone loaded) caps that core's value one count short of the failure, with a `note` saying so; a failure
+no single core is charged with (several cores loaded together) makes the values they ran at `contradicted`, not final.
 
 | Target | State |
 |---|---|
@@ -218,15 +222,15 @@ Mock only, unsigned. All answer JSON.
 | `clock_check` | The clock check of core 7 under way (2 of 4 runs done; `--speed 1` to see it) |
 | `checks_none` | Complete, and no test of the owner's own on record ("Run a test" empty) |
 | `check_running` | Complete, and a test of the owner's own runs: zencurve bursts on each core at the sheet values, core 3 already failed |
-| `check_crashed` | That test to its end: core 3 fails, core 6 crashes the machine (recorded after the reboot), core 7 not run |
-| `check_failed` | The same with core 6 at 0: cores 3 and 6 fail, no crash |
+| `check_crashed` | That test to its end: core 3 fails, core 6 crashes the machine (recorded after the reboot), core 7 not run. Each was alone under load: both values are capped |
+| `check_failed` | The same with core 6 at 0: cores 3 and 6 fail, no crash (both capped; core 6 past its baseline, at +1) |
 | `check_passed` | Prime95 AVX2 on each core: passed |
-| `check_together` | zencurve bursts on all cores together for 30 min: failed, cores 3 and 6 named |
+| `check_together` | zencurve bursts on all cores together for 30 min: failed, cores 3 and 6 named (several loaded: both not final, nothing capped) |
 | `check_error` | Prime95 on each core, core 2 stopped by a thermal limit: `error` |
 | `recheck_running` | "Recheck these values" under way: past the full passes, the cores alone, core 3 failed already |
 | `recheck_control` | The recheck with core 6 at 0: cores 3 and 6 failed alone, the Prime95 control of core 3 runs |
-| `recheck_failed` | That recheck to its end: cores 3 and 6 fail under zencurve's load and pass under Prime95 |
-| `recheck_crashed` | The recheck at the sheet values: core 3 fails, core 6 crashes the machine |
+| `recheck_failed` | That recheck to its end: cores 3 and 6 fail under zencurve's load (alone: capped) and pass under Prime95 |
+| `recheck_crashed` | The recheck at the sheet values: core 3 fails, core 6 crashes the machine (each alone: both capped) |
 | `recheck_passed` | The recheck a count short of every burst limit: every core passes alone, then all together |
 | `recheck_error` | As `recheck_passed`, but core 0's step alone ends without a result (zc-torture could not prove a clean run): the cores together still run, the run ends `error` |
 | `recheck_error_alone` | The same as recorded before this rule: the run ended after the cores alone, nothing ran together |
@@ -234,10 +238,10 @@ Mock only, unsigned. All answer JSON.
 | `recheck_pair` | As `recheck_passed`, but stopped while the best-rated pair runs together |
 | `check_bench` | The benchmark of every core at the sheet's values, each alone, with clock and change against stock |
 | `check_curve_shaper` | The Curve Shaper check run to its verdict (`--curve-shaper` decides which) |
-| `check_contradicted` | Round L: the owner's session 1 (core 7 at −30 on the sheet), then his run 11: Prime95 AVX2 large bursts, 30 min per core, the others at their offsets, High performance: core 7 fails at FFT 5600K. Its value is `contradicted`, the sheet not final |
-| `check_contradicted_many` | The same, then zencurve bursts at the sheet values: core 3 fails, core 6 crashes the machine (cores 3, 6, 7 contradicted) |
-| `validate_again_running` | `check_contradicted`, then "Validate again": session 2 runs, core 7 backing off under Prime95 AVX2 large (one full pass) |
-| `validated_again` | That session to its end: complete, core 7 on its new value; the old sheet stays in the history |
+| `check_contradicted` | The owner's session 1 (core 7 proven at −32, −30 on the sheet), then his run 11: Prime95 AVX2 large bursts, 30 min per core, the others at their offsets, High performance: core 7 fails at −30, FFT 5600K. Charged to core 7 alone, it caps the value: validated −29, sheet −27, note "Capped: failed at -30 in test run N (D Mon), although this session passed -32."; the session stays complete and final |
+| `check_contradicted_many` | The same, then zencurve bursts at the (capped) sheet values on every core but 6 together, the tool naming core 3, then on cores 5 and 6 together, the machine crashing with no core named: cores 3, 5 and 6 not final (`contradicted`), core 7 capped |
+| `validate_again_running` | `check_contradicted`, then "Validate again": session 2 runs, core 7 hardening again from −32 under Prime95 AVX2 large (one full pass), where it fails |
+| `validated_again` | That session to its end: complete, core 7 proven at −31 and capped by run 11 to −29 (sheet −27, note "… although this session passed -31."); the old sheet stays in the history, capped the same way |
 | `check_full_pass_running` | Prime95 AVX2 large on cores 0–2, each until one full pass (`coverage: full_pass`), core 1 under way |
 | `check_full_pass` | The same on cores 5–7: 5 and 6 pass one full pass (26 FFT sizes), 7 fails at FFT 5600K |
 | `check_full_pass_capped` | As `check_full_pass`, but core 5 reached the 45 min cap after 17 FFT sizes: no full pass |

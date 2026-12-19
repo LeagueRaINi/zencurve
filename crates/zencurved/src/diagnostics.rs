@@ -44,8 +44,9 @@ impl Drop for Turn {
     }
 }
 
-/// `ms` as `2026-12-15 08:04:11 UTC` (days to a civil date after Howard Hinnant).
-pub(crate) fn utc(ms: UnixMillis) -> String {
+/// `ms` as year, month (1-12), day and seconds into the day, UTC (days to a civil date
+/// after Howard Hinnant).
+fn civil(ms: UnixMillis) -> (i64, i64, i64, i64) {
     let secs = i64::try_from(ms.0 / 1000).unwrap_or(0);
     let (days, rem) = (secs.div_euclid(86_400), secs.rem_euclid(86_400));
     let z = days + 719_468;
@@ -56,6 +57,26 @@ pub(crate) fn utc(ms: UnixMillis) -> String {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
+    (year, month, day, rem)
+}
+
+/// `ms` as `18 Dec` (UTC).
+pub(crate) fn day_month(ms: UnixMillis) -> String {
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let (_, month, day, _) = civil(ms);
+    let name = usize::try_from(month - 1)
+        .ok()
+        .and_then(|m| MONTHS.get(m))
+        .copied()
+        .unwrap_or("?");
+    format!("{day} {name}")
+}
+
+/// `ms` as `2026-12-15 08:04:11 UTC`.
+pub(crate) fn utc(ms: UnixMillis) -> String {
+    let (year, month, day, rem) = civil(ms);
     format!(
         "{year:04}-{month:02}-{day:02} {:02}:{:02}:{:02} UTC",
         rem / 3600,

@@ -47,8 +47,23 @@ pub struct SessionBench {
     /// Every core at its validated value backed off by `margin_steps`, after validation.
     pub tuned: Option<BenchSummary>,
     /// Fine steps toward the baseline between a validated value and its benchmarked one
-    /// (`TunerConfig::bench_margin_steps`, the results page's default margin).
+    /// (`TunerConfig::bench_margin_steps`, the results page's default margin). Absent in
+    /// results stored before it existed: those ran at the old default of 2.
+    #[serde(default = "legacy_margin_steps")]
     pub margin_steps: u32,
+}
+
+fn legacy_margin_steps() -> u32 {
+    config::LEGACY_BENCH_MARGIN_STEPS
+}
+
+/// A stored summary from before the benchmark existed: no benchmark, the old margin.
+fn legacy_session_bench() -> SessionBench {
+    SessionBench {
+        stock: None,
+        tuned: None,
+        margin_steps: config::LEGACY_BENCH_MARGIN_STEPS,
+    }
 }
 
 impl Default for SessionBench {
@@ -145,8 +160,9 @@ pub struct ResultSummary {
     /// Why completed values are still provisional.
     pub reason: Option<String>,
     pub cores: Vec<CoreResult>,
-    /// Absent in summaries stored before the benchmark existed.
-    #[serde(default)]
+    /// Absent in summaries stored before the benchmark existed (then at the old margin
+    /// of 2).
+    #[serde(default = "legacy_session_bench")]
     pub bench: SessionBench,
 }
 

@@ -355,8 +355,10 @@ Static files: `Cache-Control: no-cache`. The UI therefore has no inline scripts,
 - `cores[].note`: a sentence on the core's value, else null: a positive value
   (`Needs more voltage than stock with your boost override.` or `Needs more voltage than
   stock: unstable at 0.`), or a core unstable at every positive value allowed
-  (`Unstable even with +10, the most voltage positive offsets may give.`). Also in
-  `/api/results` `cores[]`.
+  (`Unstable even with +10, the most voltage positive offsets may give.`), and a value a
+  test run capped (`Capped: failed at -30 in test run 11 (18 Dec), although this session
+  passed -31.`, after any other sentence; see `validated` in `/api/results`). Also in
+  `/api/results` `cores[]` and `/api/sessions/{id}` `cores[]`.
 - `cores[].contradicted`: a test run (`POST /api/check`, a recheck included) of this
   machine that ended after the session started failed the core, or crashed the machine
   with it under test, at an offset as aggressive as the core's value in `/api/results`
@@ -373,7 +375,9 @@ Static files: `Cache-Control: no-cache`. The UI therefore has no inline scripts,
   contradicts every core loaded then, when each of them ran at its value or less
   aggressively (a core not on the sheet does not count either way); its `message` says
   so: `The machine crashed while cores 0-7 ran at their values; no single core was
-  named.` If one of them ran deeper than its value, it says nothing. A later session
+  named.` If one of them ran deeper than its value, it says nothing. A failure that
+  caps the core's value (see `validated` in `/api/results`) never contradicts it: the
+  capped value lies beyond it. A later session
   starts with none (it started after the failure). `session.contradicted_cores` lists
   the cores with one, ascending; empty when none. Also in `/api/results` (at the margin
   asked for) and `/api/sessions/{id}` `cores[]`.
@@ -381,7 +385,8 @@ Static files: `Cache-Control: no-cache`. The UI therefore has no inline scripts,
   `confirming` | `confirmed` | `failed_confirm` | `backoff_preconfirm` |
   `backoff_confirming` | `hardening_t1` | `hardening_t2` | `hardened` | `excluded` (taken
   out by the user: stays at `baseline`, is never the core under test, `best` null,
-  `provisional` false). `best` may be null.
+  `provisional` false). `best` may be null; it is capped by test runs as `validated` in
+  `/api/results`.
   `provisional` stays true until the session completes all validation (I9).
 - `telemetry` fields may be null (sensor missing). `telemetry.fans`: every header that
   reports a speed above 0 or is set to `fixed`; empty when fan control is unavailable.
@@ -436,12 +441,36 @@ last `log` id and the server replays the newer lines.
 `?session=<id>` returns the results of any past session, also of another machine's
 (history; `session_id` in the answer says which). Without it: this machine's latest.
 
-`validated` = best proven offset (null if none yet). `recommended_bios` = `validated` moved
-`margin` counts toward the core's baseline (its offset when the session started: 0, or
-the BIOS's own value in a session with `inherit_current`), never crossing it. `margin`
+`validated` = best proven offset (null if none yet). A test run of the session's machine
+(`POST /api/check`, before or after the session) counts like a failure the session found
+itself when it failed the core at a known offset under a stress load (a calculation
+error or wrong result, a crash or a machine check) with that core alone loaded, or with
+a machine check naming it alone (`fail_class` `mce`, also with other cores loaded), and
+ran under the session's BIOS (a run from before zencurve recorded the BIOS of test
+runs: any BIOS of the machine). Not runs stopped by the owner, thermal stops, tool or
+apparatus errors, benchmark, memory and Curve Shaper check runs, a failure of several
+cores loaded together that the tool alone names one core for or that names none, and
+at offset 0 a crash of the machine, a machine check or a step stored without its
+`fail_class` (at stock those are no Curve Optimizer problem, as the tuner holds).
+Such a failure at the session's value or less aggressive (with `direction` negative: at
+or above it) caps it: `validated` is then one count short of the least aggressive such
+failure (failed at -30: -29; failed at +2: +3), but never past the session's
+`max_positive_offset` (a core that failed at +10 with a limit of +10 stays at +10 on the
+sheet, and its note says it may not be stable even there: `Capped at +10, the most
+voltage positive offsets may give: failed at +10 in test run 15 (18 Dec), although this
+session passed +8. It may not be stable even there.`), and `note` says so (the day is UTC). The
+cap only moves a value toward safety, so it needs no validation again and changes
+neither `provisional` nor `complete`. A failure more aggressive than the value changes
+nothing. `recommended_bios` = `validated` moved `margin` counts toward the core's
+baseline (its offset when the session started: 0, or the BIOS's own value in a session
+with `inherit_current`), never crossing it; when a test run failed the core at or past
+its baseline, the cap lies past it and the margin goes on from the cap, further toward
+safety. A recheck (`"preset": "recheck"`) tries these values. `margin`
 0-10; without the parameter it is the session's benchmark margin (its config's
-`bench_margin_steps` fine steps, 2 counts by default). The tuned benchmark backs off by
-the same rule, so the values recommended by default are the ones it was measured at.
+`bench_margin_steps` fine steps, 3 counts by default; a session stored without the setting
+ran at 2). The tuned benchmark backs off by
+the same rule, so the values recommended by default are the ones it was measured at
+(a capped value excepted: `perf.offset` says where it was measured).
 404 if no session.
 
 `perf` (also in `/api/status` `cores[]` and `/api/sessions/{id}` `cores[]`): what the
@@ -1067,7 +1096,7 @@ the CPU's FFT code, so this is the list to choose one size from.
   "steps": [
     { "core": 0, "workload": { "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" }, "shape": "sustained" }, "minutes": 5, "role": null, "power_plan": "balanced",
       "state": "passed", "started_at": 1765750000000, "ended_at": 1765750300000, "ran_s": 300.0, "failed_cores": [], "message": null },
-    { "core": 3, "state": "failed", "started_at": 1765750300000, "ended_at": 1765750432000, "ran_s": 132.0, "failed_cores": [3], "message": "zc-torture: wrong result on CPU 3 (pattern chatter)" },
+    { "core": 3, "state": "failed", "started_at": 1765750300000, "ended_at": 1765750432000, "ran_s": 132.0, "failed_cores": [3], "message": "zc-torture: wrong result on CPU 3 (pattern chatter)", "fail_class": { "kind": "computation" } },
     { "core": 6, "state": "crashed", "started_at": 1765750432000, "ended_at": null, "ran_s": 115.0, "failed_cores": [6], "message": null },
     { "core": 7, "state": "not_run", "started_at": null, "ended_at": null, "ran_s": null, "failed_cores": [], "message": null }
   ]
@@ -1116,7 +1145,11 @@ the CPU's FFT code, so this is the list to choose one size from.
   run's last sign of life, so within 30 s), null before it started. `failed_cores`: the
   cores the tool blamed (none when it could not tell), for a crash the core under test
   (`each`) or none (`together`). `message`: the tool's words for `failed`, the sentence
-  for `error`, else null.
+  for `error`, else null. `fail_class`: what kind of failure a `failed` step was, else
+  null (also for steps stored before it was kept): `{ "kind": "computation" }` (a wrong
+  result), `{ "kind": "crashed", "signal": 11 }` (the tool died by a signal), `{ "kind":
+  "mce", "corrected": false }` (a machine check; it names its core itself), `{ "kind":
+  "exited", "code": 3 }` (the tool exited without saying why).
 - A run's log lines carry `session: null`, except the Curve Shaper check that runs as
   part of a session's start: its lines are that session's.
 

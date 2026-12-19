@@ -139,6 +139,34 @@ fn settings_saved_before_the_new_tiers_get_them_in_front() {
     assert!(first.label.contains(AVX2_LARGE), "{}", first.label);
 }
 
+/// The owner's settings carry the old default margin of 2: as the next session's settings
+/// they load with the new default of 3 and say so. A margin the owner chose (saved in
+/// format 2, or any other value) stays, and a stored session's config keeps its 2.
+#[test]
+fn saved_settings_at_the_old_default_margin_get_the_new_one() {
+    let day3 = include_str!("data/owner-7700x-config-day3.json");
+    let (cfg, notes) = TunerConfig::from_saved_settings(day3);
+    assert_eq!(cfg.bench_margin_steps, 3);
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.field.as_deref() == Some("bench_margin_steps")),
+        "{notes:?}"
+    );
+    assert_eq!(TunerConfig::from_json(day3).0.bench_margin_steps, 2);
+
+    let mut chosen = cfg.clone();
+    chosen.bench_margin_steps = 2;
+    let (again, notes) = TunerConfig::from_saved_settings(&chosen.to_json());
+    assert_eq!((again.bench_margin_steps, notes.len()), (2, 0), "{notes:?}");
+
+    let four = day3.replace("\"bench_margin_steps\":2", "\"bench_margin_steps\":4");
+    assert_eq!(
+        TunerConfig::from_saved_settings(&four).0.bench_margin_steps,
+        4
+    );
+}
+
 /// A session stored with confirmations longer than the default caps (an hour here) still
 /// loads; its full-pass tests run at least that hour.
 #[test]

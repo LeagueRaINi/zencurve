@@ -729,6 +729,9 @@ pub fn session_text(
         failures,
         since: sum.created_at,
         direction: s.direction,
+        machine: sum.machine,
+        bios: &sum.bios_version,
+        max_positive: s.max_positive_offset,
     };
     let sheet = crate::api::stored_results(
         sum.id.0,
@@ -792,9 +795,22 @@ pub fn session_text(
     };
     let _ = writeln!(out, "{verdict}");
 
+    // Cores a test run failed at or past their starting value: their value lies beyond
+    // it, moved away from the failure.
+    let past_start: Vec<zc_core::CoreId> = sheet
+        .cores
+        .iter()
+        .filter(|c| {
+            let baseline = s.baselines.get(&c.core).copied().unwrap_or(0);
+            matches!((c.validated, c.recommended_bios), (Some(v), Some(r)) if away_from_start(v, r, baseline))
+        })
+        .map(|c| c.core)
+        .collect();
+
     let _ = writeln!(
         out,
-        "\nBIOS entry sheet: Curve Optimizer per core, each validated value moved {margin} counts toward the core's starting value."
+        "\nBIOS entry sheet: Curve Optimizer per core, each validated value moved {margin} counts toward the core's starting value.{}",
+        past_start_words(&past_start)
     );
     for line in sheet.text.lines() {
         let _ = writeln!(out, "  {line}");
@@ -827,6 +843,16 @@ pub fn session_text(
                         "Core {core}: validated at {}; the sheet gives the same value.",
                         offset(validated)
                     ),
+                    // (A test run failed it at or past its starting value: the margin
+                    // goes away from that failure, not toward the starting value.)
+                    Some(_) | None if away_from_start(validated, value, baseline) => {
+                        format!(
+                            "Core {core}: validated at {}; the sheet gives {}, {} counts further from the value that failed.",
+                            offset(validated),
+                            offset(value),
+                            value.abs_diff(validated)
+                        )
+                    }
                     Some(_) | None => format!(
                         "Core {core}: validated at {}; the sheet gives {}, {} counts toward its starting value {}.",
                         offset(validated),
@@ -995,6 +1021,28 @@ fn runs_text(machine: &str, checks: &[CheckRecord]) -> String {
         }
     }
     out
+}
+
+/// `value` lies on the far side of `validated` from the core's starting value: a test run
+/// failed it at or past that, and its margin goes away from the failure.
+fn away_from_start(validated: CoOffset, value: CoOffset, baseline: CoOffset) -> bool {
+    (value - validated) * (baseline - validated) < 0
+}
+
+/// The sheet header's exception for `cores` ([`away_from_start`]), with a leading space;
+/// empty when none.
+fn past_start_words(cores: &[zc_core::CoreId]) -> String {
+    match cores {
+        [] => String::new(),
+        [one] => format!(
+            " Not core {}: a test run failed it at or past its starting value, so its value lies beyond that, moved away from the failure.",
+            one.0
+        ),
+        many => format!(
+            " Not {}: a test run failed each at or past its starting value, so their values lie beyond that, moved away from the failure.",
+            crate::check::cores_words(many)
+        ),
+    }
 }
 
 fn store_error(e: &zc_store::StoreError) -> String {
@@ -1377,6 +1425,7 @@ mod tests {
             default_margin: 3,
             baselines: BTreeMap::new(),
             direction: -1,
+            max_positive_offset: 10,
         };
         let text = session_text(&fixture, "Desk PC (machine profile 2)", &[]);
         let expect = [
@@ -1441,8 +1490,9 @@ mod tests {
         }
 
         // The owner's case: after the session, a test run failed core 0 at its sheet
-        // value. Its copy must not call the values validated any more. A failure before
-        // the session, or one deeper than the sheet value, says nothing about the value.
+        // value, with other cores and no core named. Its copy must not call the values
+        // validated any more. A failure before the session, or one deeper than the sheet
+        // value, says nothing about the value.
         let failure = |run_id, at, offset| {
             (
                 CoreId(0),
@@ -1455,6 +1505,9 @@ mod tests {
                         .into(),
                     unit: Some("5600K".into()),
                     loaded: Vec::new(),
+                    caps: false,
+                    machine: MachineId(2),
+                    bios: None,
                 },
             )
         };
@@ -1477,6 +1530,19 @@ mod tests {
             "NOT FINAL: a later test failed core 0 at -27 (Prime95 AVX2 large, test run 11,",
             "  Core 0: -27 (not final: a later test failed it)",
             "Not final: a later test failed it at -27 (Prime95 AVX2 large, test run 11, at 5600K): FATAL ERROR",
+        ] {
+            assert!(text.contains(e), "missing {e:?} in:\n{text}");
+        }
+
+        // A wrong result of core 0 alone at stock: its value is capped past its starting
+        // value, and the margin goes on from there, away from the failure.
+        let (core, mut at_stock) = failure(12, 1_765_900_000_000, 0);
+        at_stock.caps = true;
+        let text = session_text(&fixture, "Desk PC (machine profile 2)", &[(core, at_stock)]);
+        for e in [
+            "toward the core's starting value. Not core 0: a test run failed it at or past its starting value",
+            "  Core 0: +4 – Capped: failed at 0 in test run 12",
+            "Core 0: validated at +1; the sheet gives +4, 3 counts further from the value that failed.",
         ] {
             assert!(text.contains(e), "missing {e:?} in:\n{text}");
         }

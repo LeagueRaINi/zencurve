@@ -1851,10 +1851,11 @@ fn a_test_run_gives_every_core_its_value_back_and_a_crash_is_recorded_on_the_nex
 }
 
 /// The owner's case: a test run after the session failed a core at its sheet value (here
-/// zencurve's own load crashes the machine at it). That value is not final any more,
-/// wherever it is shown, until "validate again" starts a new session from the values:
-/// that one starts without the failure, and the old session stays in the history as it
-/// was.
+/// zencurve's own load crashes the machine at it, with another core loaded too and no
+/// core named: a failure charged to the core alone would cap its value instead). That
+/// value is not final any more, wherever it is shown, until "validate again" starts a
+/// new session from the values: that one starts without the failure, and the old
+/// session stays in the history as it was.
 #[test]
 fn a_later_failure_makes_a_value_not_final_until_it_is_validated_again() {
     let (_t, dir) = tmp();
@@ -1904,7 +1905,15 @@ fn a_later_failure_makes_a_value_not_final_until_it_is_validated_again() {
     );
 
     let zencurve = json!({ "kind": "stress", "spec": { "backend": "zencurve", "mode": "avx2", "fft": "small" } });
-    let run = test_run(&[core.0], &json!({ core.0.to_string(): value }), &zencurve);
+    let other = if core.0 == 0 { 1 } else { 0 };
+    let run = json!({
+        "cores": [core.0, other],
+        "co": { core.0.to_string(): value, other.to_string(): 0 },
+        "mode": "together",
+        "workload": zencurve,
+        "minutes": 1
+    })
+    .to_string();
     let (code, body) = phone.call(&d, "POST", "/api/check", &run);
     assert_eq!(code, 200, "{body}");
     let run_id = body["id"].clone();

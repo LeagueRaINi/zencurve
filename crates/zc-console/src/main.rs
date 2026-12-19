@@ -40,10 +40,11 @@ usage: zencurve-console [--socket PATH]   the daemon's local socket (default /ru
                                           there need a paired device)";
 
 /// The web theme's colours for the Linux console's 16 palette slots (`ui::Theme::linux`
-/// uses 0 background, 1 danger, 2 accent, 3 warning, 4 selection, 7 secondary text,
-/// 8 faint text, 15 text; the rest repeat them).
+/// uses 0 background, 1 danger, 2 accent, 3 warning, 4 selection, 5 graph hatching,
+/// 6 graph fill (a dark accent), 7 secondary text, 8 faint text, 15 text; the rest repeat
+/// them).
 const PALETTE: [&str; 16] = [
-    "0b0c0f", "f2625f", "4bdcbf", "e9b44c", "232730", "878c96", "4bdcbf", "aeb2ba", "878c96",
+    "0b0c0f", "f2625f", "4bdcbf", "e9b44c", "232730", "3a3f4a", "1a4a41", "aeb2ba", "878c96",
     "f2625f", "4bdcbf", "e9b44c", "232730", "878c96", "4bdcbf", "f0f1f4",
 ];
 

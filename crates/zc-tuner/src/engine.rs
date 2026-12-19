@@ -9,7 +9,7 @@
 //! the snapshot ([`crate::CoreEvidence`], `co_survived`, the validation cursor).
 
 use crate::config::{
-    ConfigIssue, DEFAULT_BENCH_MARGIN_STEPS, HardeningTier, TierProfile, TunerConfig,
+    ConfigIssue, HardeningTier, LEGACY_BENCH_MARGIN_STEPS, TierProfile, TunerConfig,
 };
 use crate::machine::{Rules, TierStep};
 use crate::order::{self, Cursors};
@@ -521,7 +521,7 @@ struct LooseConfig {
 impl Default for LooseConfig {
     fn default() -> Self {
         Self {
-            bench_margin_steps: DEFAULT_BENCH_MARGIN_STEPS,
+            bench_margin_steps: LEGACY_BENCH_MARGIN_STEPS,
             direction: default_direction(),
         }
     }
@@ -531,8 +531,9 @@ fn default_direction() -> i32 {
     TunerConfig::default().direction
 }
 
+/// A stored config without the field predates it: its benchmark ran at the old default.
 fn default_margin_steps() -> u32 {
-    DEFAULT_BENCH_MARGIN_STEPS
+    LEGACY_BENCH_MARGIN_STEPS
 }
 
 #[derive(Default, Deserialize)]

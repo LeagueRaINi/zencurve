@@ -778,6 +778,7 @@ impl App {
         }
         self.telemetry.push(TelemetryRow {
             at: s.at,
+            boot_id: None,
             tctl_c: s.telemetry.tctl_c,
             package_w: s.telemetry.package_w,
             vcore_v: s.telemetry.vcore_v,

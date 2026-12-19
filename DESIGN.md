@@ -70,8 +70,11 @@ Every slice upholds these; each is backed by a test where it can be.
 - **I9 Results are final only after validation.** The UI marks per-core values as
   provisional until the session completes all validation stages. The final table lists
   BIOS core numbers, the validated offset, and the recommended BIOS value (default margin
-  2 toward the offset the core started the session with, which is zero unless the session
-  inherited the BIOS's values; adjustable in the UI).
+  3 toward the offset the core started the session with, which is zero unless the session
+  inherited the BIOS's values; adjustable in the UI). A stability failure of one core in
+  the owner's own test run on the same machine and BIOS counts as if the session had
+  found it: the validated offset is capped one count short of it, which only moves it
+  toward safety and needs no validation again, and the core says why.
 - **I10 Fans are the owner's choice, and the BIOS's whenever zencurved is not running.**
   zencurve writes a fan or pump header only when the owner set it to a fixed duty or a
   temperature curve; any other header is never written, not even to probe it. Set headers
@@ -227,7 +230,7 @@ Settings that must work without the database live in files next to it:
 | `sessions` | id, machine, created/updated, status, status_reason, config_json, cpu_model, bios_version, kernel, snapshot_json (TunerSnapshot), the machine's fingerprint (BIOS, memory speed, CPU) its values hold for |
 | `pending_test` | at most one row: session, request_json, boot_id, started_at |
 | `test_log` | every finished test: session, request_json, report_json (or crash_json), verdict kind, core(s), offset(s), started/ended, the core a recovered crash was charged to |
-| `checks` | the owner's test runs: machine, request, every core's value before it (restored after it), state, reason, steps, the boot it ran in; a `running` row is its write-ahead record (a crash is recorded on the next boot) |
+| `checks` | the owner's test runs: machine, request, every core's value before it (restored after it), state, reason, steps, the boot and BIOS version it ran in; a `running` row is its write-ahead record (a crash is recorded on the next boot) |
 | `events` | narrative log: id, session, at, level, core, message |
 | `mce_events` | decoded machine checks with boot id and attribution |
 

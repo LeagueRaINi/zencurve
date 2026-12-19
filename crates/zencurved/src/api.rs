@@ -165,12 +165,29 @@ pub struct CoreJson {
     pub hardening_tier: Option<usize>,
     /// What the benchmark says of the core's clock; as in `/api/results`.
     pub perf: Option<zc_tuner::CorePerf>,
-    /// A sentence on the value: a positive one needs more voltage than stock, or the core
-    /// is unstable even with the most positive offsets may give.
+    /// A sentence on the value: a positive one needs more voltage than stock, the core is
+    /// unstable even with the most positive offsets may give, or a test run capped it.
     pub note: Option<String>,
     /// A later test run failed the core at its sheet value (default margin) or less
     /// aggressively: the value is not final.
     pub contradicted: Option<Contradiction>,
+}
+
+impl CoreJson {
+    /// The tuner's row as its sheet row (`row`, default margin) has it: the value capped
+    /// by the machine's test-run failures, the note, the contradiction.
+    fn with_sheet(c: &CoreStatus, row: Option<&ResultCore>) -> Self {
+        let base = Self::from(c);
+        match row {
+            Some(r) => Self {
+                best: r.validated,
+                note: r.note.clone(),
+                contradicted: r.contradicted.clone(),
+                ..base
+            },
+            None => base,
+        }
+    }
 }
 
 impl From<&CoreStatus> for CoreJson {
@@ -295,20 +312,12 @@ pub fn status(shared: &Shared) -> StatusJson {
         tools::fetching(&tool_rows),
     );
     let now = UnixMillis::now();
-    // The sheet at its default margin, held against the test runs since.
+    // The sheet at its default margin, held against the machine's test runs.
     let sheet = view
         .session
         .as_ref()
         .and_then(|s| results(s, s.default_margin));
-    let contradicted = |core: CoreId| {
-        sheet
-            .as_ref()?
-            .cores
-            .iter()
-            .find(|c| c.core == core)?
-            .contradicted
-            .clone()
-    };
+    let sheet_row = |core: CoreId| sheet.as_ref()?.cores.iter().find(|c| c.core == core);
     let session = view.session.as_ref().map(|s| SessionJson {
         id: s.id.0,
         created_at: s.created_at,
@@ -367,10 +376,7 @@ pub fn status(shared: &Shared) -> StatusJson {
         .map(|t| {
             t.cores
                 .iter()
-                .map(|c| CoreJson {
-                    contradicted: contradicted(c.core),
-                    ..CoreJson::from(c)
-                })
+                .map(|c| CoreJson::with_sheet(c, sheet_row(c.core)))
                 .collect()
         })
         .unwrap_or_default();
@@ -414,17 +420,32 @@ pub fn recommended_bios(validated: CoOffset, margin: u32, baseline: CoOffset) ->
 }
 
 /// The values `/api/results` recommends for the BIOS at `margin`, per core that has one
-/// (an excluded or unfinished core has none).
-pub fn sheet(tuner: &TunerStatus, margin: u32) -> BTreeMap<CoreId, CoOffset> {
+/// (an excluded or unfinished core has none), capped by the test-run failures of
+/// `against`.
+pub fn sheet(tuner: &TunerStatus, margin: u32, against: Against<'_>) -> BTreeMap<CoreId, CoOffset> {
+    result_cores(status_cores(tuner), margin, Some(against))
+        .into_iter()
+        .filter_map(|c| Some((c.core, c.recommended_bios?)))
+        .collect()
+}
+
+/// The tuner's rows as results, each with its baseline.
+fn status_cores(tuner: &TunerStatus) -> Vec<(zc_tuner::CoreResult, CoOffset)> {
     tuner
         .cores
         .iter()
-        .filter_map(|c| {
-            let validated = c.best?;
-            Some((
-                c.core,
-                sheet_value(validated, margin, c.baseline, c.perf.as_ref()),
-            ))
+        .map(|c| {
+            (
+                zc_tuner::CoreResult {
+                    core: c.core,
+                    phase: c.phase,
+                    best: c.best,
+                    provisional: c.provisional,
+                    perf: c.perf.clone(),
+                    note: c.note.clone(),
+                },
+                c.baseline,
+            )
         })
         .collect()
 }
@@ -462,18 +483,25 @@ pub struct ResultCore {
     pub contradicted: Option<Contradiction>,
 }
 
-/// A session's test-run failures, to hold its sheet against (`check::contradictions`):
-/// those of its machine after it started.
+/// A session's test-run failures, to hold its sheet against: those of its machine. Each
+/// that caps a value under the session's BIOS does (`check::cap`), any time; one after
+/// the session started at a sheet value or less aggressively makes it not final
+/// (`check::contradictions`).
 #[derive(Debug, Clone, Copy)]
 pub struct Against<'a> {
     pub failures: &'a [(CoreId, Contradiction)],
     pub since: UnixMillis,
     /// Its search direction (−1: toward negative offsets).
     pub direction: i32,
+    /// Its machine profile and the BIOS version its values are for (empty: unknown).
+    pub machine: zc_store::MachineId,
+    pub bios: &'a str,
+    /// The most voltage positive offsets may give in it (`max_positive_offset`).
+    pub max_positive: CoOffset,
 }
 
 /// An offset as the BIOS shows it: "+4" for a positive one.
-fn signed(v: CoOffset) -> String {
+pub(crate) fn signed(v: CoOffset) -> String {
     if v > 0 {
         format!("+{v}")
     } else {
@@ -498,33 +526,19 @@ pub struct ResultsJson {
 /// The loaded session's results; `None` when its state cannot be loaded here.
 pub fn results(session: &SessionView, margin: u32) -> Option<ResultsJson> {
     let tuner = session.tuner.as_ref()?;
-    let cores = tuner
-        .cores
-        .iter()
-        .map(|c| {
-            (
-                zc_tuner::CoreResult {
-                    core: c.core,
-                    phase: c.phase,
-                    best: c.best,
-                    provisional: c.provisional,
-                    perf: c.perf.clone(),
-                    note: c.note.clone(),
-                },
-                c.baseline,
-            )
-        })
-        .collect();
     let against = Against {
         failures: &session.failures,
         since: session.created_at,
         direction: session.search.map_or(-1, |(_, d)| d),
+        machine: session.machine,
+        bios: &session.bios_version,
+        max_positive: session.max_positive_offset,
     };
     Some(results_json(
         session.id.0,
         session.machine,
         tuner.phase == SessionPhase::Complete,
-        cores,
+        status_cores(tuner),
         margin,
         Some(against),
     ))
@@ -551,29 +565,61 @@ pub fn stored_results(
     results_json(id, machine, r.completed, cores, margin, against)
 }
 
-/// `cores`: each with its baseline. `against`: the test-run failures that may make a
-/// value not final.
-fn results_json(
-    session_id: i64,
-    machine: zc_store::MachineId,
-    completed: bool,
+/// The sheet's rows at `margin`: `cores`, each with its baseline. `against`: the
+/// test-run failures that cap a value (`validated` is then one count short of the
+/// failure, the margin on top of that, and `note` says why) or make it not final.
+fn result_cores(
     cores: Vec<(zc_tuner::CoreResult, CoOffset)>,
     margin: u32,
     against: Option<Against<'_>>,
-) -> ResultsJson {
+) -> Vec<ResultCore> {
     let mut cores: Vec<ResultCore> = cores
         .into_iter()
-        .map(|(c, baseline)| ResultCore {
-            core: c.core,
-            phase: c.phase,
-            validated: c.best,
-            provisional: c.provisional,
-            recommended_bios: c
-                .best
-                .map(|v| sheet_value(v, margin, baseline, c.perf.as_ref())),
-            perf: c.perf,
-            note: c.note,
-            contradicted: None,
+        .map(|(c, baseline)| {
+            let capped = against
+                .zip(c.best)
+                .and_then(|(a, best)| Some((a, crate::check::cap(c.core, best, a)?)));
+            let (validated, recommended_bios, note) = match capped {
+                Some((a, cap)) => {
+                    let toward = if a.direction > 0 { 1 } else { -1 };
+                    // A failure at or past the baseline leaves a cap beyond it, toward
+                    // safety: the margin goes on from there, further toward safety (in a
+                    // negative search no further than positive offsets may go).
+                    let value = if (cap.best - baseline) * toward < 0 {
+                        let v = cap.best.saturating_sub(
+                            toward.saturating_mul(i32::try_from(margin).unwrap_or(i32::MAX)),
+                        );
+                        if toward < 0 {
+                            v.min(a.max_positive.max(cap.best))
+                        } else {
+                            v
+                        }
+                    } else {
+                        sheet_value(cap.best, margin, baseline, c.perf.as_ref())
+                    };
+                    let note = match c.note {
+                        Some(n) => format!("{n} {}", cap.note),
+                        None => cap.note,
+                    };
+                    (Some(cap.best), Some(value), Some(note))
+                }
+                None => (
+                    c.best,
+                    c.best
+                        .map(|v| sheet_value(v, margin, baseline, c.perf.as_ref())),
+                    c.note,
+                ),
+            };
+            ResultCore {
+                core: c.core,
+                phase: c.phase,
+                validated,
+                provisional: c.provisional,
+                recommended_bios,
+                perf: c.perf,
+                note,
+                contradicted: None,
+            }
         })
         .collect();
     if let Some(a) = against {
@@ -586,6 +632,20 @@ fn results_json(
             c.contradicted = found.remove(&c.core);
         }
     }
+    cores
+}
+
+/// `cores`: each with its baseline. `against`: the test-run failures that may cap a
+/// value or make it not final.
+fn results_json(
+    session_id: i64,
+    machine: zc_store::MachineId,
+    completed: bool,
+    cores: Vec<(zc_tuner::CoreResult, CoOffset)>,
+    margin: u32,
+    against: Option<Against<'_>>,
+) -> ResultsJson {
+    let cores = result_cores(cores, margin, against);
     let contradicted_cores = cores
         .iter()
         .filter(|c| c.contradicted.is_some())
@@ -777,16 +837,17 @@ pub fn session_detail(
     failures: &[(CoreId, Contradiction)],
 ) -> SessionDetailJson {
     let status = d.snapshot.and_then(|snap| snapshot_status(shared, snap));
-    let mut contradicted = status
+    let against = Against {
+        failures,
+        since: d.summary.created_at,
+        direction: d.config.direction,
+        machine: d.summary.machine,
+        bios: &d.summary.bios_version,
+        max_positive: d.config.max_positive_offset,
+    };
+    let rows = status
         .as_ref()
-        .map(|s| {
-            crate::check::contradictions(
-                failures,
-                d.summary.created_at,
-                d.config.direction,
-                &sheet(s, bench_margin(&d.config)),
-            )
-        })
+        .map(|s| result_cores(status_cores(s), bench_margin(&d.config), Some(against)))
         .unwrap_or_default();
     SessionDetailJson {
         item: session_item(&d.summary, status.as_ref()),
@@ -800,10 +861,7 @@ pub fn session_detail(
             .map(|s| {
                 s.cores
                     .iter()
-                    .map(|c| CoreJson {
-                        contradicted: contradicted.remove(&c.core),
-                        ..CoreJson::from(c)
-                    })
+                    .map(|c| CoreJson::with_sheet(c, rows.iter().find(|r| r.core == c.core)))
                     .collect()
             })
             .unwrap_or_default(),
@@ -992,6 +1050,8 @@ mod tests {
             default_margin: 2,
             stock_check_owed: false,
             failures: Vec::new(),
+            bios_version: String::new(),
+            max_positive_offset: 10,
             validate_again_s: None,
             validated_from: None,
             created_at: UnixMillis(0),
@@ -1016,6 +1076,110 @@ mod tests {
         assert!(!provisional.complete);
         assert_eq!(provisional.text, "Core 0: -18 (provisional)");
         assert!(!r(SessionPhase::Searching, false).complete);
+    }
+
+    /// The owner's 7700X: session 2 passed core 7 at -31, but test run 11 had failed it at
+    /// -30 (Prime95 AVX2 large, core 7 alone). Only -29 counts as proven, the sheet at
+    /// margin 2 gives -27 and says why. A failure deeper than the value changes nothing; a
+    /// positive value is capped toward more voltage; a failure at the starting value puts
+    /// the margin on beyond it.
+    #[test]
+    fn a_test_run_failure_caps_the_value_and_its_sheet_value() {
+        let failure = |core, offset| {
+            (
+                CoreId(core),
+                Contradiction {
+                    run_id: 11,
+                    at: UnixMillis(1_797_579_952_206),
+                    offset,
+                    workload_label: "Prime95 AVX2 large".into(),
+                    message: "mprime error: FATAL ERROR".into(),
+                    unit: None,
+                    loaded: Vec::new(),
+                    caps: true,
+                    machine: zc_store::MachineId(1),
+                    bios: None,
+                },
+            )
+        };
+        let core = |c, best, note: Option<&str>| zc_tuner::CoreResult {
+            core: CoreId(c),
+            phase: Phase::Hardened,
+            best: Some(best),
+            provisional: false,
+            perf: None,
+            note: note.map(str::to_owned),
+        };
+        let summary = zc_tuner::ResultSummary {
+            completed: true,
+            reason: None,
+            cores: vec![
+                core(3, 1, Some("Needs more voltage than stock: unstable at 0.")),
+                core(5, -20, None),
+                core(6, -4, None),
+                core(7, -31, None),
+            ],
+            bench: zc_tuner::SessionBench::default(),
+        };
+        let failures = [
+            failure(3, 2),
+            failure(5, 0),
+            failure(6, -10),
+            failure(7, -30),
+        ];
+        let against = Against {
+            failures: &failures,
+            since: UnixMillis(1_797_647_844_886),
+            direction: -1,
+            machine: zc_store::MachineId(1),
+            bios: "3854",
+            max_positive: 10,
+        };
+        let baselines = BTreeMap::from([(CoreId(3), 6)]);
+        let r = stored_results(
+            2,
+            zc_store::MachineId(1),
+            summary,
+            &baselines,
+            2,
+            Some(against),
+        );
+        let row = |c| {
+            let row = r.cores.iter().find(|x| x.core == CoreId(c)).expect("row");
+            (row.validated, row.recommended_bios, row.note.as_deref())
+        };
+        assert_eq!(
+            row(7),
+            (
+                Some(-29),
+                Some(-27),
+                Some(
+                    "Capped: failed at -30 in test run 11 (18 Dec), although this session passed -31."
+                )
+            )
+        );
+        assert!(
+            r.text
+                .contains("Core 7: -27 – Capped: failed at -30 in test run 11"),
+            "{}",
+            r.text
+        );
+        assert!(
+            r.complete && r.contradicted_cores.is_empty(),
+            "no re-validation"
+        );
+        assert_eq!(row(6), (Some(-4), Some(-2), None));
+        assert_eq!(
+            row(3),
+            (
+                Some(3),
+                Some(5),
+                Some(
+                    "Needs more voltage than stock: unstable at 0. Capped: failed at +2 in test run 11 (18 Dec), although this session passed +1."
+                )
+            )
+        );
+        assert_eq!((row(5).0, row(5).1), (Some(1), Some(3)));
     }
 
     #[test]

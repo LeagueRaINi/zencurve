@@ -107,7 +107,7 @@ and older have no Curve Optimizer.
 5. Press **S** on the PC's keyboard to start, or scan the code (or open the address and type
    the code) and press **Start** in the web UI.
 6. When the session is complete and validated, enter the values from the Results sheet in
-   the BIOS. A safety margin of 2 toward zero is already applied; you can change it.
+   the BIOS. A safety margin of 3 toward zero is already applied; you can change it.
 
 A full run takes many hours (validation alone is about an hour per core). Most unstable
 offsets only produce a wrong result, which the tuner catches without a restart; when an

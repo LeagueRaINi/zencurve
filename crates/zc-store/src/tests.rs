@@ -416,7 +416,7 @@ fn migrations_are_idempotent() {
         let mut store = open(&dir);
         assert_eq!(
             store.schema_versions().unwrap(),
-            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12]
+            vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
         );
         assert_eq!(store.latest_session().unwrap().unwrap().id, sid);
         store
@@ -496,6 +496,40 @@ fn a_session_from_another_build_is_stopped_without_touching_its_snapshot() {
         )
         .unwrap();
     assert_eq!(now, old);
+}
+
+/// A session stored before `bench_margin_steps` existed ran its benchmark, and keeps its
+/// sheet, at the old margin of 2; a session of today keeps today's default.
+#[test]
+fn a_stored_session_without_a_margin_keeps_the_old_margin() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = open(&dir);
+    let t = tuner();
+    let new = session(&mut store, &t);
+    let margin = |store: &Store, sid| {
+        let r = store.session_results(sid).unwrap().unwrap();
+        (r.default_margin, r.results.map(|r| r.bench.margin_steps))
+    };
+    let today = TunerConfig::default().bench_margin_steps;
+    assert_eq!(margin(&store, new), (today, Some(today)));
+    let old = session(&mut store, &t);
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET config_json = json_remove(config_json, '$.bench_margin_steps'),
+                 results_json = json_remove(results_json, '$.bench.margin_steps') WHERE id = ?1",
+            [old.0],
+        )
+        .unwrap();
+    assert_eq!(margin(&store, old), (2, Some(2)));
+    store
+        .conn
+        .execute(
+            "UPDATE sessions SET results_json = json_remove(results_json, '$.bench') WHERE id = ?1",
+            [old.0],
+        )
+        .unwrap();
+    assert_eq!(margin(&store, old), (2, Some(2)));
 }
 
 /// The power-off option is per session, durable, and refused for an unknown session.

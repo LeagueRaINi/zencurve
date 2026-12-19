@@ -512,6 +512,9 @@ async fn results(State(shared): AppState, Query(q): Query<HashMap<String, String
             failures: &failures,
             since: stored.summary.created_at,
             direction: stored.direction,
+            machine: stored.summary.machine,
+            bios: &stored.summary.bios_version,
+            max_positive: stored.max_positive_offset,
         };
         return json_ok(api::stored_results(
             id,

@@ -229,6 +229,11 @@ const MIGRATIONS: &[(i64, &str)] = &[
         // The session whose values a session validates again; NULL: a session of its own.
         "ALTER TABLE sessions ADD COLUMN validated_from INTEGER REFERENCES sessions(id);",
     ),
+    (
+        13,
+        // The BIOS a test run ran under; NULL: unknown, or a run from before.
+        "ALTER TABLE checks ADD COLUMN bios_version TEXT;",
+    ),
 ];
 
 #[derive(Debug, thiserror::Error)]
@@ -369,6 +374,8 @@ pub struct SessionResults {
     pub baselines: BTreeMap<CoreId, CoOffset>,
     /// Its search direction (−1: toward negative offsets), as its config says.
     pub direction: i32,
+    /// The most voltage positive offsets may give, as its config says.
+    pub max_positive_offset: CoOffset,
 }
 
 /// Each core's baseline offset in a stored snapshot of any version
@@ -933,7 +940,7 @@ impl Store {
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )?;
         // (Tolerant: a config of another build keeps what it has and defaults the rest.)
-        let (config, _) = TunerConfig::from_json(&config);
+        let (config, _) = TunerConfig::from_session_json(&config);
         Ok(Some(SessionResults {
             summary: raw.into_summary()?,
             results: json.map(|j| serde_json::from_str(&j)).transpose()?,
@@ -942,6 +949,7 @@ impl Store {
                 .saturating_mul(config.fine_step.unsigned_abs()),
             baselines: snapshot_baselines(&snapshot),
             direction: config.direction,
+            max_positive_offset: config.max_positive_offset,
         }))
     }
 
@@ -1038,7 +1046,7 @@ impl Store {
                 [session.0],
                 |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )?;
-        let (config, _dropped) = TunerConfig::from_json(&config_json);
+        let (config, _dropped) = TunerConfig::from_session_json(&config_json);
         let snapshot = serde_json::from_str::<TunerSnapshot>(&snapshot_json)
             .ok()
             .filter(|s| s.validate().is_ok());

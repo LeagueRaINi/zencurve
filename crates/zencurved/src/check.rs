@@ -7,8 +7,8 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use zc_core::{
-    Backend, CoOffset, CoreId, MceEvent, PowerPlan, TestReport, TestRequest, ThermalLimits,
-    Topology, UnixMillis, Verdict, Workload,
+    Backend, CoOffset, CoreId, FailClass, MceEvent, PowerPlan, TestReport, TestRequest,
+    ThermalLimits, Topology, UnixMillis, Verdict, Workload,
 };
 use zc_core::{FftPreset, StressMode, StressSpec};
 use zc_store::{
@@ -856,6 +856,50 @@ pub struct Contradiction {
     /// less aggressive (`contradictions`). Empty when the tool named the core.
     #[serde(skip)]
     pub loaded: Vec<(CoreId, CoOffset)>,
+    /// A stability failure of a stress load charged to this core alone, at an offset
+    /// the run knew: it caps the core's value like a failure the tuner found (`cap`).
+    #[serde(skip)]
+    pub caps: bool,
+    /// The machine profile the run ran on.
+    #[serde(skip)]
+    pub machine: zc_store::MachineId,
+    /// The BIOS version the run ran under; None when the run did not record it.
+    #[serde(skip)]
+    pub bios: Option<String>,
+}
+
+/// Whether failed step `index` of `check` charges exactly `core` at `offset`, as a
+/// failure the tuner would have found itself: a stability failure (a calculation error
+/// or wrong result, a crash or a machine check) under a stress load, with only that core
+/// loaded or a machine check naming it alone. Not the Curve Shaper check (it changes the
+/// Curve Shaper), not a benchmark or memory run. At stock (0) only a failure of known
+/// kind that is no crash of the machine and no machine check: those are no Curve
+/// Optimizer problem there, as the tuner holds (and a step stored before the kind was
+/// kept does not say).
+fn caps_core(check: &CheckRecord, index: usize, core: CoreId, offset: CoOffset) -> bool {
+    let Some(step) = check.steps.get(index) else {
+        return false;
+    };
+    let mce = matches!(step.fail_class, Some(FailClass::Mce { .. }));
+    let at_stock_too = step.state == StepState::Failed && step.fail_class.is_some() && !mce;
+    let shaper_check = check.request.preset == Some(Preset::CurveShaper)
+        || matches!(
+            step.role,
+            Some(StepRole::Baseline | StepRole::Reference | StepRole::Shaper)
+        );
+    let stress = matches!(
+        step.workload.unwrap_or(check.request.workload),
+        CheckWorkload::Stress { .. }
+    );
+    // (A machine check names its core itself: the kernel's attribution, also with
+    // several cores loaded.)
+    let alone = step_stressed(check, index) == [core];
+    matches!(step.state, StepState::Failed | StepState::Crashed)
+        && !shaper_check
+        && stress
+        && step.failed_cores == [core]
+        && (alone || mce)
+        && (offset != 0 || at_stock_too)
 }
 
 /// The cores step `index` of `check` loads.
@@ -886,13 +930,8 @@ pub fn failures(check: &CheckRecord) -> Vec<(CoreId, Contradiction)> {
                 Some(UnixMillis(start.0.saturating_add((ran * 1000.0) as u64)))
             })
             .unwrap_or(check.started_at);
-        let offset_of = |core: &CoreId| {
-            offsets
-                .get(core)
-                .or_else(|| check.restore.get(core))
-                .copied()
-                .unwrap_or(0)
-        };
+        let known = |core: &CoreId| offsets.get(core).or_else(|| check.restore.get(core));
+        let offset_of = |core: &CoreId| known(core).copied().unwrap_or(0);
         // No core named (a crash of several cores loaded at once, a machine check naming
         // none): each loaded core, together with the others.
         let unnamed = step.failed_cores.is_empty();
@@ -933,11 +972,79 @@ pub fn failures(check: &CheckRecord) -> Vec<(CoreId, Contradiction)> {
                     message: message.clone(),
                     unit: step.coverage.as_ref().and_then(|c| c.last_unit.clone()),
                     loaded: loaded.clone(),
+                    caps: known(core).is_some() && caps_core(check, index, *core, offset_of(core)),
+                    machine: check.machine,
+                    bios: check.bios.clone(),
                 },
             ));
         }
     }
     out
+}
+
+/// A core's value capped by a test-run failure ([`cap`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Cap {
+    /// The most aggressive offset still proven: one count short of the failure, but no
+    /// more voltage than positive offsets may give.
+    pub best: CoOffset,
+    /// Why, in a sentence: "Capped: failed at -30 in test run 11 (18 Dec), although this
+    /// session passed -31."
+    pub note: String,
+}
+
+/// `best`, the session's proven value of `core`, held against its machine's test-run
+/// failures (`against`) as if the tuner had found them: no offset at or beyond one a run
+/// failed the core at (toward the session's direction) counts as proven, so the value
+/// becomes one count short of the least aggressive such failure. Only failures that
+/// `caps` and ran on the session's machine under its BIOS count (a run that did not
+/// record its BIOS, or a session that does not know its own: the machine alone); one
+/// beyond `best` changes nothing. In a negative search the cap never goes past
+/// `max_positive`: a core that failed there is held at it, as the tuner holds a core
+/// unstable even with the most voltage. None: nothing caps it.
+pub fn cap(core: CoreId, best: CoOffset, against: crate::api::Against<'_>) -> Option<Cap> {
+    let toward = if against.direction > 0 { 1 } else { -1 };
+    let bios = Some(against.bios).filter(|b| !b.is_empty());
+    let same_bios = |f: &Contradiction| match (f.bios.as_deref(), bios) {
+        (Some(ran), Some(session)) => ran == session,
+        (Some(_) | None, None) | (None, Some(_)) => true,
+    };
+    let binding = against
+        .failures
+        .iter()
+        .filter(|(c, f)| {
+            *c == core
+                && f.caps
+                && f.machine == against.machine
+                && same_bios(f)
+                && (best - f.offset) * toward >= 0
+        })
+        .map(|(_, f)| f)
+        // The least aggressive failure; of equal ones the latest.
+        .min_by_key(|f| (f.offset * toward, std::cmp::Reverse(f.at)))?;
+    let short = binding.offset - toward;
+    let limit = (toward < 0).then_some(against.max_positive);
+    let when = format!(
+        "in test run {} ({})",
+        binding.run_id,
+        crate::diagnostics::day_month(binding.at)
+    );
+    let (failed, passed) = (crate::api::signed(binding.offset), crate::api::signed(best));
+    Some(match limit {
+        Some(max) if short > max => Cap {
+            best: max,
+            note: format!(
+                "Capped at {}, the most voltage positive offsets may give: failed at {failed} {when}, although this session passed {passed}. It may not be stable even there.",
+                crate::api::signed(max)
+            ),
+        },
+        Some(_) | None => Cap {
+            best: short,
+            note: format!(
+                "Capped: failed at {failed} {when}, although this session passed {passed}."
+            ),
+        },
+    })
 }
 
 /// The latest failure after `since` of each core at an offset as or less aggressive than
@@ -1184,26 +1291,51 @@ fn mce_cores(events: &[MceEvent]) -> (Vec<CoreId>, bool) {
     )
 }
 
-/// How a step ended, from its report: state, the cores to blame, the words to show.
-pub fn step_outcome(report: &TestReport) -> (StepState, Vec<CoreId>, Option<String>) {
+/// How a step ended ([`step_outcome`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StepOutcome {
+    pub state: StepState,
+    /// The cores to blame.
+    pub failed_cores: Vec<CoreId>,
+    /// The words to show.
+    pub message: Option<String>,
+    /// A failure's kind.
+    pub fail_class: Option<FailClass>,
+}
+
+/// How a step ended, from its report.
+pub fn step_outcome(report: &TestReport) -> StepOutcome {
+    let outcome = |state, failed_cores, message: Option<String>, fail_class| StepOutcome {
+        state,
+        failed_cores,
+        message,
+        fail_class,
+    };
     match &report.verdict {
         Verdict::Pass => {
             // A machine check during a load that passed is a failure all the same.
             let (cores, unplaced) = mce_cores(&report.foreign_mce);
+            let mce = Some(FailClass::Mce {
+                corrected: report.foreign_mce.iter().all(|e| e.corrected),
+            });
             if !cores.is_empty() {
                 let message = format!(
                     "The kernel reported a machine check on {}.",
                     cores_words(&cores)
                 );
-                (StepState::Failed, cores, Some(message))
+                outcome(StepState::Failed, cores, Some(message), mce)
             } else if unplaced || report.unattributed_mce {
                 let message = "The kernel reported a machine check that names no core.";
-                (StepState::Failed, Vec::new(), Some(message.into()))
+                outcome(StepState::Failed, Vec::new(), Some(message.into()), mce)
             } else {
-                (StepState::Passed, Vec::new(), None)
+                outcome(StepState::Passed, Vec::new(), None, None)
             }
         }
-        Verdict::Fail { core, message, .. } => {
+        Verdict::Fail {
+            core,
+            class,
+            message,
+        } => {
             let mut cores: Vec<CoreId> = report
                 .per_core
                 .iter()
@@ -1213,21 +1345,31 @@ pub fn step_outcome(report: &TestReport) -> (StepState, Vec<CoreId>, Option<Stri
             if cores.is_empty() {
                 cores.push(*core);
             }
-            (StepState::Failed, cores, Some(message.clone()))
+            // One core failed: its own kind (the test's verdict may be another lane's).
+            let class = match cores.as_slice() {
+                [one] => match report.per_core.get(one) {
+                    Some(Verdict::Fail { class: own, .. }) => own.clone(),
+                    Some(_) | None => class.clone(),
+                },
+                _ => class.clone(),
+            };
+            outcome(StepState::Failed, cores, Some(message.clone()), Some(class))
         }
-        Verdict::Thermal { max_c } => (
+        Verdict::Thermal { max_c } => outcome(
             StepState::Error,
             Vec::new(),
             Some(format!(
                 "The CPU reached {max_c:.1} °C, over the temperature limit: the load was stopped."
             )),
+            None,
         ),
-        Verdict::Startup { message } | Verdict::Apparatus { message } => (
+        Verdict::Startup { message } | Verdict::Apparatus { message } => outcome(
             StepState::Error,
             Vec::new(),
             Some(sentence(crate::shared::capitalized(message))),
+            None,
         ),
-        Verdict::Cancelled => (StepState::Stopped, Vec::new(), None),
+        Verdict::Cancelled => outcome(StepState::Stopped, Vec::new(), None, None),
     }
 }
 
@@ -1450,6 +1592,7 @@ mod tests {
             ended_at: None,
             curve_shaper: None,
             boot: zc_core::BootId("b".into()),
+            bios: None,
         };
         // First: each core alone at its value under Prime95 AVX2 large until one full
         // pass, at least 5 and at most 45 minutes, the other cores at their values.
@@ -1663,6 +1806,7 @@ mod tests {
             ended_at: None,
             curve_shaper: None,
             boot: zc_core::BootId("b".into()),
+            bios: None,
         };
         let tests: Vec<TestRequest> = (0..3)
             .map(|i| step_request(&check, i, &TunerConfig::default(), &topo))
@@ -1735,6 +1879,7 @@ mod tests {
                 ended_at: None,
                 curve_shaper: None,
                 boot: zc_core::BootId("b".into()),
+                bios: None,
             };
             let test = step_request(&check, 0, &TunerConfig::default(), &topo);
             let zc_core::Coverage::FullPass { cap: got } = test.coverage else {
@@ -1792,6 +1937,7 @@ mod tests {
             ended_at: Some(UnixMillis(9_000)),
             curve_shaper: None,
             boot: zc_core::BootId("b".into()),
+            bios: None,
         };
         check.steps[0].state = StepState::Crashed;
         check.steps[0].started_at = Some(UnixMillis(1_000));
@@ -1815,5 +1961,188 @@ mod tests {
             contradictions(&failed, UnixMillis(500), -1, &sheet(-28)).is_empty(),
             "core 2 ran 2 counts deeper than its sheet value"
         );
+        assert!(
+            failed.iter().all(|(_, f)| !f.caps),
+            "no single core was named"
+        );
+    }
+
+    /// A test-run failure caps a core's value as if the tuner had found it: a stability
+    /// failure of a stress load charged to that core alone, on the session's machine and
+    /// BIOS, at or less aggressive than its value. The owner's run 11: Prime95 AVX2
+    /// large, each core alone for 30 minutes, core 7 failed at -30 with a calculation
+    /// error; session 2 had passed -31 there.
+    #[test]
+    fn a_failure_charged_to_one_core_caps_its_value() {
+        let prime95 = CheckWorkload::Stress {
+            spec: StressSpec::new(Backend::Mprime, StressMode::Avx2, FftPreset::Large),
+            shape: LoadShape::Spectrum,
+        };
+        let run = |id, mode, workload, cores: &[u16], at: CoOffset| {
+            let req = CheckRequest {
+                cores: cores.iter().copied().map(CoreId).collect(),
+                co: (0..8).map(|c| (CoreId(c), at)).collect(),
+                mode,
+                keep_others: true,
+                workload,
+                minutes: 30,
+                power_plan: PowerPlan::HighPerformance,
+                preset: None,
+                coverage: CheckCoverage::Timed,
+            };
+            CheckRecord {
+                id,
+                machine: zc_store::MachineId(1),
+                steps: steps(&req, &TunerConfig::default()),
+                request: req,
+                restore: (0..8).map(|c| (CoreId(c), 0)).collect(),
+                state: CheckState::Failed,
+                reason: None,
+                started_at: UnixMillis(1_797_566_952_507),
+                ended_at: None,
+                curve_shaper: None,
+                boot: zc_core::BootId("b".into()),
+                bios: None,
+            }
+        };
+        // A step ended as the daemon records it from the runner's report: the test's
+        // verdict (its first failure, else the first core's) and each core's.
+        let reported = |check: &mut CheckRecord, index: usize, per_core: &[(u16, Verdict)]| {
+            let verdict = per_core
+                .iter()
+                .map(|(_, v)| v)
+                .find(|v| matches!(v, Verdict::Fail { .. }))
+                .or_else(|| per_core.first().map(|(_, v)| v))
+                .cloned()
+                .unwrap_or(Verdict::Pass);
+            let per_core: BTreeMap<CoreId, Verdict> = per_core
+                .iter()
+                .filter(|(_, v)| matches!(v, Verdict::Pass | Verdict::Fail { .. }))
+                .map(|(c, v)| (CoreId(*c), v.clone()))
+                .collect();
+            let outcome = step_outcome(&TestReport {
+                test_id: 1,
+                verdict,
+                per_core,
+                foreign_mce: Vec::new(),
+                elapsed: Duration::from_secs(398),
+                max_temp_c: Some(80.0),
+                unattributed_mce: false,
+                bench: None,
+                coverage: None,
+            });
+            let step = &mut check.steps[index];
+            step.state = outcome.state;
+            step.ended_at = Some(UnixMillis(1_797_579_952_206));
+            step.failed_cores = outcome.failed_cores;
+            step.message = outcome.message;
+            step.fail_class = outcome.fail_class;
+        };
+        let fail = |core: u16, class: FailClass, message: &str| Verdict::Fail {
+            core: CoreId(core),
+            class,
+            message: message.into(),
+        };
+        let wrong = |core| fail(core, FailClass::Computation, "mprime error: FATAL ERROR");
+        let mce = |core| {
+            fail(
+                core,
+                FailClass::Mce { corrected: false },
+                "MCE during load: Machine check events logged",
+            )
+        };
+        // The machine crashed during step `index`: charged to its core, no kind of failure.
+        let crashed = |check: &mut CheckRecord, index: usize| {
+            let step = &mut check.steps[index];
+            step.state = StepState::Crashed;
+            step.failed_cores = step.core.into_iter().collect();
+            step.fail_class = None;
+            step.ended_at = Some(UnixMillis(1_797_579_952_206));
+        };
+        fn against(failures: &[(CoreId, Contradiction)], machine: i64) -> crate::api::Against<'_> {
+            crate::api::Against {
+                failures,
+                since: UnixMillis(0),
+                direction: -1,
+                machine: zc_store::MachineId(machine),
+                bios: "3854",
+                max_positive: 10,
+            }
+        }
+        let capped = |check: &CheckRecord, best| cap(CoreId(7), best, against(&failures(check), 1));
+
+        let mut owner = run(11, CheckMode::Each, prime95, &[0, 1, 2, 3, 4, 5, 6, 7], -30);
+        reported(&mut owner, 7, &[(7, wrong(7))]);
+        assert_eq!(
+            capped(&owner, -31),
+            Some(Cap {
+                best: -29,
+                note: "Capped: failed at -30 in test run 11 (18 Dec), although this session passed -31.".into()
+            })
+        );
+        assert_eq!(capped(&owner, -30).map(|c| c.best), Some(-29), "at it");
+        assert_eq!(capped(&owner, -29), None, "deeper than the value");
+        // Another machine's run, or one under another BIOS, says nothing; a run that did
+        // not record its BIOS counts for its machine.
+        assert_eq!(cap(CoreId(7), -31, against(&failures(&owner), 2)), None);
+        let mut bios = owner.clone();
+        bios.bios = Some("3801".into());
+        assert_eq!(capped(&bios, -31), None);
+        bios.bios = Some("3854".into());
+        assert!(capped(&bios, -31).is_some());
+
+        // A crash with core 7 alone loaded is charged to it.
+        let mut alone = run(12, CheckMode::Each, prime95, &[7], -30);
+        crashed(&mut alone, 0);
+        assert_eq!(capped(&alone, -31).map(|c| c.best), Some(-29));
+        // Stopped by the owner, a thermal stop: no verdict on the core.
+        reported(&mut alone, 0, &[(7, Verdict::Cancelled)]);
+        assert_eq!(alone.steps[0].state, StepState::Stopped);
+        assert_eq!(capped(&alone, -31), None);
+        reported(&mut alone, 0, &[(7, Verdict::Thermal { max_c: 96.0 })]);
+        assert_eq!(alone.steps[0].state, StepState::Error);
+        assert_eq!(capped(&alone, -31), None);
+
+        // Cores 3 and 7 together: the tool's word for one of them, or a crash naming
+        // none, singles nothing out; a machine check on core 7, the kernel's own
+        // attribution, does.
+        let mut together = run(13, CheckMode::Together, prime95, &[3, 7], -30);
+        reported(&mut together, 0, &[(3, Verdict::Pass), (7, wrong(7))]);
+        assert_eq!(together.steps[0].failed_cores, [CoreId(7)]);
+        assert_eq!(capped(&together, -31), None);
+        crashed(&mut together, 0);
+        assert_eq!(capped(&together, -31), None);
+        reported(&mut together, 0, &[(3, Verdict::Pass), (7, mce(7))]);
+        assert_eq!(capped(&together, -31).map(|c| c.best), Some(-29));
+        // Both failed: nobody singled out.
+        reported(&mut together, 0, &[(3, wrong(3)), (7, mce(7))]);
+        assert_eq!(capped(&together, -31), None);
+
+        // At stock a crash or a machine check is no Curve Optimizer problem (as the tuner
+        // holds): nothing moves the core into positive offsets for it. A wrong result
+        // there does: one count of voltage above stock.
+        let mut stock = run(14, CheckMode::Each, prime95, &[7], 0);
+        crashed(&mut stock, 0);
+        assert_eq!(capped(&stock, -20), None);
+        reported(&mut stock, 0, &[(7, mce(7))]);
+        assert_eq!(capped(&stock, -20), None);
+        reported(&mut stock, 0, &[(7, wrong(7))]);
+        assert_eq!(capped(&stock, -20).map(|c| c.best), Some(1));
+        // Never past the most voltage positive offsets may give: a core that failed at
+        // +10 stays at +10, and says it may not be stable even there.
+        let mut top = run(15, CheckMode::Each, prime95, &[7], 10);
+        reported(&mut top, 0, &[(7, wrong(7))]);
+        assert_eq!(
+            capped(&top, 8),
+            Some(Cap {
+                best: 10,
+                note: "Capped at +10, the most voltage positive offsets may give: failed at +10 in test run 15 (18 Dec), although this session passed +8. It may not be stable even there.".into()
+            })
+        );
+
+        // The benchmark is no stability test.
+        let mut bench = run(16, CheckMode::Each, CheckWorkload::Bench, &[7], -30);
+        reported(&mut bench, 0, &[(7, wrong(7))]);
+        assert_eq!(capped(&bench, -31), None);
     }
 }

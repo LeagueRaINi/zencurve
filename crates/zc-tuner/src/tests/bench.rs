@@ -39,9 +39,14 @@ fn pass_bench_steps(t: &mut Tuner) -> TestRequest {
     }
 }
 
-/// A validated profile of 8 cores right before the tuned benchmark (stage 8, clean pass).
+/// A validated profile of 8 cores right before the tuned benchmark (stage 8, clean pass),
+/// with a margin of 2 (the offsets these scenarios name are worked out at it).
 pub(super) fn before_tuned_bench() -> Tuner {
-    let mut t = tuner(&topo_dual_ccd(), cfg_with(|cfg| cfg.benchmark = true));
+    let cfg = cfg_with(|cfg| {
+        cfg.benchmark = true;
+        cfg.bench_margin_steps = 2;
+    });
+    let mut t = tuner(&topo_dual_ccd(), cfg);
     seed_validating(&mut t, 8);
     t.st.saved.stage = 8;
     t.st.bench.run = None;

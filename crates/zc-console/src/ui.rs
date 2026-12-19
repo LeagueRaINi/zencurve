@@ -8,9 +8,8 @@ use std::time::Instant;
 use ratatui::Frame;
 use ratatui::layout::{Constraint, Rect};
 use ratatui::style::{Color, Style};
-use ratatui::symbols::bar;
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Block, Cell, Paragraph, Row, Sparkline, Table};
+use ratatui::widgets::{Block, Cell, Paragraph, Row, Table};
 use serde_json::Value;
 
 use crate::app::{
@@ -32,8 +31,10 @@ pub struct Theme {
     pub bad: Color,
     /// The field or item under the cursor.
     pub sel: Color,
-    /// The graphs' bar glyphs: eighth blocks where the font has them.
-    pub bars: bar::Set<'static>,
+    /// The area under a graph's line (a dark accent; also a background colour).
+    pub fill: Color,
+    /// Where a graph has no data (the hatching of a gap).
+    pub grid: Color,
 }
 
 impl Theme {
@@ -48,8 +49,9 @@ impl Theme {
             warn: Color::Indexed(3),
             bad: Color::Indexed(1),
             sel: Color::Indexed(4),
-            // The kernel's built-in font has code page 437 only: `▄` and `█`.
-            bars: bar::THREE_LEVELS,
+            // Background colours on the Linux console are 0-7 only: the fill is slot 6.
+            fill: Color::Indexed(6),
+            grid: Color::Indexed(5),
         }
     }
 
@@ -64,7 +66,8 @@ impl Theme {
             warn: Color::Rgb(0xe9, 0xb4, 0x4c),
             bad: Color::Rgb(0xf2, 0x62, 0x5f),
             sel: Color::Rgb(0x23, 0x27, 0x30),
-            bars: bar::NINE_LEVELS,
+            fill: Color::Rgb(0x1a, 0x4a, 0x41),
+            grid: Color::Rgb(0x3a, 0x3f, 0x4a),
         }
     }
 
@@ -621,36 +624,67 @@ fn best_cores_text(ranks: &BTreeMap<u32, u32>) -> Option<String> {
     Some(format!("best first: {}", groups.join(" \u{00B7} ")))
 }
 
-/// Rows of the telemetry block for graphs `graph_h` rows tall (a blank row between
-/// graphs taller than one).
+/// Two samples further apart than this have a gap between them (the daemon or the machine
+/// was not running); closer ones are one line, also across columns without a sample.
+const GAP_MS: u64 = 15_000;
+
+/// Rows of the telemetry block for graphs `graph_h` rows tall: a title line above each
+/// graph, a blank line between them, the time axis under the last; a line per metric
+/// when 1.
 fn telemetry_height(graph_h: u16) -> u16 {
-    4 * graph_h + if graph_h > 1 { 3 } else { 0 }
+    if graph_h > 1 { 4 * (graph_h + 2) } else { 4 }
+}
+
+/// The tallest graphs (2 to 8 rows) whose block fits in `room` rows; 1 when none does.
+fn graph_rows(room: u16) -> u16 {
+    (2..=8)
+        .rev()
+        .find(|h| telemetry_height(*h) <= room)
+        .unwrap_or(1)
 }
 
 /// One telemetry graph.
 struct Metric {
-    label: &'static str,
+    name: &'static str,
+    /// What it measures, in plain words.
+    what: &'static str,
     now: Option<f64>,
     pick: fn(&crate::model::TelemetryRow) -> Option<f64>,
-    /// The y axis is never shorter than this: sensor noise must not fill the height.
+    /// The scale is never shorter than this: sensor noise must not fill the height.
     min_span: f64,
     unit: &'static str,
     decimals: usize,
 }
 
+/// Width of a metric's name.
+const METRIC_NAME: usize = 12;
+
 impl Metric {
-    fn text(&self, v: f64) -> String {
-        format!("{v:.prec$}", prec = self.decimals)
+    /// `  81.7 °C ` / `  5434 MHz`: numbers and units aligned from metric to metric.
+    fn value(&self) -> String {
+        self.now.map_or_else(
+            || format!("{:>6} {:<3}", "-", ""),
+            |v| format!("{v:>6.prec$} {:<3}", self.unit, prec = self.decimals),
+        )
+    }
+
+    fn label(&self, v: f64, decimals: usize) -> String {
+        format!("{v:.decimals$} {}", self.unit)
     }
 }
 
-/// The telemetry rows: label and value, the last `app::WINDOW_MS` as a graph (newest at
-/// the right) and the window's lowest and highest value at its right, dim.
+/// The telemetry of the last `app::WINDOW_MS`, newest at the right. Graphs `graph_h` rows
+/// tall: per metric a title line (name, value now, what it measures), the graph with its
+/// scale at the right (top and bottom), and one time axis under the last graph. With
+/// `graph_h` 1 (no room for graphs): a line per metric, its value now and the lowest and
+/// highest of the window.
 fn draw_telemetry(f: &mut Frame, app: &App, s: &Status, th: &Theme, area: Rect, graph_h: u16) {
     let t = &s.telemetry;
+    let testing = s.test.as_ref().is_some_and(|t| !t.stressed.is_empty());
     let metrics = [
         Metric {
-            label: "Tctl",
+            name: "Temperature",
+            what: "CPU (Tctl)",
             now: t.tctl_c,
             pick: |r| r.tctl_c,
             min_span: 10.0,
@@ -658,7 +692,8 @@ fn draw_telemetry(f: &mut Frame, app: &App, s: &Status, th: &Theme, area: Rect, 
             decimals: 1,
         },
         Metric {
-            label: "Package",
+            name: "Power",
+            what: "whole CPU (package)",
             now: t.package_w,
             pick: |r| r.package_w,
             min_span: 20.0,
@@ -666,7 +701,8 @@ fn draw_telemetry(f: &mut Frame, app: &App, s: &Status, th: &Theme, area: Rect, 
             decimals: 0,
         },
         Metric {
-            label: "Vcore",
+            name: "Voltage",
+            what: "cores (Vcore)",
             now: t.vcore_v,
             pick: |r| r.vcore_v,
             min_span: 0.10,
@@ -674,7 +710,12 @@ fn draw_telemetry(f: &mut Frame, app: &App, s: &Status, th: &Theme, area: Rect, 
             decimals: 3,
         },
         Metric {
-            label: "Clock",
+            name: "Clock",
+            what: if testing {
+                "fastest core under test"
+            } else {
+                "fastest core"
+            },
             now: crate::app::clock_mhz(s),
             pick: |r| r.clock_mhz,
             min_span: 300.0,
@@ -682,100 +723,143 @@ fn draw_telemetry(f: &mut Frame, app: &App, s: &Status, th: &Theme, area: Rect, 
             decimals: 0,
         },
     ];
-    let gap = u16::from(graph_h > 1);
-    let value_w: u16 = 21;
-    // The lowest and highest value at the right when there is room for them and a graph
-    // of some width; a narrow column (beside the QR at 80x25) shows the graph alone.
-    let range_w: u16 = if area.width >= value_w + 15 + 24 {
-        15
-    } else {
-        0
-    };
-    for (i, m) in metrics.iter().enumerate() {
-        let y = area.y + u16::try_from(i).unwrap_or(0) * (graph_h + gap);
-        if y + graph_h > area.y + area.height {
-            break;
+    let full = graph_h > 1;
+    // The scale's labels at the right: `5600 MHz`, `1.35 V`.
+    let scale_w: u16 = 9;
+    let plot_w = area.width.saturating_sub(scale_w + 1);
+    let start = s.at.saturating_sub(crate::app::WINDOW_MS);
+    let bottom = area.y + area.height;
+    let mut y = area.y;
+    for m in &metrics {
+        let rows = if full { 1 + graph_h } else { 1 };
+        if y + rows > bottom {
+            return;
         }
-        let value = m.now.map_or_else(
-            || "    -".to_owned(),
-            |v| format!("{:>6} {}", m.text(v), m.unit),
-        );
-        let line = Line::from(vec![
-            span(format!("{:<LABEL$}", m.label), th.fg(th.faint)),
-            span(value, th.fg(th.text)),
-        ]);
-        f.render_widget(
-            Paragraph::new(line),
-            Rect::new(area.x, y, value_w.min(area.width), 1),
-        );
-        if area.width < value_w + range_w + 10 {
-            continue;
-        }
-        let graph_w = area.width - value_w - range_w - 1 - u16::from(range_w > 0);
         let samples: Vec<(u64, f64)> = app
             .telemetry
             .iter()
             .filter_map(|r| Some((r.at, (m.pick)(r)?)))
             .collect();
-        let (bars, range) = graph(&samples, s.at, usize::from(graph_w), graph_h, m.min_span);
-        f.render_widget(
-            Sparkline::default()
-                .data(bars)
-                .max(u64::from(graph_h) * 8)
-                .bar_set(th.bars.clone())
-                .absent_value_symbol(" ")
-                .style(th.fg(th.accent)),
-            Rect::new(area.x + value_w + 1, y, graph_w, graph_h),
-        );
-        let Some((lo, hi)) = range.filter(|_| range_w > 0) else {
-            continue;
-        };
-        let rx = area.x + value_w + 1 + graph_w + 1;
-        let labels: Vec<(u16, String)> = if graph_h == 1 {
-            vec![(y, format!("{}-{} {}", m.text(lo), m.text(hi), m.unit))]
+        let mut title = vec![
+            span(format!("{:<METRIC_NAME$}", m.name), th.fg(th.dim)),
+            span(m.value(), th.fg(th.text)),
+        ];
+        if full {
+            title.push(span(format!("  {}", m.what), th.fg(th.faint)));
         } else {
-            vec![
-                (y, format!("{} {}", m.text(hi), m.unit)),
-                (y + graph_h - 1, format!("{} {}", m.text(lo), m.unit)),
-            ]
-        };
-        for (ly, text) in labels {
-            f.render_widget(
-                Paragraph::new(span(text, th.fg(th.faint))),
-                Rect::new(rx, ly, range_w, 1),
-            );
+            // No room for graphs: the lowest and highest value of the window.
+            let window = samples
+                .iter()
+                .filter(|(at, _)| *at > start && *at <= s.at)
+                .map(|(_, v)| *v);
+            let lo = window.clone().fold(f64::INFINITY, f64::min);
+            let hi = window.fold(f64::NEG_INFINITY, f64::max);
+            if lo.is_finite() {
+                title.push(span(
+                    format!(
+                        "  last 10 min {lo:.d$} to {}",
+                        m.label(hi, m.decimals),
+                        d = m.decimals
+                    ),
+                    th.fg(th.faint),
+                ));
+            }
         }
+        f.render_widget(
+            Paragraph::new(Line::from(title)),
+            Rect::new(area.x, y, area.width, 1),
+        );
+        if full
+            && plot_w > 0
+            && let Some(p) = graph(&samples, s.at, usize::from(plot_w), graph_h, m.min_span)
+        {
+            let plot = Rect::new(area.x, y + 1, plot_w, graph_h);
+            draw_plot(f.buffer_mut(), plot, &p, th);
+            let labels = [
+                (plot.y, m.label(p.hi, p.decimals)),
+                (plot.y + graph_h - 1, m.label(p.lo, p.decimals)),
+            ];
+            for (ly, text) in labels {
+                f.render_widget(
+                    Paragraph::new(span(text, th.fg(th.faint))),
+                    Rect::new(area.x + plot_w + 1, ly, scale_w, 1),
+                );
+            }
+        }
+        y += rows + u16::from(full);
+    }
+    // The time axis under the last graph.
+    let y = y - 1;
+    if full && plot_w > 0 && y < bottom {
+        let axis = time_axis(&app.telemetry, s.at, usize::from(plot_w));
+        let spans: Vec<Span<'static>> = axis
+            .into_iter()
+            .map(|(text, gap)| span(text, th.fg(if gap { th.dim } else { th.faint })))
+            .collect();
+        f.render_widget(
+            Paragraph::new(Line::from(spans)),
+            Rect::new(area.x, y, plot_w, 1),
+        );
     }
 }
 
-/// `samples` (time, value) of the `app::WINDOW_MS` up to `now` in `width` columns, newest
-/// at the right: each column the average of the samples in its slice of time (`None`
-/// without one), in eighths of `height` rows (2 to `8 * height`, so the lowest value still
-/// shows). The axis spans the data and at least `min_span`, centred on the data and not
-/// below zero. Also the data's own lowest and highest value (`None` without data).
-fn graph(
-    samples: &[(u64, f64)],
-    now: u64,
-    width: usize,
-    height: u16,
-    min_span: f64,
-) -> (Vec<Option<u64>>, Option<(f64, f64)>) {
-    let window = crate::app::WINDOW_MS;
-    let start = now.saturating_sub(window);
+/// A telemetry graph: per column its height in half rows (1 to twice the rows; `None`
+/// without data) on a scale from `lo` to `hi`, round numbers that hold the data.
+#[derive(Debug, PartialEq)]
+struct Plot {
+    cols: Vec<Option<u16>>,
+    lo: f64,
+    hi: f64,
+    /// Decimals of the scale's labels.
+    decimals: usize,
+}
+
+/// The column of time `at` (after `start`) in `width` columns of `app::WINDOW_MS`.
+fn column(at: u64, start: u64, width: usize) -> usize {
+    let i = u128::from(at - start) * width as u128 / u128::from(crate::app::WINDOW_MS);
+    usize::try_from(i).unwrap_or(width).min(width - 1)
+}
+
+/// `samples` (time, value; oldest first) of the `app::WINDOW_MS` up to `now` in `width`
+/// columns `rows` rows tall, newest at the right: each column the average of the samples
+/// in its slice of time. A column without a sample between two samples at most `GAP_MS`
+/// apart continues the line; any other has none (a gap, or before the data). The scale:
+/// at least `min_span`, centred on the data (not below zero for data that is not),
+/// widened to round numbers. `None` without data.
+fn graph(samples: &[(u64, f64)], now: u64, width: usize, rows: u16, min_span: f64) -> Option<Plot> {
+    let start = now.saturating_sub(crate::app::WINDOW_MS);
+    if width == 0 || rows == 0 {
+        return None;
+    }
     let mut sums = vec![(0.0_f64, 0_u32); width];
+    let mut bridged = vec![false; width];
+    let mut prev: Option<(u64, usize)> = None;
     for &(at, v) in samples {
-        if at <= start || at > now || width == 0 {
+        if at <= start || at > now {
             continue;
         }
-        let i = u128::from(at - start) * width as u128 / u128::from(window);
-        let i = usize::try_from(i).unwrap_or(width).min(width - 1);
+        let i = column(at, start, width);
         sums[i].0 += v;
         sums[i].1 += 1;
+        if let Some((p_at, p_i)) = prev
+            && at.saturating_sub(p_at) <= GAP_MS
+            && i > p_i + 1
+        {
+            bridged[p_i + 1..i].fill(true);
+        }
+        prev = Some((at, i));
     }
-    let cols: Vec<Option<f64>> = sums
-        .iter()
-        .map(|&(sum, n)| (n > 0).then(|| sum / f64::from(n)))
-        .collect();
+    let mut cols: Vec<Option<f64>> = Vec::with_capacity(width);
+    for (&(sum, n), &bridge) in sums.iter().zip(&bridged) {
+        let v = if n > 0 {
+            Some(sum / f64::from(n))
+        } else if bridge {
+            cols.last().copied().flatten()
+        } else {
+            None
+        };
+        cols.push(v);
+    }
     let lo = cols.iter().flatten().copied().fold(f64::INFINITY, f64::min);
     let hi = cols
         .iter()
@@ -783,31 +867,171 @@ fn graph(
         .copied()
         .fold(f64::NEG_INFINITY, f64::max);
     if !lo.is_finite() {
-        return (vec![None; width], None);
+        return None;
     }
-    let span = (hi - lo).max(min_span);
-    let mut axis_lo = (lo + hi) / 2.0 - span / 2.0;
-    if axis_lo < 0.0 && lo >= 0.0 {
-        axis_lo = 0.0;
-    }
-    let top = u64::from(height) * 8;
-    let bars = cols
+    let (lo, hi, decimals) = scale(lo, hi, min_span);
+    let top = 2 * rows - 1;
+    let cols = cols
         .iter()
         .map(|c| {
             c.map(|v| {
-                let frac = ((v - axis_lo) / span).clamp(0.0, 1.0);
-                2 + (frac * (top - 2) as f64).round() as u64
+                let frac = if hi > lo {
+                    ((v - lo) / (hi - lo)).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                1 + (frac * f64::from(top)).round() as u16
             })
         })
         .collect();
-    // The data's own extremes, from the samples (not the column averages).
-    let in_window = samples
-        .iter()
-        .filter(|(at, _)| *at > start && *at <= now)
-        .map(|(_, v)| *v);
-    let lo = in_window.clone().fold(f64::INFINITY, f64::min);
-    let hi = in_window.fold(f64::NEG_INFINITY, f64::max);
-    (bars, Some((lo, hi)))
+    Some(Plot {
+        cols,
+        lo,
+        hi,
+        decimals,
+    })
+}
+
+/// The scale for data from `lo` to `hi`: at least `min_span` (centred on the data, not
+/// below zero for data that is not), its ends multiples of a round step (1, 2 or 5 times
+/// a power of ten, at least a quarter of the span) that hold the data. Bottom, top, and
+/// the step's decimals.
+fn scale(lo: f64, hi: f64, min_span: f64) -> (f64, f64, usize) {
+    let span = (hi - lo).max(min_span);
+    let mut bottom = (lo + hi) / 2.0 - span / 2.0;
+    if bottom < 0.0 && lo >= 0.0 {
+        bottom = 0.0;
+    }
+    let quarter = span / 4.0;
+    let exp = quarter.log10().floor() as i32;
+    let (m, exp) = [(1.0, exp), (2.0, exp), (5.0, exp), (1.0, exp + 1)]
+        .into_iter()
+        .find(|(m, e)| m * 10_f64.powi(*e) >= quarter * (1.0 - 1e-9))
+        .unwrap_or((1.0, exp + 1));
+    let step = m * 10_f64.powi(exp);
+    // A step this small next to the values (1e17 with a span of 0.1) does not move them:
+    // the data's own range.
+    if step <= lo.abs().max(hi.abs()) * f64::EPSILON * 4.0 {
+        return (lo, hi, 0);
+    }
+    let decimals = usize::try_from(-exp).unwrap_or(0);
+    // The bottom on the step nearest the centred one, as many steps as the span needs,
+    // one more at either end while the data sticks out (with slack: 1.2 / 0.05 is 23.999...).
+    let slack = step * 1e-6;
+    let mut bottom = (bottom / step).round() * step;
+    while bottom > lo + slack {
+        bottom -= step;
+    }
+    let mut top = bottom + (span / step - 1e-6).ceil() * step;
+    while top < hi - slack {
+        top += step;
+    }
+    (bottom, top, decimals)
+}
+
+/// Draws `plot` into `area`, each cell two squares (half rows) of the console font: the
+/// line in the accent, one square thick, its steps from column to column joined; the area
+/// under it in the fill colour; the columns of a gap (no data between data) hatched.
+fn draw_plot(buf: &mut ratatui::buffer::Buffer, area: Rect, plot: &Plot, th: &Theme) {
+    let first = plot.cols.iter().position(Option::is_some).unwrap_or(0);
+    let last = plot.cols.iter().rposition(Option::is_some).unwrap_or(0);
+    let mut prev: Option<u16> = None;
+    for (i, col) in plot.cols.iter().enumerate() {
+        let Ok(dx) = u16::try_from(i) else { break };
+        if dx >= area.width {
+            break;
+        }
+        let x = area.x + dx;
+        let Some(l) = *col else {
+            prev = None;
+            if i > first && i < last {
+                for y in area.y..area.y + area.height {
+                    buf[(x, y)].set_symbol("\u{2591}").set_style(th.fg(th.grid));
+                }
+            }
+            continue;
+        };
+        // The line's squares in this column: its own, and those that join it to the
+        // previous column's (touching it at a corner).
+        let (lo, hi) = match prev {
+            Some(p) if p > l + 1 => (l, p - 1),
+            Some(p) if p + 1 < l => (p + 1, l),
+            _ => (l, l),
+        };
+        prev = Some(l);
+        let colour = |half: u16| -> Option<Color> {
+            if half > hi {
+                None
+            } else if half >= lo {
+                Some(th.accent)
+            } else {
+                Some(th.fill)
+            }
+        };
+        for r in 0..area.height {
+            let (upper, lower) = (colour(2 * r + 2), colour(2 * r + 1));
+            let (symbol, style) = match (upper, lower) {
+                (None, None) => continue,
+                (Some(u), Some(d)) if u == d => ("\u{2588}", th.fg(u)),
+                (Some(u), None) => ("\u{2580}", th.fg(u)),
+                (None, Some(d)) => ("\u{2584}", th.fg(d)),
+                (Some(u), Some(d)) => ("\u{2580}", th.fg(u).bg(d)),
+            };
+            buf[(x, area.y + area.height - 1 - r)]
+                .set_symbol(symbol)
+                .set_style(style);
+        }
+    }
+}
+
+/// The time axis under `width` graph columns: `10 min ago` at the left, `5 min ago` in
+/// the middle, `now` at the right, and under every gap in `rows` why it is there:
+/// `restart` when the machine started again in it, else `no data`. Pieces of text, `true`
+/// for those that name a gap.
+fn time_axis(rows: &[crate::model::TelemetryRow], now: u64, width: usize) -> Vec<(String, bool)> {
+    let start = now.saturating_sub(crate::app::WINDOW_MS);
+    let mut line = vec![(' ', false); width];
+    // Text goes only where it fits whole, the gaps' first.
+    let mut put = |text: &str, at: usize, gap: bool| {
+        let n = text.chars().count();
+        if at + n <= width && line[at..at + n].iter().all(|(c, _)| *c == ' ') {
+            for (cell, c) in line[at..at + n].iter_mut().zip(text.chars()) {
+                *cell = (c, gap);
+            }
+        }
+    };
+    if width > 0 {
+        let in_window: Vec<_> = rows
+            .iter()
+            .filter(|r| r.at > start && r.at <= now)
+            .collect();
+        for w in in_window.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if b.at.saturating_sub(a.at) <= GAP_MS {
+                continue;
+            }
+            let (from, to) = (column(a.at, start, width) + 1, column(b.at, start, width));
+            let restart = matches!((&a.boot_id, &b.boot_id), (Some(x), Some(y)) if x != y);
+            let text = if restart { "restart" } else { "no data" };
+            let n = text.chars().count();
+            if to >= from + n {
+                put(text, from + (to - from - n) / 2, true);
+            }
+        }
+    }
+    put("10 min ago", 0, false);
+    put("now", width.saturating_sub(3), false);
+    if width >= 40 {
+        put("5 min ago", (width - 9) / 2, false);
+    }
+    let mut out: Vec<(String, bool)> = Vec::new();
+    for (c, gap) in line {
+        match out.last_mut() {
+            Some((text, g)) if *g == gap => text.push(c),
+            _ => out.push((c.to_string(), gap)),
+        }
+    }
+    out
 }
 
 fn core_mark(c: &Core) -> char {
@@ -1040,8 +1264,6 @@ fn draw_status(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
     let qr_w = u16::try_from(qr.first().map_or(0, |l| l.chars().count())).unwrap_or(0);
     let qr_h = height(&qr.iter().map(|_| Line::default()).collect::<Vec<_>>());
     let wide = area.width >= 120;
-    // One row per graph where space is tight (80x25); taller graphs on larger screens.
-    let tight = area.height < 40;
 
     if wide {
         // Status and telemetry left; pairing and cores right.
@@ -1058,12 +1280,9 @@ fn draw_status(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
             Paragraph::new(lines),
             Rect::new(left.x, left.y, left.width, h),
         );
+        // The graphs as tall as the room under the status allows.
         let room = left.height.saturating_sub(h + 1);
-        let graph_h = if tight {
-            1
-        } else {
-            (room.saturating_sub(3) / 4).clamp(1, 4)
-        };
+        let graph_h = graph_rows(room);
         let tel = Rect::new(
             left.x,
             left.y + h + 1,
@@ -1147,7 +1366,13 @@ fn draw_status(f: &mut Frame, app: &App, th: &Theme, area: Rect) {
         Rect::new(col.x, col.y, col.width, lines_h),
     );
     let mut y = col.y + lines_h + 1;
-    let graph_h = if tight { 1 } else { 2 };
+    // A line per metric where space is tight (80x25); graphs 2 rows tall where they fit,
+    // the rest left to the cores.
+    let graph_h = if area.height < 40 {
+        1
+    } else {
+        graph_rows(bottom.saturating_sub(y)).min(2)
+    };
     let tel_h = telemetry_height(graph_h);
     if y + tel_h <= bottom {
         draw_telemetry(
@@ -2505,7 +2730,7 @@ mod tests {
     use crate::model::{Checks, Events, Pairing, Results, System, TelemetryRow};
 
     /// A busy 16-core machine: long reasons, a running test run, 16 paired devices with
-    /// names the console font cannot draw.
+    /// names the console font cannot draw, a restart in the telemetry (a hatched gap).
     fn busy_app() -> App {
         let cores: Vec<_> = (0..16)
             .map(|i| json!({ "core": i, "phase": "hardening_t2", "current": -45, "best": -44, "provisional": true, "in_test": i == 3, "crash_count": i % 3 }))
@@ -2547,12 +2772,14 @@ mod tests {
         );
         app.qr_override = Some(true);
         app.telemetry = (0..300_u32)
+            .filter(|i| !(100..140).contains(i))
             .map(|i| TelemetryRow {
                 at: 1_765_750_100_000 - u64::from(300 - i) * 2000,
                 tctl_c: Some(40.0 + f64::from(i % 50)),
                 package_w: None,
                 vcore_v: Some(1.2),
                 clock_mhz: Some(5000.0),
+                boot_id: Some(if i < 100 { "a" } else { "b" }.into()),
             })
             .collect();
         app.results = Some(Ok(serde_json::from_value::<Results>(json!({
@@ -2626,6 +2853,11 @@ mod tests {
                         "{w}x{h}: no pairing code\n{}",
                         rows.join("\n")
                     );
+                }
+                if tab == Tab::Status && w == 200 {
+                    // The graphs, their restart included, in the font's glyphs too.
+                    let all = rows.join("\n");
+                    assert!(all.contains('\u{2591}') && all.contains("restart"), "{all}");
                 }
             }
         }
@@ -2936,47 +3168,111 @@ mod tests {
 
     const NOW: u64 = 1_765_750_100_000;
 
+    /// (time, value) every `every_ms` from `from_ms` before NOW to `to_ms` before it.
+    fn series(from_ms: u64, to_ms: u64, every_ms: u64, v: impl Fn(u64) -> f64) -> Vec<(u64, f64)> {
+        (0..)
+            .map(|i| NOW - from_ms + i * every_ms)
+            .take_while(|at| *at <= NOW - to_ms)
+            .map(|at| (at, v(NOW - at)))
+            .collect()
+    }
+
     #[test]
-    fn the_graph_is_the_last_ten_minutes_newest_at_the_right_with_gaps_blank() {
-        // One sample a second for the last 5 minutes only, at 50 °C; then 60 °C in the
-        // last minute.
-        let samples: Vec<(u64, f64)> = (0..300_u64)
-            .map(|i| (NOW - i * 1000, if i < 60 { 60.0 } else { 50.0 }))
-            .collect();
-        let (bars, range) = graph(&samples, NOW, 10, 1, 10.0);
-        assert_eq!(bars.len(), 10);
-        assert!(bars[..5].iter().all(Option::is_none), "{bars:?}");
-        assert!(bars[5..].iter().all(Option::is_some), "{bars:?}");
-        assert_eq!(range, Some((50.0, 60.0)));
-        assert_eq!(
-            bars[9],
-            Some(8),
-            "the newest minute is the highest, at the right"
+    fn the_graph_is_the_last_ten_minutes_newest_at_the_right() {
+        // A sample a second for the last 5 minutes only, at 50 °C; 60 °C in the last minute.
+        let samples = series(
+            299_000,
+            0,
+            1000,
+            |ago| if ago <= 60_000 { 60.0 } else { 50.0 },
         );
-        assert_eq!(bars[5], Some(2), "the lowest still shows");
+        let p = graph(&samples, NOW, 10, 2, 10.0).unwrap();
+        assert!(p.cols[..5].iter().all(Option::is_none), "{p:?}");
+        assert_eq!(p.cols[5..], [Some(1), Some(1), Some(1), Some(1), Some(4)]);
+        assert_eq!((p.lo, p.hi), (50.0, 60.0), "{p:?}");
         // Older than the window, or from the future: not drawn.
-        let (bars, range) = graph(&[(NOW - 700_000, 1.0), (NOW + 1, 1.0)], NOW, 10, 1, 1.0);
-        assert!(bars.iter().all(Option::is_none));
-        assert_eq!(range, None);
+        assert_eq!(
+            graph(&[(NOW - 700_000, 1.0), (NOW + 1, 1.0)], NOW, 10, 2, 1.0),
+            None
+        );
+    }
+
+    #[test]
+    fn a_gap_is_left_open_and_named_but_sparse_samples_are_one_line() {
+        // History rows every 5 s (telemetry.db) up to 6 minutes ago, nothing for 83 s (the
+        // machine restarted), then a sample a second; 200 columns of 3 s.
+        let mut samples = series(598_000, 360_000, 5000, |_| 70.0);
+        samples.extend(series(280_000, 0, 1000, |_| 70.0));
+        let p = graph(&samples, NOW, 200, 2, 10.0).unwrap();
+        let open: Vec<usize> = (0..200).filter(|i| p.cols[*i].is_none()).collect();
+        assert_eq!(
+            open,
+            (80..106).collect::<Vec<_>>(),
+            "only the restart is open"
+        );
+        let row = |at: u64, boot: &str| crate::model::TelemetryRow {
+            at,
+            boot_id: Some(boot.into()),
+            ..Default::default()
+        };
+        let rows: Vec<_> = samples
+            .iter()
+            .map(|(at, _)| row(*at, if *at < NOW - 300_000 { "a" } else { "b" }))
+            .collect();
+        let text = |rows: &[crate::model::TelemetryRow]| -> String {
+            time_axis(rows, NOW, 200)
+                .into_iter()
+                .map(|(t, _)| t)
+                .collect()
+        };
+        let axis = text(&rows);
+        assert!(axis.starts_with("10 min ago"), "{axis}");
+        assert!(axis.ends_with("now"), "{axis}");
+        assert_eq!(axis.find("restart"), Some(89), "under the gap: {axis}");
+        // The same boot on both sides: the daemon did not run.
+        let one: Vec<_> = samples.iter().map(|(at, _)| row(*at, "a")).collect();
+        assert_eq!(text(&one).find("no data"), Some(89));
     }
 
     #[test]
     fn noise_does_not_fill_the_height() {
-        // 0.004 V of jitter around 1.25 V on an axis at least 0.10 V tall: mid-height.
-        let samples: Vec<(u64, f64)> = (0..600_u64)
-            .map(|i| (NOW - i * 1000, if i % 2 == 0 { 1.248 } else { 1.252 }))
-            .collect();
-        let (bars, _) = graph(&samples, NOW, 20, 4, 0.10);
-        for b in bars.iter().flatten() {
-            assert!((15..=19).contains(b), "{bars:?}");
-        }
+        // 0.004 V of jitter around 1.25 V on a scale at least 0.10 V tall: mid-height.
+        let samples = series(599_000, 0, 1000, |ago| {
+            if ago % 2000 == 0 { 1.248 } else { 1.252 }
+        });
+        let p = graph(&samples, NOW, 20, 4, 0.10).unwrap();
+        let d = p.decimals;
+        assert_eq!(
+            (format!("{:.d$}", p.lo), format!("{:.d$}", p.hi)),
+            ("1.20".into(), "1.30".into())
+        );
+        assert!(p.cols.iter().all(|c| matches!(c, Some(4 | 5))), "{p:?}");
         // A real swing uses the whole height (the newest 5 minutes at 1.1 V).
-        let swing: Vec<(u64, f64)> = (0..600_u64)
-            .map(|i| (NOW - i * 1000, if i < 300 { 1.1 } else { 1.4 }))
-            .collect();
-        let (bars, _) = graph(&swing, NOW, 20, 4, 0.10);
-        assert_eq!(bars.first().copied().flatten(), Some(32));
-        assert_eq!(bars.last().copied().flatten(), Some(2));
+        let swing = series(
+            599_000,
+            0,
+            1000,
+            |ago| if ago < 300_000 { 1.1 } else { 1.4 },
+        );
+        let p = graph(&swing, NOW, 20, 4, 0.10).unwrap();
+        assert_eq!((p.cols[0], p.cols[19]), (Some(8), Some(1)), "{p:?}");
+    }
+
+    #[test]
+    fn the_scale_ends_on_round_numbers_around_the_data() {
+        assert_eq!(scale(43.2, 82.6, 10.0), (40.0, 90.0, 0));
+        assert_eq!(scale(4233.0, 5480.0, 300.0), (4000.0, 5500.0, 0));
+        let (lo, hi, d) = scale(1.053, 1.355, 0.10);
+        assert_eq!(
+            (format!("{lo:.d$}"), format!("{hi:.d$}")),
+            ("1.0".into(), "1.4".into())
+        );
+        // Not below zero for data that is not.
+        assert_eq!(scale(2.0, 3.0, 20.0).0, 0.0);
+        // A span below the values' precision: the data's range (and no endless loop).
+        assert_eq!(scale(1e17, 1e17 + 16.0, 0.1), (1e17, 1e17 + 16.0, 0));
+        let p = graph(&[(NOW, 1e17)], NOW, 10, 2, 0.1).unwrap();
+        assert_eq!(p.cols[9], Some(1));
     }
 
     #[test]

@@ -198,6 +198,8 @@ pub struct TelemetryPage {
 #[serde(default)]
 pub struct TelemetryRow {
     pub at: u64,
+    /// The boot the row is from (`/api/telemetry`; `None` for the console's own samples).
+    pub boot_id: Option<String>,
     pub tctl_c: Option<f64>,
     pub package_w: Option<f64>,
     pub vcore_v: Option<f64>,
